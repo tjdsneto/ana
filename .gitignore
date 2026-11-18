@@ -38,3 +38,6 @@ craft/video-production/tools/node_modules/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# ana project layer (not versioned)
+.ana/
