@@ -40,6 +40,24 @@ def require_real_registry_unchanged(before: bytes | None) -> None:
         fail("real registry.json changed")
 
 
+UPDATE = SCRIPTS / "update-ana-projects"
+
+
+def run_update(args: list[str], registry: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(UPDATE), "--registry", str(registry), *args],
+        capture_output=True, text=True, timeout=30,
+    )
+
+
+def snapshot(root: Path) -> dict[str, bytes]:
+    found = {}
+    for path in root.rglob("*"):
+        if path.is_file() and ".git" not in path.parts:
+            found[str(path.relative_to(root))] = path.read_bytes()
+    return found
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="ana-registry-") as tmp:
         root = Path(tmp)
@@ -163,6 +181,133 @@ def main() -> None:
         data = json.loads(registry.read_text())
         if len(data["projects"]) != 1 or data["projects"][0]["appliedVersion"] != 1:
             fail(f"warning changed the stamp: {data}")
+    require_real_registry_unchanged(before_real)
+
+    before_real = real_registry_bytes()
+    with tempfile.TemporaryDirectory(prefix="ana-update-") as tmp:
+        base = Path(tmp)
+        registry = base / "registry.json"
+        missing = run_update([], registry)
+        if missing.returncode != 2:
+            fail(f"missing registry exited {missing.returncode}")
+        if registry.exists():
+            fail("update created a missing registry")
+
+        registry.write_text("{")
+        invalid = run_update([], registry)
+        if invalid.returncode != 2:
+            fail(f"invalid registry exited {invalid.returncode}")
+        if registry.read_text() != "{":
+            fail("invalid registry was rewritten")
+
+        project = base / "partial"
+        project.mkdir()
+        (project / "CLAUDE.md").write_text("personal\n")
+        ana = project / ".ana"
+        ana.mkdir()
+        (ana / "settings.json").write_text('{"version": 1}\n')
+        (ana / "learnings.md").write_text("keep me\n")
+        registry.write_text(json.dumps({
+            "protocolVersion": 1,
+            "projects": [{
+                "path": str(project.resolve()),
+                "name": project.name,
+                "layout": "wrapper",
+                "appliedVersion": 0,
+                "appliedAt": "2026-11-18",
+            }],
+        }, indent=2) + "\n")
+        before = registry.read_text()
+        files_before = snapshot(project)
+        preview = run_update([], registry)
+        if preview.returncode != 0:
+            fail(f"preview exited {preview.returncode}: {preview.stderr}")
+        line = f"{project.name}  {project.resolve()}  applied 0  behind"
+        if line not in preview.stdout or "protocol 1" not in preview.stdout:
+            fail(f"preview shape:\n{preview.stdout}")
+        if "WOULD create" not in preview.stdout:
+            fail(f"preview hid the actions:\n{preview.stdout}")
+        if registry.read_text() != before or snapshot(project) != files_before:
+            fail("preview wrote the registry or the project")
+
+        applied = run_update(["--apply"], registry)
+        if applied.returncode != 0:
+            fail(f"apply exited {applied.returncode}: {applied.stderr}")
+        if (project / "CLAUDE.md").read_text() != "personal\n":
+            fail("CLAUDE.md changed")
+        if (project / ".ana" / "learnings.md").read_text() != "keep me\n":
+            fail("learnings changed")
+        if not (project / ".ana" / "mistakes.json").is_file():
+            fail("apply did not create the missing mistakes file")
+        data = json.loads(registry.read_text())
+        if data["projects"][0]["appliedVersion"] != 1:
+            fail(f"apply did not stamp: {data}")
+
+        data["projects"][0]["appliedVersion"] = 0
+        registry.write_text(json.dumps(data, indent=2) + "\n")
+        quiet_before = snapshot(project)
+        quiet = run_update(["--apply"], registry)
+        if quiet.returncode != 0:
+            fail(f"stamp-only apply exited {quiet.returncode}: {quiet.stderr}")
+        if snapshot(project) != quiet_before:
+            fail("stamp-only apply wrote a project file")
+        data = json.loads(registry.read_text())
+        if data["projects"][0]["appliedVersion"] != 1:
+            fail(f"stamp-only apply left {data}")
+
+        data["projects"][0]["appliedVersion"] = 2
+        registry.write_text(json.dumps(data, indent=2) + "\n")
+        ahead = run_update(["--apply"], registry)
+        if ahead.returncode != 0 or "ahead" not in ahead.stdout:
+            fail(f"ahead preview:\n{ahead.stdout}")
+        data = json.loads(registry.read_text())
+        if data["projects"][0]["appliedVersion"] != 2:
+            fail("ahead project was modified")
+
+        gone = str(base / "gone")
+        data["projects"].append({
+            "path": gone,
+            "name": "gone",
+            "layout": "wrapper",
+            "appliedVersion": 1,
+            "appliedAt": "2026-11-18",
+        })
+        registry.write_text(json.dumps(data, indent=2) + "\n")
+        reported = run_update([], registry)
+        if reported.returncode != 0 or f"gone  {gone}  applied 1  missing" not in reported.stdout:
+            fail(f"missing line:\n{reported.stdout}")
+        if gone not in registry.read_text():
+            fail("preview dropped the missing entry")
+        pruned = run_update(["--prune"], registry)
+        if pruned.returncode != 0 or f"prune {gone}" not in pruned.stdout:
+            fail(f"prune output:\n{pruned.stdout}")
+        if gone in registry.read_text():
+            fail("prune left the entry")
+
+        unknown = run_update(["--project", str(base / "nope")], registry)
+        if unknown.returncode != 2:
+            fail(f"unknown --project exited {unknown.returncode}")
+
+        broken = base / "broken"
+        broken.mkdir()
+        (broken / ".ana").mkdir()
+        (broken / ".claude").mkdir()
+        (broken / ".ana" / "learnings.md").write_text("keep me\n")
+        (broken / ".claude" / "settings.json").write_text("{")
+        data = json.loads(registry.read_text())
+        data["projects"].append({
+            "path": str(broken.resolve()),
+            "name": broken.name,
+            "layout": "wrapper",
+            "appliedVersion": 1,
+            "appliedAt": "2026-11-18",
+        })
+        registry.write_text(json.dumps(data, indent=2) + "\n")
+        bad = run_update(["--apply", "--project", str(broken)], registry)
+        if bad.returncode != 1:
+            fail(f"warned update exited {bad.returncode}: {bad.stderr}\n{bad.stdout}")
+        if (broken / ".ana" / "learnings.md").read_text() != "keep me\n":
+            fail("warned update rewritten learnings")
     require_real_registry_unchanged(before_real)
 
     print("ok")
