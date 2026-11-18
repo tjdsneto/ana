@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 from datetime import date
@@ -16,6 +17,27 @@ import ana_registry
 def fail(msg: str) -> None:
     print(f"FAIL: {msg}")
     sys.exit(1)
+
+
+ROOT = SCRIPTS.parent
+APPLY = SCRIPTS / "apply-ana-project"
+REAL_REGISTRY = ROOT / "registry.json"
+
+
+def run_apply(args: list[str], registry: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(APPLY), "--registry", str(registry), *args],
+        capture_output=True, text=True, timeout=20,
+    )
+
+
+def real_registry_bytes() -> bytes | None:
+    return REAL_REGISTRY.read_bytes() if REAL_REGISTRY.is_file() else None
+
+
+def require_real_registry_unchanged(before: bytes | None) -> None:
+    if real_registry_bytes() != before:
+        fail("real registry.json changed")
 
 
 def main() -> None:
@@ -93,6 +115,55 @@ def main() -> None:
         fresh = next(e for e in data["projects"] if e["name"] == "other")
         if fresh["appliedVersion"] != 0 or fresh["appliedAt"] != date.today().isoformat():
             fail(f"new warned entry: {fresh}")
+
+    before_real = real_registry_bytes()
+    with tempfile.TemporaryDirectory(prefix="ana-apply-") as tmp:
+        root = Path(tmp) / "proj"
+        root.mkdir()
+        registry = Path(tmp) / "registry.json"
+        dry = run_apply(["--layout", "wrapper", "--root", str(root), "--dry-run"], registry)
+        if dry.returncode != 0:
+            fail(f"dry-run exited {dry.returncode}: {dry.stderr}")
+        if "WOULD create" not in dry.stdout:
+            fail(f"dry-run listed nothing:\n{dry.stdout}")
+        if registry.exists():
+            fail("dry-run wrote the registry")
+        if (root / ".ana" / "settings.json").exists():
+            fail("dry-run created settings.json")
+
+        first = run_apply(["--layout", "wrapper", "--root", str(root)], registry)
+        if first.returncode != 0:
+            fail(f"apply exited {first.returncode}: {first.stderr}")
+        if not (root / ".ana" / "settings.json").is_file():
+            fail("apply did not create settings.json")
+        data = json.loads(registry.read_text())
+        if len(data["projects"]) != 1 or data["projects"][0]["appliedVersion"] != 1:
+            fail(f"first apply registry: {data}")
+        if data["projects"][0]["path"] != str(root.resolve()):
+            fail("registered path is not resolved")
+
+        second = run_apply(["--layout", "wrapper", "--root", str(root)], registry)
+        if second.returncode != 0:
+            fail(f"second apply exited {second.returncode}: {second.stderr}")
+        data = json.loads(registry.read_text())
+        if len(data["projects"]) != 1:
+            fail(f"second apply added a row: {data}")
+
+        learnings = root / ".ana" / "learnings.md"
+        learnings.write_text("keep me\n")
+        settings = root / ".claude" / "settings.json"
+        settings.write_text("{")
+        warned = run_apply(["--layout", "wrapper", "--root", str(root)], registry)
+        if warned.returncode != 0:
+            fail(f"warned apply exited {warned.returncode}: {warned.stderr}")
+        if "version not advanced" not in warned.stdout:
+            fail(f"missing version note:\n{warned.stdout}")
+        if learnings.read_text() != "keep me\n":
+            fail("learnings was rewritten")
+        data = json.loads(registry.read_text())
+        if len(data["projects"]) != 1 or data["projects"][0]["appliedVersion"] != 1:
+            fail(f"warning changed the stamp: {data}")
+    require_real_registry_unchanged(before_real)
 
     print("ok")
 

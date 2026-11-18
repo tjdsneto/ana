@@ -30,6 +30,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ana_registry import RegistryError, default_registry_path, record_apply
+
 INJECT_SCRIPT = str(Path(__file__).resolve().parent / "inject-mistakes")
 
 
@@ -258,6 +260,7 @@ def main() -> int:
     ap.add_argument("--root", default=".")
     ap.add_argument("--layout", choices=["auto", "wrapper", "wrapper-git", "local"], default="auto")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--registry", default=None)
     args = ap.parse_args()
 
     cwd = Path(args.root).resolve()
@@ -300,6 +303,17 @@ def main() -> int:
         git_init(root, actions, args.dry_run)
         children = detect_child_repos(root)
         ensure_gitignore(root, children + ["tmp/"], actions, args.dry_run)
+
+    if not args.dry_run:
+        registry_path = Path(args.registry).resolve() if args.registry else default_registry_path()
+        warned = any(a.startswith("WARNING:") for a in actions)
+        try:
+            note = record_apply(registry_path, root, layout, warned)
+        except RegistryError as err:
+            print(err.message, file=sys.stderr)
+            return 2
+        if note:
+            actions.append(note)
 
     print(f"layout: {layout}")
     print(f"project root: {root}")
