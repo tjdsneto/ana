@@ -310,6 +310,72 @@ def main() -> None:
             fail("warned update rewritten learnings")
     require_real_registry_unchanged(before_real)
 
+    before_real = real_registry_bytes()
+    with tempfile.TemporaryDirectory(prefix="ana-discover-") as tmp:
+        base = Path(tmp)
+        registry = base / "registry.json"
+        registry.write_text('{"protocolVersion": 1, "projects": []}\n')
+
+        dirty = base / "dirty"
+        (dirty / ".ana").mkdir(parents=True)
+        (dirty / ".ana" / "settings.json").write_text('{"version": 1}\n')
+        (dirty / "sentinel.txt").write_text("stay\n")
+
+        clean = base / "clean"
+        made = run_apply(["--layout", "wrapper", "--root", str(clean)], registry)
+        if made.returncode != 0:
+            fail(f"setup apply exited {made.returncode}: {made.stderr}")
+        data = json.loads(registry.read_text())
+        data["projects"] = [entry for entry in data["projects"] if entry["name"] != "clean"]
+        registry.write_text(json.dumps(data, indent=2) + "\n")
+        clean_before = snapshot(clean)
+
+        nested = base / "nest" / "deep"
+        (nested / ".ana").mkdir(parents=True)
+        (nested / ".ana" / "settings.json").write_text('{"version": 1}\n')
+
+        found = run_update(["--discover", str(base), "--apply"], registry)
+        if found.returncode != 0:
+            fail(f"discover exited {found.returncode}: {found.stderr}\n{found.stdout}")
+        data = json.loads(registry.read_text())
+        by_name = {entry["name"]: entry for entry in data["projects"]}
+        if "dirty" not in by_name or by_name["dirty"]["appliedVersion"] != 0:
+            fail(f"dirty discover: {data}")
+        if (dirty / ".ana" / "learnings.md").exists():
+            fail("discover --apply wrote into the newly listed project")
+        if (dirty / "sentinel.txt").read_text() != "stay\n":
+            fail("sentinel changed")
+        if "clean" not in by_name or by_name["clean"]["appliedVersion"] != 1:
+            fail(f"clean discover did not stamp: {data}")
+        if snapshot(clean) != clean_before:
+            fail("stamping the clean project wrote a file")
+        if str(nested.resolve()) in registry.read_text():
+            fail("discover descended past one directory")
+
+        held = base / "held"
+        held.mkdir()
+        subprocess.run(["git", "-C", str(held), "init", "-q"], check=True, timeout=15)
+        (held / ".gitignore").write_text(".ana/\n")
+        (held / ".ana").mkdir()
+        (held / ".ana" / "settings.json").write_text('{"version": 1}\n')
+        data = json.loads(registry.read_text())
+        data["projects"].append({
+            "path": str(held.resolve()),
+            "name": "held",
+            "layout": "wrapper-git",
+            "appliedVersion": 1,
+            "appliedAt": "2026-11-18",
+        })
+        registry.write_text(json.dumps(data, indent=2) + "\n")
+        again = run_update(["--discover", str(base)], registry)
+        if again.returncode != 0:
+            fail(f"second discover exited {again.returncode}: {again.stderr}")
+        data = json.loads(registry.read_text())
+        held_entry = next(entry for entry in data["projects"] if entry["name"] == "held")
+        if held_entry["layout"] != "wrapper-git":
+            fail(f"discover rewrote layout: {held_entry}")
+    require_real_registry_unchanged(before_real)
+
     print("ok")
 
 
