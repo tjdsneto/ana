@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Preview and apply additive ana-protocol updates for registered projects."""
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+from ana_registry import (
+    RegistryError,
+    default_registry_path,
+    insert_unstamped,
+    load,
+    save,
+)
+
+APPLY = Path(__file__).resolve().parent / "apply-ana-project"
+
+
+def actions_from(stdout: str, dry: bool) -> list[str]:
+    found = []
+    for line in stdout.splitlines():
+        if dry:
+            if line.startswith("  WOULD "):
+                found.append(line[8:])
+        elif line.startswith("  ") and not line.startswith("   "):
+            found.append(line[2:])
+    return found
+
+
+def run_apply(root: str, layout: str, registry: Path, dry: bool) -> subprocess.CompletedProcess[str]:
+    cmd = [
+        sys.executable, str(APPLY),
+        "--registry", str(registry),
+        "--root", root,
+        "--layout", layout,
+    ]
+    if dry:
+        cmd.append("--dry-run")
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+
+
+def status_of(root: Path, applied: int, protocol: int, actions: list[str]) -> str:
+    if not root.is_dir() or not (root / ".ana").is_dir():
+        return "missing"
+    if applied > protocol:
+        return "ahead"
+    if applied < protocol or actions:
+        return "behind"
+    return "current"
+
+
+def discover_layout(root: Path) -> str:
+    try:
+        top = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "wrapper"
+    if top.returncode != 0 or not top.stdout.strip():
+        return "wrapper"
+    gitignore = root / ".gitignore"
+    if gitignore.is_file():
+        for line in gitignore.read_text().splitlines():
+            if line.strip() == ".ana/":
+                return "local"
+    return "wrapper-git"
+
+
+def discover_roots(base: Path) -> list[Path]:
+    found = []
+    if (base / ".ana" / "settings.json").is_file():
+        found.append(base.resolve())
+    try:
+        children = sorted(path for path in base.iterdir() if path.is_dir())
+    except OSError:
+        return found
+    for child in children:
+        if child.name in {".git", "node_modules", ".ana"}:
+            continue
+        if (child / ".ana" / "settings.json").is_file():
+            found.append(child.resolve())
+    return found
+
+
+def discover(registry: Path, base: Path) -> int:
+    if not base.is_dir():
+        print(f"not a directory: {base}", file=sys.stderr)
+        return 2
+    try:
+        data = load(registry)
+    except RegistryError as err:
+        print(err.message, file=sys.stderr)
+        return 2
+    known = {entry["path"] for entry in data["projects"]}
+    warned = False
+    for root in discover_roots(base):
+        if str(root) in known:
+            continue
+        layout = discover_layout(root)
+        dry = run_apply(str(root), layout, registry, dry=True)
+        if dry.returncode != 0:
+            print(dry.stderr, file=sys.stderr, end="")
+            return dry.returncode or 1
+        actions = actions_from(dry.stdout, dry=True)
+        if actions:
+            insert_unstamped(registry, root, layout)
+            print(f"discover {root} layout {layout} listed 0")
+            for action in actions:
+                print(f"  WOULD {action}")
+            continue
+        result = run_apply(str(root), layout, registry, dry=False)
+        sys.stdout.write(result.stdout)
+        if result.returncode != 0:
+            print(result.stderr, file=sys.stderr, end="")
+            return result.returncode
+        if any(action.startswith("WARNING:") for action in actions_from(result.stdout, dry=False)):
+            warned = True
+        print(f"discover {root} layout {layout} stamped {data['protocolVersion']}")
+    return 1 if warned else 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--registry", default=None)
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--project", default=None)
+    ap.add_argument("--prune", action="store_true")
+    ap.add_argument("--discover", default=None)
+    args = ap.parse_args()
+
+    registry = Path(args.registry).resolve() if args.registry else default_registry_path()
+    try:
+        data = load(registry)
+    except RegistryError as err:
+        print(err.message, file=sys.stderr)
+        return 2
+
+    original = {entry["path"] for entry in data["projects"]}
+    if args.discover:
+        code = discover(registry, Path(args.discover).resolve())
+        if code != 0:
+            return code
+        try:
+            data = load(registry)
+        except RegistryError as err:
+            print(err.message, file=sys.stderr)
+            return 2
+    selected = list(data["projects"])
+    if args.project:
+        want = str(Path(args.project).resolve())
+        selected = [entry for entry in selected if entry["path"] == want]
+        if not selected:
+            print(f"not in registry: {want}", file=sys.stderr)
+            return 2
+
+    protocol = data["protocolVersion"]
+    print(f"protocol {protocol}")
+    rows = []
+    for entry in selected:
+        root = Path(entry["path"])
+        actions: list[str] = []
+        if root.is_dir() and (root / ".ana").is_dir():
+            dry = run_apply(entry["path"], entry["layout"], registry, dry=True)
+            if dry.returncode != 0:
+                print(dry.stderr, file=sys.stderr, end="")
+                return dry.returncode or 1
+            actions = actions_from(dry.stdout, dry=True)
+        state = status_of(root, entry["appliedVersion"], protocol, actions)
+        rows.append((entry, state, actions))
+        print(f"{entry['name']}  {entry['path']}  applied {entry['appliedVersion']}  {state}")
+        for action in actions:
+            print(f"  WOULD {action}")
+
+    warned = False
+    if args.apply:
+        for entry, state, _actions in rows:
+            if entry["path"] not in original or state != "behind":
+                continue
+            result = run_apply(entry["path"], entry["layout"], registry, dry=False)
+            sys.stdout.write(result.stdout)
+            if result.returncode != 0:
+                print(result.stderr, file=sys.stderr, end="")
+                return result.returncode
+            if any(action.startswith("WARNING:") for action in actions_from(result.stdout, dry=False)):
+                warned = True
+
+    if args.prune:
+        try:
+            current = load(registry)
+        except RegistryError as err:
+            print(err.message, file=sys.stderr)
+            return 2
+        drop = {entry["path"] for entry, state, _actions in rows if state == "missing"}
+        kept = []
+        for entry in current["projects"]:
+            if entry["path"] in drop:
+                print(f"prune {entry['path']}")
+            else:
+                kept.append(entry)
+        current["projects"] = kept
+        save(registry, current)
+
+    return 1 if warned else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

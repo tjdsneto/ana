@@ -98,11 +98,23 @@ python3 "$HOME/projects/ana/agent-layer/scripts/apply-ana-project"
 
 Idempotent. Re-running reports "already applied" and changes nothing.
 
+## Registry
+
+`agent-layer/registry.json` lists every ana project this protocol has been applied to. Each entry has the project path, the layout, and the protocol version last applied.
+
+```bash
+python3 "$HOME/projects/ana/agent-layer/scripts/update-ana-projects"
+python3 "$HOME/projects/ana/agent-layer/scripts/update-ana-projects" --apply
+```
+
+The first command prints what an update would change. `--apply` performs those changes. They are the same additions `apply-ana-project` makes. Learnings, mistakes, memory, and an existing `CLAUDE.md` stay as they are. `settings.json` gains no keys.
+
 ## Scripts
 
 | Script | Role |
 |---|---|
 | `agent-layer/scripts/apply-ana-project` | create `.ana/` and point Claude at it |
+| `agent-layer/scripts/update-ana-projects` | preview protocol updates on registered projects; `--apply` performs the additions |
 | `agent-layer/scripts/inject-mistakes` | print the top mistakes at session start |
 | `agent-layer/scripts/extract-learnings` | Stop hook. Project entries go to `.ana/`. Cross-project entries stay in `~/.claude/`. |
 | `agent-layer/plugins/` | Claude, Codex, and Cursor plugins. `install` enables them. Each Stop hook runs `extract-learnings` |

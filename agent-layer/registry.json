@@ -1,0 +1,82 @@
+{
+  "protocolVersion": 1,
+  "projects": [
+    {
+      "path": "/Users/tjdsneto/projects/am-videos",
+      "name": "am-videos",
+      "layout": "wrapper",
+      "appliedVersion": 0,
+      "appliedAt": "2026-11-18"
+    },
+    {
+      "path": "/Users/tjdsneto/projects/cockpit",
+      "name": "cockpit",
+      "layout": "local",
+      "appliedVersion": 1,
+      "appliedAt": "2026-11-18"
+    },
+    {
+      "path": "/Users/tjdsneto/projects/tjdsneto-setup",
+      "name": "tjdsneto-setup",
+      "layout": "wrapper-git",
+      "appliedVersion": 0,
+      "appliedAt": "2026-11-18"
+    },
+    {
+      "path": "/Users/tjdsneto/projects/tray",
+      "name": "tray",
+      "layout": "local",
+      "appliedVersion": 1,
+      "appliedAt": "2026-11-18"
+    },
+    {
+      "path": "/Users/tjdsneto/projects/goflow",
+      "name": "goflow",
+      "layout": "local",
+      "appliedVersion": 1,
+      "appliedAt": "2026-11-18"
+    },
+    {
+      "path": "/Users/tjdsneto/projects/agent-registry",
+      "name": "agent-registry",
+      "layout": "local",
+      "appliedVersion": 1,
+      "appliedAt": "2026-11-18"
+    },
+    {
+      "path": "/Users/tjdsneto/projects/atlas",
+      "name": "atlas",
+      "layout": "local",
+      "appliedVersion": 1,
+      "appliedAt": "2026-11-18"
+    },
+    {
+      "path": "/Users/tjdsneto/projects/obra-manager",
+      "name": "obra-manager",
+      "layout": "wrapper",
+      "appliedVersion": 1,
+      "appliedAt": "2026-11-18"
+    },
+    {
+      "path": "/Users/tjdsneto/projects/home-finance-web",
+      "name": "home-finance-web",
+      "layout": "local",
+      "appliedVersion": 1,
+      "appliedAt": "2026-11-18"
+    },
+    {
+      "path": "/Users/tjdsneto/projects/tjdsneto-infra",
+      "name": "tjdsneto-infra",
+      "layout": "wrapper",
+      "appliedVersion": 1,
+      "appliedAt": "2026-11-18"
+    },
+    {
+      "path": "/Users/tjdsneto/projects/ana",
+      "name": "ana",
+      "layout": "local",
+      "appliedVersion": 1,
+      "appliedAt": "2026-11-18"
+    }
+  ]
+}
