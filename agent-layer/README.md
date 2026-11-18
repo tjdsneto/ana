@@ -14,6 +14,8 @@ The video engine in this repo does not read `.ana`.
 | `plugins/cursor/` | Cursor plugin. Stop hook, plus a link to the skill |
 | `skills/ana-project/SKILL.md` | the one skill text. Each plugin's `skills/ana-project` points here |
 | `scripts/apply-ana-project` | create `.ana/` in a project and point Claude at it |
+| `registry.json` | ana projects this protocol has been applied to, and the current protocol version |
+| `scripts/update-ana-projects` | preview updates on those projects; `--apply` performs the additions |
 | `scripts/inject-mistakes` | session-start reader |
 | `scripts/extract-learnings` | the script the three plugins run |
 | `scripts/install-plugins` | enable the plugins and remove the old global Stop command |

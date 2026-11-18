@@ -376,6 +376,27 @@ def main() -> None:
             fail(f"discover rewrote layout: {held_entry}")
     require_real_registry_unchanged(before_real)
 
+    skill = (ROOT / "skills" / "ana-project" / "SKILL.md").read_text()
+    readme = (ROOT / "README.md").read_text()
+    for needle in (
+        "agent-layer/registry.json",
+        "protocol version last applied",
+        "update-ana-projects",
+        "settings.json` gains no keys",
+        "Do not invent keys.",
+    ):
+        if needle not in skill:
+            fail(f"skill missing: {needle}")
+    start = skill.split("## On every session in an ana project", 1)[1].split("\n## ", 1)[0]
+    for needle in ("settings.json", "learnings.md", "mistakes.json", "MEMORY.md"):
+        if needle not in start:
+            fail(f"session-start lost {needle}")
+    if "registry.json" in start:
+        fail("session-start lists the registry")
+    for needle in ("`registry.json`", "`scripts/update-ana-projects`"):
+        if needle not in readme:
+            fail(f"readme missing: {needle}")
+
     print("ok")
 
 
