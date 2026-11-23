@@ -1,7 +1,7 @@
 {
   "presets": {
     "off": {"maxAgents": 0},
-    "low": {"maxAgents": 0},
+    "low": {"maxAgents": 1},
     "medium": {"maxAgents": 1},
     "high": {"maxAgents": 2}
   },
