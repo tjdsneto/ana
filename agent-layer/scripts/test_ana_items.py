@@ -121,11 +121,32 @@ def test_migrate_apply() -> None:
         check(again.returncode != 0, "re-running on a migrated project did not refuse")
 
 
+def test_migrate_in_place_plain_heading() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        original = "# Plain title\n\n**Summary:** s.\n**Status:** open\n"
+        (issues / "0001-plain.md").write_text(original)
+        (issues / "index.md").write_text("# Issues\n\n## Open\n\n| old |\n")
+        run = subprocess.run([sys.executable, str(MIGRATE), "--root", str(root), "--source", ".ana/issues", "--apply"],
+                             capture_output=True, text=True)
+        check(run.returncode == 0, f"in-place apply failed: {run.stdout}{run.stderr}")
+        check(issues.is_dir(), "in-place run removed the folder")
+        meta, body = ana_items.parse((issues / "0001-plain.md").read_text())
+        check(meta == {"id": "0001", "title": "Plain title", "state": "backlog"}, f"plain heading frontmatter wrong: {meta}")
+        check(body.lstrip("\n") == original.replace("**Status:**", "**Status history:**"), "in-place body changed")
+        index = (issues / "index.md").read_text()
+        check("[0001]" in index and "| old |" not in index, "in-place index not regenerated")
+        check(len(list((root / "tmp").glob("issues-backup-*"))) == 1, "in-place run made no backup")
+
+
 def main() -> None:
     test_round_trip()
     test_invalid()
     test_index_keeps_hand_text()
     test_migrate_apply()
+    test_migrate_in_place_plain_heading()
     print("ok: ana items")
 
 

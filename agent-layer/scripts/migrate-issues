@@ -25,7 +25,8 @@ STATUS_TO_STATE = {
 }
 PREFIX_TO_STATE = {"closed": "done", "deferred": "deferred", None: "backlog"}
 SEVERITIES = ("low-medium", "medium-high", "low", "medium", "high", "critical")
-HEADING_RE = re.compile(r"^# (\d{4})\s+[—–:-]\s+(.+)$")
+# `# 0007 — Title` or plain `# Title`; the number then comes from the file name.
+HEADING_RE = re.compile(r"^# (?:(\d{4})\s+[—–:-]\s+)?(.+)$")
 INDEX_TABLE_HEADINGS = ("## Open", "## Deferred", "## Closed")
 
 
@@ -51,9 +52,9 @@ def convert(path: Path) -> tuple[str, dict[str, str], list[str]]:
     prefix, number = name.group(1), name.group(2)
     heading = HEADING_RE.match(text.splitlines()[0] if text else "")
     if not heading:
-        raise ana_items.ItemError(f"{path.name}: first line is not `# NNNN — title`")
+        raise ana_items.ItemError(f"{path.name}: first line is not a `# title` heading")
     warnings = []
-    if heading.group(1) != number:
+    if heading.group(1) and heading.group(1) != number:
         warnings.append(f"heading number {heading.group(1)} differs from file number {number}")
 
     status = field(text, "Status")
@@ -102,7 +103,8 @@ def strip_index_tables(text: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, help="project root that holds .ana/")
-    parser.add_argument("--source", default="issues", help="issue folder, relative to --root")
+    parser.add_argument("--source", default="issues",
+                        help="issue folder, relative to --root; .ana/issues converts in place")
     parser.add_argument("--apply", action="store_true", help="perform the move")
     args = parser.parse_args()
 
@@ -115,7 +117,8 @@ def main() -> int:
     if not source.is_dir():
         print(f"no issue folder: {source}")
         return 2
-    if dest.exists() and any(dest.iterdir()):
+    in_place = source.resolve() == dest.resolve()
+    if not in_place and dest.exists() and any(dest.iterdir()):
         print(f"destination not empty: {dest}")
         return 2
 
@@ -155,15 +158,17 @@ def main() -> int:
     dest.mkdir(parents=True, exist_ok=True)
     for path, text, _, _ in converted:
         (dest / path.name).write_text(text)
-    for name in others:
-        shutil.copy2(source / name, dest / name)
-    index_src = source / "index.md"
+    index_src = backup / "index.md"
     head = strip_index_tables(index_src.read_text()) if index_src.is_file() else ""
+    if not in_place:
+        for name in others:
+            shutil.copy2(source / name, dest / name)
+        shutil.rmtree(source)
     (dest / "index.md").write_text(head)
     ana_items.write_index(dest)
-    shutil.rmtree(source)
     print(f"  backup: {backup}")
-    print(f"  wrote {len(converted)} items and {dest / 'index.md'}; removed {source}")
+    done = "converted in place" if in_place else f"removed {source}"
+    print(f"  wrote {len(converted)} items and {dest / 'index.md'}; {done}")
     return 0
 
 
