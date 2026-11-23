@@ -30,7 +30,8 @@ def _unquote(value: str) -> str:
 
 
 def _quote(value: str) -> str:
-    if value == "" or value != value.strip() or re.search(r"[:#\[\]{}&*!|>'\"%@`,]", value) or value[0] in "-?":
+    # Digit-only values (ids like 0105) are quoted so YAML readers keep them as text.
+    if value == "" or value != value.strip() or value.isdigit() or re.search(r"[:#\[\]{}&*!|>'\"%@`,]", value) or value[0] in "-?":
         return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
     return value
 
@@ -128,3 +129,16 @@ def write_index(issues_dir: Path) -> Path:
     existing = index.read_text() if index.is_file() else ""
     index.write_text(render_index(existing, items(issues_dir)))
     return index
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) != 3 or sys.argv[1] != "index":
+        print("usage: ana_items.py index <issues-dir>", file=sys.stderr)
+        sys.exit(2)
+    try:
+        print(write_index(Path(sys.argv[2])))
+    except ItemError as err:
+        print(f"ana_items: {err.message}", file=sys.stderr)
+        sys.exit(1)

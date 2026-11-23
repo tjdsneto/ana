@@ -31,6 +31,7 @@ def test_round_trip() -> None:
     check(back == meta, f"round trip changed frontmatter: {back}")
     check(body == "\n# 0007 — body\n", "round trip changed body")
     check(text.index("state:") < text.index("extra:"), "known keys are not written first")
+    check('id: "0007"' in text, "digit-only id not quoted")
 
 
 def test_invalid() -> None:
@@ -58,6 +59,8 @@ def test_index_keeps_hand_text() -> None:
         check(first.index("[0002]") < first.index("## Closed") < first.index("[0001]"), "rows in wrong groups")
         ana_items.write_index(d)
         check((d / "index.md").read_text() == first, "index is not stable across rewrites")
+        cli = subprocess.run([sys.executable, str(SCRIPTS / "ana_items.py"), "index", str(d)], capture_output=True, text=True)
+        check(cli.returncode == 0 and (d / "index.md").read_text() == first, f"index command failed: {cli.stderr}")
 
 
 def write_issue(d: Path, name: str, number: str, status: str | None, severity: str = "medium — why") -> str:
