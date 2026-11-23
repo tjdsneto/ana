@@ -35,7 +35,7 @@ name: manager
 triggerSchedule: "0 9 * * 1"
 engine: claude
 model: claude-sonnet-5-5
-allowedTools: "Read Grep Glob Edit Write"
+allowedTools: "Read, Grep, Glob, Edit(.ana/**), Bash(git log:*)"
 essential: false
 requiresReady: false
 ---
@@ -46,7 +46,7 @@ The prompt the agent runs with.
 |---|---|
 | `triggerSchedule` | five-field cron, local time. The only dispatch trigger in the first version |
 | `engine` | a key of `engines` in `config.json`; must be in the project's `engines` list when one is set |
-| `model`, `allowedTools` | passed to the engine (`--model`, `--allowedTools`) |
+| `model`, `allowedTools` | passed to the engine (`--model`, `--allowedTools`). `allowedTools` is comma-separated, since a rule like `Bash(git log:*)` contains spaces |
 | `essential` | `true` runs even when intensity is `off` and does not use an agent slot |
 | `requiresReady` | `true` skips the run unless an item in `.ana/issues/` is `state: ready` |
 | `enabled` | `false` turns one agent off |

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import shlex
 import subprocess
 import sys
 import time
@@ -88,7 +89,8 @@ def cmd_run(args, config, state) -> int:
     run = core.dispatch(config, state, agent, datetime.now(), "manual", dry_run=args.dry_run)
     if args.dry_run:
         print("DRY RUN would launch:")
-        print("  " + " ".join(core.build_command(config, agent, run["sessionId"], Path(run["runDir"]))[:-1]) + " --append-system-prompt <run context>")
+        cmd = core.build_command(config, agent, run["sessionId"], Path(run["runDir"]))
+        print("  " + shlex.join(cmd[:-1]) + " '<run context>'")
     else:
         core.save_json(args.state, state)
         print(f"launched {agent.key} pid {run['pid']} session {run['sessionId']}")

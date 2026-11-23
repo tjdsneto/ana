@@ -216,7 +216,8 @@ def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path) ->
     if agent.meta.get("model"):
         cmd += ["--model", agent.meta["model"]]
     if agent.meta.get("allowedTools"):
-        cmd += ["--allowedTools", *agent.meta["allowedTools"].split()]
+        tools = [t.strip() for t in agent.meta["allowedTools"].split(",") if t.strip()]
+        cmd += ["--allowedTools", *tools]
     cmd += ["--append-system-prompt", run_context(agent, run_dir)]
     return cmd
 

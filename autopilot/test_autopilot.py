@@ -174,7 +174,12 @@ def test_requires_ready_and_broken_agent() -> None:
 def test_dispatch_and_reap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        root, registry, config = make_world(tmp, {"manager": {"model": "sonnet", "allowedTools": "Read Grep", "_prompt": "assess the backlog"}})
+        root, registry, config = make_world(tmp, {"manager": {
+            "model": "sonnet", "allowedTools": "Read, Bash(git -C repo log:*)", "_prompt": "assess the backlog"}})
+        agent = core.find_agent(registry, "proj", "manager")
+        cmd = core.build_command(config, agent, "sid", tmp)
+        start = cmd.index("--allowedTools")
+        check(cmd[start + 1:start + 3] == ["Read", "Bash(git -C repo log:*)"], f"allowedTools split wrong: {cmd}")
         agent = core.find_agent(registry, "proj", "manager")
         state = core.empty_state()
         run = core.dispatch(config, state, agent, datetime.now(), "manual", dry_run=False)
@@ -187,7 +192,7 @@ def test_dispatch_and_reap() -> None:
         out = json.loads((run_dir / "output.json").read_text())
         check(out["prompt"] == "assess the backlog", f"prompt did not reach the engine on stdin: {out}")
         check(f"--session-id {run['sessionId']}" in out["args"], "session id not passed")
-        check("--model sonnet" in out["args"] and "--allowedTools Read Grep" in out["args"], f"agent options not passed: {out['args']}")
+        check("--model sonnet" in out["args"] and "--allowedTools Read Bash(git -C repo log:*)" in out["args"], f"agent options not passed: {out['args']}")
         check(str(run_dir) in out["args"], "run context does not name the run directory")
         finished = core.reap(state)
         check(len(finished) == 1 and state["running"] == [], "finished run not reaped")
