@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Contract tests for .ana/issues item files and the issue migration."""
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS))
+import ana_items
+
+MIGRATE = SCRIPTS / "migrate-issues"
+
+
+def fail(msg: str) -> None:
+    print(f"FAIL: {msg}")
+    sys.exit(1)
+
+
+def check(cond: bool, msg: str) -> None:
+    if not cond:
+        fail(msg)
+
+
+def test_round_trip() -> None:
+    meta = {"id": "0007", "title": 'Quote "this": and # that', "state": "ready", "extra": "kept"}
+    text = ana_items.dump(meta, "\n# 0007 — body\n")
+    back, body = ana_items.parse(text)
+    check(back == meta, f"round trip changed frontmatter: {back}")
+    check(body == "\n# 0007 — body\n", "round trip changed body")
+    check(text.index("state:") < text.index("extra:"), "known keys are not written first")
+
+
+def test_invalid() -> None:
+    check(ana_items.invalid_reason({"id": "7", "title": "t", "state": "ready"}) is not None, "short id accepted")
+    check(ana_items.invalid_reason({"id": "0007", "title": "t", "state": "open"}) is not None, "unknown state accepted")
+    check(ana_items.parse("no frontmatter\n") == ({}, "no frontmatter\n"), "plain text not passed through")
+    try:
+        ana_items.parse("---\nnot a pair\n---\n")
+    except ana_items.ItemError:
+        pass
+    else:
+        fail("malformed frontmatter accepted")
+
+
+def test_index_keeps_hand_text() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "0002-two.md").write_text(ana_items.dump({"id": "0002", "title": "Two | pipe", "state": "ready"}, "\n"))
+        (d / "closed-0001-one.md").write_text(ana_items.dump({"id": "0001", "title": "One", "state": "done"}, "\n"))
+        (d / "index.md").write_text("# Log\n\nHand notes.\n")
+        ana_items.write_index(d)
+        first = (d / "index.md").read_text()
+        check("Hand notes." in first, "hand text lost on first write")
+        check("Two \\| pipe" in first, "pipe in title not escaped")
+        check(first.index("[0002]") < first.index("## Closed") < first.index("[0001]"), "rows in wrong groups")
+        ana_items.write_index(d)
+        check((d / "index.md").read_text() == first, "index is not stable across rewrites")
+
+
+def write_issue(d: Path, name: str, number: str, status: str | None, severity: str = "medium — why") -> str:
+    lines = [f"# {number} — Title {number}", "", "**Summary:** s.", "", f"**Severity:** {severity}", ""]
+    if status is not None:
+        lines += [f"**Status:** {status}", ""]
+    text = "\n".join(lines)
+    (d / name).write_text(text)
+    return text
+
+
+def test_migrate_apply() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / ".ana").mkdir()
+        src = root / "issues"
+        src.mkdir()
+        originals = {
+            "0003-open.md": write_issue(src, "0003-open.md", "0003", "open"),
+            "closed-0001-done.md": write_issue(src, "closed-0001-done.md", "0001", "closed (fixed in abc)", "high"),
+            "deferred-0002-later.md": write_issue(src, "deferred-0002-later.md", "0002", None, "— (enhancement)"),
+            "0004-wip.md": write_issue(src, "0004-wip.md", "0004", "in-progress (branch x)"),
+            "0005-fixed.md": write_issue(src, "0005-fixed.md", "0005", "fixed on master", "low"),
+            "0006-closed.md": write_issue(src, "0006-closed.md", "0006", "closed — abc123", "low"),
+        }
+        (src / "index.md").write_text("# Log\n\n## Convention\n\nRules.\n\n## Open\n\n| old |\n\n## Closed\n\n| old |\n")
+
+        preview = subprocess.run([sys.executable, str(MIGRATE), "--root", str(root)], capture_output=True, text=True)
+        check(preview.returncode == 0, f"preview failed: {preview.stdout}{preview.stderr}")
+        check(src.is_dir() and not (root / ".ana" / "issues").exists(), "preview wrote files")
+        check("WARN 0005-fixed.md" in preview.stdout, "closed status without closed- prefix not warned")
+        check("WARN 0003-open.md" not in preview.stdout, "clean file warned")
+
+        run = subprocess.run([sys.executable, str(MIGRATE), "--root", str(root), "--apply"], capture_output=True, text=True)
+        check(run.returncode == 0, f"apply failed: {run.stdout}{run.stderr}")
+        dest = root / ".ana" / "issues"
+        check(not src.exists(), "source folder not removed")
+        backups = list((root / "tmp").glob("issues-backup-*"))
+        check(len(backups) == 1 and (backups[0] / "0003-open.md").read_text() == originals["0003-open.md"], "backup missing or altered")
+
+        states = {p.name: m["state"] for p, m in ana_items.items(dest)}
+        check(states == {
+            "0003-open.md": "backlog", "closed-0001-done.md": "done", "deferred-0002-later.md": "deferred",
+            "0004-wip.md": "in-progress", "0005-fixed.md": "done", "0006-closed.md": "done",
+        }, f"states wrong: {states}")
+        sev = {p.name: m.get("severity", "") for p, m in ana_items.items(dest)}
+        check(sev == {
+            "0003-open.md": "medium", "closed-0001-done.md": "high", "deferred-0002-later.md": "",
+            "0004-wip.md": "medium", "0005-fixed.md": "low", "0006-closed.md": "low",
+        }, f"severity wrong: {sev}")
+
+        for name, original in originals.items():
+            _, body = ana_items.parse((dest / name).read_text())
+            expected = original.replace("**Status:**", "**Status history:**", 1)
+            check(body.lstrip("\n") == expected, f"{name}: body changed beyond the Status relabel")
+
+        index = (dest / "index.md").read_text()
+        check("Rules." in index and "| old |" not in index, "index did not keep hand text and drop old tables")
+
+        again = subprocess.run([sys.executable, str(MIGRATE), "--root", str(root)], capture_output=True, text=True)
+        check(again.returncode != 0, "re-running on a migrated project did not refuse")
+
+
+def main() -> None:
+    test_round_trip()
+    test_invalid()
+    test_index_keeps_hand_text()
+    test_migrate_apply()
+    print("ok: ana items")
+
+
+if __name__ == "__main__":
+    main()

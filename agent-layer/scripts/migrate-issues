@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Move a project's bold-label issue files into .ana/issues/ with frontmatter.
+
+Preview by default; --apply performs it. The source folder is copied to a backup
+first, every body line is kept, and the old Status line is relabelled history.
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ana_items
+
+STATUS_TO_STATE = {
+    "open": "backlog",
+    "in-progress": "in-progress",
+    "deferred": "deferred",
+    "closed": "done",
+    "fixed": "done",
+}
+PREFIX_TO_STATE = {"closed": "done", "deferred": "deferred", None: "backlog"}
+SEVERITIES = ("low-medium", "medium-high", "low", "medium", "high", "critical")
+HEADING_RE = re.compile(r"^# (\d{4})\s+[—–:-]\s+(.+)$")
+INDEX_TABLE_HEADINGS = ("## Open", "## Deferred", "## Closed")
+
+
+def field(text: str, label: str) -> str | None:
+    match = re.search(rf"^\*\*{re.escape(label)}:\*\*\s*(.*)$", text, re.M)
+    return match.group(1).strip() if match else None
+
+
+def first_word(value: str) -> str:
+    words = value.split()
+    return words[0].strip("`*.,;()—-").lower() if words else ""
+
+
+def convert(path: Path) -> tuple[str, dict[str, str], list[str]]:
+    """Return (new text, frontmatter, warnings) for one issue file."""
+    text = path.read_text()
+    meta_existing, _ = ana_items.parse(text)
+    if meta_existing:
+        raise ana_items.ItemError(f"{path.name}: already has frontmatter")
+    name = ana_items.FILE_RE.match(path.name)
+    if not name:
+        raise ana_items.ItemError(f"{path.name}: not an NNNN-slug.md issue file")
+    prefix, number = name.group(1), name.group(2)
+    heading = HEADING_RE.match(text.splitlines()[0] if text else "")
+    if not heading:
+        raise ana_items.ItemError(f"{path.name}: first line is not `# NNNN — title`")
+    warnings = []
+    if heading.group(1) != number:
+        warnings.append(f"heading number {heading.group(1)} differs from file number {number}")
+
+    status = field(text, "Status")
+    by_prefix = PREFIX_TO_STATE[prefix]
+    if status is None:
+        state = by_prefix
+        warnings.append(f"no Status line; state {state} taken from the file name")
+    else:
+        state = STATUS_TO_STATE.get(first_word(status))
+        if state is None:
+            state = by_prefix
+            warnings.append(f"Status {first_word(status)!r} unknown; state {state} taken from the file name")
+        elif prefix and state != by_prefix:
+            warnings.append(f"Status says {state} but the file name says {by_prefix}; kept {by_prefix}")
+            state = by_prefix
+        elif not prefix and state in ("done", "deferred"):
+            warnings.append(f"Status says {state} but the file name has no closed-/deferred- prefix; kept {state}")
+
+    severity = ""
+    raw = field(text, "Severity")
+    if raw:
+        lowered = raw.lower()
+        severity = next((s for s in SEVERITIES if re.match(rf"\W*{s}\b", lowered)), "")
+
+    meta = {"id": number, "title": heading.group(2).strip(), "state": state}
+    if severity:
+        meta["severity"] = severity
+    body = re.sub(r"^\*\*Status:\*\*", "**Status history:**", text, count=1, flags=re.M)
+    reason = ana_items.invalid_reason(meta)
+    if reason:
+        raise ana_items.ItemError(f"{path.name}: {reason}")
+    return ana_items.dump(meta, "\n" + body if not body.startswith("\n") else body), meta, warnings
+
+
+def strip_index_tables(text: str) -> str:
+    """Drop the hand-written Open / Deferred / Closed sections; keep everything else."""
+    out, skipping = [], False
+    for line in text.splitlines(keepends=True):
+        if line.startswith("## "):
+            skipping = line.rstrip("\n").startswith(INDEX_TABLE_HEADINGS)
+        if not skipping:
+            out.append(line)
+    return "".join(out)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", required=True, help="project root that holds .ana/")
+    parser.add_argument("--source", default="issues", help="issue folder, relative to --root")
+    parser.add_argument("--apply", action="store_true", help="perform the move")
+    args = parser.parse_args()
+
+    root = Path(args.root).resolve()
+    source = root / args.source
+    dest = root / ".ana" / "issues"
+    if not (root / ".ana").is_dir():
+        print(f"not an ana project: {root}")
+        return 2
+    if not source.is_dir():
+        print(f"no issue folder: {source}")
+        return 2
+    if dest.exists() and any(dest.iterdir()):
+        print(f"destination not empty: {dest}")
+        return 2
+
+    files = sorted(p for p in source.iterdir() if p.is_file() and p.name != "index.md")
+    others = [p.name for p in files if not ana_items.FILE_RE.match(p.name)]
+    issues = [p for p in files if ana_items.FILE_RE.match(p.name)]
+    converted, errors = [], []
+    for path in issues:
+        try:
+            converted.append((path, *convert(path)))
+        except ana_items.ItemError as err:
+            errors.append(err.message)
+
+    counts: dict[str, int] = {}
+    for _, _, meta, _ in converted:
+        counts[meta["state"]] = counts.get(meta["state"], 0) + 1
+    print(f"{'APPLY' if args.apply else 'PREVIEW'}: {source} -> {dest}")
+    print(f"  {len(converted)} issue files convert; states: "
+          + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    for path, _, _, warnings in converted:
+        for warning in warnings:
+            print(f"  WARN {path.name}: {warning}")
+    for error in errors:
+        print(f"  ERROR {error}")
+    for name in others:
+        print(f"  SKIP {name}: not an issue file; copied as is")
+    if errors:
+        print("nothing written: fix the errors above")
+        return 1
+    if not args.apply:
+        print("preview only; re-run with --apply")
+        return 0
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = root / "tmp" / f"issues-backup-{stamp}"
+    shutil.copytree(source, backup)
+    dest.mkdir(parents=True, exist_ok=True)
+    for path, text, _, _ in converted:
+        (dest / path.name).write_text(text)
+    for name in others:
+        shutil.copy2(source / name, dest / name)
+    index_src = source / "index.md"
+    head = strip_index_tables(index_src.read_text()) if index_src.is_file() else ""
+    (dest / "index.md").write_text(head)
+    ana_items.write_index(dest)
+    shutil.rmtree(source)
+    print(f"  backup: {backup}")
+    print(f"  wrote {len(converted)} items and {dest / 'index.md'}; removed {source}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
