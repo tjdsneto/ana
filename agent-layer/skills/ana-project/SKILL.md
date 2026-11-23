@@ -56,12 +56,31 @@ Groups are `##` headings. Use one when a split helps, and name it for the split 
 
 `.ana/notes/YYYY-MM-DD.md` is the day's record. The file name and the heading are that date, from `date +%Y-%m-%d`. New bullets go at the end. Worth a line: a decision, an outcome, a blocker, a pick, or a finish.
 
-Suggest a GitHub issue when `origin` is a GitHub remote and someone else might need the ticket. File it only after a yes, then add the URL to the todo line. When the item needs more than a line and should stay personal, write `.ana/issues/NNNN-short-kebab.md`. Four digits. The next number is one higher than the highest `NNNN` already there, including `closed-` and `deferred-` files. Keep `index.md` in the same edit: Open, Deferred, and Closed tables with number, title, severity, and area. Body fields, omitting any that do not apply: Summary, Severity, Area, Repro, Root cause, Impact, Suggested fix, Status, Found via. Summary is the why. Found via is the source. Status is `open`, `in-progress`, `deferred`, or `closed`. Close by renaming to `closed-NNNN-….md`, setting Status closed, and moving the index row. Defer by renaming to `deferred-NNNN-….md`, setting Status deferred with the reason and what would un-defer it, and moving the index row. Reopen the same work by renaming the file back and adding a todo line. Personal notes stay in `.ana/`.
+Suggest a GitHub issue when `origin` is a GitHub remote and someone else might need the ticket. File it only after a yes, then add the URL to the todo line. When the item needs more than a line and should stay personal, write `.ana/issues/NNNN-short-kebab.md`. Four digits. The next number is one higher than the highest `NNNN` already there, including `closed-` and `deferred-` files.
+
+An issue file starts with flat YAML frontmatter, one `key: value` per line, then the body:
+
+```markdown
+---
+id: "0007"
+title: One sentence naming the problem
+state: backlog
+severity: medium
+---
+
+# 0007 — One sentence naming the problem
+
+**Summary:** why it matters.
+```
+
+The frontmatter is the record the autopilot reads; the body is for people. `id` (quoted, four digits) and `title` match the file and its heading. `state` is one of `proposed`, `backlog`, `ready`, `in-progress`, `review`, `blocked`, `deferred`, `done`. `severity` is optional: `low`, `medium`, `high`, or `critical`. Other keys (`priority`, `branch`, `reviewVerdict`) are written by the agents that own them; keep any key you did not set. Body fields, omitting any that do not apply: Summary, Severity, Area, Repro, Root cause, Impact, Suggested fix, Found via. Summary is the why. Found via is the source. Do not write a `**Status:**` line; `state` replaces it. An older file may carry `**Status history:**`, which is history only.
+
+Close by renaming to `closed-NNNN-….md` and setting `state: done`. Defer by renaming to `deferred-NNNN-….md`, setting `state: deferred`, and writing the reason and what would un-defer it in the body. Reopen the same work by renaming the file back, setting the state, and adding a todo line. After any change to an issue file, regenerate the index: `python3 ~/projects/ana/agent-layer/scripts/ana_items.py index .ana/issues`. It rewrites only the tables between the `ana:index` markers in `index.md`; hand-written text around them stays. Never edit those tables by hand. Personal notes stay in `.ana/`.
 
 | Occasion | What to do |
 |---|---|
 | Work is named and is not being done now | Add one dated line to `todo.md`, with why. Refresh the count line when groups exist. Suggest GitHub, or write `.ana/issues/`, only under the rules above |
-| A todo is picked | Leave the line in its group. Append `- Picked: item` to today's note. If that Picked line is already there today, do not add another. A local ticket's status becomes `in-progress` |
+| A todo is picked | Leave the line in its group. Append `- Picked: item` to today's note. If that Picked line is already there today, do not add another. A local ticket's `state` becomes `in-progress` |
 | A todo is finished | Remove the line and refresh the count. Insert the dated line at the top of `done.md`. Append `- Done: item` to today's note. Close a linked local ticket, or run `gh issue close` on a linked GitHub issue. The todo still goes to `done.md` |
 | Work finishes that was never a todo | Append one factual line to today's note. Leave `done.md` unchanged |
 | A decision, outcome, or blocker is worth keeping | Append one factual line to today's note |
