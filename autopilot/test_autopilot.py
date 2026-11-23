@@ -157,18 +157,25 @@ def test_requires_ready_and_broken_agent() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {
-            "worker": {"triggerSchedule": "*/20 * * * *", "requiresReady": "true"},
+            "worker": {"triggerSchedule": "*/20 * * * *", "requiresState": "ready"},
+            "reviewer": {"triggerSchedule": "*/20 * * * *", "requiresState": "review", "requiresMissing": "reviewVerdict"},
             "broken": {"triggerSchedule": "nope"},
+            "typo": {"triggerSchedule": "0 * * * *", "requiresState": "redy"},
         })
         state = core.empty_state()
-        state["lastFired"] = {"proj/worker": at(-1, "20:00").isoformat()}
+        state["lastFired"] = {"proj/worker": at(-1, "20:00").isoformat(), "proj/reviewer": at(-1, "20:00").isoformat()}
         got = actions(core.tick(config, state, registry, at(-1, "21:00"), dry_run=True))
         check(got.get("proj/worker") == "skip", f"worker ran with no ready item: {got}")
-        check(got.get("proj/broken") == "skip", f"broken agent not reported: {got}")
-        (root / ".ana" / "issues" / "0001-x.md").write_text(
-            core.ana_items.dump({"id": "0001", "title": "x", "state": "ready"}, "\n"))
+        check(got.get("proj/broken") == "skip" and got.get("proj/typo") == "skip", f"broken agents not reported: {got}")
+        issues = root / ".ana" / "issues"
+        (issues / "0001-x.md").write_text(core.ana_items.dump({"id": "0001", "title": "x", "state": "ready"}, "\n"))
+        (issues / "0002-y.md").write_text(core.ana_items.dump({"id": "0002", "title": "y", "state": "review", "reviewVerdict": "pass"}, "\n"))
         got = actions(core.tick(config, state, registry, at(-1, "21:20"), dry_run=True))
         check(got.get("proj/worker") == "fire", f"worker did not fire with a ready item: {got}")
+        check(got.get("proj/reviewer") == "skip", f"reviewer fired on an already-reviewed item: {got}")
+        (issues / "0002-y.md").write_text(core.ana_items.dump({"id": "0002", "title": "y", "state": "review"}, "\n"))
+        got = actions(core.tick(config, state, registry, at(-1, "21:40"), dry_run=True))
+        check(got.get("proj/reviewer") == "fire", f"reviewer did not fire on an unreviewed item: {got}")
 
 
 def test_dispatch_and_reap() -> None:

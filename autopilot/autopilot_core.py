@@ -142,6 +142,8 @@ def load_agents(project: str, root: Path) -> list[Agent]:
             agents.append(Agent(project, root, path.stem, path, {}, "", problems=[str(err)]))
             continue
         agent = Agent(project, root, meta.get("name") or path.stem, path, meta, body.strip())
+        if meta.get("requiresState") and meta["requiresState"] not in ana_items.STATES:
+            agent.problems.append(f"requiresState {meta['requiresState']!r} is not an item state")
         if meta.get("triggerSchedule"):
             try:
                 agent.cron = Cron(meta["triggerSchedule"])
@@ -153,12 +155,16 @@ def load_agents(project: str, root: Path) -> list[Agent]:
     return agents
 
 
-def has_ready_item(root: Path) -> bool:
+def has_waiting_item(root: Path, state: str, missing: str | None = None) -> bool:
+    """True when an item is in `state` and, if `missing` is named, that field is empty."""
     issues = root / ".ana" / "issues"
     if not issues.is_dir():
         return False
     try:
-        return any(meta["state"] == "ready" for _, meta in ana_items.items(issues))
+        return any(
+            meta["state"] == state and not (missing and meta.get(missing))
+            for _, meta in ana_items.items(issues)
+        )
     except ana_items.ItemError:
         return False
 
@@ -297,9 +303,10 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
             if engines and agent.meta.get("engine", "claude") not in engines:
                 decisions.append(Decision(agent.key, "skip", "engine not allowed by project settings"))
                 continue
-            if agent.flag("requiresReady") and not has_ready_item(root):
+            wanted = agent.meta.get("requiresState")
+            if wanted and not has_waiting_item(root, wanted, agent.meta.get("requiresMissing")):
                 last_fired[agent.key] = now.isoformat(timespec="seconds")
-                decisions.append(Decision(agent.key, "skip", "no ready item"))
+                decisions.append(Decision(agent.key, "skip", f"no item in state {wanted}"))
                 continue
             if not essential and capacity <= 0:
                 decisions.append(Decision(agent.key, "wait", f"intensity {intensity} has no free agent slot"))

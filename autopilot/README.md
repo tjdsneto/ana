@@ -37,7 +37,7 @@ engine: claude
 model: claude-sonnet-5-5
 allowedTools: "Read, Grep, Glob, Edit(.ana/**), Bash(git log:*)"
 essential: false
-requiresReady: false
+requiresState: ready
 ---
 The prompt the agent runs with.
 ```
@@ -48,7 +48,8 @@ The prompt the agent runs with.
 | `engine` | a key of `engines` in `config.json`; must be in the project's `engines` list when one is set |
 | `model`, `allowedTools` | passed to the engine (`--model`, `--allowedTools`). `allowedTools` is comma-separated, since a rule like `Bash(git log:*)` contains spaces |
 | `essential` | `true` runs even when intensity is `off` and does not use an agent slot |
-| `requiresReady` | `true` skips the run unless an item in `.ana/issues/` is `state: ready` |
+| `requiresState` | skip the run unless an item in `.ana/issues/` has this `state` (e.g. `ready` for a worker) |
+| `requiresMissing` | with `requiresState`, only count items where this frontmatter field is empty (e.g. `reviewVerdict` for a reviewer) |
 | `enabled` | `false` turns one agent off |
 
 ## Rules
