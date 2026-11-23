@@ -8,7 +8,7 @@ Agents work through the backlogs of ana projects around the clock on the laptop,
 
 ## 2. Principles
 
-1. **The project owns its state.** Items, their status, run records and reports live inside the project's `.ana/`. One exception: the inbox owns its own store (section 8), held by the ana project. Anything else the central system keeps is a cache it can rebuild by rescanning projects.
+1. **The project owns its state.** Items, their status, run records and reports live inside the project's `.ana/`. The inbox is not part of this system: it is a separate module in `agent-tools` with its own store (section 8). Anything else the central system keeps is a cache it can rebuild by rescanning projects.
 2. **A shared vocabulary, not a shared format for everything.** The system reads a fixed set of item states and properties; each project decides how work gets done behind them.
 3. **Generic and simple core.** The core schedules, checks budget, and dispatches. Project-specific behaviour comes from the project's files.
 4. **Strictness only goes down the chain.** `boundaries.md` beats project settings, which beat the task. A task may be stricter than its project, never looser.
@@ -80,18 +80,11 @@ A project that uses GitHub issues documents, in its manager's instructions, how 
 
 ## 8. Review and the human loop
 
-- **The inbox is a standalone system.** Any agent can use it to ask Tiago anything, not only the backlog system, which is just one of its users. An entry can carry a custom HTML page that shows the options with as much visual reference and clear information as needed, plus fixed choices and input fields for open feedback. It generalises the existing `visual-ask` skill (a local HTML page per question, answered while the session waits) into something persistent, shared across agents, and usable when the asking agent has already exited.
-  - **Home:** outside the ana repo, in its own repo or in `agent-tools` (leaning `agent-tools`, see below). The backlog system is one client.
-  - **Entry shape:** a required structured part (question, fixed choices, input fields) whose controls the inbox draws itself, and whose answer returns to the agent in a fixed shape; plus an optional HTML part for visual reference only, shown in an isolated frame that cannot trigger actions.
-  - **Asking:** one `ask` command with two modes: wait (block until answered or timeout) or resume (the agent exits; the inbox resumes its session with the answer). `visual-ask` becomes a thin wrapper over it, or is retired.
-  - **Reach:** the UI is served on the private Tailscale network only, never public Funnel. Hermes consumes and proxies questions: it reads open entries, presents the structured part in Telegram or Slack, and writes the answer back, linking to the UI for the HTML part.
-  - **One answer per entry:** the first answer from any surface wins; the entry is marked completed and the other surfaces show it as answered, with what was chosen.
-  - **Not `agent-say`:** `agt say` in `agent-tools` is the agent's voice (a spoken, blocking dialog), not the inbox, and is not extended into it. `agent-tools` does have a session registry and `waker` (reads the token windows and wakes sessions on reset), both relevant to resume and to the budget logic.
-- **The inbox is the only channel for input from Tiago.** Anything that needs him (weekly plans, reviews, parked questions, proposed items, emergencies) arrives as an inbox entry. It is visual and easy to consume, with layers: a card readable in seconds, then the argument and evidence, then the full item, run record and diff.
-- **Asking for more detail is a conversation.** Tiago can ask questions on an entry and an agent answers. To make that possible, the inbox stores the context of the agent that produced the entry, so the answering agent knows what was done and why.
-- **The inbox owns its system.** Its store belongs to the ana project, not to any one project. Interfaces (the UI, Hermes, and others) are readers and writers of that store, through the command-line tool. The store is Postgres, chosen for `LISTEN/NOTIFY` (a database feature that pushes a message to listeners when something changes), so the UI updates live and the daemon wakes on new answers without polling.
-- **Decisions flow back.** The inbox keeps the exchange (entry, conversation, decision) and writes the resulting change into the project's item file. Tiago's feedback is handed back to the agent that asked for it: every entry records the agent's engine, model and session id, and once the reply is ready the system resumes that session with the answer. If the write-back fails, the entry stays open. An item file edited directly to resolve an entry (any file edit counts) closes that entry automatically.
-- The inbox's own design is being brainstormed in `agent-tools` (`HANDOFF-inbox-brainstorm.md` there). Once that spec exists, the inbox bullets in this section shrink to how this system uses the inbox.
+- **The inbox is a separate system.** It is the `agt inbox` module in `agent-tools`, which any agent can use; this system is one of its clients. Its design, including its store, surfaces, delivery and follow-up conversations, is in `~/projects/agent-tools/modules/inbox/docs/superpowers/specs/2026-11-23-agent-inbox-design.md`. The bullets below cover only how this system uses it.
+- **The inbox is the only channel for input from Tiago.** Anything that needs him (weekly plans, reviews, parked questions, proposed items, emergencies) arrives as an inbox entry, in layers: a card readable in seconds, then the argument and evidence, then the full item, run record and diff.
+- **Questions and information.** Decisions are questions (`agt inbox ask`), asked in resume mode with the asking agent's engine and session id. Status and run results are info entries (`agt inbox post`). Every entry sets its `source` to the item file.
+- **Decisions flow back through the asking agent.** The inbox only delivers the answer to the session that asked. That agent writes the resulting change into the project's item file. If the write-back fails, the item stays as it was and the agent says so in the entry's thread.
+- **An item file edited directly** to resolve a question (any file edit counts) makes this system withdraw the matching inbox entry.
 - One digest across all projects, with per-project drill-down, readable on a phone. Summary and evidence on the phone; diffs at the desk.
 - **Approve** runs the project's ship step if it has one; otherwise it records approval and closes the item.
 - **Feedback** returns the item to the queue on the same branch, ahead of new work, and the correction is written to the project's mistakes file.
@@ -146,15 +139,15 @@ Hermes, the schedule and the budget logic follow once this works by hand. The ma
 |---|---|
 | Merging is never allowed without Tiago | Allowed where the project and task permit it |
 | Only Tiago promotes items to ready | The manager assesses readiness and value and argues a weekly plan; Tiago grants permission by approving the plan, unless a standing grant applies |
-| Backing store undecided (Tray or a purpose-built board) | Items in the project's own `.ana/` files; the inbox in a Postgres store owned by the ana project |
+| Backing store undecided (Tray or a purpose-built board) | Items in the project's own `.ana/` files; the inbox is a separate `agent-tools` module with its own Postgres store |
 | Worker is an instance of the video engine | Open. Start with one headless agent session per item in a worktree |
 
 ## 13. Not yet decided
 
 Numbered for reference (O1, O2, …). Most can wait for the am-videos test to show what they need to be.
 
-- **O1.** What happens when a session cannot be resumed (expired, or an engine without resume). Also open in the inbox brainstorm.
-- **O2.** Whether tokens spent on resumed sessions answering Tiago count against the autonomous budget or as his own use. Also open in the inbox brainstorm.
+- **O1.** Resolved by the inbox spec: an answer whose session cannot be reached is marked undelivered after retries, and no fresh session is started.
+- **O2.** Whether tokens spent on resumed sessions answering Tiago count against the autonomous budget or as his own use. The inbox holds delivery while a session has no tokens but keeps no budget, so this is this system's call.
 - **O3.** The exact frontmatter fields for item files and agent files, and the trigger kinds beyond `triggerSchedule`.
 - **O4.** How the weekly 40% is measured in practice.
 - **O5.** Per-item token cap and attempt limit before parking.
