@@ -8,7 +8,8 @@ Dependency-free Python, like `agent-layer/`. Item files are read with `agent-lay
 
 | Path | What |
 |---|---|
-| `autopilot` | the command-line tool (`status`, `tick`, `daemon`, `run`, `intensity`, `scan`, `index`) |
+| `autopilot` | the command-line tool (`status`, `tick`, `daemon`, `run`, `intensity`, `scan`, `index`, `service`) |
+| `service.py` | the macOS LaunchAgent `com.tjdsneto.autopilot` that keeps the daemon running from login |
 | `autopilot_core.py` | intensity, agent files, due checks, dispatch, run records |
 | `cron.py` | five-field cron expressions |
 | `config.json` | intensity presets, the schedule, and how each engine is launched |
@@ -37,7 +38,6 @@ engine: claude
 model: claude-sonnet-5-5
 allowedTools: "Read, Grep, Glob, Edit(.ana/**), Bash(git log:*)"
 essential: false
-requiresState: ready
 ---
 The prompt the agent runs with.
 ```
@@ -62,7 +62,11 @@ The prompt the agent runs with.
 
 ## Not yet
 
-Budget logic that reads live token usage, file watching (each tick rescans instead), a start-at-login service, inherited default agents, and boundary enforcement by hook. See the design doc's open points.
+Budget logic that reads live token usage, file watching (each tick rescans instead), inherited default agents, and boundary enforcement by hook. See the design doc's open points.
+
+## Service
+
+`autopilot service install` writes the LaunchAgent and starts it; `uninstall` stops and removes it; `print` shows the plist. launchd starts jobs with a minimal PATH, so install records the directories of `claude`, `git` and `docker` found at install time. Re-run `install` after `claude` moves (for example a new nvm Node version). The log is `state/daemon.log`.
 
 ## Test
 
