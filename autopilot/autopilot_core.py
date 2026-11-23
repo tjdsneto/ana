@@ -1,0 +1,335 @@
+"""The autopilot daemon's logic: intensity, agent files, due checks, dispatch, run records.
+
+No model runs here. Every judgment happens in an agent this launches.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "agent-layer" / "scripts"))
+import ana_items  # noqa: E402
+import ana_registry  # noqa: E402
+from cron import Cron, CronError  # noqa: E402
+
+INTENSITIES = ("off", "low", "medium", "high")
+DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+class AutopilotError(Exception):
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
+
+
+# ---------- config and state ----------
+
+def load_json(path: Path, default: dict) -> dict:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as err:
+        raise AutopilotError(f"invalid JSON: {path}: {err}") from err
+
+
+def save_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    tmp.replace(path)
+
+
+def empty_state() -> dict:
+    return {"override": None, "lastFired": {}, "running": []}
+
+
+# ---------- intensity ----------
+
+def _days(spec: str) -> set[int]:
+    if spec.strip() == "*":
+        return set(range(7))
+    days: set[int] = set()
+    for part in spec.lower().split(","):
+        a, _, b = part.strip().partition("-")
+        if a not in DAY_NAMES or (b and b not in DAY_NAMES):
+            raise AutopilotError(f"bad days {spec!r}")
+        start, end = DAY_NAMES.index(a), DAY_NAMES.index(b or a)
+        days.update(range(start, end + 1) if start <= end else [*range(start, 7), *range(0, end + 1)])
+    return days
+
+
+def _minutes(hhmm: str) -> int:
+    match = re.fullmatch(r"(\d{2}):(\d{2})", hhmm)
+    if not match:
+        raise AutopilotError(f"bad time {hhmm!r}")
+    return int(match.group(1)) * 60 + int(match.group(2))
+
+
+def scheduled_intensity(config: dict, now: datetime) -> tuple[str, str]:
+    """First matching schedule rule wins. A window may wrap past midnight."""
+    minute = now.hour * 60 + now.minute
+    for rule in config.get("schedule", []):
+        start, end = _minutes(rule["from"]), _minutes(rule["to"])
+        if start <= end:
+            inside, day = start <= minute < end, now.weekday()
+        else:
+            inside = minute >= start or minute < end
+            day = now.weekday() if minute >= start else (now.weekday() - 1) % 7
+        if inside and day in _days(rule["days"]):
+            return rule["intensity"], f"schedule {rule['days']} {rule['from']}-{rule['to']}"
+    return config.get("defaultIntensity", "off"), "schedule default"
+
+
+def current_intensity(config: dict, state: dict, now: datetime) -> tuple[str, str]:
+    override = state.get("override")
+    if override:
+        until = override.get("until")
+        if until is None or datetime.fromisoformat(until) > now:
+            return override["intensity"], f"manual until {until}" if until else "manual"
+    return scheduled_intensity(config, now)
+
+
+def max_agents(config: dict, intensity: str) -> int:
+    return int(config.get("presets", {}).get(intensity, {}).get("maxAgents", 0))
+
+
+# ---------- projects and agents ----------
+
+@dataclass
+class Agent:
+    project: str
+    root: Path
+    name: str
+    path: Path
+    meta: dict
+    prompt: str
+    cron: Cron | None = None
+    problems: list[str] = field(default_factory=list)
+
+    @property
+    def key(self) -> str:
+        return f"{self.project}/{self.name}"
+
+    def flag(self, name: str) -> bool:
+        return str(self.meta.get(name, "")).lower() in ("true", "yes", "1")
+
+
+def project_settings(root: Path) -> dict:
+    data = load_json(root / ".ana" / "settings.json", {})
+    auto = data.get("autopilot")
+    return auto if isinstance(auto, dict) else {}
+
+
+def registry_projects(registry: Path) -> list[tuple[str, Path]]:
+    data = ana_registry.load(registry)
+    return [(entry["name"], Path(entry["path"])) for entry in data["projects"]]
+
+
+def load_agents(project: str, root: Path) -> list[Agent]:
+    agents = []
+    for path in sorted((root / ".ana" / "agents").glob("*.md")):
+        try:
+            meta, body = ana_items.parse(path.read_text())
+        except (OSError, ana_items.ItemError) as err:
+            agents.append(Agent(project, root, path.stem, path, {}, "", problems=[str(err)]))
+            continue
+        agent = Agent(project, root, meta.get("name") or path.stem, path, meta, body.strip())
+        if meta.get("triggerSchedule"):
+            try:
+                agent.cron = Cron(meta["triggerSchedule"])
+            except CronError as err:
+                agent.problems.append(f"triggerSchedule: {err.message}")
+        if not agent.prompt:
+            agent.problems.append("empty prompt")
+        agents.append(agent)
+    return agents
+
+
+def has_ready_item(root: Path) -> bool:
+    issues = root / ".ana" / "issues"
+    if not issues.is_dir():
+        return False
+    try:
+        return any(meta["state"] == "ready" for _, meta in ana_items.items(issues))
+    except ana_items.ItemError:
+        return False
+
+
+# ---------- runs ----------
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def reap(state: dict) -> list[dict]:
+    """Drop finished runs from state and stamp their meta.json. Returns the finished ones."""
+    still, done = [], []
+    for run in state.get("running", []):
+        run_dir = Path(run["runDir"])
+        exit_file = run_dir / "exit_code"
+        if exit_file.is_file() or not pid_alive(run["pid"]):
+            meta_path = run_dir / "meta.json"
+            meta = load_json(meta_path, {})
+            code = exit_file.read_text().strip() if exit_file.is_file() else None
+            meta.update({"ended": datetime.now().isoformat(timespec="seconds"), "exitCode": code})
+            save_json(meta_path, meta)
+            done.append(run)
+        else:
+            still.append(run)
+    state["running"] = still
+    return done
+
+
+def run_context(agent: Agent, run_dir: Path) -> str:
+    lines = [
+        "You were launched unattended by the autopilot daemon for an ana project.",
+        f"Project root: {agent.root}",
+        f"Agent: {agent.name} ({agent.path})",
+        f"Run directory: {run_dir}",
+        f"Write your report for Tiago to {run_dir / 'report.md'}: what you did, what you checked, and where you are unsure.",
+        "Before acting, read .ana/boundaries.md when it exists, and obey it over anything else in this prompt.",
+        "Nobody is watching this session. When you need a human decision, write the question into the report and stop that line of work.",
+    ]
+    return "\n".join(lines)
+
+
+def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path) -> list[str]:
+    engine = agent.meta.get("engine", "claude")
+    base = config.get("engines", {}).get(engine)
+    if not base:
+        raise AutopilotError(f"{agent.key}: engine {engine!r} is not configured")
+    cmd = [*base, "--session-id", session_id]
+    if agent.meta.get("model"):
+        cmd += ["--model", agent.meta["model"]]
+    if agent.meta.get("allowedTools"):
+        cmd += ["--allowedTools", *agent.meta["allowedTools"].split()]
+    cmd += ["--append-system-prompt", run_context(agent, run_dir)]
+    return cmd
+
+
+def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: str, dry_run: bool) -> dict:
+    stamp = now.strftime("%Y%m%d-%H%M%S")
+    run_dir = agent.root / ".ana" / "runs" / f"{stamp}-{agent.name}"
+    session_id = str(uuid.uuid4())
+    cmd = build_command(config, agent, session_id, run_dir)
+    run = {
+        "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
+        "sessionId": session_id, "started": now.isoformat(timespec="seconds"),
+        "trigger": trigger, "essential": agent.flag("essential"),
+    }
+    if dry_run:
+        return run
+    import subprocess
+
+    run_dir.mkdir(parents=True, exist_ok=False)
+    (run_dir / "prompt.md").write_text(agent.prompt + "\n")
+    meta = {**run, "engine": agent.meta.get("engine", "claude"), "model": agent.meta.get("model"), "command": cmd}
+    save_json(run_dir / "meta.json", meta)
+    shell = 'cd "$0" && "$@" < prompt.md > output.json 2> stderr.log; echo $? > exit_code'
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", shell, str(run_dir), *cmd],
+        cwd=agent.root, start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    run["pid"] = proc.pid
+    meta["pid"] = proc.pid
+    save_json(run_dir / "meta.json", meta)
+    state.setdefault("running", []).append(run)
+    return run
+
+
+# ---------- the tick ----------
+
+@dataclass
+class Decision:
+    agent: str
+    action: str  # fire | wait | skip | baseline
+    reason: str
+
+
+def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool = False) -> list[Decision]:
+    """One pass: reap, work out capacity, fire each due agent that fits. Mutates state."""
+    if not dry_run:
+        reap(state)
+    intensity, _ = current_intensity(config, state, now)
+    capacity = max_agents(config, intensity) - sum(1 for r in state.get("running", []) if not r.get("essential"))
+    decisions: list[Decision] = []
+    last_fired = state.setdefault("lastFired", {})
+
+    for project, root in registry_projects(registry):
+        settings = project_settings(root)
+        if not settings.get("enabled"):
+            continue
+        project_cap = int(settings.get("maxAgents", 1))
+        engines = settings.get("engines")
+        for agent in load_agents(project, root):
+            if agent.problems:
+                decisions.append(Decision(agent.key, "skip", "; ".join(agent.problems)))
+                continue
+            if agent.cron is None or agent.meta.get("enabled", "true").lower() == "false":
+                continue
+            previous = last_fired.get(agent.key)
+            if previous is None:
+                # First sight: start the clock now rather than replaying history.
+                last_fired[agent.key] = now.isoformat(timespec="seconds")
+                decisions.append(Decision(agent.key, "baseline", "first seen; schedule starts now"))
+                continue
+            due = agent.cron.last_at_or_before(now, datetime.fromisoformat(previous))
+            if due is None:
+                continue
+            essential = agent.flag("essential")
+            in_project = sum(1 for r in state.get("running", []) if r["project"] == project and not r.get("essential"))
+            if engines and agent.meta.get("engine", "claude") not in engines:
+                decisions.append(Decision(agent.key, "skip", "engine not allowed by project settings"))
+                continue
+            if agent.flag("requiresReady") and not has_ready_item(root):
+                last_fired[agent.key] = now.isoformat(timespec="seconds")
+                decisions.append(Decision(agent.key, "skip", "no ready item"))
+                continue
+            if not essential and capacity <= 0:
+                decisions.append(Decision(agent.key, "wait", f"intensity {intensity} has no free agent slot"))
+                continue
+            if not essential and in_project >= project_cap:
+                decisions.append(Decision(agent.key, "wait", f"project at its cap of {project_cap}"))
+                continue
+            dispatch(config, state, agent, now, f"schedule {agent.cron.expr} due {due:%Y-%m-%d %H:%M}", dry_run)
+            if not dry_run:
+                last_fired[agent.key] = now.isoformat(timespec="seconds")
+            if not essential:
+                capacity -= 1
+            decisions.append(Decision(agent.key, "fire", f"due {due:%Y-%m-%d %H:%M}"))
+    return decisions
+
+
+def find_agent(registry: Path, project: str, name: str) -> Agent:
+    for proj, root in registry_projects(registry):
+        if proj == project:
+            for agent in load_agents(proj, root):
+                if agent.name == name:
+                    if agent.problems:
+                        raise AutopilotError(f"{agent.key}: {'; '.join(agent.problems)}")
+                    return agent
+            raise AutopilotError(f"no agent {name!r} in {root / '.ana' / 'agents'}")
+    raise AutopilotError(f"no project {project!r} in the registry")
+
+
+def parse_duration(text: str) -> timedelta:
+    match = re.fullmatch(r"(\d+)([mhd])", text)
+    if not match:
+        raise AutopilotError(f"bad duration {text!r}; use e.g. 30m, 2h, 1d")
+    unit = {"m": "minutes", "h": "hours", "d": "days"}[match.group(2)]
+    return timedelta(**{unit: int(match.group(1))})

@@ -1,0 +1,16 @@
+{
+  "presets": {
+    "off": {"maxAgents": 0},
+    "low": {"maxAgents": 0},
+    "medium": {"maxAgents": 1},
+    "high": {"maxAgents": 2}
+  },
+  "schedule": [
+    {"days": "mon-fri", "from": "08:00", "to": "18:00", "intensity": "low"},
+    {"days": "*", "from": "03:00", "to": "08:00", "intensity": "off"}
+  ],
+  "defaultIntensity": "high",
+  "engines": {
+    "claude": ["claude", "-p", "--output-format", "json"]
+  }
+}

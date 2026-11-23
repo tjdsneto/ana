@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""autopilot: dispatch .ana agents on their schedules, within the token intensity.
+
+  autopilot status                     intensity, running runs, enabled projects and agents
+  autopilot tick [--dry-run]           one pass: fire every due agent that fits
+  autopilot daemon [--interval 60]     tick forever
+  autopilot run PROJECT AGENT          launch one agent now, ignoring schedule and intensity
+  autopilot intensity LEVEL [--for 2h] manual lever; `auto` returns to the schedule
+  autopilot scan [--base DIR]          discover .ana projects into the registry
+  autopilot index PROJECT              regenerate .ana/issues/index.md
+"""
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import autopilot_core as core  # noqa: E402
+
+DEFAULT_CONFIG = HERE / "config.json"
+DEFAULT_STATE = HERE / "state" / "state.json"
+DEFAULT_REGISTRY = HERE.parent / "agent-layer" / "registry.json"
+UPDATER = HERE.parent / "agent-layer" / "scripts" / "update-ana-projects"
+
+
+def cmd_status(args, config, state) -> int:
+    now = datetime.now()
+    core.reap(state)
+    intensity, why = core.current_intensity(config, state, now)
+    print(f"intensity: {intensity} ({why}); agent slots {core.max_agents(config, intensity)}")
+    running = state.get("running", [])
+    print(f"running: {len(running)}")
+    for run in running:
+        print(f"  {run['project']}/{run['agent']} pid {run.get('pid')} since {run['started']} -> {run['runDir']}")
+    for project, root in core.registry_projects(args.registry):
+        settings = core.project_settings(root)
+        if not settings.get("enabled"):
+            continue
+        print(f"project {project}: enabled, maxAgents {settings.get('maxAgents', 1)}")
+        for agent in core.load_agents(project, root):
+            if agent.problems:
+                print(f"  {agent.name}: BROKEN {'; '.join(agent.problems)}")
+                continue
+            last = state.get("lastFired", {}).get(agent.key, "never")
+            sched = agent.cron.expr if agent.cron else "no schedule"
+            print(f"  {agent.name}: {sched}; last fired {last}")
+    return 0
+
+
+def print_decisions(decisions) -> None:
+    for d in decisions:
+        print(f"{d.action.upper():8} {d.agent}: {d.reason}")
+    if not decisions:
+        print("nothing due")
+
+
+def cmd_tick(args, config, state) -> int:
+    decisions = core.tick(config, state, args.registry, datetime.now(), dry_run=args.dry_run)
+    print_decisions(decisions)
+    if not args.dry_run:
+        core.save_json(args.state, state)
+    return 0
+
+
+def cmd_daemon(args, config, state) -> int:
+    print(f"autopilot daemon: tick every {args.interval}s", flush=True)
+    while True:
+        try:
+            config = core.load_json(args.config, {})
+            state = core.load_json(args.state, core.empty_state())
+            decisions = core.tick(config, state, args.registry, datetime.now())
+            core.save_json(args.state, state)
+            for d in decisions:
+                if d.action != "wait":
+                    print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {d.action.upper()} {d.agent}: {d.reason}", flush=True)
+        except Exception as err:  # keep the daemon alive; the next tick retries
+            print(f"{datetime.now():%Y-%m-%d %H:%M:%S} ERROR {err}", flush=True)
+        time.sleep(args.interval)
+
+
+def cmd_run(args, config, state) -> int:
+    agent = core.find_agent(args.registry, args.project, args.agent)
+    run = core.dispatch(config, state, agent, datetime.now(), "manual", dry_run=args.dry_run)
+    if args.dry_run:
+        print("DRY RUN would launch:")
+        print("  " + " ".join(core.build_command(config, agent, run["sessionId"], Path(run["runDir"]))[:-1]) + " --append-system-prompt <run context>")
+    else:
+        core.save_json(args.state, state)
+        print(f"launched {agent.key} pid {run['pid']} session {run['sessionId']}")
+    print(f"  run dir: {run['runDir']}")
+    return 0
+
+
+def cmd_intensity(args, config, state) -> int:
+    if args.level == "auto":
+        state["override"] = None
+    else:
+        until = (datetime.now() + core.parse_duration(args.for_)).isoformat(timespec="minutes") if args.for_ else None
+        state["override"] = {"intensity": args.level, "until": until}
+    core.save_json(args.state, state)
+    intensity, why = core.current_intensity(config, state, datetime.now())
+    print(f"intensity: {intensity} ({why})")
+    return 0
+
+
+def cmd_scan(args, config, state) -> int:
+    cmd = [sys.executable, str(UPDATER), "--registry", str(args.registry), "--discover", str(Path(args.base).expanduser())]
+    return subprocess.run(cmd).returncode
+
+
+def cmd_index(args, config, state) -> int:
+    for project, root in core.registry_projects(args.registry):
+        if project == args.project:
+            print(core.ana_items.write_index(root / ".ana" / "issues"))
+            return 0
+    raise core.AutopilotError(f"no project {args.project!r} in the registry")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    parser.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("status")
+    p = sub.add_parser("tick")
+    p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("daemon")
+    p.add_argument("--interval", type=int, default=60)
+    p = sub.add_parser("run")
+    p.add_argument("project")
+    p.add_argument("agent")
+    p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("intensity")
+    p.add_argument("level", choices=[*core.INTENSITIES, "auto"])
+    p.add_argument("--for", dest="for_", default=None)
+    p = sub.add_parser("scan")
+    p.add_argument("--base", default="~/projects")
+    p = sub.add_parser("index")
+    p.add_argument("project")
+    args = parser.parse_args()
+
+    handlers = {
+        "status": cmd_status, "tick": cmd_tick, "daemon": cmd_daemon, "run": cmd_run,
+        "intensity": cmd_intensity, "scan": cmd_scan, "index": cmd_index,
+    }
+    try:
+        config = core.load_json(args.config, {})
+        state = core.load_json(args.state, core.empty_state())
+        return handlers[args.command](args, config, state)
+    except (core.AutopilotError, core.ana_registry.RegistryError, core.ana_items.ItemError) as err:
+        print(f"autopilot: {err.message}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

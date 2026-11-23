@@ -1,0 +1,70 @@
+# autopilot
+
+The daemon that works through the backlogs of `.ana` projects. Design: [`docs/autonomous-backlog-design.md`](../docs/autonomous-backlog-design.md).
+
+No model runs inside it. It reads the project registry, launches each project's agents when their `triggerSchedule` comes due, and holds them back when the token intensity has no free slot. Every judgment happens in the agents it launches.
+
+Dependency-free Python, like `agent-layer/`. Item files are read with `agent-layer/scripts/ana_items.py`.
+
+| Path | What |
+|---|---|
+| `autopilot` | the command-line tool (`status`, `tick`, `daemon`, `run`, `intensity`, `scan`, `index`) |
+| `autopilot_core.py` | intensity, agent files, due checks, dispatch, run records |
+| `cron.py` | five-field cron expressions |
+| `config.json` | intensity presets, the schedule, and how each engine is launched |
+| `state/` | gitignored: manual override, when each agent last fired, running runs |
+| `test_autopilot.py` | contract tests; the engine is a fake script |
+
+## A project opts in
+
+`.ana/settings.json`:
+
+```json
+{"version": 1, "autopilot": {"enabled": true, "maxAgents": 1, "engines": ["claude"]}}
+```
+
+Nothing runs for a project without `"enabled": true`.
+
+## Agent files
+
+`.ana/agents/<name>.md`: flat frontmatter, then the prompt.
+
+```markdown
+---
+name: manager
+triggerSchedule: "0 9 * * 1"
+engine: claude
+model: claude-sonnet-5-5
+allowedTools: "Read Grep Glob Edit Write"
+essential: false
+requiresReady: false
+---
+The prompt the agent runs with.
+```
+
+| Key | Meaning |
+|---|---|
+| `triggerSchedule` | five-field cron, local time. The only dispatch trigger in the first version |
+| `engine` | a key of `engines` in `config.json`; must be in the project's `engines` list when one is set |
+| `model`, `allowedTools` | passed to the engine (`--model`, `--allowedTools`) |
+| `essential` | `true` runs even when intensity is `off` and does not use an agent slot |
+| `requiresReady` | `true` skips the run unless an item in `.ana/issues/` is `state: ready` |
+| `enabled` | `false` turns one agent off |
+
+## Rules
+
+- **Intensity:** a manual override (`autopilot intensity high --for 2h`; `auto` clears it) wins over the schedule in `config.json`. The first matching schedule rule wins, and a window may wrap past midnight. Each preset sets how many non-essential agents may run at once.
+- **A held run fires once later.** A due agent held back by intensity or a cap stays due, and fires once when a slot frees. Missed slots never replay one by one.
+- **First sight starts the clock.** A newly seen agent does not replay its history; its schedule counts from that tick.
+- **Runs** land in `<project>/.ana/runs/<stamp>-<agent>/`: `prompt.md`, `meta.json` (engine, model, session id, pid, trigger, start and end), `output.json`, `stderr.log`, `exit_code`, and the agent's `report.md`. The session id is chosen before launch (`--session-id`), so the run can be resumed later.
+- `autopilot run PROJECT AGENT` launches one agent now and ignores schedule and intensity: you asked for it.
+
+## Not yet
+
+Budget logic that reads live token usage, file watching (each tick rescans instead), a start-at-login service, inherited default agents, and boundary enforcement by hook. See the design doc's open points.
+
+## Test
+
+```bash
+python3 autopilot/test_autopilot.py
+```
