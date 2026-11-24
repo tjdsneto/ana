@@ -88,6 +88,18 @@ Close by renaming to `closed-NNNN-….md` and setting `state: done`. Defer by re
 
 Read `todo.md` before changing it, when choosing work, or when asked what is open. Read today's note when continuing today's work, or when asked what happened today. Read another day only when that day is the subject. Read `done.md` before inserting a finish, or when asked what we finished. Read a linked issue when the line has one, or the edit needs the body. Read `issues/index.md` when filing, closing, or deferring a local ticket.
 
+## Asking an autopilot agent
+
+When Tiago asks a question of one of the project's agents (`.ana/agents/<name>.md`, for example "ask the project-manager why 0062 is first"), relay it, do not answer for it:
+
+```bash
+~/projects/ana/autopilot/autopilot ask <project> <agent> "<question>"
+```
+
+`<project>` is the project's name in `~/projects/ana/agent-layer/registry.json`. This resumes the agent's latest session, so it answers with its own earlier reasoning, under its own model and tool rules, and records the exchange in `.ana/runs/`. Show Tiago the answer as it came back. A follow-up is another `ask`: it continues the same session. An agent with no run yet, or one still running, is refused. Each question re-reads the session's context, which is cheap within an hour of its last use and costs more after.
+
+What an agent keeps for others is in `.ana/agents/<name>/` (for example the project-manager's weekly plans in `.ana/agents/project-manager/plans/`); read those first when the answer may already be written down.
+
 ## What introducing `.ana/` creates
 
 - `.ana/settings.json` — `{"version": 1}` until real properties exist. Do not invent keys.

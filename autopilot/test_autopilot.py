@@ -208,6 +208,40 @@ def test_dispatch_and_reap() -> None:
         check("inboxPost" not in meta, "posted to the inbox without an inbox command configured")
 
 
+def test_ask_resumes_latest_session() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"project-manager": {
+            "model": "opus", "allowedTools": "Read, Edit(.ana/**)"}})
+        agent = core.find_agent(registry, "proj", "project-manager")
+        try:
+            core.ask(config, agent, "why?", datetime.now())
+        except core.AutopilotError:
+            pass
+        else:
+            fail("ask with no earlier run did not refuse")
+        state = core.empty_state()
+        run = core.dispatch(config, state, agent, datetime.now() - timedelta(minutes=5), "manual", dry_run=False)
+        for _ in range(50):
+            if (Path(run["runDir"]) / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+        code, answer, run_dir = core.ask(config, agent, "Why is 0062 above 0071?", datetime.now())
+        out = json.loads(answer)
+        check(code == 0 and out["prompt"] == "Why is 0062 above 0071?", f"question did not reach the engine: {out}")
+        check(f"--resume {run['sessionId']}" in out["args"], f"latest session not resumed: {out['args']}")
+        check("--model opus" in out["args"] and "--allowedTools Read Edit(.ana/**)" in out["args"], f"agent's model and tools not kept: {out['args']}")
+        check("--dangerously-skip-permissions" not in out["args"], "ask turned permission checks off")
+        meta = json.loads((run_dir / "meta.json").read_text())
+        check(meta["trigger"] == "question from Tiago" and meta["sessionId"] == run["sessionId"] and meta["exitCode"] == "0", f"ask not recorded: {meta}")
+        # The next question finds the ask run (same session) as the latest one.
+        check(core.latest_run(agent)[0] == run_dir, "the ask run is not the latest run")
+        cli = subprocess.run([sys.executable, str(CLI), "--config", str(tmp / "c.json"), "--state", str(tmp / "s.json"),
+                              "--registry", str(registry), "ask", "proj", "project-manager", "and", "0113?"],
+                             capture_output=True, text=True)
+        check(cli.returncode == 1 and "not configured" in cli.stderr, f"CLI ask without an engine did not fail cleanly: {cli}")
+
+
 def finished_run(tmp: Path, name: str, code: str, report: str | None) -> dict:
     run_dir = tmp / "proj" / ".ana" / "runs" / name
     run_dir.mkdir(parents=True)
@@ -296,6 +330,7 @@ def main() -> None:
     test_requires_ready_and_broken_agent()
     test_dispatch_and_reap()
     test_reap_posts_to_inbox()
+    test_ask_resumes_latest_session()
     test_cli()
     print("ok: autopilot")
 

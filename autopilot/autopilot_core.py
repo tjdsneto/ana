@@ -327,6 +327,73 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     return run
 
 
+# ---------- asking an agent ----------
+
+ASK_CONTEXT = (
+    "Tiago is asking you a question about your earlier work in this session. Answer him directly in your reply, "
+    "citing the files you rely on. Change files only if he asks you to, and stay within .ana/boundaries.md."
+)
+
+
+def latest_run(agent: Agent) -> tuple[Path, dict] | None:
+    """The newest run record of this agent that has a session id, by run folder name (a timestamp)."""
+    runs = agent.root / ".ana" / "runs"
+    for run_dir in sorted(runs.glob("*"), reverse=True) if runs.is_dir() else []:
+        meta = load_json(run_dir / "meta.json", {})
+        if meta.get("agent") == agent.name and meta.get("sessionId"):
+            return run_dir, meta
+    return None
+
+
+def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, str, Path]:
+    """Resume the agent's latest session with Tiago's question, under the agent's own model and tools.
+
+    Runs in the foreground and is recorded like any run. Returns (exit code, answer, run folder).
+    """
+    import subprocess
+
+    found = latest_run(agent)
+    if found is None:
+        raise AutopilotError(f"{agent.key} has no run to ask about yet")
+    previous_dir, previous = found
+    if not (previous_dir / "exit_code").is_file() and previous.get("pid") and pid_alive(previous["pid"]):
+        raise AutopilotError(f"{agent.key} is still running ({previous_dir.name}); ask when it finishes")
+    session_id = previous["sessionId"]
+    engine = agent.meta.get("engine", "claude")
+    base = config.get("engines", {}).get(engine)
+    if not base:
+        raise AutopilotError(f"{agent.key}: engine {engine!r} is not configured")
+    cmd = [*base, "--resume", session_id]
+    if agent.meta.get("model"):
+        cmd += ["--model", agent.meta["model"]]
+    if agent.meta.get("allowedTools"):
+        cmd += ["--allowedTools", *[t.strip() for t in agent.meta["allowedTools"].split(",") if t.strip()]]
+    cmd += ["--append-system-prompt", ASK_CONTEXT]
+
+    run_dir = agent.root / ".ana" / "runs" / f"{now:%Y%m%d-%H%M%S}-{agent.name}"
+    run_dir.mkdir(parents=True, exist_ok=False)
+    (run_dir / "prompt.md").write_text(question.strip() + "\n")
+    meta = {
+        "project": agent.project, "agent": agent.name, "runDir": str(run_dir), "sessionId": session_id,
+        "started": now.isoformat(timespec="seconds"), "trigger": "question from Tiago",
+        "resumedFrom": previous_dir.name, "engine": engine, "model": agent.meta.get("model"), "command": cmd,
+        # Asked in the foreground: the answer is printed, so it is not posted to the inbox.
+        "inboxPost": "skipped: asked in the foreground",
+    }
+    save_json(run_dir / "meta.json", meta)
+    proc = subprocess.run(cmd, cwd=agent.root, input=question, capture_output=True, text=True)
+    (run_dir / "output.json").write_text(proc.stdout)
+    (run_dir / "stderr.log").write_text(proc.stderr)
+    (run_dir / "exit_code").write_text(f"{proc.returncode}\n")
+    meta.update({"ended": datetime.now().isoformat(timespec="seconds"), "exitCode": str(proc.returncode)})
+    save_json(run_dir / "meta.json", meta)
+    try:
+        answer = str(json.loads(proc.stdout).get("result") or "").strip() or proc.stdout.strip()
+    except (json.JSONDecodeError, AttributeError):
+        answer = proc.stdout.strip()
+    return proc.returncode, answer or proc.stderr.strip(), run_dir
+
+
 # ---------- the tick ----------
 
 @dataclass

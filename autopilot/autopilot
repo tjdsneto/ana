@@ -99,6 +99,17 @@ def cmd_run(args, config, state) -> int:
     return 0
 
 
+def cmd_ask(args, config, state) -> int:
+    agent = core.find_agent(args.registry, args.project, args.agent)
+    question = " ".join(args.question) if args.question else sys.stdin.read()
+    if not question.strip():
+        raise core.AutopilotError("no question: pass it as arguments or on stdin")
+    code, answer, run_dir = core.ask(config, agent, question, datetime.now())
+    print(answer)
+    print(f"\n(run {run_dir})", file=sys.stderr)
+    return 0 if code == 0 else 1
+
+
 def cmd_intensity(args, config, state) -> int:
     if args.level == "auto":
         state["override"] = None
@@ -153,6 +164,10 @@ def main() -> int:
     p.add_argument("project")
     p.add_argument("agent")
     p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("ask", help="resume an agent's latest session with a question")
+    p.add_argument("project")
+    p.add_argument("agent")
+    p.add_argument("question", nargs="*", help="the question; read from stdin when omitted")
     p = sub.add_parser("intensity")
     p.add_argument("level", choices=[*core.INTENSITIES, "auto"])
     p.add_argument("--for", dest="for_", default=None)
@@ -166,7 +181,7 @@ def main() -> int:
     args = parser.parse_args()
 
     handlers = {
-        "status": cmd_status, "tick": cmd_tick, "daemon": cmd_daemon, "run": cmd_run,
+        "status": cmd_status, "tick": cmd_tick, "daemon": cmd_daemon, "run": cmd_run, "ask": cmd_ask,
         "intensity": cmd_intensity, "scan": cmd_scan, "index": cmd_index, "service": cmd_service,
     }
     try:
