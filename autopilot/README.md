@@ -8,7 +8,7 @@ Dependency-free Python, like `agent-layer/`. Item files are read with `agent-lay
 
 | Path | What |
 |---|---|
-| `autopilot` | the command-line tool (`status`, `tick`, `daemon`, `run`, `ask`, `skills`, `intensity`, `scan`, `index`, `service`) |
+| `autopilot` | the command-line tool (`status`, `tick`, `daemon`, `run`, `ask`, `skills`, `agent`, `intensity`, `scan`, `index`, `service`) |
 | `service.py` | the macOS LaunchAgent `com.tjdsneto.autopilot` that keeps the daemon running from login |
 | `autopilot_core.py` | intensity, agent files, due checks, dispatch, run records |
 | `cron.py` | five-field cron expressions |
@@ -71,6 +71,12 @@ Every agent is also installed as a skill in its project, so a chat there can tal
 - A generated skill carries a marker comment. A skill without it is the project's own and is never overwritten or removed.
 - In a git repo the generated skill folders are added to `.git/info/exclude`, so they never show up as changes; the project's `.gitignore` is untouched. A wrapper with no git at its root needs nothing.
 - The description is a plain (unquoted) YAML value, like the skills that already work in these projects. With many skills installed, a session's skill list may show some by name only (seen with both quoted and plain descriptions, so it looks like a listing budget, not parsing); asking for the agent by name still invoked the skill in a test.
+
+## Installing and renaming agents
+
+`autopilot agent install PROJECT FILE [--name NAME]` copies an agent file into the project as `.ana/agents/NAME.md`, sets its `name`, and syncs its skill. The name defaults to the file's own; pick another when it would clash with something the project already calls by that name. `autopilot agent rename PROJECT OLD NEW` moves everything the name lives in: the file and its `name`, the `.ana/agents/<name>/` folder, the earlier runs (so `ask` still resumes its session), the daemon's keys, and the skill. A running agent is renamed after it finishes.
+
+Every project with agents gets the autopilot commands its skills run (`ask`, `run`, `status`) allowed in its personal `.claude/settings.local.json`, so a chat can use them without a prompt. Existing settings are kept; in a git repo the file is kept out of git when nothing ignores it already.
 
 ## Not yet
 

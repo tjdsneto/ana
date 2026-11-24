@@ -15,6 +15,7 @@ sys.path.insert(0, str(HERE))
 import autopilot_core as core
 from cron import Cron, CronError
 import skills
+import agents
 
 CLI = HERE / "autopilot"
 MONDAY = datetime(2026, 11, 23)  # a Monday
@@ -392,6 +393,57 @@ def test_agent_skills() -> None:
         check((wrapper / ".claude" / "skills" / "project-manager" / "SKILL.md").is_file() and not (wrapper / ".git").exists(), "wrapper skill missing")
 
 
+def test_permissions_install_rename() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"project-manager": {"description": "Plans the week", "triggerSchedule": "0 9 * * 1"}})
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        local = root / ".claude" / "settings.local.json"
+        local.parent.mkdir(parents=True)
+        local.write_text(json.dumps({"autoMemoryDirectory": "/x", "permissions": {"allow": ["Bash(ls:*)"]}}))
+        skills.sync("proj", root)
+        data = json.loads(local.read_text())
+        check(data["autoMemoryDirectory"] == "/x" and data["permissions"]["allow"][0] == "Bash(ls:*)", f"existing settings lost: {data}")
+        check(all(rule in data["permissions"]["allow"] for rule in skills.allow_rules()), f"autopilot commands not allowed: {data}")
+        check(any(" ask:*)" in r for r in skills.allow_rules()), "ask is not among the allowed commands")
+        ignored = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", ".claude/settings.local.json"]).returncode == 0
+        check(ignored, "settings.local.json not kept out of git")
+        skills.sync("proj", root)
+        check(json.loads(local.read_text())["permissions"]["allow"].count(skills.allow_rules()[0]) == 1, "rule added twice")
+
+        # Install under a chosen name: file, name field and skill all use it.
+        source = tmp / "library-worker.md"
+        source.write_text(core.ana_items.dump({"name": "worker", "description": "Does ready items"}, "\nDo the next ready item.\n"))
+        agents.install("proj", root, source, "builder")
+        meta, _ = core.ana_items.parse((root / ".ana" / "agents" / "builder.md").read_text())
+        check(meta["name"] == "builder" and (root / ".claude" / "skills" / "builder" / "SKILL.md").is_file(), f"install did not use the chosen name: {meta}")
+        check(not (root / ".claude" / "skills" / "worker").exists(), "skill made under the source name")
+        for bad in ("builder", "Bad Name"):
+            try:
+                agents.install("proj", root, source, bad)
+            except core.AutopilotError:
+                pass
+            else:
+                fail(f"install accepted {bad!r}")
+
+        # Rename: file, name, folder, runs, daemon keys and skill move together; ask still finds the session.
+        state = core.empty_state()
+        run = core.dispatch(config, state, core.find_agent(registry, "proj", "project-manager"), datetime.now(), "manual", dry_run=False)
+        for _ in range(50):
+            if (Path(run["runDir"]) / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+        state["running"] = []
+        state["lastFired"]["proj/project-manager"] = "2026-11-24T10:00:00"
+        (root / ".ana" / "agents" / "project-manager" / "plans").mkdir(parents=True)
+        agents.rename("proj", root, "project-manager", "pm", state)
+        check((root / ".ana" / "agents" / "pm.md").is_file() and not (root / ".ana" / "agents" / "project-manager.md").exists(), "agent file not renamed")
+        check((root / ".ana" / "agents" / "pm" / "plans").is_dir(), "agent folder not moved")
+        check(state["lastFired"] == {"proj/pm": "2026-11-24T10:00:00"}, f"daemon key not moved: {state['lastFired']}")
+        check((root / ".claude" / "skills" / "pm" / "SKILL.md").is_file() and not (root / ".claude" / "skills" / "project-manager").exists(), "skill not renamed")
+        check(core.latest_run(core.find_agent(registry, "proj", "pm"))[1]["sessionId"] == run["sessionId"], "renamed agent lost its session")
+
+
 def test_cli() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -425,6 +477,7 @@ def main() -> None:
     test_ask_resumes_latest_session()
     test_dispatch_log()
     test_agent_skills()
+    test_permissions_install_rename()
     test_cli()
     print("ok: autopilot")
 

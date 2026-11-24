@@ -69,18 +69,43 @@ def _git_dir(root: Path) -> Path | None:
     return git_dir_path if git_dir_path.is_absolute() else root / git_dir_path
 
 
-def _exclude(root: Path, rel_paths: list[str]) -> None:
-    """Keep generated skills out of the project's git without touching its .gitignore."""
+def _exclude(root: Path, rel_paths: list[str], directory: bool = True) -> None:
+    """Keep generated files out of the project's git without touching its .gitignore."""
     git_dir = _git_dir(root)
     if git_dir is None:
         return
     exclude = git_dir / "info" / "exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)
     lines = exclude.read_text().splitlines() if exclude.is_file() else []
-    missing = [f"/{p}/" for p in rel_paths if f"/{p}/" not in lines]
+    suffix = "/" if directory else ""
+    missing = [f"/{p}{suffix}" for p in rel_paths if f"/{p}{suffix}" not in lines]
     if missing:
         block = ["# ana autopilot agent skills"] if "# ana autopilot agent skills" not in lines else []
         exclude.write_text("\n".join(lines + block + missing) + "\n")
+
+
+def allow_rules() -> list[str]:
+    """The autopilot commands an agent skill runs. They are allowed by default in every project with agents."""
+    cli = HERE / "autopilot"
+    return [f"Bash({cli} {command}:*)" for command in ("ask", "run", "status")]
+
+
+def ensure_permissions(root: Path) -> list[str]:
+    """Add the allow rules to the project's personal Claude settings (`.claude/settings.local.json`)."""
+    path = root / ".claude" / "settings.local.json"
+    data = core.load_json(path, {})
+    allow = data.setdefault("permissions", {}).setdefault("allow", [])
+    missing = [rule for rule in allow_rules() if rule not in allow]
+    if not missing:
+        return []
+    allow.extend(missing)
+    core.save_json(path, data)
+    git_dir = _git_dir(root)
+    if git_dir is not None:
+        ignored = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", ".claude/settings.local.json"]).returncode == 0
+        if not ignored:
+            _exclude(root, [".claude/settings.local.json"], directory=False)
+    return [f"allowed {', '.join(missing)} in {path}"]
 
 
 def sync(project: str, root: Path) -> list[str]:
@@ -115,6 +140,7 @@ def sync(project: str, root: Path) -> list[str]:
                 changes.append(f"removed {path} (agent gone)")
     if wanted:
         _exclude(root, rel_written)
+        changes += ensure_permissions(root)
     return changes
 
 

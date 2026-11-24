@@ -132,6 +132,26 @@ def cmd_skills(args, config, state) -> int:
     return 0
 
 
+def _project_root(registry: Path, project: str) -> Path:
+    root = next((r for p, r in core.registry_projects(registry) if p == project), None)
+    if root is None:
+        raise core.AutopilotError(f"no project {project!r} in the registry")
+    return root
+
+
+def cmd_agent(args, config, state) -> int:
+    import agents
+
+    root = _project_root(args.registry, args.project)
+    if args.action == "install":
+        changes = agents.install(args.project, root, Path(args.source).expanduser(), args.name)
+    else:
+        changes = agents.rename(args.project, root, args.old, args.new, state)
+        core.save_json(args.state, state)
+    print("\n".join(changes))
+    return 0
+
+
 def cmd_intensity(args, config, state) -> int:
     if args.level == "auto":
         state["override"] = None
@@ -198,6 +218,16 @@ def main() -> int:
     p = sub.add_parser("skills", help="install each project agent as a skill a chat can call")
     p.add_argument("action", choices=["sync"])
     p.add_argument("project", nargs="?")
+    p = sub.add_parser("agent", help="install an agent under a name, or rename one")
+    agent_sub = p.add_subparsers(dest="action", required=True)
+    q = agent_sub.add_parser("install")
+    q.add_argument("project")
+    q.add_argument("source", help="an agent file to copy in")
+    q.add_argument("--name", help="the name it gets in this project (default: its own)")
+    q = agent_sub.add_parser("rename")
+    q.add_argument("project")
+    q.add_argument("old")
+    q.add_argument("new")
     p = sub.add_parser("intensity")
     p.add_argument("level", choices=[*core.INTENSITIES, "auto"])
     p.add_argument("--for", dest="for_", default=None)
@@ -211,7 +241,7 @@ def main() -> int:
     args = parser.parse_args()
 
     handlers = {
-        "status": cmd_status, "tick": cmd_tick, "daemon": cmd_daemon, "run": cmd_run, "ask": cmd_ask, "skills": cmd_skills,
+        "status": cmd_status, "tick": cmd_tick, "daemon": cmd_daemon, "run": cmd_run, "ask": cmd_ask, "skills": cmd_skills, "agent": cmd_agent,
         "intensity": cmd_intensity, "scan": cmd_scan, "index": cmd_index, "service": cmd_service,
     }
     try:
