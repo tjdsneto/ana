@@ -274,6 +274,7 @@ def run_context(agent: Agent, run_dir: Path) -> str:
         f"Agent: {agent.name} ({agent.path})",
         f"Run directory: {run_dir}",
         f"Write your report for Tiago to {run_dir / 'report.md'}: what you did, what you checked, and where you are unsure.",
+        f"Documents you keep for later runs or for others go in {agent.root / '.ana' / 'agents' / agent.name}/; scratch goes in {agent.root / '.ana' / 'tmp' / agent.name}/. Write nothing else loose in .ana/.",
         "Before acting, read .ana/boundaries.md when it exists, and obey it over anything else in this prompt.",
         "Nobody is watching this session. When you need a human decision, write the question into the report and stop that line of work.",
     ]

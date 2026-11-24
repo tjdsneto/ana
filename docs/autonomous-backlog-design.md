@@ -25,7 +25,9 @@ Agents work through the backlogs of ana projects around the clock on the laptop,
 | `runs/` | Run records: report, tokens spent, what was tried |
 | `boundaries.md` | Two prose sections (never; never without a human) plus a short machine-checked list of hard nevers |
 | `skills/` or `workflows/` | How this project performs a step. Includes the reviewer instructions |
-| `agents/` | Frontmatter files defining agents the system dispatches for this project, including a `triggerSchedule` |
+| `agents/<name>.md` | Frontmatter files defining agents the system dispatches for this project, including a `triggerSchedule` |
+| `agents/<name>/` | What that agent produces and keeps: documents others read later, such as the project-manager's weekly plans in `agents/project-manager/plans/YYYY-Www.md` |
+| `tmp/<name>/` | That agent's scratch. Nothing outside the agent reads it, and it can be deleted |
 
 Fixed role names (triage, work, verify, ship, rollback) are filled by a project's skills; an unfilled role falls back to a default. A project with no `ship` skill gets approval recorded and the item marked done, nothing more.
 
