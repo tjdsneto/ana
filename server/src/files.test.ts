@@ -80,9 +80,17 @@ describe("readRun", () => {
 describe("readAgents", () => {
 	it("reads each agent's frontmatter and flags a broken one", () => {
 		const p = project()
-		writeFileSync(join(p.path, ".ana", "agents", "project-manager.md"), '---\nname: project-manager\ndescription: Plans\ntriggerSchedule: "0 20 * * 0"\n---\nprompt\n')
-		writeFileSync(join(p.path, ".ana", "agents", "worker.md"), "---\nname: worker\nenabled: false\n---\n\n")
-		const [pm, worker] = readAgents(p)
+		const agent = (name: string, text: string): void => {
+			mkdirSync(join(p.path, ".ana", "agents", name), { recursive: true })
+			writeFileSync(join(p.path, ".ana", "agents", name, `${name}.md`), text)
+		}
+		agent("project-manager", '---\nname: project-manager\ndescription: Plans\ntriggerSchedule: "0 20 * * 0"\n---\nprompt\n')
+		agent("worker", "---\nname: worker\nenabled: false\n---\n\n")
+		mkdirSync(join(p.path, ".ana", "agents", "notes-only"))
+		writeFileSync(join(p.path, ".ana", "agents", "legacy.md"), "---\nname: legacy\n---\nold\n")
+		const [legacy, pm, worker, ...rest] = readAgents(p)
+		expect(rest).toEqual([])
+		expect(legacy).toMatchObject({ name: "legacy", problem: "move it to .ana/agents/legacy/legacy.md" })
 		expect(pm).toMatchObject({ name: "project-manager", description: "Plans", schedule: "0 20 * * 0", enabled: true, problem: null })
 		expect(worker).toMatchObject({ name: "worker", enabled: false, problem: "empty prompt" })
 	})

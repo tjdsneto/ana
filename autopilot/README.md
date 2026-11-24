@@ -28,7 +28,7 @@ Nothing runs for a project without `"enabled": true`.
 
 ## Agent files
 
-`.ana/agents/<name>.md`: flat frontmatter, then the prompt.
+Each agent has its own folder, `.ana/agents/<name>/`. The definition is `<name>.md` in it: flat frontmatter, then the prompt. The same folder holds the agent's generated skill (`SKILL.md`) and whatever it keeps for later (the project-manager's `plans/`). A file left in the old flat layout (`.ana/agents/<name>.md`) is reported as broken rather than ignored. The folder name is the agent's name; a `name` field that disagrees is reported too.
 
 ```markdown
 ---
@@ -51,7 +51,7 @@ The prompt the agent runs with.
 | `essential` | `true` runs even when intensity is `off` and does not use an agent slot |
 | `requiresState` | skip the run unless an item in `.ana/issues/` has this `state` (e.g. `ready` for a worker) |
 | `requiresMissing` | with `requiresState`, only count items where this frontmatter field is empty (e.g. `reviewVerdict` for a reviewer) |
-| `enabled` | `false` turns one agent off |
+| `enabled` | an agent is on by default; `false` turns this one off (the project's own switch is `autopilot.enabled` in `.ana/settings.json`) |
 
 ## Rules
 
@@ -66,7 +66,7 @@ The prompt the agent runs with.
 
 ## Agent skills
 
-Every agent is also installed as a skill in its project, so a chat there can talk to it ("ask the project-manager why …", or `/project-manager`). `skills.py` writes one thin `SKILL.md` per agent into the agent's own folder, `.ana/agents/<name>/SKILL.md`, and links it in as `.claude/skills/<name>` (Claude) and `.agents/skills/<name>` (Codex; Cursor reads one of the two). The links are relative, so there is one copy of each skill. It relays the question through `autopilot ask`. The daemon syncs every tick, so adding, changing or deleting an agent file updates its skill within a minute; `autopilot skills sync [PROJECT]` does it by hand, and `scan` does it too. Claude, Codex and Cursor were each checked to load a skill through the link (2026-11-24, am-videos).
+Every agent is also installed as a skill in its project, so a chat there can talk to it ("ask the project-manager why …", or `/project-manager`). `skills.py` writes one thin `SKILL.md` per agent into the agent's own folder, `.ana/agents/<name>/SKILL.md` next to `<name>.md`, and links it in as `.claude/skills/<name>` (Claude) and `.agents/skills/<name>` (Codex; Cursor reads one of the two). The links are relative, so there is one copy of each skill. It relays the question through `autopilot ask`. The daemon syncs every tick, so adding, changing or deleting an agent file updates its skill within a minute; `autopilot skills sync [PROJECT]` does it by hand, and `scan` does it too. Claude, Codex and Cursor were each checked to load a skill through the link (2026-11-24, am-videos).
 
 - A generated skill carries a marker comment, and a generated link points into `.ana/agents/`. Anything else under an agent's name is the project's own and is never overwritten or removed. A real folder that an earlier version copied the skill into is replaced by the link.
 - In a git repo the links are added to `.git/info/exclude` without a trailing slash (git treats a link as a file, so a `dir/` rule would not hide it); the project's `.gitignore` is untouched. A wrapper with no git at its root needs nothing.
@@ -74,7 +74,7 @@ Every agent is also installed as a skill in its project, so a chat there can tal
 
 ## Installing and renaming agents
 
-`autopilot agent install PROJECT FILE [--name NAME]` copies an agent file into the project as `.ana/agents/NAME.md`, sets its `name`, and syncs its skill. The name defaults to the file's own; pick another when it would clash with something the project already calls by that name. `autopilot agent rename PROJECT OLD NEW` moves everything the name lives in: the file and its `name`, the `.ana/agents/<name>/` folder, the earlier runs (so `ask` still resumes its session), the daemon's keys, and the skill. A running agent is renamed after it finishes.
+`autopilot agent install PROJECT FILE [--name NAME]` copies an agent file into the project as `.ana/agents/NAME/NAME.md`, sets its `name`, and syncs its skill. The name defaults to the file's own; pick another when it would clash with something the project already calls by that name. `autopilot agent rename PROJECT OLD NEW` moves everything the name lives in: the `.ana/agents/<name>/` folder and the file and `name` inside it, the earlier runs (so `ask` still resumes its session), the daemon's keys, and the skill. A running agent is renamed after it finishes.
 
 Every project with agents gets the autopilot commands its skills run (`ask`, `run`, `status`) allowed in its personal `.claude/settings.local.json`, so a chat can use them without a prompt. Existing settings are kept; in a git repo the file is kept out of git when nothing ignores it already.
 

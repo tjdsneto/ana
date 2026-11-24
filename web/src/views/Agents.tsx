@@ -12,7 +12,7 @@ export function Agents() {
 		<div className="stack">
 			<h1>Agents</h1>
 			{byProject.size === 0 && (
-				<p className="empty">No project has agents yet. An agent is a file in a project's <code>.ana/agents/</code>; add one with <code>autopilot agent install</code>.</p>
+				<p className="empty">No project has agents yet. An agent is a folder in a project's <code>.ana/agents/</code> holding <code>&lt;name&gt;.md</code>; add one with <code>autopilot agent install</code>.</p>
 			)}
 			{[...byProject].map(([project, rows]) => {
 				const on = rows[0]!.projectEnabled

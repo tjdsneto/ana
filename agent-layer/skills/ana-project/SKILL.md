@@ -90,7 +90,7 @@ Read `todo.md` before changing it, when choosing work, or when asked what is ope
 
 ## Asking an autopilot agent
 
-Each agent in `.ana/agents/<name>.md` is also installed as a skill named `<name>` in the project (by the autopilot), and that skill is the usual way in. Without it, the rule is the same: when Tiago asks a question of one of the project's agents (for example "ask the project-manager why 0062 is first"), relay it, do not answer for it:
+Each agent (`.ana/agents/<name>/<name>.md`) is also installed as a skill named `<name>` in the project (by the autopilot), and that skill is the usual way in. Without it, the rule is the same: when Tiago asks a question of one of the project's agents (for example "ask the project-manager why 0062 is first"), relay it, do not answer for it:
 
 ```bash
 ~/projects/ana/autopilot/autopilot ask <project> <agent> "<question>"

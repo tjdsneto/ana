@@ -182,20 +182,32 @@ export interface AgentInfo {
 	problem: string | null
 }
 
+// Each agent lives in its own folder: .ana/agents/<name>/<name>.md. A file left in the old flat layout
+// (.ana/agents/<name>.md) is listed as broken, as the daemon reports it, so it is never silently missing.
 export function readAgents(project: Project): AgentInfo[] {
 	const dir = join(project.path, ".ana", "agents")
-	let files: string[] = []
+	let entries: string[] = []
 	try {
-		files = readdirSync(dir).filter((f) => f.endsWith(".md")).sort()
+		entries = readdirSync(dir).sort()
 	} catch {
 		return []
 	}
-	return files.map((file) => {
-		const fallback = file.slice(0, -3)
-		const text = readText(join(dir, file)) ?? ""
+	return entries.flatMap((entry): AgentInfo[] => {
+		const flat = entry.endsWith(".md")
+		const folder = flat ? entry.slice(0, -3) : entry
+		const path = flat ? join(dir, entry) : join(dir, entry, `${entry}.md`)
+		if (!flat && !existsSync(path)) return []
+		const text = readText(path) ?? ""
 		const { meta, body } = parseFrontmatter(text)
-		const name = meta.name ?? fallback
-		return {
+		const name = folder
+		const problem = flat
+			? `move it to .ana/agents/${folder}/${entry}`
+			: !text.startsWith("---\n") ? "no frontmatter"
+			: !body.trim() ? "empty prompt"
+			: meta.name && meta.name !== folder ? `name ${meta.name} does not match its folder`
+			: !AGENT_NAME_RE.test(name) ? "bad name"
+			: null
+		return [{
 			project: project.name,
 			name,
 			description: meta.description ?? "",
@@ -204,8 +216,8 @@ export function readAgents(project: Project): AgentInfo[] {
 			enabled: (meta.enabled ?? "true").toLowerCase() !== "false",
 			essential: ["true", "yes", "1"].includes((meta.essential ?? "").toLowerCase()),
 			requiresState: meta.requiresState ?? null,
-			problem: !text.startsWith("---\n") ? "no frontmatter" : !body.trim() ? "empty prompt" : !AGENT_NAME_RE.test(name) ? "bad name" : null,
-		}
+			problem,
+		}]
 	})
 }
 

@@ -93,7 +93,8 @@ def make_world(tmp: Path, agents: dict[str, dict], settings: dict | None = None)
         {"version": 1, "autopilot": settings if settings is not None else {"enabled": True, "maxAgents": 1}}))
     for name, meta in agents.items():
         prompt = meta.pop("_prompt", f"do the {name} job")
-        (root / ".ana" / "agents" / f"{name}.md").write_text(core.ana_items.dump(meta, f"\n{prompt}\n"))
+        core.agent_file(root, name).parent.mkdir(parents=True, exist_ok=True)
+        core.agent_file(root, name).write_text(core.ana_items.dump(meta, f"\n{prompt}\n"))
     registry = tmp / "registry.json"
     registry.write_text(json.dumps({"protocolVersion": 1, "projects": [
         {"path": str(root), "name": "proj", "layout": "local", "appliedVersion": 1, "appliedAt": "2026-11-23"}]}))
@@ -400,7 +401,7 @@ def test_agent_skills() -> None:
         check(old_copy.is_symlink(), "an old generated copy was not replaced by a link")
 
         # A broken agent file keeps its skill; a deleted one loses it.
-        pm_file = root / ".ana" / "agents" / "project-manager.md"
+        pm_file = core.agent_file(root, "project-manager")
         good = pm_file.read_text()
         pm_file.write_text("---\nnot a pair\n---\nx\n")
         skills.sync("proj", root)
@@ -412,6 +413,14 @@ def test_agent_skills() -> None:
             check(not link.exists() and not link.is_symlink(), f"skill link of a deleted agent kept: {changes}")
         check(not (root / ".ana" / "agents" / "project-manager").exists(), f"skill file of a deleted agent kept: {changes}")
         check(own.is_file(), "hand-written skill removed")
+
+        # The old flat layout and a mismatched name are reported, never silently skipped.
+        (root / ".ana" / "agents" / "legacy.md").write_text("---\nname: legacy\n---\nold\n")
+        core.agent_file(root, "odd").parent.mkdir()
+        core.agent_file(root, "odd").write_text("---\nname: other\n---\nx\n")
+        problems = {a.name: a.problems for a in core.load_agents("proj", root)}
+        check(problems.get("legacy") == ["move it to .ana/agents/legacy/legacy.md"], f"flat agent file not reported: {problems}")
+        check(any("does not match its folder" in p for p in problems.get("odd", [])), f"name mismatch not reported: {problems}")
 
         # A wrapper (no git) gets skills and no exclude.
         wrapper, _, _ = make_world(tmp / "w", {"project-manager": {"triggerSchedule": "0 9 * * 1"}})
@@ -441,7 +450,7 @@ def test_permissions_install_rename() -> None:
         source = tmp / "library-worker.md"
         source.write_text(core.ana_items.dump({"name": "worker", "description": "Does ready items"}, "\nDo the next ready item.\n"))
         agents.install("proj", root, source, "builder")
-        meta, _ = core.ana_items.parse((root / ".ana" / "agents" / "builder.md").read_text())
+        meta, _ = core.ana_items.parse(core.agent_file(root, "builder").read_text())
         check(meta["name"] == "builder" and (root / ".claude" / "skills" / "builder" / "SKILL.md").is_file(), f"install did not use the chosen name: {meta}")
         check(not (root / ".claude" / "skills" / "worker").exists(), "skill made under the source name")
         for bad in ("builder", "Bad Name"):
@@ -463,7 +472,8 @@ def test_permissions_install_rename() -> None:
         state["lastFired"]["proj/project-manager"] = "2026-11-24T10:00:00"
         (root / ".ana" / "agents" / "project-manager" / "plans").mkdir(parents=True)
         agents.rename("proj", root, "project-manager", "pm", state)
-        check((root / ".ana" / "agents" / "pm.md").is_file() and not (root / ".ana" / "agents" / "project-manager.md").exists(), "agent file not renamed")
+        check(core.agent_file(root, "pm").is_file() and not (root / ".ana" / "agents" / "project-manager").exists(), "agent folder not renamed")
+        check(not (root / ".ana" / "agents" / "pm" / "project-manager.md").exists(), "old file left in the renamed folder")
         check((root / ".ana" / "agents" / "pm" / "plans").is_dir(), "agent folder not moved")
         check(state["lastFired"] == {"proj/pm": "2026-11-24T10:00:00"}, f"daemon key not moved: {state['lastFired']}")
         check((root / ".claude" / "skills" / "pm" / "SKILL.md").is_file(), "skill not renamed")
