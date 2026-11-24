@@ -1,0 +1,44 @@
+# Product
+
+<!-- impeccable:product-schema 1 -->
+
+## Platform
+
+web
+
+## Users
+
+One user: Tiago, who runs the ana autopilot over his own projects. Two situations. On his phone at breakfast, he wants to know in seconds whether last night went fine: what ran, what failed, what is running now. At the desk, he digs into one run: its report, what it cost, what it was told, and what went wrong.
+
+## Product Purpose
+
+Show the state of the autopilot daemon and of every agent it dispatched, so nothing it launches goes unseen and "why didn't X run?" has an answer. Success is that a glance tells him whether anything needs him, and a click shows him why.
+
+## Operating Context
+
+- The daemon runs on his laptop at login and launches headless agent sessions per project on schedules, within an intensity level (off, low, medium, high) that sets how many may run at once.
+- Every run leaves a folder with a prompt, meta, output, stderr and the agent's report. Every dispatch decision goes to a log.
+- Questions that need his answer go to a separate inbox app (`agt inbox`, its own web feed). This app links to inbox entries rather than repeating them.
+- Private: localhost and his tailnet only.
+
+## Capabilities and Constraints
+
+- Read-only in the first version. Levers (intensity override, run now, stop a run, turn agents on and off) come later through the autopilot CLI's own code paths.
+- Views: Now, Runs, Run, Agents, Log.
+- Terminology: project, agent, run, intensity, slot, outcome (running, finished, failed, lost), decision (fire, wait, skip, baseline).
+
+## Brand Commitments
+
+- Quiet ops tool, the category standard played straight (chosen by Tiago on 2026-11-24). The craft bar is Linear: dense, calm, aligned, with state colours that carry meaning and nothing decorative.
+- Light and dark both: the glance happens on a phone in daylight, the detail at a desk.
+
+## Evidence on Hand
+
+Real data from the live daemon: run folders under each project's `.ana/runs/` and the dispatch log. No sample data is invented.
+
+## Product Principles
+
+- Status first: the answer to "is anything wrong?" is visible before any detail.
+- Quiet ops tool: dense, calm, scannable; colour carries status, nothing decorates.
+- The files are the truth: show what the daemon wrote, never a guess about it.
+- Phone for the glance, desk for the detail.

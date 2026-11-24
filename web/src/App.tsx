@@ -1,0 +1,55 @@
+import { href, LiveProvider, useLive, useRoute } from "./lib"
+import { Agents } from "./views/Agents"
+import { Log } from "./views/Log"
+import { Now } from "./views/Now"
+import { Run } from "./views/Run"
+import { Runs } from "./views/Runs"
+
+const TABS = [
+	["now", "Now"],
+	["runs", "Runs"],
+	["agents", "Agents"],
+	["log", "Log"],
+] as const
+
+function Shell() {
+	const route = useRoute()
+	const { connected } = useLive()
+	const [view, project, name] = route
+	let page
+	if (view === "runs" && project && name) page = <Run project={project} name={name} />
+	else if (view === "runs") page = <Runs />
+	else if (view === "agents") page = <Agents />
+	else if (view === "log") page = <Log />
+	else page = <Now />
+
+	return (
+		<>
+			<header className="topbar">
+				<div className="topbar-inner">
+					<a className="brand" href={href("now")}>Autopilot</a>
+					<nav className="tabs" aria-label="Views">
+						{TABS.map(([id, label]) => (
+							<a key={id} href={href(id)} className="tab" aria-current={(view ?? "now") === id ? "page" : undefined}>
+								{label}
+							</a>
+						))}
+					</nav>
+					<span className={`live ${connected ? "live-on" : "live-off"}`} title={connected ? "Live: updates as the daemon writes" : "Not connected; retrying"}>
+						<span className="live-dot" aria-hidden="true" />
+						<span className="live-label">{connected ? "Live" : "Offline"}</span>
+					</span>
+				</div>
+			</header>
+			<main className="page">{page}</main>
+		</>
+	)
+}
+
+export function App() {
+	return (
+		<LiveProvider>
+			<Shell />
+		</LiveProvider>
+	)
+}
