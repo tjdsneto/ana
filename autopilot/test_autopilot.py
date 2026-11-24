@@ -236,6 +236,15 @@ def test_ask_resumes_latest_session() -> None:
         check("--dangerously-skip-permissions" not in out["args"], "ask turned permission checks off")
         meta = json.loads((run_dir / "meta.json").read_text())
         check(meta["trigger"] == "question from Tiago" and meta["sessionId"] == run["sessionId"] and meta["exitCode"] == "0", f"ask not recorded: {meta}")
+        # A resumed session reports its running total; the ask run records only its own share.
+        (run_dir / "output.json").write_text(json.dumps({"result": "plan", "total_cost_usd": 4.52, "usage": {}}))
+        priced = config["engines"]["claude"][0] + "-priced"
+        Path(priced).write_text("#!" + sys.executable + "\nimport json, sys\nsys.stdin.read()\nprint(json.dumps({'result': 'ok', 'total_cost_usd': 4.63, 'num_turns': 1, 'usage': {'output_tokens': 5}}))\n")
+        Path(priced).chmod(0o755)
+        code2, _, priced_dir = core.ask({**config, "engines": {"claude": [priced]}}, agent, "cost?", datetime.now() + timedelta(seconds=1))
+        usage = json.loads((priced_dir / "meta.json").read_text())["usage"]
+        check(abs(usage["costUsd"] - 0.11) < 1e-9 and usage["sessionCostUsd"] == 4.63, f"ask cost is the session total, not its share: {usage}")
+        run_dir = priced_dir
         # The next question finds the ask run (same session) as the latest one.
         check(core.latest_run(agent)[0] == run_dir, "the ask run is not the latest run")
         cli = subprocess.run([sys.executable, str(CLI), "--config", str(tmp / "c.json"), "--state", str(tmp / "s.json"),

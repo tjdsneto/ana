@@ -438,6 +438,11 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
     (run_dir / "stderr.log").write_text(proc.stderr)
     (run_dir / "exit_code").write_text(f"{proc.returncode}\n")
     usage = run_usage(run_dir)
+    # A resumed session reports its running total cost; this run cost the difference.
+    previous_usage = run_usage(previous_dir)
+    if usage and previous_usage and usage.get("costUsd") is not None and previous_usage.get("costUsd") is not None:
+        usage["sessionCostUsd"] = usage["costUsd"]
+        usage["costUsd"] = round(usage["costUsd"] - previous_usage["costUsd"], 6)
     meta.update({"ended": datetime.now().isoformat(timespec="seconds"), "exitCode": str(proc.returncode), "endLogged": True})
     if usage:
         meta["usage"] = usage
