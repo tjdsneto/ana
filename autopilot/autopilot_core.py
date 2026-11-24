@@ -242,10 +242,43 @@ def post_to_inbox(config: dict, run: dict, meta: dict) -> str:
         return f"error: unexpected output: {out.stdout.strip()[:300]}"
 
 
+def run_usage(run_dir: Path) -> dict | None:
+    """Tokens, cost, turns and duration from the engine's JSON result, when it wrote one."""
+    try:
+        out = json.loads((run_dir / "output.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(out, dict) or "usage" not in out:
+        return None
+    usage = out.get("usage") or {}
+    return {
+        "inputTokens": usage.get("input_tokens", 0),
+        "cacheCreationTokens": usage.get("cache_creation_input_tokens", 0),
+        "cacheReadTokens": usage.get("cache_read_input_tokens", 0),
+        "outputTokens": usage.get("output_tokens", 0),
+        "costUsd": out.get("total_cost_usd"),
+        "turns": out.get("num_turns"),
+        "durationMs": out.get("duration_ms"),
+    }
+
+
+def log_event(config: dict | None, event: dict) -> None:
+    """Append one event to the dispatch log named by `dispatchLog` (relative to this folder)."""
+    if not config or not config.get("dispatchLog"):
+        return
+    path = Path(config["dispatchLog"])
+    path = path if path.is_absolute() else HERE / path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = {"ts": datetime.now().isoformat(timespec="seconds"), **event}
+    with path.open("a") as fh:
+        fh.write(json.dumps(line) + "\n")
+
+
 def reap(state: dict, config: dict | None = None) -> list[dict]:
     """Drop finished runs from state and stamp their meta.json. Returns the finished ones.
 
-    With a config that names an `inbox` command, each finished run is also posted there, once.
+    With a config, each finished run is also posted to the `inbox` command and logged as
+    `run.end`, each at most once (meta.json records both).
     """
     still, done = [], []
     for run in state.get("running", []):
@@ -257,8 +290,19 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
             code = exit_file.read_text().strip() if exit_file.is_file() else None
             meta.setdefault("ended", datetime.now().isoformat(timespec="seconds"))
             meta["exitCode"] = code
+            usage = run_usage(run_dir)
+            if usage:
+                meta["usage"] = usage
             if config and config.get("inbox") and "inboxPost" not in meta:
                 meta["inboxPost"] = post_to_inbox(config, run, meta)
+            if config and config.get("dispatchLog") and not meta.get("endLogged"):
+                outcome = "lost" if code is None else ("finished" if code == "0" and (run_dir / "report.md").is_file() else "failed")
+                log_event(config, {
+                    "event": "run.end", "project": run["project"], "agent": run["agent"], "runDir": str(run_dir),
+                    "sessionId": run.get("sessionId"), "exitCode": code, "outcome": outcome,
+                    "usage": usage, "inboxPost": meta.get("inboxPost"),
+                })
+                meta["endLogged"] = True
             save_json(meta_path, meta)
             done.append(run)
         else:
@@ -324,6 +368,10 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     meta["pid"] = proc.pid
     save_json(run_dir / "meta.json", meta)
     state.setdefault("running", []).append(run)
+    log_event(config, {
+        "event": "run.start", "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
+        "sessionId": session_id, "trigger": trigger, "pid": proc.pid, "model": agent.meta.get("model"),
+    })
     return run
 
 
@@ -381,12 +429,24 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
         "inboxPost": "skipped: asked in the foreground",
     }
     save_json(run_dir / "meta.json", meta)
+    log_event(config, {
+        "event": "run.start", "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
+        "sessionId": session_id, "trigger": meta["trigger"], "model": agent.meta.get("model"),
+    })
     proc = subprocess.run(cmd, cwd=agent.root, input=question, capture_output=True, text=True)
     (run_dir / "output.json").write_text(proc.stdout)
     (run_dir / "stderr.log").write_text(proc.stderr)
     (run_dir / "exit_code").write_text(f"{proc.returncode}\n")
-    meta.update({"ended": datetime.now().isoformat(timespec="seconds"), "exitCode": str(proc.returncode)})
+    usage = run_usage(run_dir)
+    meta.update({"ended": datetime.now().isoformat(timespec="seconds"), "exitCode": str(proc.returncode), "endLogged": True})
+    if usage:
+        meta["usage"] = usage
     save_json(run_dir / "meta.json", meta)
+    log_event(config, {
+        "event": "run.end", "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
+        "sessionId": session_id, "exitCode": str(proc.returncode),
+        "outcome": "finished" if proc.returncode == 0 else "failed", "usage": usage,
+    })
     try:
         answer = str(json.loads(proc.stdout).get("result") or "").strip() or proc.stdout.strip()
     except (json.JSONDecodeError, AttributeError):
@@ -455,7 +515,27 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
             if not essential:
                 capacity -= 1
             decisions.append(Decision(agent.key, "fire", f"due {due:%Y-%m-%d %H:%M}"))
+    if not dry_run:
+        log_tick(config, state, intensity, decisions)
     return decisions
+
+
+def log_tick(config: dict, state: dict, intensity: str, decisions: list[Decision]) -> None:
+    """Log what changed: the intensity, and each agent's decision when it differs from the last one logged.
+
+    A held agent is decided every tick; logging only the change keeps "why didn't X run?" answerable
+    without a line per minute.
+    """
+    if state.get("lastIntensity") != intensity:
+        log_event(config, {"event": "intensity", "intensity": intensity, "previous": state.get("lastIntensity")})
+        state["lastIntensity"] = intensity
+    last = state.setdefault("lastDecision", {})
+    for d in decisions:
+        signature = f"{d.action}|{d.reason}"
+        if d.action == "fire" or last.get(d.agent) != signature:
+            project, _, agent = d.agent.partition("/")
+            log_event(config, {"event": "decision", "project": project, "agent": agent, "action": d.action, "reason": d.reason})
+            last[d.agent] = signature
 
 
 def find_agent(registry: Path, project: str, name: str) -> Agent:

@@ -242,6 +242,50 @@ def test_ask_resumes_latest_session() -> None:
         check(cli.returncode == 1 and "not configured" in cli.stderr, f"CLI ask without an engine did not fail cleanly: {cli}")
 
 
+def test_dispatch_log() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"project-manager": {"triggerSchedule": "0 * * * *"}})
+        log = tmp / "dispatch.jsonl"
+        config = {**config, "dispatchLog": str(log)}
+        events = lambda: [json.loads(line) for line in log.read_text().splitlines()] if log.is_file() else []
+        state = core.empty_state()
+        core.tick(config, state, registry, at(-1, "20:00"))
+        check([e["event"] for e in events()] == ["intensity", "decision"] and events()[1]["action"] == "baseline", f"first tick not logged: {events()}")
+
+        # Held by an off override for three ticks: the wait is logged once, not per tick.
+        state["override"] = {"intensity": "off", "until": None}
+        for minute in ("21:05", "21:06", "21:07"):
+            core.tick(config, state, registry, at(-1, minute))
+        waits = [e for e in events() if e.get("action") == "wait"]
+        check(len(waits) == 1 and "no free agent slot" in waits[0]["reason"], f"wait not logged exactly once: {events()}")
+        check(events()[-2]["event"] == "intensity" and events()[-2]["intensity"] == "off", f"intensity change not logged: {events()}")
+
+        # Released: it fires, the run starts, and the next tick logs its end once.
+        state["override"] = None
+        core.tick(config, state, registry, at(-1, "21:08"))
+        start = [e for e in events() if e["event"] == "run.start"]
+        check(len(start) == 1 and start[0]["agent"] == "project-manager" and start[0]["runDir"], f"run.start not logged: {events()}")
+        run_dir = Path(start[0]["runDir"])
+        run = dict(state["running"][0])
+        for _ in range(50):
+            if (run_dir / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+        core.tick(config, state, registry, at(-1, "21:09"))
+        # Reaped again (status reaps without saving state): the end is not logged twice.
+        core.reap({**core.empty_state(), "running": [run]}, config)
+        ends = [e for e in events() if e["event"] == "run.end"]
+        check(len(ends) == 1 and ends[0]["outcome"] == "failed" and ends[0]["exitCode"] == "0", f"run.end wrong (fake engine writes no report): {ends}")
+
+        # A run whose engine reported usage carries it into meta.json and the log.
+        (run_dir / "output.json").write_text(json.dumps({"result": "ok", "total_cost_usd": 1.5, "num_turns": 3, "duration_ms": 900,
+                                                          "usage": {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 30}}))
+        usage = core.run_usage(run_dir)
+        check(usage == {"inputTokens": 10, "cacheCreationTokens": 0, "cacheReadTokens": 30, "outputTokens": 20,
+                        "costUsd": 1.5, "turns": 3, "durationMs": 900}, f"usage not read: {usage}")
+
+
 def finished_run(tmp: Path, name: str, code: str, report: str | None) -> dict:
     run_dir = tmp / "proj" / ".ana" / "runs" / name
     run_dir.mkdir(parents=True)
@@ -331,6 +375,7 @@ def main() -> None:
     test_dispatch_and_reap()
     test_reap_posts_to_inbox()
     test_ask_resumes_latest_session()
+    test_dispatch_log()
     test_cli()
     print("ok: autopilot")
 

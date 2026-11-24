@@ -39,5 +39,6 @@
   "inbox": [
     "agt",
     "inbox"
-  ]
+  ],
+  "dispatchLog": "state/dispatch.jsonl"
 }
