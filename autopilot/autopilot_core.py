@@ -135,24 +135,27 @@ def registry_projects(registry: Path) -> list[tuple[str, Path]]:
 
 def agent_file(root: Path, name: str) -> Path:
     """Where an agent lives: its own folder, which also holds its skill and what it keeps."""
-    return root / ".ana" / "agents" / name / f"{name}.md"
+    return root / ".ana" / "agents" / name / "agent.md"
 
 
 def load_agents(project: str, root: Path) -> list[Agent]:
     agents_dir = root / ".ana" / "agents"
     agents = []
-    # The old flat layout (.ana/agents/<name>.md) is reported, so a file left there is never silently ignored.
+    # Older layouts are reported, so a file left in one is never silently ignored.
     for path in sorted(agents_dir.glob("*.md")):
-        agents.append(Agent(project, root, path.stem, path, {}, "", problems=[f"move it to .ana/agents/{path.stem}/{path.name}"]))
-    for path in sorted(p for p in agents_dir.glob("*/*.md") if p.stem == p.parent.name):
+        agents.append(Agent(project, root, path.stem, path, {}, "", problems=[f"move it to .ana/agents/{path.stem}/agent.md"]))
+    for path in sorted(p for p in agents_dir.glob("*/*.md") if p.stem == p.parent.name and not (p.parent / "agent.md").exists()):
+        agents.append(Agent(project, root, path.stem, path, {}, "", problems=["rename it to agent.md"]))
+    for path in sorted(agents_dir.glob("*/agent.md")):
+        name = path.parent.name
         try:
             meta, body = ana_items.parse(path.read_text())
         except (OSError, ana_items.ItemError) as err:
-            agents.append(Agent(project, root, path.stem, path, {}, "", problems=[str(err)]))
+            agents.append(Agent(project, root, name, path, {}, "", problems=[str(err)]))
             continue
-        agent = Agent(project, root, path.stem, path, meta, body.strip())
-        if meta.get("name") and meta["name"] != path.stem:
-            agent.problems.append(f"name {meta['name']!r} does not match its folder {path.stem!r}")
+        agent = Agent(project, root, name, path, meta, body.strip())
+        if meta.get("name") and meta["name"] != name:
+            agent.problems.append(f"name {meta['name']!r} does not match its folder {name!r}")
         if meta.get("requiresState") and meta["requiresState"] not in ana_items.STATES:
             agent.problems.append(f"requiresState {meta['requiresState']!r} is not an item state")
         if meta.get("triggerSchedule"):

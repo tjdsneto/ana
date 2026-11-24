@@ -419,7 +419,10 @@ def test_agent_skills() -> None:
         core.agent_file(root, "odd").parent.mkdir()
         core.agent_file(root, "odd").write_text("---\nname: other\n---\nx\n")
         problems = {a.name: a.problems for a in core.load_agents("proj", root)}
-        check(problems.get("legacy") == ["move it to .ana/agents/legacy/legacy.md"], f"flat agent file not reported: {problems}")
+        check(problems.get("legacy") == ["move it to .ana/agents/legacy/agent.md"], f"flat agent file not reported: {problems}")
+        (root / ".ana" / "agents" / "mid").mkdir()
+        (root / ".ana" / "agents" / "mid" / "mid.md").write_text("---\nname: mid\n---\nx\n")
+        check({a.name: a.problems for a in core.load_agents("proj", root)}.get("mid") == ["rename it to agent.md"], "the <name>/<name>.md layout not reported")
         check(any("does not match its folder" in p for p in problems.get("odd", [])), f"name mismatch not reported: {problems}")
 
         # A wrapper (no git) gets skills and no exclude.
@@ -473,7 +476,7 @@ def test_permissions_install_rename() -> None:
         (root / ".ana" / "agents" / "project-manager" / "plans").mkdir(parents=True)
         agents.rename("proj", root, "project-manager", "pm", state)
         check(core.agent_file(root, "pm").is_file() and not (root / ".ana" / "agents" / "project-manager").exists(), "agent folder not renamed")
-        check(not (root / ".ana" / "agents" / "pm" / "project-manager.md").exists(), "old file left in the renamed folder")
+        check(core.agent_file(root, "pm").name == "agent.md", "agent file is not agent.md")
         check((root / ".ana" / "agents" / "pm" / "plans").is_dir(), "agent folder not moved")
         check(state["lastFired"] == {"proj/pm": "2026-11-24T10:00:00"}, f"daemon key not moved: {state['lastFired']}")
         check((root / ".claude" / "skills" / "pm" / "SKILL.md").is_file(), "skill not renamed")

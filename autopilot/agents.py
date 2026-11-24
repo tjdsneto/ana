@@ -1,7 +1,7 @@
 """Install an agent into a project under the name Tiago picks, or rename one already there.
 
-An agent's name is its folder (`.ana/agents/<name>/`), the file in it (`<name>.md`), its `name`
-field, its skill, and the key the daemon tracks it by. Installing or
+An agent's name is its folder (`.ana/agents/<name>/`, holding `agent.md`), its `name` field, its
+skill, and the key the daemon tracks it by. Installing or
 renaming keeps all of them in step, then syncs the project's skills.
 """
 from __future__ import annotations
@@ -49,11 +49,9 @@ def rename(project: str, root: Path, old: str, new: str, state: dict) -> list[st
         raise core.AutopilotError(f"{project}/{old} is running; rename it when it finishes")
     # The folder carries everything with it: the definition, the skill, what the agent keeps.
     source.parent.rename(core.agent_file(root, new).parent)
-    moved = core.agent_file(root, new).parent / source.name
-    meta, body = core.ana_items.parse(moved.read_text())
+    meta, body = core.ana_items.parse(core.agent_file(root, new).read_text())
     meta["name"] = new
     core.agent_file(root, new).write_text(core.ana_items.dump(meta, body))
-    moved.unlink()
     changes = [f"renamed .ana/agents/{old}/ to .ana/agents/{new}/"]
     # Earlier runs stay where they are but now belong to the new name, so `ask` still finds its session.
     for meta_path in sorted((root / ".ana" / "runs").glob("*/meta.json")):

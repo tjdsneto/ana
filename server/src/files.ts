@@ -182,8 +182,8 @@ export interface AgentInfo {
 	problem: string | null
 }
 
-// Each agent lives in its own folder: .ana/agents/<name>/<name>.md. A file left in the old flat layout
-// (.ana/agents/<name>.md) is listed as broken, as the daemon reports it, so it is never silently missing.
+// Each agent lives in its own folder: .ana/agents/<name>/agent.md. A file left in an older layout
+// (.ana/agents/<name>.md, or <name>/<name>.md) is listed as broken, as the daemon reports it.
 export function readAgents(project: Project): AgentInfo[] {
 	const dir = join(project.path, ".ana", "agents")
 	let entries: string[] = []
@@ -195,13 +195,16 @@ export function readAgents(project: Project): AgentInfo[] {
 	return entries.flatMap((entry): AgentInfo[] => {
 		const flat = entry.endsWith(".md")
 		const folder = flat ? entry.slice(0, -3) : entry
-		const path = flat ? join(dir, entry) : join(dir, entry, `${entry}.md`)
+		const current = join(dir, entry, "agent.md")
+		const older = join(dir, entry, `${entry}.md`)
+		const path = flat ? join(dir, entry) : existsSync(current) ? current : older
 		if (!flat && !existsSync(path)) return []
 		const text = readText(path) ?? ""
 		const { meta, body } = parseFrontmatter(text)
 		const name = folder
 		const problem = flat
-			? `move it to .ana/agents/${folder}/${entry}`
+			? `move it to .ana/agents/${folder}/agent.md`
+			: path === older ? "rename it to agent.md"
 			: !text.startsWith("---\n") ? "no frontmatter"
 			: !body.trim() ? "empty prompt"
 			: meta.name && meta.name !== folder ? `name ${meta.name} does not match its folder`
