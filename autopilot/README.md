@@ -66,10 +66,10 @@ The prompt the agent runs with.
 
 ## Agent skills
 
-Every agent is also installed as a skill in its project, so a chat there can talk to it ("ask the project-manager why …", or `/project-manager`). `skills.py` writes a thin `SKILL.md` per agent to `.claude/skills/<name>/` (Claude) and `.agents/skills/<name>/` (Codex, Cursor); it relays the question through `autopilot ask`. The daemon syncs every tick, so adding, changing or deleting an agent file updates its skill within a minute; `autopilot skills sync [PROJECT]` does it by hand, and `scan` does it too.
+Every agent is also installed as a skill in its project, so a chat there can talk to it ("ask the project-manager why …", or `/project-manager`). `skills.py` writes one thin `SKILL.md` per agent into the agent's own folder, `.ana/agents/<name>/SKILL.md`, and links it in as `.claude/skills/<name>` (Claude) and `.agents/skills/<name>` (Codex; Cursor reads one of the two). The links are relative, so there is one copy of each skill. It relays the question through `autopilot ask`. The daemon syncs every tick, so adding, changing or deleting an agent file updates its skill within a minute; `autopilot skills sync [PROJECT]` does it by hand, and `scan` does it too. Claude, Codex and Cursor were each checked to load a skill through the link (2026-11-24, am-videos).
 
-- A generated skill carries a marker comment. A skill without it is the project's own and is never overwritten or removed.
-- In a git repo the generated skill folders are added to `.git/info/exclude`, so they never show up as changes; the project's `.gitignore` is untouched. A wrapper with no git at its root needs nothing.
+- A generated skill carries a marker comment, and a generated link points into `.ana/agents/`. Anything else under an agent's name is the project's own and is never overwritten or removed. A real folder that an earlier version copied the skill into is replaced by the link.
+- In a git repo the links are added to `.git/info/exclude` without a trailing slash (git treats a link as a file, so a `dir/` rule would not hide it); the project's `.gitignore` is untouched. A wrapper with no git at its root needs nothing.
 - The description is a plain (unquoted) YAML value, like the skills that already work in these projects. With many skills installed, a session's skill list may show some by name only (seen with both quoted and plain descriptions, so it looks like a listing budget, not parsing); asking for the agent by name still invoked the skill in a test.
 
 ## Installing and renaming agents

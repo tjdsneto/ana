@@ -1,11 +1,15 @@
 """Install each project agent as a skill, so a chat in that project can ask it a question.
 
 For every `.ana/agents/<name>.md` the project gets a thin skill that relays questions through
-`autopilot ask`. Claude reads `.claude/skills/`; Codex and Cursor read `.agents/skills/`. A skill
-this module wrote carries a marker line; one without it is the project's own and is never touched.
+`autopilot ask`. The skill is written once, into the agent's own folder (`.ana/agents/<name>/SKILL.md`);
+`.claude/skills/<name>` (Claude) and `.agents/skills/<name>` (Codex) are relative links to that folder,
+so there is one copy. A skill this module wrote carries a marker line, and a link it made points into
+`.ana/agents/`; anything else with an agent's name is the project's own and is never touched.
 """
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -108,38 +112,77 @@ def ensure_permissions(root: Path) -> list[str]:
     return [f"allowed {', '.join(missing)} in {path}"]
 
 
+def _ours(link: Path, root: Path) -> str | None:
+    """The agent name a link points at when it is a link this module made (into .ana/agents/), else None."""
+    if not link.is_symlink():
+        return None
+    target = Path(os.readlink(link))
+    resolved = (link.parent / target).resolve() if not target.is_absolute() else target.resolve()
+    agents_dir = (root / ".ana" / "agents").resolve()
+    return resolved.name if resolved.parent == agents_dir else None
+
+
 def sync(project: str, root: Path) -> list[str]:
-    """Write or refresh each agent's skill and remove generated skills whose agent is gone. Returns what changed."""
+    """Write each agent's skill into its folder, link it from every skills dir, and remove what an agent
+    that is gone left behind. Returns what changed."""
     agents = core.load_agents(project, root)
     # A broken agent file keeps its existing skill; it is neither rewritten nor removed until fixed.
     known = {a.name for a in agents}
     wanted = {a.name: render(a) for a in agents if not a.problems}
     changes: list[str] = []
-    rel_written: list[str] = []
+    agents_dir = root / ".ana" / "agents"
+
+    for name, text in wanted.items():
+        canonical = agents_dir / name / "SKILL.md"
+        if not (canonical.is_file() and canonical.read_text() == text):
+            canonical.parent.mkdir(parents=True, exist_ok=True)
+            canonical.write_text(text)
+            changes.append(f"wrote {canonical}")
+
+    linked: list[str] = []
     for skills_dir in SKILL_DIRS:
         base = root / skills_dir
-        for name, text in wanted.items():
-            path = base / name / "SKILL.md"
-            rel_written.append(f"{skills_dir}/{name}")
-            if path.is_file():
-                current = path.read_text()
-                if MARKER_PREFIX not in current:
-                    changes.append(f"kept {path} (not generated; rename the agent or the skill)")
+        for name in wanted:
+            link = base / name
+            target = os.path.relpath(agents_dir / name, base)
+            linked.append(f"{skills_dir}/{name}")
+            if link.is_symlink():
+                if os.readlink(link) == target:
                     continue
-                if current == text:
+                if _ours(link, root) is None:
+                    changes.append(f"kept {link} (a link that is not ours; rename the agent or the skill)")
                     continue
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text)
-            changes.append(f"wrote {path}")
-        for path in sorted(base.glob("*/SKILL.md")) if base.is_dir() else []:
-            name = path.parent.name
-            if name not in known and MARKER_PREFIX in path.read_text():
-                path.unlink()
-                if not any(path.parent.iterdir()):
-                    path.parent.rmdir()
-                changes.append(f"removed {path} (agent gone)")
+                link.unlink()
+            elif link.is_dir():
+                skill = link / "SKILL.md"
+                if not (skill.is_file() and MARKER_PREFIX in skill.read_text()):
+                    changes.append(f"kept {skill} (not generated; rename the agent or the skill)")
+                    continue
+                shutil.rmtree(link)  # a copy an earlier version wrote; the link replaces it
+            base.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(target, target_is_directory=True)
+            changes.append(f"linked {link} -> {target}")
+        for entry in sorted(base.iterdir()) if base.is_dir() else []:
+            if entry.name in known:
+                continue
+            if _ours(entry, root) is not None:
+                entry.unlink()
+                changes.append(f"removed {entry} (agent gone)")
+            elif entry.is_dir() and not entry.is_symlink() and (entry / "SKILL.md").is_file() and MARKER_PREFIX in (entry / "SKILL.md").read_text():
+                shutil.rmtree(entry)
+                changes.append(f"removed {entry} (agent gone)")
+
+    for folder in sorted(agents_dir.iterdir()) if agents_dir.is_dir() else []:
+        skill = folder / "SKILL.md"
+        if folder.is_dir() and folder.name not in known and skill.is_file() and MARKER_PREFIX in skill.read_text():
+            skill.unlink()
+            if not any(folder.iterdir()):
+                folder.rmdir()
+            changes.append(f"removed {skill} (agent gone)")
+
     if wanted:
-        _exclude(root, rel_written)
+        # No trailing slash: git matches a link as a file, and a `dir/` pattern would not cover it.
+        _exclude(root, linked, directory=False)
         changes += ensure_permissions(root)
     return changes
 

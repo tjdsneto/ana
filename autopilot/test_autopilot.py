@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -373,17 +374,30 @@ def test_agent_skills() -> None:
         meta, body = core.ana_items.parse(pm)
         check(meta["name"] == "project-manager" and "Argues a ranked weekly plan. Never writes code." in meta["description"] and not pm.split("description: ")[1].startswith("\""), f"skill frontmatter wrong: {meta}")
         check(f"{skills.HERE / 'autopilot'} ask proj project-manager" in body, "skill does not relay through autopilot ask")
-        check((root / ".agents" / "skills" / "project-manager" / "SKILL.md").read_text() == pm, "Codex/Cursor copy missing or different")
+        # One file: both skills dirs are relative links to the agent's own folder.
+        canonical = root / ".ana" / "agents" / "project-manager" / "SKILL.md"
+        check(canonical.read_text() == pm and not canonical.is_symlink(), "the skill is not kept in the agent's folder")
+        for d in (".claude", ".agents"):
+            link = root / d / "skills" / "project-manager"
+            check(link.is_symlink() and os.readlink(link) == "../../.ana/agents/project-manager", f"{d} skill is not a relative link: {link}")
         check(own.read_text().endswith("mine\n") and any("kept" in c for c in changes), f"hand-written skill touched: {changes}")
         worker = (root / ".agents" / "skills" / "worker" / "SKILL.md").read_text()
         check("About the agent — You take the next ready item." in worker, "summary not taken from the prompt's first sentence")
         exclude = (root / ".git" / "info" / "exclude").read_text()
-        check("/.claude/skills/project-manager/" in exclude and "/.agents/skills/worker/" in exclude, f"skills not kept out of git: {exclude}")
+        check("/.claude/skills/project-manager" in exclude.splitlines() and "/.agents/skills/worker" in exclude.splitlines(), f"skills not kept out of git: {exclude}")
         status = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=all"], capture_output=True, text=True).stdout
         check("skills/" not in status, f"generated skill shows in git status: {status}")
 
         check(skills.sync("proj", root) == [f"kept {own} (not generated; rename the agent or the skill)"], "second sync was not a no-op")
         check(exclude == (root / ".git" / "info" / "exclude").read_text(), "exclude grew on a second sync")
+
+        # A copy an earlier version wrote (a real folder with the marker) is replaced by the link.
+        old_copy = root / ".agents" / "skills" / "project-manager"
+        old_copy.unlink()
+        old_copy.mkdir()
+        (old_copy / "SKILL.md").write_text(pm)
+        skills.sync("proj", root)
+        check(old_copy.is_symlink(), "an old generated copy was not replaced by a link")
 
         # A broken agent file keeps its skill; a deleted one loses it.
         pm_file = root / ".ana" / "agents" / "project-manager.md"
@@ -393,7 +407,10 @@ def test_agent_skills() -> None:
         check((root / ".claude" / "skills" / "project-manager" / "SKILL.md").is_file(), "broken agent lost its skill")
         pm_file.unlink()
         changes = skills.sync("proj", root)
-        check(not (root / ".claude" / "skills" / "project-manager").exists() and not (root / ".agents" / "skills" / "project-manager").exists(), f"skill of a deleted agent kept: {changes}")
+        for d in (".claude", ".agents"):
+            link = root / d / "skills" / "project-manager"
+            check(not link.exists() and not link.is_symlink(), f"skill link of a deleted agent kept: {changes}")
+        check(not (root / ".ana" / "agents" / "project-manager").exists(), f"skill file of a deleted agent kept: {changes}")
         check(own.is_file(), "hand-written skill removed")
 
         # A wrapper (no git) gets skills and no exclude.
@@ -449,7 +466,9 @@ def test_permissions_install_rename() -> None:
         check((root / ".ana" / "agents" / "pm.md").is_file() and not (root / ".ana" / "agents" / "project-manager.md").exists(), "agent file not renamed")
         check((root / ".ana" / "agents" / "pm" / "plans").is_dir(), "agent folder not moved")
         check(state["lastFired"] == {"proj/pm": "2026-11-24T10:00:00"}, f"daemon key not moved: {state['lastFired']}")
-        check((root / ".claude" / "skills" / "pm" / "SKILL.md").is_file() and not (root / ".claude" / "skills" / "project-manager").exists(), "skill not renamed")
+        check((root / ".claude" / "skills" / "pm" / "SKILL.md").is_file(), "skill not renamed")
+        check(not (root / ".claude" / "skills" / "project-manager").is_symlink(), "old skill link left dangling")
+        check((root / ".ana" / "agents" / "pm" / "SKILL.md").read_text().startswith("---\nname: pm\n"), "renamed skill still carries the old name")
         check(core.latest_run(core.find_agent(registry, "proj", "pm"))[1]["sessionId"] == run["sessionId"], "renamed agent lost its session")
 
 
