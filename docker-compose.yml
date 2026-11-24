@@ -1,0 +1,45 @@
+# The ana server: the read API, live updates and the web app on one port. Postgres is the
+# always-on Homebrew one on the host (port 5433, database `ana`), not a container: the autopilot
+# daemon runs on the host at login and must not depend on Docker. See docs/autonomous-backlog-design.md 10b.
+name: ana
+
+x-env: &env
+  DATABASE_URL: postgres://${USER}@host.docker.internal:5433/ana
+  # Paths are host paths: the projects tree is mounted read-only at the same path, so the run
+  # folders named in the registry and the dispatch log resolve inside the container as they are.
+  ANA_HOME: ${PWD}
+  PORT: "8796"
+
+services:
+  server:
+    build:
+      context: .
+      target: server
+    image: ana-server:local
+    environment: *env
+    ports:
+      - "127.0.0.1:${ANA_PORT:-8796}:8796"
+    volumes:
+      - ${HOME}/projects:${HOME}/projects:ro
+    restart: unless-stopped
+
+  # Dev toolbox: `./x npm ci`, `./x npm test`, `./x npm run build`, `./x sh`. The repo is mounted live
+  # at /work; node_modules sit in named volumes so the Linux install never touches the host's.
+  # In the `tools` profile so a plain `docker compose up` never starts it.
+  toolbox:
+    build:
+      context: .
+      target: deps
+    image: ana-toolbox:local
+    working_dir: /work
+    environment:
+      <<: *env
+      DATABASE_URL_TEST: postgres://${USER}@host.docker.internal:5433/ana_test
+    volumes:
+      - .:/work
+      - toolbox_node_modules:/work/node_modules
+      - ${HOME}/projects:${HOME}/projects:ro
+    profiles: ["tools"]
+
+volumes:
+  toolbox_node_modules:

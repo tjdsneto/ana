@@ -1,0 +1,128 @@
+import type { IncomingMessage, ServerResponse } from "node:http"
+import type { Config } from "./config.js"
+import type { Db } from "./db.js"
+import { projectEnabled, readAgents, readJson, readRegistry, readRunDetail, RUN_NAME_RE } from "./files.js"
+
+// The read API. Read-only by design (docs/autonomous-backlog-design.md 10b): levers come later, through
+// the autopilot CLI's own code paths.
+
+interface DaemonState {
+	override?: { intensity: string; until: string | null } | null
+	lastFired?: Record<string, string>
+	lastDecision?: Record<string, string>
+	running?: { project: string; agent: string; runDir: string; started: string; trigger?: string; essential?: boolean }[]
+}
+
+type Json = Record<string, unknown> | unknown[]
+
+const OUTCOMES = new Set(["running", "finished", "failed", "lost"])
+
+function limitOf(url: URL, fallback: number, max: number): number {
+	const n = Number(url.searchParams.get("limit") ?? fallback)
+	return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), max) : fallback
+}
+
+export async function now(config: Config, db: Db): Promise<Json> {
+	const state = readJson<DaemonState>(config.state, {})
+	const presets = readJson<{ presets?: Record<string, { maxAgents?: number }> }>(config.autopilotConfig, {}).presets ?? {}
+	const last = (await db.query<{ ts: Date; data: { intensity?: string } }>(
+		"SELECT ts, data FROM events WHERE event = 'intensity' ORDER BY ts DESC, id DESC LIMIT 1",
+	)).rows[0]
+	const intensity = state.override?.intensity ?? last?.data.intensity ?? null
+	const running = state.running ?? []
+	return {
+		intensity,
+		intensitySince: last?.ts ?? null,
+		override: state.override ?? null,
+		slots: intensity ? presets[intensity]?.maxAgents ?? null : null,
+		slotsUsed: running.filter((r) => !r.essential).length,
+		running: running.map((r) => ({ ...r, name: r.runDir.split("/").at(-1) })),
+	}
+}
+
+export async function runs(db: Db, url: URL): Promise<Json> {
+	const where: string[] = []
+	const args: unknown[] = []
+	for (const [param, column] of [["project", "project"], ["agent", "agent"], ["outcome", "outcome"]] as const) {
+		const value = url.searchParams.get(param)
+		if (!value || (param === "outcome" && !OUTCOMES.has(value))) continue
+		args.push(value)
+		where.push(`${column} = $${args.length}`)
+	}
+	args.push(limitOf(url, 100, 500))
+	const sql = `SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post
+		FROM runs ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY started DESC NULLS LAST, name DESC LIMIT $${args.length}`
+	return (await db.query(sql, args)).rows
+}
+
+export function run(config: Config, project: string, name: string): Json | null {
+	const found = readRegistry(config.registry).find((p) => p.name === project)
+	if (!found || !RUN_NAME_RE.test(name)) return null
+	const detail = readRunDetail(found, name)
+	return detail ? { ...detail } : null
+}
+
+export function agents(config: Config): Json {
+	const state = readJson<DaemonState>(config.state, {})
+	return readRegistry(config.registry).flatMap((project) =>
+		readAgents(project).map((agent) => {
+			const key = `${project.name}/${agent.name}`
+			const [action, ...reason] = (state.lastDecision?.[key] ?? "").split("|")
+			return {
+				...agent,
+				projectEnabled: projectEnabled(project),
+				lastFired: state.lastFired?.[key] ?? null,
+				lastDecision: action ? { action, reason: reason.join("|") } : null,
+			}
+		}),
+	)
+}
+
+export async function log(db: Db, url: URL): Promise<Json> {
+	const where: string[] = []
+	const args: unknown[] = []
+	for (const param of ["project", "agent", "event"] as const) {
+		const value = url.searchParams.get(param)
+		if (!value) continue
+		args.push(value)
+		where.push(`${param} = $${args.length}`)
+	}
+	const before = Number(url.searchParams.get("before"))
+	if (Number.isFinite(before) && before > 0) {
+		args.push(before)
+		where.push(`id < $${args.length}`)
+	}
+	args.push(limitOf(url, 200, 1000))
+	const sql = `SELECT id, ts, event, project, agent, data FROM events
+		${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY id DESC LIMIT $${args.length}`
+	return (await db.query(sql, args)).rows
+}
+
+function send(res: ServerResponse, status: number, body: unknown): void {
+	res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" })
+	res.end(JSON.stringify(body))
+}
+
+// Returns false when the request is not an API route, so the caller can serve the web app.
+export async function handle(config: Config, db: Db, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+	const url = new URL(req.url ?? "/", "http://localhost")
+	if (!url.pathname.startsWith("/api/")) return false
+	if (req.method !== "GET") {
+		send(res, 405, { error: "read-only" })
+		return true
+	}
+	try {
+		const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent)
+		if (url.pathname === "/api/now") send(res, 200, await now(config, db))
+		else if (url.pathname === "/api/runs") send(res, 200, await runs(db, url))
+		else if (parts.length === 4 && parts[1] === "runs") {
+			const detail = run(config, parts[2]!, parts[3]!)
+			send(res, detail ? 200 : 404, detail ?? { error: "no such run" })
+		} else if (url.pathname === "/api/agents") send(res, 200, agents(config))
+		else if (url.pathname === "/api/log") send(res, 200, await log(db, url))
+		else send(res, 404, { error: "no such route" })
+	} catch (err) {
+		send(res, 500, { error: (err as Error).message })
+	}
+	return true
+}

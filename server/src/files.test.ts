@@ -1,0 +1,72 @@
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { describe, expect, it } from "vitest"
+import { parseFrontmatter, readAgents, readRun, readRunDetail, runOutcome } from "./files.js"
+
+function project(): { name: string; path: string } {
+	const path = mkdtempSync(join(tmpdir(), "ana-files-"))
+	mkdirSync(join(path, ".ana", "runs"), { recursive: true })
+	mkdirSync(join(path, ".ana", "agents"), { recursive: true })
+	return { name: "proj", path }
+}
+
+function runDir(p: { path: string }, name: string, files: Record<string, string>): string {
+	const dir = join(p.path, ".ana", "runs", name)
+	mkdirSync(dir)
+	for (const [file, text] of Object.entries(files)) writeFileSync(join(dir, file), text)
+	return dir
+}
+
+describe("parseFrontmatter", () => {
+	it("reads the flat subset ana_items.py writes, quoted or not", () => {
+		const { meta, body } = parseFrontmatter('---\nid: "0007"\ntitle: "Quote \\"this\\": and"\nstate: ready\n# a comment\n---\n\nbody\n')
+		expect(meta).toEqual({ id: "0007", title: 'Quote "this": and', state: "ready" })
+		expect(body).toBe("\nbody\n")
+	})
+
+	it("passes text without frontmatter through", () => {
+		expect(parseFrontmatter("plain\n")).toEqual({ meta: {}, body: "plain\n" })
+	})
+})
+
+describe("runOutcome", () => {
+	it("matches the daemon's rules", () => {
+		expect(runOutcome({}, null, false)).toBe("running")
+		expect(runOutcome({ ended: "x" }, null, false)).toBe("lost")
+		expect(runOutcome({}, "1", true)).toBe("failed")
+		expect(runOutcome({}, "0", false)).toBe("failed")
+		expect(runOutcome({}, "0", true)).toBe("finished")
+		expect(runOutcome({ trigger: "question from Tiago" }, "0", false)).toBe("finished")
+	})
+})
+
+describe("readRun", () => {
+	it("reads a run folder and refuses names that could leave .ana/runs", () => {
+		const p = project()
+		runDir(p, "20261124-100006-project-manager", {
+			"meta.json": JSON.stringify({ agent: "project-manager", sessionId: "s1", ended: "2026-11-24T10:10:57" }),
+			exit_code: "0\n",
+			"report.md": "# Report\n",
+			"output.json": JSON.stringify({ result: "Plan written." }),
+			"stderr.log": Array.from({ length: 60 }, (_, i) => `line ${i}`).join("\n"),
+		})
+		const run = readRun(p, "20261124-100006-project-manager")
+		expect(run).toMatchObject({ agent: "project-manager", exitCode: "0", outcome: "finished" })
+		const detail = readRunDetail(p, "20261124-100006-project-manager")
+		expect(detail?.result).toBe("Plan written.")
+		expect(detail?.stderrTail?.split("\n")).toHaveLength(40)
+		for (const bad of ["../../etc", "20261124-100006-../x", "x", ""]) expect(readRun(p, bad)).toBeNull()
+	})
+})
+
+describe("readAgents", () => {
+	it("reads each agent's frontmatter and flags a broken one", () => {
+		const p = project()
+		writeFileSync(join(p.path, ".ana", "agents", "project-manager.md"), '---\nname: project-manager\ndescription: Plans\ntriggerSchedule: "0 20 * * 0"\n---\nprompt\n')
+		writeFileSync(join(p.path, ".ana", "agents", "worker.md"), "---\nname: worker\nenabled: false\n---\n\n")
+		const [pm, worker] = readAgents(p)
+		expect(pm).toMatchObject({ name: "project-manager", description: "Plans", schedule: "0 20 * * 0", enabled: true, problem: null })
+		expect(worker).toMatchObject({ name: "worker", enabled: false, problem: "empty prompt" })
+	})
+})

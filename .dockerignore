@@ -1,0 +1,9 @@
+**/node_modules
+**/dist
+.git
+.ana
+tmp
+autopilot
+agent-layer
+docs
+.env

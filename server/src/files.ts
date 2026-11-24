@@ -1,0 +1,188 @@
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
+import { join } from "node:path"
+
+// The only code that reads project folders. Everything it opens is built from a registered project's
+// root plus a name that matches a strict pattern, so a request can never walk outside `.ana/`.
+
+export const RUN_NAME_RE = /^\d{8}-\d{6}-[a-z0-9][a-z0-9-]*$/
+export const AGENT_NAME_RE = /^[a-z0-9][a-z0-9-]*$/
+
+export interface Project {
+	name: string
+	path: string
+}
+
+export function readJson<T>(path: string, fallback: T): T {
+	try {
+		return JSON.parse(readFileSync(path, "utf8")) as T
+	} catch {
+		return fallback
+	}
+}
+
+export function readText(path: string, limit = 200_000): string | null {
+	try {
+		const text = readFileSync(path, "utf8")
+		return text.length > limit ? text.slice(0, limit) + "\n… (truncated)" : text
+	} catch {
+		return null
+	}
+}
+
+export function readRegistry(path: string): Project[] {
+	const data = readJson<{ projects?: { name: string; path: string }[] }>(path, {})
+	return (data.projects ?? []).map((p) => ({ name: p.name, path: p.path }))
+}
+
+const unquote = (v: string): string => {
+	if (v.length >= 2 && v[0] === v.at(-1) && (v[0] === '"' || v[0] === "'")) {
+		const inner = v.slice(1, -1)
+		return v[0] === '"' ? inner.replace(/\\"/g, '"').replace(/\\\\/g, "\\") : inner.replace(/''/g, "'")
+	}
+	return v
+}
+
+// Flat `key: value` frontmatter, the same subset agent-layer/scripts/ana_items.py writes.
+export function parseFrontmatter(text: string): { meta: Record<string, string>; body: string } {
+	if (!text.startsWith("---\n")) return { meta: {}, body: text }
+	const end = text.indexOf("\n---\n", 4)
+	if (end === -1) return { meta: {}, body: text }
+	const meta: Record<string, string> = {}
+	for (const line of text.slice(4, end).split("\n")) {
+		if (!line.trim() || line.trimStart().startsWith("#")) continue
+		const i = line.indexOf(":")
+		if (i <= 0) continue
+		meta[line.slice(0, i).trim()] = unquote(line.slice(i + 1).trim())
+	}
+	return { meta, body: text.slice(end + 5) }
+}
+
+export interface RunMeta {
+	project?: string
+	agent?: string
+	sessionId?: string
+	trigger?: string
+	model?: string | null
+	started?: string
+	ended?: string
+	exitCode?: string | null
+	usage?: Record<string, unknown> | null
+	inboxPost?: string
+	pid?: number
+	resumedFrom?: string
+}
+
+export type Outcome = "running" | "finished" | "failed" | "lost"
+
+// Same rules as the daemon's run.end: a run without an exit code is running until the daemon stamps
+// it ended (then its process vanished: lost). Exit 0 is finished only with a report, except a
+// question, which answers in its output.
+export function runOutcome(meta: RunMeta, exitCode: string | null, hasReport: boolean): Outcome {
+	if (exitCode === null) return meta.ended ? "lost" : "running"
+	if (exitCode !== "0") return "failed"
+	return hasReport || meta.trigger === "question from Tiago" ? "finished" : "failed"
+}
+
+export interface RunRecord {
+	runDir: string
+	project: string
+	agent: string
+	name: string
+	meta: RunMeta
+	exitCode: string | null
+	outcome: Outcome
+}
+
+export function readRun(project: Project, name: string): RunRecord | null {
+	if (!RUN_NAME_RE.test(name)) return null
+	const runDir = join(project.path, ".ana", "runs", name)
+	const meta = readJson<RunMeta | null>(join(runDir, "meta.json"), null)
+	if (!meta) return null
+	const exitText = readText(join(runDir, "exit_code"))
+	const exitCode = exitText === null ? null : exitText.trim()
+	return {
+		runDir,
+		project: project.name,
+		agent: meta.agent ?? name.slice(16),
+		name,
+		meta,
+		exitCode,
+		outcome: runOutcome(meta, exitCode, existsSync(join(runDir, "report.md"))),
+	}
+}
+
+export function listRunNames(project: Project): string[] {
+	const dir = join(project.path, ".ana", "runs")
+	try {
+		return readdirSync(dir).filter((n) => RUN_NAME_RE.test(n) && statSync(join(dir, n)).isDirectory())
+	} catch {
+		return []
+	}
+}
+
+export interface RunDetail extends RunRecord {
+	prompt: string | null
+	report: string | null
+	stderrTail: string | null
+	result: string | null
+}
+
+export function readRunDetail(project: Project, name: string): RunDetail | null {
+	const run = readRun(project, name)
+	if (!run) return null
+	const stderr = readText(join(run.runDir, "stderr.log"))
+	let result: string | null = null
+	const output = readJson<{ result?: unknown } | null>(join(run.runDir, "output.json"), null)
+	if (output && typeof output.result === "string") result = output.result
+	return {
+		...run,
+		prompt: readText(join(run.runDir, "prompt.md")),
+		report: readText(join(run.runDir, "report.md")),
+		stderrTail: stderr === null ? null : stderr.trimEnd().split("\n").slice(-40).join("\n"),
+		result,
+	}
+}
+
+export interface AgentInfo {
+	project: string
+	name: string
+	description: string
+	schedule: string | null
+	model: string | null
+	enabled: boolean
+	essential: boolean
+	requiresState: string | null
+	problem: string | null
+}
+
+export function readAgents(project: Project): AgentInfo[] {
+	const dir = join(project.path, ".ana", "agents")
+	let files: string[] = []
+	try {
+		files = readdirSync(dir).filter((f) => f.endsWith(".md")).sort()
+	} catch {
+		return []
+	}
+	return files.map((file) => {
+		const fallback = file.slice(0, -3)
+		const text = readText(join(dir, file)) ?? ""
+		const { meta, body } = parseFrontmatter(text)
+		const name = meta.name ?? fallback
+		return {
+			project: project.name,
+			name,
+			description: meta.description ?? "",
+			schedule: meta.triggerSchedule ?? null,
+			model: meta.model ?? null,
+			enabled: (meta.enabled ?? "true").toLowerCase() !== "false",
+			essential: ["true", "yes", "1"].includes((meta.essential ?? "").toLowerCase()),
+			requiresState: meta.requiresState ?? null,
+			problem: !text.startsWith("---\n") ? "no frontmatter" : !body.trim() ? "empty prompt" : !AGENT_NAME_RE.test(name) ? "bad name" : null,
+		}
+	})
+}
+
+export function projectEnabled(project: Project): boolean {
+	const settings = readJson<{ autopilot?: { enabled?: boolean } }>(join(project.path, ".ana", "settings.json"), {})
+	return settings.autopilot?.enabled === true
+}

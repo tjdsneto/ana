@@ -1,0 +1,31 @@
+{
+	"name": "ana",
+	"private": true,
+	"type": "module",
+	"description": "ana: the server and web app that show what the autopilot daemon dispatched.",
+	"workspaces": [
+		"server",
+		"web"
+	],
+	"scripts": {
+		"build": "npm -w @ana/server run build && npm -w @ana/web run build",
+		"typecheck": "npm -w @ana/server run typecheck && npm -w @ana/web run typecheck",
+		"test": "vitest run",
+		"dev:server": "npm -w @ana/server run dev",
+		"dev:web": "npm -w @ana/web run dev"
+	},
+	"engines": {
+		"node": ">=24",
+		"npm": ">=11"
+	},
+	"packageManager": "npm@12.2.1",
+	"devDependencies": {
+		"@types/node": "^24.0.0",
+		"tsx": "^4.20.6",
+		"typescript": "^5.9.3",
+		"vitest": "^5.0.5"
+	},
+	"allowScripts": {
+		"esbuild@0.28.2": true
+	}
+}
