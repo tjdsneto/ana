@@ -232,6 +232,7 @@ def test_reap_posts_to_inbox() -> None:
         config = {**CONFIG, "inbox": [str(inbox)]}
         ok = finished_run(tmp, "a-ok", "0", "# Report\n\nAssessed 42 items; plan in .ana/plans.\n\nMore detail.\n")
         bad = finished_run(tmp, "b-bad", "1", None)
+        (Path(bad["runDir"]) / "output.json").write_text(json.dumps({"result": "I could not finish."}))
         state = {**core.empty_state(), "running": [ok, bad]}
         core.reap(state, config)
         posts = [json.loads(line) for line in log.read_text().splitlines()]
@@ -249,6 +250,14 @@ def test_reap_posts_to_inbox() -> None:
         # Already posted: a second reap of the same run (e.g. status, then the daemon) does not post again.
         core.reap({**core.empty_state(), "running": [ok]}, config)
         check(len(log.read_text().splitlines()) == 2, "a run was posted twice")
+
+        # A clean run's summary is the engine's final message when it has one.
+        result = finished_run(tmp, "d-result", "0", "- Read the index\n- Read 40 issues\n")
+        (Path(result["runDir"]) / "output.json").write_text(json.dumps({"result": "Plan written; top five are 0062, 0113."}))
+        core.reap({**core.empty_state(), "running": [result]}, config)
+        last = json.loads(log.read_text().splitlines()[-1])["request"]
+        check(last["summary"] == "Plan written; top five are 0062, 0113.", f"summary is not the engine result: {last}")
+        check("- Read 40 issues" in last["detail"], "detail lost the report")
 
         # An unreachable inbox is recorded, not raised: the daemon keeps going.
         broken = {**CONFIG, "inbox": [str(tmp / "missing-inbox")]}

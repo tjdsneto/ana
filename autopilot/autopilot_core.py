@@ -196,7 +196,17 @@ def run_post(run: dict, meta: dict) -> dict:
     report = report_path.read_text() if report_path.is_file() else ""
     code = meta.get("exitCode")
     ok = code == "0" and report.strip() != ""
-    if report.strip():
+    # The engine's final message is written as a summary for Tiago; the report's first block may be a list.
+    result = ""
+    output = run_dir / "output.json"
+    if output.is_file():
+        try:
+            result = str(json.loads(output.read_text()).get("result") or "").strip()
+        except (json.JSONDecodeError, AttributeError):
+            result = ""
+    if ok and result:
+        summary = result if len(result) <= 1500 else result[:1500].rstrip() + "…"
+    elif report.strip():
         summary = _first_paragraph(report) or "Report written; see detail."
     else:
         stderr = run_dir / "stderr.log"
