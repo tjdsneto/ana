@@ -93,11 +93,38 @@ export interface RunRecord {
 	outcome: Outcome
 }
 
+// Usage from the engine's JSON result, as the daemon reads it at reap (autopilot_core.run_usage). Runs
+// reaped before the daemon recorded usage still carry it in output.json.
+export function usageFromOutput(runDir: string): Record<string, unknown> | null {
+	const out = readJson<Record<string, unknown> | null>(join(runDir, "output.json"), null)
+	if (!out || typeof out !== "object" || !out.usage) return null
+	const u = out.usage as Record<string, number | undefined>
+	return {
+		inputTokens: u.input_tokens ?? 0,
+		cacheCreationTokens: u.cache_creation_input_tokens ?? 0,
+		cacheReadTokens: u.cache_read_input_tokens ?? 0,
+		outputTokens: u.output_tokens ?? 0,
+		costUsd: out.total_cost_usd ?? null,
+		turns: out.num_turns ?? null,
+		durationMs: out.duration_ms ?? null,
+	}
+}
+
 export function readRun(project: Project, name: string): RunRecord | null {
 	if (!RUN_NAME_RE.test(name)) return null
 	const runDir = join(project.path, ".ana", "runs", name)
 	const meta = readJson<RunMeta | null>(join(runDir, "meta.json"), null)
 	if (!meta) return null
+	if (!meta.usage) meta.usage = usageFromOutput(runDir)
+	// A question resumes the agent's session, whose reported cost is the session's running total; this run
+	// cost the difference from the run it resumed. Computed from both outputs, so older records are right too.
+	if (meta.resumedFrom && RUN_NAME_RE.test(meta.resumedFrom) && meta.usage) {
+		const total = usageFromOutput(runDir)?.costUsd
+		const before = usageFromOutput(join(project.path, ".ana", "runs", meta.resumedFrom))?.costUsd
+		if (typeof total === "number" && typeof before === "number") {
+			meta.usage = { ...meta.usage, costUsd: Math.round((total - before) * 1e6) / 1e6, sessionCostUsd: total }
+		}
+	}
 	const exitText = readText(join(runDir, "exit_code"))
 	const exitCode = exitText === null ? null : exitText.trim()
 	return {

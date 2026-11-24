@@ -93,8 +93,9 @@ export async function log(db: Db, url: URL): Promise<Json> {
 		where.push(`id < $${args.length}`)
 	}
 	args.push(limitOf(url, 200, 1000))
-	const sql = `SELECT id, ts, event, project, agent, data FROM events
-		${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY id DESC LIMIT $${args.length}`
+	const sql = `SELECT e.id, e.ts, e.event, e.project, e.agent, e.data, r.usage AS "runUsage"
+		FROM events e LEFT JOIN runs r ON r.run_dir = e.data->>'runDir'
+		${where.length ? `WHERE ${where.map((w) => `e.${w}`).join(" AND ")}` : ""} ORDER BY e.id DESC LIMIT $${args.length}`
 	return (await db.query(sql, args)).rows
 }
 

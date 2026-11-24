@@ -53,6 +53,23 @@ describe("readRun", () => {
 		})
 		const run = readRun(p, "20261124-100006-project-manager")
 		expect(run).toMatchObject({ agent: "project-manager", exitCode: "0", outcome: "finished" })
+		expect(run?.meta.usage).toBeNull()
+		runDir(p, "20261124-102526-project-manager", {
+			"meta.json": JSON.stringify({ agent: "project-manager", trigger: "question from Tiago" }),
+			exit_code: "0\n",
+			"output.json": JSON.stringify({ result: "0103", total_cost_usd: 0.11, num_turns: 1, usage: { output_tokens: 80, cache_read_input_tokens: 250000 } }),
+		})
+		const asked = readRun(p, "20261124-102526-project-manager")
+		expect(asked?.outcome).toBe("finished")
+		expect(asked?.meta.usage).toMatchObject({ costUsd: 0.11, outputTokens: 80, cacheReadTokens: 250000, turns: 1 })
+		// A question that resumed a session costs the difference from the run it resumed.
+		writeFileSync(join(p.path, ".ana", "runs", "20261124-100006-project-manager", "output.json"), JSON.stringify({ result: "Plan written.", total_cost_usd: 4.52, usage: {} }))
+		runDir(p, "20261124-103000-project-manager", {
+			"meta.json": JSON.stringify({ agent: "project-manager", trigger: "question from Tiago", resumedFrom: "20261124-100006-project-manager", usage: { costUsd: 4.63 } }),
+			exit_code: "0\n",
+			"output.json": JSON.stringify({ result: "ok", total_cost_usd: 4.63, usage: {} }),
+		})
+		expect(readRun(p, "20261124-103000-project-manager")?.meta.usage).toMatchObject({ costUsd: 0.11, sessionCostUsd: 4.63 })
 		const detail = readRunDetail(p, "20261124-100006-project-manager")
 		expect(detail?.result).toBe("Plan written.")
 		expect(detail?.stderrTail?.split("\n")).toHaveLength(40)
