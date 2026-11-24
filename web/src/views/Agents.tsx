@@ -1,5 +1,5 @@
 import type { AgentRow } from "../api"
-import { ActionBadge, ago, Problem, Skeleton, useData } from "../lib"
+import { ActionBadge, ago, href, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
 
 export function Agents() {
 	const agents = useData<AgentRow[]>("/api/agents")
@@ -12,7 +12,7 @@ export function Agents() {
 		<div className="stack">
 			<h1>Agents</h1>
 			{byProject.size === 0 && (
-				<p className="empty">No project has agents yet. An agent is a folder in a project's <code>.ana/agents/</code> holding <code>&lt;name&gt;.md</code>; add one with <code>autopilot agent install</code>.</p>
+				<p className="empty">No project has agents yet. An agent is a folder in a project's <code>.ana/agents/</code> holding <code>agent.md</code>; add one with <code>autopilot agent install</code>.</p>
 			)}
 			{[...byProject].map(([project, rows]) => {
 				const on = rows[0]!.projectEnabled
@@ -29,7 +29,7 @@ export function Agents() {
 									<th scope="col">Agent</th>
 									<th scope="col">Schedule</th>
 									<th scope="col">Model</th>
-									<th scope="col">Last fired</th>
+									<th scope="col">Last run</th>
 									<th scope="col">Last decision</th>
 								</tr>
 							</thead>
@@ -38,17 +38,27 @@ export function Agents() {
 									<tr key={a.name} className={a.enabled ? "" : "row-off"}>
 										<td className="cell-primary" data-label="Agent">
 											<span className="strong">{a.name}</span>
-											{!a.enabled && <span className="badge badge-muted">Off</span>}
+											{!a.enabled && <span className="badge badge-muted" title="enabled: false in its agent.md">Off</span>}
 											{a.essential && <span className="badge badge-running">Essential</span>}
 											{a.problem && <span className="badge badge-failed">Broken: {a.problem}</span>}
 											{a.description && <div className="muted small">{a.description}</div>}
+											{!a.enabled && <div className="muted small">Off because its <code>agent.md</code> says <code>enabled: false</code>. Delete that line to turn it on.</div>}
 										</td>
 										<td className="mono nowrap" data-label="Schedule">
 											{a.schedule ?? <span className="muted">none</span>}
 											{a.requiresState && <div className="muted small">needs a {a.requiresState} item</div>}
 										</td>
 										<td className="mono nowrap" data-label="Model">{a.model ?? "default"}</td>
-										<td className="nowrap" data-label="Last fired">{a.lastFired ? ago(a.lastFired) : <span className="muted">never</span>}</td>
+										<td data-label="Last run">
+											{a.lastRun ? (
+												<div>
+													<a href={href("runs", a.project, a.lastRun.name)} className="nowrap">{ago(a.lastRun.started)}</a> <OutcomeBadge outcome={a.lastRun.outcome} />
+													<div className="muted small">{a.lastRun.trigger === "manual" ? "started by hand" : a.lastRun.trigger}</div>
+												</div>
+											) : (
+												<span className="muted">never</span>
+											)}
+										</td>
 										<td data-label="Last decision">
 											{a.lastDecision ? (
 												<>

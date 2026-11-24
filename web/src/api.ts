@@ -82,6 +82,7 @@ export interface AgentRow {
 	problem: string | null
 	projectEnabled: boolean
 	lastFired: string | null
+	lastRun: { name: string; started: string | null; trigger: string | null; outcome: Outcome } | null
 	lastDecision: { action: string; reason: string } | null
 }
 

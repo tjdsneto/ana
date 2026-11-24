@@ -62,8 +62,14 @@ export function run(config: Config, project: string, name: string): Json | null 
 	return detail ? { ...detail } : null
 }
 
-export function agents(config: Config): Json {
+export async function agents(config: Config, db: Db): Promise<Json> {
 	const state = readJson<DaemonState>(config.state, {})
+	// The latest run of each agent, whatever started it (schedule, by hand, or a question).
+	const last = new Map(
+		(await db.query<{ project: string; agent: string; name: string; started: Date | null; trig: string | null; outcome: string }>(
+			"SELECT DISTINCT ON (project, agent) project, agent, name, started, trig, outcome FROM runs ORDER BY project, agent, started DESC NULLS LAST, name DESC",
+		)).rows.map((r) => [`${r.project}/${r.agent}`, { name: r.name, started: r.started, trigger: r.trig, outcome: r.outcome }]),
+	)
 	return readRegistry(config.registry).flatMap((project) =>
 		readAgents(project).map((agent) => {
 			const key = `${project.name}/${agent.name}`
@@ -72,6 +78,7 @@ export function agents(config: Config): Json {
 				...agent,
 				projectEnabled: projectEnabled(project),
 				lastFired: state.lastFired?.[key] ?? null,
+				lastRun: last.get(key) ?? null,
 				lastDecision: action ? { action, reason: reason.join("|") } : null,
 			}
 		}),
@@ -119,7 +126,7 @@ export async function handle(config: Config, db: Db, req: IncomingMessage, res: 
 		else if (parts.length === 4 && parts[1] === "runs") {
 			const detail = run(config, parts[2]!, parts[3]!)
 			send(res, detail ? 200 : 404, detail ?? { error: "no such run" })
-		} else if (url.pathname === "/api/agents") send(res, 200, agents(config))
+		} else if (url.pathname === "/api/agents") send(res, 200, await agents(config, db))
 		else if (url.pathname === "/api/log") send(res, 200, await log(db, url))
 		else send(res, 404, { error: "no such route" })
 	} catch (err) {
