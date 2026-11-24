@@ -32,7 +32,7 @@ Nothing runs for a project without `"enabled": true`.
 
 ```markdown
 ---
-name: manager
+name: project-manager
 triggerSchedule: "0 9 * * 1"
 engine: claude
 model: claude-sonnet-5-5

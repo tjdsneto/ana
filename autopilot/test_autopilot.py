@@ -109,7 +109,7 @@ def test_tick_schedule_and_capacity() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         _, registry, config = make_world(tmp, {
-            "manager": {"triggerSchedule": "0 * * * *"},
+            "project-manager": {"triggerSchedule": "0 * * * *"},
             "digest": {"triggerSchedule": "30 7 * * *", "essential": "true"},
             "nightly": {"triggerSchedule": "0 4 * * *"},
         })
@@ -117,21 +117,21 @@ def test_tick_schedule_and_capacity() -> None:
         first = core.tick(config, state, registry, at(-1, "20:00"), dry_run=True)
         check(set(actions(first).values()) == {"baseline"}, f"first sight did not baseline: {first}")
 
-        # Sunday night is high intensity: due manager fires.
+        # Sunday night is high intensity: due project-manager fires.
         got = actions(core.tick(config, state, registry, at(-1, "21:05"), dry_run=True))
-        check(got.get("proj/manager") == "fire", f"due agent did not fire: {got}")
-        state["lastFired"]["proj/manager"] = at(-1, "21:05").isoformat()
+        check(got.get("proj/project-manager") == "fire", f"due agent did not fire: {got}")
+        state["lastFired"]["proj/project-manager"] = at(-1, "21:05").isoformat()
 
-        # Monday 05:00 is off: manager waits, nothing replays per missed slot.
+        # Monday 05:00 is off: project-manager waits, nothing replays per missed slot.
         got = actions(core.tick(config, state, registry, at(0, "05:00"), dry_run=True))
-        check(got.get("proj/manager") == "wait", f"off intensity did not hold the agent: {got}")
+        check(got.get("proj/project-manager") == "wait", f"off intensity did not hold the agent: {got}")
         check(got.get("proj/nightly") == "wait", f"off intensity did not hold the 04:00 agent: {got}")
         # Essential digest fires even when off... once its time comes.
         got = actions(core.tick(config, state, registry, at(0, "07:31"), dry_run=True))
         check(got.get("proj/digest") == "fire", f"essential agent held by intensity: {got}")
         # Monday 18:30 is high again: missed slots collapse into one fire.
         decisions = core.tick(config, state, registry, at(0, "18:30"), dry_run=True)
-        fires = [d for d in decisions if d.agent == "proj/manager" and d.action == "fire"]
+        fires = [d for d in decisions if d.agent == "proj/project-manager" and d.action == "fire"]
         check(len(fires) == 1, f"missed runs did not fire exactly once: {decisions}")
         # The 04:00 run held at 05:00 has no later slot today; it must still fire once.
         check(actions(decisions).get("proj/nightly") == "fire", f"a held run was dropped instead of deferred: {decisions}")
@@ -181,13 +181,13 @@ def test_requires_ready_and_broken_agent() -> None:
 def test_dispatch_and_reap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        root, registry, config = make_world(tmp, {"manager": {
+        root, registry, config = make_world(tmp, {"project-manager": {
             "model": "sonnet", "allowedTools": "Read, Bash(git -C repo log:*)", "_prompt": "assess the backlog"}})
-        agent = core.find_agent(registry, "proj", "manager")
+        agent = core.find_agent(registry, "proj", "project-manager")
         cmd = core.build_command(config, agent, "sid", tmp)
         start = cmd.index("--allowedTools")
         check(cmd[start + 1:start + 3] == ["Read", "Bash(git -C repo log:*)"], f"allowedTools split wrong: {cmd}")
-        agent = core.find_agent(registry, "proj", "manager")
+        agent = core.find_agent(registry, "proj", "project-manager")
         state = core.empty_state()
         run = core.dispatch(config, state, agent, datetime.now(), "manual", dry_run=False)
         run_dir = Path(run["runDir"])
@@ -210,7 +210,7 @@ def test_dispatch_and_reap() -> None:
 def test_cli() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        _, registry, config = make_world(tmp, {"manager": {"triggerSchedule": "0 9 * * 1"}})
+        _, registry, config = make_world(tmp, {"project-manager": {"triggerSchedule": "0 9 * * 1"}})
         cfg = tmp / "config.json"
         cfg.write_text(json.dumps(config))
         base = [sys.executable, str(CLI), "--config", str(cfg), "--state", str(tmp / "state.json"), "--registry", str(registry)]
@@ -220,7 +220,7 @@ def test_cli() -> None:
 
         out = run("status")
         check(out.returncode == 0 and "project proj: enabled" in out.stdout, f"status failed: {out.stdout}{out.stderr}")
-        out = run("run", "proj", "manager", "--dry-run")
+        out = run("run", "proj", "project-manager", "--dry-run")
         check(out.returncode == 0 and "DRY RUN" in out.stdout, f"run --dry-run failed: {out.stdout}{out.stderr}")
         check(not (tmp / "proj" / ".ana" / "runs").exists(), "dry run wrote a run directory")
         out = run("intensity", "off", "--for", "2h")
