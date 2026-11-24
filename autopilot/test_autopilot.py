@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import autopilot_core as core
 from cron import Cron, CronError
+import skills
 
 CLI = HERE / "autopilot"
 MONDAY = datetime(2026, 11, 23)  # a Monday
@@ -344,6 +345,53 @@ def test_reap_posts_to_inbox() -> None:
         check(json.loads((Path(third["runDir"]) / "meta.json").read_text())["inboxPost"].startswith("error:"), "inbox failure not recorded")
 
 
+def test_agent_skills() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, _ = make_world(tmp, {
+            "project-manager": {"description": "Argues a ranked weekly plan. Never writes code", "triggerSchedule": "0 9 * * 1"},
+            "worker": {"_prompt": "You take the next ready item. Then you test it."},
+        })
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        # The project's own skill with an agent's name is never overwritten.
+        own = root / ".claude" / "skills" / "worker" / "SKILL.md"
+        own.parent.mkdir(parents=True)
+        own.write_text("---\nname: worker\n---\nmine\n")
+
+        changes = skills.sync("proj", root)
+        pm = (root / ".claude" / "skills" / "project-manager" / "SKILL.md").read_text()
+        meta, body = core.ana_items.parse(pm)
+        check(meta["name"] == "project-manager" and "Argues a ranked weekly plan. Never writes code." in meta["description"] and not pm.split("description: ")[1].startswith("\""), f"skill frontmatter wrong: {meta}")
+        check(f"{skills.HERE / 'autopilot'} ask proj project-manager" in body, "skill does not relay through autopilot ask")
+        check((root / ".agents" / "skills" / "project-manager" / "SKILL.md").read_text() == pm, "Codex/Cursor copy missing or different")
+        check(own.read_text().endswith("mine\n") and any("kept" in c for c in changes), f"hand-written skill touched: {changes}")
+        worker = (root / ".agents" / "skills" / "worker" / "SKILL.md").read_text()
+        check("About the agent — You take the next ready item." in worker, "summary not taken from the prompt's first sentence")
+        exclude = (root / ".git" / "info" / "exclude").read_text()
+        check("/.claude/skills/project-manager/" in exclude and "/.agents/skills/worker/" in exclude, f"skills not kept out of git: {exclude}")
+        status = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=all"], capture_output=True, text=True).stdout
+        check("skills/" not in status, f"generated skill shows in git status: {status}")
+
+        check(skills.sync("proj", root) == [f"kept {own} (not generated; rename the agent or the skill)"], "second sync was not a no-op")
+        check(exclude == (root / ".git" / "info" / "exclude").read_text(), "exclude grew on a second sync")
+
+        # A broken agent file keeps its skill; a deleted one loses it.
+        pm_file = root / ".ana" / "agents" / "project-manager.md"
+        good = pm_file.read_text()
+        pm_file.write_text("---\nnot a pair\n---\nx\n")
+        skills.sync("proj", root)
+        check((root / ".claude" / "skills" / "project-manager" / "SKILL.md").is_file(), "broken agent lost its skill")
+        pm_file.unlink()
+        changes = skills.sync("proj", root)
+        check(not (root / ".claude" / "skills" / "project-manager").exists() and not (root / ".agents" / "skills" / "project-manager").exists(), f"skill of a deleted agent kept: {changes}")
+        check(own.is_file(), "hand-written skill removed")
+
+        # A wrapper (no git) gets skills and no exclude.
+        wrapper, _, _ = make_world(tmp / "w", {"project-manager": {"triggerSchedule": "0 9 * * 1"}})
+        skills.sync("w", wrapper)
+        check((wrapper / ".claude" / "skills" / "project-manager" / "SKILL.md").is_file() and not (wrapper / ".git").exists(), "wrapper skill missing")
+
+
 def test_cli() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -376,6 +424,7 @@ def main() -> None:
     test_reap_posts_to_inbox()
     test_ask_resumes_latest_session()
     test_dispatch_log()
+    test_agent_skills()
     test_cli()
     print("ok: autopilot")
 

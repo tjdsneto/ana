@@ -8,7 +8,7 @@ Dependency-free Python, like `agent-layer/`. Item files are read with `agent-lay
 
 | Path | What |
 |---|---|
-| `autopilot` | the command-line tool (`status`, `tick`, `daemon`, `run`, `ask`, `intensity`, `scan`, `index`, `service`) |
+| `autopilot` | the command-line tool (`status`, `tick`, `daemon`, `run`, `ask`, `skills`, `intensity`, `scan`, `index`, `service`) |
 | `service.py` | the macOS LaunchAgent `com.tjdsneto.autopilot` that keeps the daemon running from login |
 | `autopilot_core.py` | intensity, agent files, due checks, dispatch, run records |
 | `cron.py` | five-field cron expressions |
@@ -47,6 +47,7 @@ The prompt the agent runs with.
 | `triggerSchedule` | five-field cron, local time. The only dispatch trigger in the first version |
 | `engine` | a key of `engines` in `config.json`; must be in the project's `engines` list when one is set |
 | `model`, `allowedTools` | passed to the engine (`--model`, `--allowedTools`). `allowedTools` is comma-separated, since a rule like `Bash(git log:*)` contains spaces |
+| `description` | one line on what the agent does; it goes into the agent's skill |
 | `essential` | `true` runs even when intensity is `off` and does not use an agent slot |
 | `requiresState` | skip the run unless an item in `.ana/issues/` has this `state` (e.g. `ready` for a worker) |
 | `requiresMissing` | with `requiresState`, only count items where this frontmatter field is empty (e.g. `reviewVerdict` for a reviewer) |
@@ -62,6 +63,14 @@ The prompt the agent runs with.
 - **The dispatch log** (`dispatchLog` in `config.json`, `state/dispatch.jsonl`) is one JSON line per event: `intensity` when it changes; `decision` (fire, wait, skip, baseline, with the reason) when an agent's decision differs from the last one logged, so a held agent is logged once rather than every tick; `run.start`; and `run.end` with the outcome (finished, failed, or lost when the process vanished without an exit code), the usage and the inbox entry. `meta.json` gets the same `usage`: tokens, cost, turns and duration from the engine's JSON result. The web app reads this log.
 - `autopilot run PROJECT AGENT` launches one agent now and ignores schedule and intensity: you asked for it. The daemon still reaps it and posts it to the inbox.
 - `autopilot ask PROJECT AGENT "question"` resumes the agent's latest session (`--resume`, same session id) with the question, under the agent's own model and `allowedTools`, in the foreground, and prints the answer. It is recorded as a run with trigger `question from Tiago` and is not posted to the inbox. It refuses an agent with no run yet or one still running. Permission checks stay on.
+
+## Agent skills
+
+Every agent is also installed as a skill in its project, so a chat there can talk to it ("ask the project-manager why …", or `/project-manager`). `skills.py` writes a thin `SKILL.md` per agent to `.claude/skills/<name>/` (Claude) and `.agents/skills/<name>/` (Codex, Cursor); it relays the question through `autopilot ask`. The daemon syncs every tick, so adding, changing or deleting an agent file updates its skill within a minute; `autopilot skills sync [PROJECT]` does it by hand, and `scan` does it too.
+
+- A generated skill carries a marker comment. A skill without it is the project's own and is never overwritten or removed.
+- In a git repo the generated skill folders are added to `.git/info/exclude`, so they never show up as changes; the project's `.gitignore` is untouched. A wrapper with no git at its root needs nothing.
+- The description is a plain (unquoted) YAML value, like the skills that already work in these projects. With many skills installed, a session's skill list may show some by name only (seen with both quoted and plain descriptions, so it looks like a listing budget, not parsing); asking for the agent by name still invoked the skill in a test.
 
 ## Not yet
 
