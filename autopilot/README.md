@@ -12,7 +12,7 @@ Dependency-free Python, like `agent-layer/`. Item files are read with `agent-lay
 | `service.py` | the macOS LaunchAgent `com.tjdsneto.autopilot` that keeps the daemon running from login |
 | `autopilot_core.py` | intensity, agent files, due checks, dispatch, run records |
 | `cron.py` | five-field cron expressions |
-| `config.json` | intensity presets, the schedule, and how each engine is launched |
+| `config.json` | intensity presets, the schedule, how each engine is launched, and the `inbox` command runs are posted to |
 | `state/` | gitignored: manual override, when each agent last fired, running runs |
 | `test_autopilot.py` | contract tests; the engine is a fake script |
 
@@ -58,7 +58,8 @@ The prompt the agent runs with.
 - **A held run fires once later.** A due agent held back by intensity or a cap stays due, and fires once when a slot frees. Missed slots never replay one by one.
 - **First sight starts the clock.** A newly seen agent does not replay its history; its schedule counts from that tick.
 - **Runs** land in `<project>/.ana/runs/<stamp>-<agent>/`: `prompt.md`, `meta.json` (engine, model, session id, pid, trigger, start and end), `output.json`, `stderr.log`, `exit_code`, and the agent's `report.md`. The session id is chosen before launch (`--session-id`), so the run can be resumed later.
-- `autopilot run PROJECT AGENT` launches one agent now and ignores schedule and intensity: you asked for it.
+- **Finished runs go to the inbox.** When `inbox` in `config.json` names a command (`["agt", "inbox"]`), the daemon posts each finished run once, as script `autopilot`: the report's first paragraph as the summary, the whole report plus the run folder as the detail. A failed run (non-zero exit or no `report.md`) is posted at normal priority with the tail of `stderr.log`; a clean one at low. The entry id, or the error when posting failed, is kept as `inboxPost` in `meta.json`, which is also what stops a second post.
+- `autopilot run PROJECT AGENT` launches one agent now and ignores schedule and intensity: you asked for it. The daemon still reaps it and posts it to the inbox.
 
 ## Not yet
 
@@ -66,7 +67,7 @@ Budget logic that reads live token usage, file watching (each tick rescans inste
 
 ## Service
 
-`autopilot service install` writes the LaunchAgent and starts it; `uninstall` stops and removes it; `print` shows the plist. launchd starts jobs with a minimal PATH, so install records the directories of `claude`, `git` and `docker` found at install time. Re-run `install` after `claude` moves (for example a new nvm Node version). The log is `state/daemon.log`.
+`autopilot service install` writes the LaunchAgent and starts it; `uninstall` stops and removes it; `print` shows the plist. launchd starts jobs with a minimal PATH, so install records the directories of `claude`, `git`, `docker` and `agt` found at install time. Re-run `install` after `claude` moves (for example a new nvm Node version). The log is `state/daemon.log`.
 
 ## Test
 

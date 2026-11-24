@@ -205,6 +205,56 @@ def test_dispatch_and_reap() -> None:
         check(len(finished) == 1 and state["running"] == [], "finished run not reaped")
         meta = json.loads((run_dir / "meta.json").read_text())
         check(meta["exitCode"] == "0" and meta["ended"] and meta["sessionId"] == run["sessionId"], f"meta not stamped: {meta}")
+        check("inboxPost" not in meta, "posted to the inbox without an inbox command configured")
+
+
+def finished_run(tmp: Path, name: str, code: str, report: str | None) -> dict:
+    run_dir = tmp / "proj" / ".ana" / "runs" / name
+    run_dir.mkdir(parents=True)
+    (run_dir / "exit_code").write_text(code + "\n")
+    (run_dir / "stderr.log").write_text("boom: the engine fell over\n")
+    if report is not None:
+        (run_dir / "report.md").write_text(report)
+    return {"project": "proj", "agent": "project-manager", "runDir": str(run_dir), "pid": 999999, "trigger": "manual"}
+
+
+def test_reap_posts_to_inbox() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        log = tmp / "posts.jsonl"
+        inbox = tmp / "fake-inbox"
+        inbox.write_text(
+            f"#!{sys.executable}\nimport json, sys\n"
+            f"open({str(log)!r}, 'a').write(json.dumps({{'args': sys.argv[1:], 'request': json.loads(sys.stdin.read())}}) + '\\n')\n"
+            "print(json.dumps({'entry': 'ib-test', 'state': 'open'}))\n"
+        )
+        inbox.chmod(0o755)
+        config = {**CONFIG, "inbox": [str(inbox)]}
+        ok = finished_run(tmp, "a-ok", "0", "# Report\n\nAssessed 42 items; plan in .ana/plans.\n\nMore detail.\n")
+        bad = finished_run(tmp, "b-bad", "1", None)
+        state = {**core.empty_state(), "running": [ok, bad]}
+        core.reap(state, config)
+        posts = [json.loads(line) for line in log.read_text().splitlines()]
+        check(len(posts) == 2, f"expected one post per finished run: {posts}")
+        first, second = posts
+        check(first["args"][:3] == ["post", "--script", "autopilot"] and first["args"][-1] == str(tmp / "proj"), f"post args wrong: {first['args']}")
+        check(first["request"]["title"] == "proj/project-manager finished (manual)", f"ok title wrong: {first['request']}")
+        check(first["request"]["summary"] == "Assessed 42 items; plan in .ana/plans.", f"summary is not the first paragraph: {first['request']}")
+        check("More detail." in first["request"]["detail"] and ok["runDir"] in first["request"]["detail"], "detail lacks the report or run folder")
+        check(first["request"]["priority"] == "low", "a clean run is not low priority")
+        check("failed" in second["request"]["title"] and second["request"]["priority"] == "normal", f"failed run not flagged: {second['request']}")
+        check("boom: the engine fell over" in second["request"]["summary"], "failed run summary lacks the stderr tail")
+        check(json.loads((Path(ok["runDir"]) / "meta.json").read_text())["inboxPost"] == "ib-test", "entry id not recorded")
+
+        # Already posted: a second reap of the same run (e.g. status, then the daemon) does not post again.
+        core.reap({**core.empty_state(), "running": [ok]}, config)
+        check(len(log.read_text().splitlines()) == 2, "a run was posted twice")
+
+        # An unreachable inbox is recorded, not raised: the daemon keeps going.
+        broken = {**CONFIG, "inbox": [str(tmp / "missing-inbox")]}
+        third = finished_run(tmp, "c-third", "0", "done\n")
+        core.reap({**core.empty_state(), "running": [third]}, broken)
+        check(json.loads((Path(third["runDir"]) / "meta.json").read_text())["inboxPost"].startswith("error:"), "inbox failure not recorded")
 
 
 def test_cli() -> None:
@@ -236,6 +286,7 @@ def main() -> None:
     test_project_cap_and_disabled()
     test_requires_ready_and_broken_agent()
     test_dispatch_and_reap()
+    test_reap_posts_to_inbox()
     test_cli()
     print("ok: autopilot")
 

@@ -18,7 +18,7 @@ SYSTEM_PATH = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/
 def plist_data(interval: int) -> dict:
     """launchd starts jobs with a minimal PATH, so carry the engine's directory explicitly."""
     path = []
-    for tool in ("claude", "git", "docker"):
+    for tool in ("claude", "git", "docker", "agt"):
         found = shutil.which(tool)
         if found and str(Path(found).parent) not in path:
             path.append(str(Path(found).parent))

@@ -181,8 +181,62 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-def reap(state: dict) -> list[dict]:
-    """Drop finished runs from state and stamp their meta.json. Returns the finished ones."""
+def _first_paragraph(text: str, limit: int = 500) -> str:
+    for block in re.split(r"\n\s*\n", text):
+        block = block.strip()
+        if block and not block.startswith("#"):
+            return block if len(block) <= limit else block[:limit].rstrip() + "…"
+    return ""
+
+
+def run_post(run: dict, meta: dict) -> dict:
+    """The inbox post for a finished run: its report, or why there is none."""
+    run_dir = Path(run["runDir"])
+    report_path = run_dir / "report.md"
+    report = report_path.read_text() if report_path.is_file() else ""
+    code = meta.get("exitCode")
+    ok = code == "0" and report.strip() != ""
+    if report.strip():
+        summary = _first_paragraph(report) or "Report written; see detail."
+    else:
+        stderr = run_dir / "stderr.log"
+        tail = stderr.read_text().strip().splitlines()[-5:] if stderr.is_file() else []
+        summary = f"Exit {code}, no report.md written." + ("\n\n```\n" + "\n".join(tail) + "\n```" if tail else "")
+    detail = (report.strip() + "\n\n" if report.strip() else "") + f"Run folder: `{run_dir}`"
+    return {
+        "title": f"{run['project']}/{run['agent']} {'finished' if ok else 'failed'} ({run.get('trigger', 'run')})",
+        "summary": summary,
+        "detail": detail,
+        "priority": "low" if ok else "normal",
+    }
+
+
+def post_to_inbox(config: dict, run: dict, meta: dict) -> str:
+    """Post a finished run to the inbox when `inbox` is configured. Returns the entry id or the error."""
+    import subprocess
+
+    request = json.dumps(run_post(run, meta))
+    root = str(Path(run["runDir"]).parents[2])
+    try:
+        out = subprocess.run(
+            [*config["inbox"], "post", "--script", "autopilot", "--cwd", root],
+            input=request, capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return f"error: {err}"
+    if out.returncode != 0:
+        return f"error: exit {out.returncode}: {out.stderr.strip()[:300]}"
+    try:
+        return json.loads(out.stdout)["entry"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return f"error: unexpected output: {out.stdout.strip()[:300]}"
+
+
+def reap(state: dict, config: dict | None = None) -> list[dict]:
+    """Drop finished runs from state and stamp their meta.json. Returns the finished ones.
+
+    With a config that names an `inbox` command, each finished run is also posted there, once.
+    """
     still, done = [], []
     for run in state.get("running", []):
         run_dir = Path(run["runDir"])
@@ -191,7 +245,10 @@ def reap(state: dict) -> list[dict]:
             meta_path = run_dir / "meta.json"
             meta = load_json(meta_path, {})
             code = exit_file.read_text().strip() if exit_file.is_file() else None
-            meta.update({"ended": datetime.now().isoformat(timespec="seconds"), "exitCode": code})
+            meta.setdefault("ended", datetime.now().isoformat(timespec="seconds"))
+            meta["exitCode"] = code
+            if config and config.get("inbox") and "inboxPost" not in meta:
+                meta["inboxPost"] = post_to_inbox(config, run, meta)
             save_json(meta_path, meta)
             done.append(run)
         else:
@@ -271,7 +328,7 @@ class Decision:
 def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool = False) -> list[Decision]:
     """One pass: reap, work out capacity, fire each due agent that fits. Mutates state."""
     if not dry_run:
-        reap(state)
+        reap(state, config)
     intensity, _ = current_intensity(config, state, now)
     capacity = max_agents(config, intensity) - sum(1 for r in state.get("running", []) if not r.get("essential"))
     decisions: list[Decision] = []
