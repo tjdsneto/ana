@@ -44,7 +44,7 @@ The daemon and the agent layer are Python 3 standard library only; run them and 
 - The server and web app use tabs and named exports. The files stay the source of truth; the Postgres tables are a queryable copy the server can rebuild from them.
 - The daemon never judges; every judgment happens in an agent it launches. Keep it deterministic and testable with a fake engine.
 - A project owns its state. Anything about a project lives in that project's `.ana/`; this repo keeps only the daemon's own state (`autopilot/state/`, gitignored).
-- Agents an autopilot dispatches ask the inbox as `agt inbox ask --script autopilot` (no `--engine`, `--session-id` or `--wait`), so the inbox never resumes them with permission checks off; the answer is read with `agt inbox get <id>`. See section 8 of the design.
+- Agents an autopilot dispatches ask the inbox as `agt inbox ask --script autopilot` (no `--engine` or `--session-id`; add `--wait` for a question that blocks), so the inbox never resumes them with permission checks off; a later run reads the answer with `agt inbox get <id>`. See section 8 of the design.
 
 ## What is not here yet
 
