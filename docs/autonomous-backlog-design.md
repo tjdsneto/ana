@@ -97,7 +97,8 @@ A project that uses GitHub issues documents, in its manager's instructions, how 
 |---|---|
 | Command-line tool | Every action: status, digest, inbox, approve, strike, send back, answer, ask, promote, change intensity, project on/off, scan the registry |
 | Hermes | Calls the tool. Slack for scheduled reports and logs; Telegram for short digests, inbox notifications linking to the UI, and questions like "did all go OK?" |
-| UI | The inbox and digest: visual, layered, with actions (approve, strike, send back, answer, ask). Main view on the phone |
+| Inbox UI | The inbox's own web feed (in `agent-tools`): visual, layered, with actions (approve, strike, send back, answer, ask). Main view on the phone |
+| Web app | This system's own app: the state of the daemon and of every dispatched agent (section 10b). Links into inbox entries rather than repeating them |
 | ChatGPT | Later |
 
 ## 10. Where it lives
@@ -115,6 +116,33 @@ A background daemon is the core of the system. It contains no model; every judgm
 - **Dispatches agents.** `triggerSchedule` in an agent file is the only dispatch mechanism in the first version; more will be added later. Everything runs this way, including backlog work: a worker agent on a short schedule wakes, takes the highest-priority ready item, or exits if there is none. The manager, reviewer and digest have their own schedules. The daemon checks for ready items itself before launching a worker, so an idle wake-up costs nothing. Accepted cost: a promoted item waits up to one interval.
 - **Applies the budget check** before every launch and regenerates item indexes.
 - **Any file edit counts.** Changing an item file by hand or by agent is as valid as using the command-line tool, including permission and approval. Accepted consequence: nothing mechanical stops an agent from marking its own item permitted or approved; this relies on `boundaries.md` and the reviewer.
+- **Logs every dispatch.** Each decision a tick makes (fire, wait, skip, baseline, with its reason) and each run's start and end go to one structured, append-only dispatch log. Nothing the daemon launches goes unrecorded, and "why didn't X run?" has an answer.
+
+## 10b. The web app
+
+This setup needs a web app of its own: the place to see what the daemon is doing and to review the state of every agent it dispatched. The inbox app is for what needs Tiago's input; this one is for the state of the system. Each links to the other.
+
+**Logging comes first.** The app shows what is logged, so everything it shows must be on disk:
+
+- **The dispatch log** (`autopilot/state/dispatch.jsonl`, owned by the daemon): one line per tick decision and per run start and end, with time, project, agent, action, reason, trigger, and the run folder. It replaces reading `daemon.log`, which is text and leaves out `wait` decisions.
+- **The run record** stays in the project (`.ana/runs/<stamp>-<agent>/`), as the project owns its state: prompt, meta (engine, model, session id, pid, trigger, start, end, exit code, inbox entry), output, stderr and the agent's report. The dispatch log points at it; it does not copy it.
+- **Usage per run** comes from the engine's output (Claude's JSON result carries tokens, cost and turns). Recording it in `meta.json` at reap is what later feeds the budget (O4).
+
+**What it shows:**
+
+| View | Content |
+|---|---|
+| Now | Current intensity and why (override or schedule rule), slots used and free, every running run with elapsed time and a liveness check |
+| Runs | History across projects, filterable by project, agent and outcome: running, finished, failed (non-zero exit or no report), lost (process gone with no exit code) |
+| Run | One run in layers: the report rendered first, then outcome, duration and usage, then prompt, meta, stderr and raw output; the inbox entry it posted; the session id with its resume command |
+| Agents | Per project: each agent's schedule, last fired, next due, enabled or not, and the reason from the latest tick when it is waiting or skipped |
+| Log | The dispatch log, newest first, filterable; the answer to "why didn't X run?" |
+
+**First version:**
+- Read-only. It reads the dispatch log, `state/state.json` and each registered project's `.ana/runs/`; it keeps no store of its own, so the files stay the source of truth.
+- Levers come next, and only through the command-line tool's own code paths so the app and the CLI cannot disagree: intensity override, run an agent now, stop a run, turn an agent or project on or off.
+- Private: localhost and the tailnet only, like the inbox.
+- Readable on a phone, with run detail aimed at the desk.
 
 ## 11. First test: am-videos
 
@@ -154,3 +182,4 @@ Numbered for reference (O1, O2, …). Most can wait for the am-videos test to sh
 - **O5.** Per-item token cap and attempt limit before parking.
 - **O6.** The gate for unattended merge and deploy (independent review, rollback step, post-deploy health check were proposed, not confirmed).
 - **O7.** Which standard agents are inherited and which are copied.
+- **O8.** The web app's stack and home: its own server under `autopilot/`, or built on the inbox's server in `agent-tools`. Whether the two apps eventually become one with two sections.
