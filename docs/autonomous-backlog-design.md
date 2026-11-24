@@ -141,8 +141,9 @@ This setup needs a web app of its own: the place to see what the daemon is doing
 | Agents | Per project: each agent's schedule, last fired, next due, enabled or not, and the reason from the latest tick when it is waiting or skipped |
 | Log | The dispatch log, newest first, filterable; the answer to "why didn't X run?" |
 
-**First version:**
-- Read-only. It reads the dispatch log, `state/state.json` and each registered project's `.ana/runs/`; it keeps no store of its own, so the files stay the source of truth.
+**First version (built 2026-11-24, http://localhost:8796):**
+- Read-only. A server ingests the dispatch log and each registered project's `.ana/runs/` into Postgres (database `ana`) every few seconds and NOTIFYs; a WebSocket relays that so open views refresh live. It also reads `state/state.json` for what is running now. The tables are a copy the server can rebuild; the files stay the source of truth.
+- A resumed run (a question to an agent) is charged only its share: the engine reports the session's running total.
 - Levers come next, and only through the command-line tool's own code paths so the app and the CLI cannot disagree: intensity override, run an agent now, stop a run, turn an agent or project on or off.
 - Private: localhost and the tailnet only, like the inbox.
 - Readable on a phone, with run detail aimed at the desk.
@@ -185,4 +186,4 @@ Numbered for reference (O1, O2, …). Most can wait for the am-videos test to sh
 - **O5.** Per-item token cap and attempt limit before parking.
 - **O6.** The gate for unattended merge and deploy (independent review, rollback step, post-deploy health check were proposed, not confirmed).
 - **O7.** Which standard agents are inherited and which are copied.
-- **O8.** The web app's stack and home: its own server under `autopilot/`, or built on the inbox's server in `agent-tools`. Whether the two apps eventually become one with two sections.
+- **O8.** Resolved 2026-11-24: ana's own server and web app (`server/`, `web/`), TypeScript in Compose like am-videos, with the database in the host's always-on Homebrew Postgres so the daemon never depends on Docker. Still open: whether it and the inbox app become one app with two sections, and serving it on the tailnet.
