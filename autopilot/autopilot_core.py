@@ -364,6 +364,9 @@ def run_context(agent: Agent, run_dir: Path) -> str:
         "You may not change any agent's definition (.ana/agents/*/agent.md or SKILL.md, or their .claude/skills links); a hook refuses it. Propose such a change in your report instead.",
         "Nobody is watching this session. When you need a human decision, write the question into the report and stop that line of work.",
     ]
+    if agent.flag("editClaudeFolders"):
+        lines.append("You may edit files under the project's .claude/skills, .claude/commands and .claude/agents folders, "
+                     "with the Edit or Write tool only: Bash writes there are refused.")
     return "\n".join(lines)
 
 

@@ -374,6 +374,8 @@ def test_edit_claude_folders_opt_in() -> None:
         worker = core.find_agent(registry, "proj", "worker")
         reviewer = core.find_agent(registry, "proj", "reviewer")
         check(core.guard_env(worker).get("ANA_EDIT_CLAUDE_FOLDERS") == "1", "editClaudeFolders did not reach the guard")
+        check("with the Edit or Write tool only" in core.run_context(worker, Path(t)), "opted-in agent not told how to edit .claude folders")
+        check(".claude/commands" not in core.run_context(reviewer, Path(t)), "agent that did not opt in told it may edit .claude folders")
         os.environ["ANA_EDIT_CLAUDE_FOLDERS"] = "1"  # inherited from whoever started the daemon
         try:
             check("ANA_EDIT_CLAUDE_FOLDERS" not in core.guard_env(reviewer), "an agent that did not opt in inherited the opening")
