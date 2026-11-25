@@ -179,6 +179,8 @@ export interface AgentInfo {
 	enabled: boolean
 	essential: boolean
 	requiresState: string | null
+	triggerState: string | null
+	requiresMissing: string | null
 	problem: string | null
 }
 
@@ -219,6 +221,8 @@ export function readAgents(project: Project): AgentInfo[] {
 			enabled: (meta.enabled ?? "true").toLowerCase() !== "false",
 			essential: ["true", "yes", "1"].includes((meta.essential ?? "").toLowerCase()),
 			requiresState: meta.requiresState ?? null,
+			triggerState: meta.triggerState ?? null,
+			requiresMissing: meta.requiresMissing ?? null,
 			problem,
 		}]
 	})

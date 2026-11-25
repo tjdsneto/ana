@@ -4,6 +4,7 @@ No model runs here. Every judgment happens in an agent this launches.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -156,8 +157,9 @@ def load_agents(project: str, root: Path) -> list[Agent]:
         agent = Agent(project, root, name, path, meta, body.strip())
         if meta.get("name") and meta["name"] != name:
             agent.problems.append(f"name {meta['name']!r} does not match its folder {name!r}")
-        if meta.get("requiresState") and meta["requiresState"] not in ana_items.STATES:
-            agent.problems.append(f"requiresState {meta['requiresState']!r} is not an item state")
+        for key in ("requiresState", "triggerState"):
+            if meta.get(key) and meta[key] not in ana_items.STATES:
+                agent.problems.append(f"{key} {meta[key]!r} is not an item state")
         if meta.get("triggerSchedule"):
             try:
                 agent.cron = Cron(meta["triggerSchedule"])
@@ -169,18 +171,35 @@ def load_agents(project: str, root: Path) -> list[Agent]:
     return agents
 
 
-def has_waiting_item(root: Path, state: str, missing: str | None = None) -> bool:
-    """True when an item is in `state` and, if `missing` is named, that field is empty."""
+def waiting_items(root: Path, state: str, missing: str | None = None) -> list[Path]:
+    """The items in `state` whose `missing` field, if one is named, is empty."""
     issues = root / ".ana" / "issues"
     if not issues.is_dir():
-        return False
+        return []
     try:
-        return any(
-            meta["state"] == state and not (missing and meta.get(missing))
-            for _, meta in ana_items.items(issues)
-        )
+        return [
+            path for path, meta in ana_items.items(issues)
+            if meta["state"] == state and not (missing and meta.get(missing))
+        ]
     except ana_items.ItemError:
-        return False
+        return []
+
+
+def has_waiting_item(root: Path, state: str, missing: str | None = None) -> bool:
+    return bool(waiting_items(root, state, missing))
+
+
+def items_fingerprint(paths: list[Path]) -> str:
+    """Changes when an item joins or leaves the set, or any of their files is edited."""
+    digest = hashlib.sha1()
+    for path in sorted(paths):
+        digest.update(path.name.encode() + b"\0")
+        try:
+            digest.update(path.read_bytes())
+        except OSError:
+            pass
+        digest.update(b"\0")
+    return digest.hexdigest()
 
 
 # ---------- runs ----------
@@ -501,7 +520,15 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
             if agent.problems:
                 decisions.append(Decision(agent.key, "skip", "; ".join(agent.problems)))
                 continue
-            if agent.cron is None or agent.meta.get("enabled", "true").lower() == "false":
+            if agent.meta.get("enabled", "true").lower() == "false":
+                continue
+            if agent.meta.get("triggerState"):
+                decision = item_trigger(config, state, agent, settings, intensity, capacity, now, dry_run)
+                if decision.action == "fire" and not agent.flag("essential"):
+                    capacity -= 1
+                decisions.append(decision)
+                continue
+            if agent.cron is None:
                 continue
             previous = last_fired.get(agent.key)
             if previous is None:
@@ -537,6 +564,57 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
     if not dry_run:
         log_tick(config, state, intensity, decisions)
     return decisions
+
+
+def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intensity: str, capacity: int,
+                 now: datetime, dry_run: bool) -> Decision:
+    """Decide an agent that runs when an item is waiting for it (`triggerState`).
+
+    It fires as soon as an item is in that state, one run at a time, and again after each run while
+    items are still waiting. If a run leaves the waiting items exactly as it found them, it would only
+    repeat itself, so it waits until one of them changes; its `triggerSchedule`, if it has one, is
+    then a retry: when that comes due, it fires even though nothing changed.
+    """
+    wanted = agent.meta["triggerState"]
+    waiting = waiting_items(agent.root, wanted, agent.meta.get("requiresMissing"))
+    last_fired = state.setdefault("lastFired", {})
+    retry_due = None
+    if agent.cron is not None:
+        previous = last_fired.get(agent.key)
+        if previous is None:
+            last_fired[agent.key] = now.isoformat(timespec="seconds")
+        else:
+            retry_due = agent.cron.last_at_or_before(now, datetime.fromisoformat(previous))
+    seen = state.setdefault("lastItems", {})
+    running = any(r["project"] == agent.project and r["agent"] == agent.name for r in state.get("running", []))
+    if not waiting:
+        # Between runs, forget what it last saw, so an item that comes back unchanged still counts
+        # as new. Not during a run: a run that moves its item out and back must not refire itself.
+        if not running and not dry_run:
+            seen.pop(agent.key, None)
+        return Decision(agent.key, "skip", f"no item in state {wanted}")
+    count = f"{len(waiting)} {wanted} {'item' if len(waiting) == 1 else 'items'}"
+    if running:
+        return Decision(agent.key, "wait", "its previous run is still going")
+    fingerprint = items_fingerprint(waiting)
+    if seen.get(agent.key) == fingerprint and retry_due is None:
+        return Decision(agent.key, "wait", f"{count} unchanged since its last run")
+    engines = settings.get("engines")
+    if engines and agent.meta.get("engine", "claude") not in engines:
+        return Decision(agent.key, "skip", "engine not allowed by project settings")
+    essential = agent.flag("essential")
+    in_project = sum(1 for r in state.get("running", []) if r["project"] == agent.project and not r.get("essential"))
+    project_cap = int(settings.get("maxAgents", 1))
+    if not essential and capacity <= 0:
+        return Decision(agent.key, "wait", f"intensity {intensity} has no free agent slot")
+    if not essential and in_project >= project_cap:
+        return Decision(agent.key, "wait", f"project at its cap of {project_cap}")
+    reason = f"retry {agent.cron.expr} due {retry_due:%Y-%m-%d %H:%M}" if seen.get(agent.key) == fingerprint else count
+    dispatch(config, state, agent, now, reason, dry_run)
+    if not dry_run:
+        seen[agent.key] = fingerprint
+        last_fired[agent.key] = now.isoformat(timespec="seconds")
+    return Decision(agent.key, "fire", reason)
 
 
 def log_tick(config: dict, state: dict, intensity: str, decisions: list[Decision]) -> None:

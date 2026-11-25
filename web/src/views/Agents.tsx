@@ -27,7 +27,7 @@ export function Agents() {
 							<thead>
 								<tr>
 									<th scope="col">Agent</th>
-									<th scope="col">Schedule</th>
+									<th scope="col">Runs when</th>
 									<th scope="col">Model</th>
 									<th scope="col">Last run</th>
 									<th scope="col">Last decision</th>
@@ -44,9 +44,22 @@ export function Agents() {
 											{a.description && <div className="muted small">{a.description}</div>}
 											{!a.enabled && <div className="muted small">Off because its <code>agent.md</code> says <code>enabled: false</code>. Delete that line to turn it on.</div>}
 										</td>
-										<td className="mono nowrap" data-label="Schedule">
-											{a.schedule ?? <span className="muted">none</span>}
-											{a.requiresState && <div className="muted small">needs a {a.requiresState} item</div>}
+										<td data-label="Runs when">
+											{a.triggerState ? (
+												<>
+													<div>
+														a {a.triggerState} item is waiting{a.requiresMissing && <span className="muted"> without {a.requiresMissing}</span>}
+													</div>
+													{a.schedule && <div className="muted small">retries unchanged items on <span className="mono">{a.schedule}</span></div>}
+												</>
+											) : a.schedule ? (
+												<>
+													<span className="mono nowrap">{a.schedule}</span>
+													{a.requiresState && <div className="muted small">if a {a.requiresState} item is waiting</div>}
+												</>
+											) : (
+												<span className="muted">only by hand</span>
+											)}
 										</td>
 										<td className="mono nowrap" data-label="Model">{a.model ?? "default"}</td>
 										<td data-label="Last run">

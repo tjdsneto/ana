@@ -182,6 +182,71 @@ def test_requires_ready_and_broken_agent() -> None:
         check(got.get("proj/reviewer") == "fire", f"reviewer did not fire on an unreviewed item: {got}")
 
 
+def test_item_trigger() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {
+            "worker": {"triggerState": "ready"},
+            "reviewer": {"triggerState": "review", "requiresMissing": "reviewVerdict"},
+            "off": {"triggerState": "ready", "enabled": "false"},
+            "retrier": {"triggerState": "blocked", "triggerSchedule": "0 * * * *"},
+        }, settings={"enabled": True, "maxAgents": 3})
+        issues = root / ".ana" / "issues"
+
+        def item(slug: str, **meta) -> Path:
+            path = issues / f"{meta['id']}-{slug}.md"
+            path.write_text(core.ana_items.dump({"title": slug, **meta}, "\n"))
+            return path
+
+        state = core.empty_state()
+        got = actions(core.tick(config, state, registry, at(-1, "21:00"), dry_run=True))
+        check(got.get("proj/worker") == "skip" and "proj/off" not in got, f"fired with nothing ready, or a disabled agent decided: {got}")
+
+        # An item becomes ready: the worker fires on the next tick, no schedule needed.
+        ready = item("x", id="0001", state="ready")
+        got = actions(core.tick(config, state, registry, at(-1, "21:01")))
+        check(got.get("proj/worker") == "fire", f"worker did not fire on a ready item: {got}")
+        check("proj/off" not in got, "a disabled agent was dispatched")
+        got = actions(core.tick(config, state, registry, at(-1, "21:02"), dry_run=True))
+        if any(r["agent"] == "worker" for r in state["running"]):
+            check(got.get("proj/worker") == "wait", f"fired again while its run was going: {got}")
+        for _ in range(50):
+            core.reap(state)
+            if not state["running"]:
+                break
+            time.sleep(0.1)
+
+        # The run left the item as it was: no refire until it changes.
+        got = core.tick(config, state, registry, at(-1, "21:03"), dry_run=True)
+        check(actions(got).get("proj/worker") == "wait" and "unchanged" in got[[d.agent for d in got].index("proj/worker")].reason,
+              f"refired on unchanged items: {got}")
+        ready.write_text(ready.read_text().replace("\n\n", "\nclarified\n"))
+        got = actions(core.tick(config, state, registry, at(-1, "21:04"), dry_run=True))
+        check(got.get("proj/worker") == "fire", f"an edited ready item did not refire the worker: {got}")
+
+        # The reviewer fires on an unreviewed item only.
+        item("y", id="0002", state="review", reviewVerdict="pass")
+        got = actions(core.tick(config, state, registry, at(-1, "21:05"), dry_run=True))
+        check(got.get("proj/reviewer") == "skip", f"reviewer fired on a reviewed item: {got}")
+        item("z", id="0003", state="review")
+        got = actions(core.tick(config, state, registry, at(-1, "21:06"), dry_run=True))
+        check(got.get("proj/reviewer") == "fire", f"reviewer did not fire on an unreviewed item: {got}")
+
+        # With a schedule as well, an unchanged item is retried when the schedule comes due.
+        blocked = item("b", id="0004", state="blocked")
+        state["lastItems"]["proj/retrier"] = core.items_fingerprint([blocked])
+        state["lastFired"]["proj/retrier"] = at(-1, "21:00").isoformat()
+        got = actions(core.tick(config, state, registry, at(-1, "21:30"), dry_run=True))
+        check(got.get("proj/retrier") == "wait", f"retried before its schedule: {got}")
+        got = core.tick(config, state, registry, at(-1, "22:00"), dry_run=True)
+        fired = [d for d in got if d.agent == "proj/retrier"]
+        check(fired and fired[0].action == "fire" and fired[0].reason.startswith("retry"), f"schedule did not retry: {got}")
+
+        # No free slot: it waits, and fires once one frees.
+        low = core.tick(config, state, registry, at(0, "10:00"), dry_run=True)
+        check(actions(low).get("proj/reviewer") == "wait", f"fired with no free slot: {low}")
+
+
 def test_dispatch_and_reap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -513,6 +578,7 @@ def main() -> None:
     test_tick_schedule_and_capacity()
     test_project_cap_and_disabled()
     test_requires_ready_and_broken_agent()
+    test_item_trigger()
     test_dispatch_and_reap()
     test_reap_posts_to_inbox()
     test_ask_resumes_latest_session()

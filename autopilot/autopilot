@@ -49,8 +49,10 @@ def cmd_status(args, config, state) -> int:
                 print(f"  {agent.name}: BROKEN {'; '.join(agent.problems)}")
                 continue
             last = state.get("lastFired", {}).get(agent.key, "never")
-            sched = agent.cron.expr if agent.cron else "no schedule"
-            print(f"  {agent.name}: {sched}; last fired {last}")
+            triggers = [f"when an item is {agent.meta['triggerState']}"] if agent.meta.get("triggerState") else []
+            triggers += [agent.cron.expr] if agent.cron else []
+            off = " (off: enabled: false)" if agent.meta.get("enabled", "true").lower() == "false" else ""
+            print(f"  {agent.name}: {', '.join(triggers) or 'only by hand'}{off}; last fired {last}")
     return 0
 
 

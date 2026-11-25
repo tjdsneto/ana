@@ -2,7 +2,7 @@
 
 The daemon that works through the backlogs of `.ana` projects. Design: [`docs/autonomous-backlog-design.md`](../docs/autonomous-backlog-design.md).
 
-No model runs inside it. It reads the project registry, launches each project's agents when their `triggerSchedule` comes due, and holds them back when the token intensity has no free slot. Every judgment happens in the agents it launches.
+No model runs inside it. It reads the project registry, launches each project's agents when their `triggerSchedule` comes due or an item is waiting for them (`triggerState`), and holds them back when the token intensity has no free slot. Every judgment happens in the agents it launches.
 
 Dependency-free Python, like `agent-layer/`. Item files are read with `agent-layer/scripts/ana_items.py`.
 
@@ -44,13 +44,14 @@ The prompt the agent runs with.
 
 | Key | Meaning |
 |---|---|
-| `triggerSchedule` | five-field cron, local time. The only dispatch trigger in the first version |
+| `triggerSchedule` | five-field cron, local time |
+| `triggerState` | run as soon as an item in `.ana/issues/` has this `state` (e.g. `ready` for a worker, `review` for a reviewer), one run at a time, and again after each run while items are still waiting. It needs no schedule. A run that leaves the waiting items exactly as it found them is not repeated until one of them changes; with a `triggerSchedule` as well, the schedule retries them then |
 | `engine` | a key of `engines` in `config.json`; must be in the project's `engines` list when one is set |
 | `model`, `allowedTools` | passed to the engine (`--model`, `--allowedTools`). `allowedTools` is comma-separated, since a rule like `Bash(git log:*)` contains spaces |
 | `description` | one line on what the agent does; it goes into the agent's skill |
 | `essential` | `true` runs even when intensity is `off` and does not use an agent slot |
-| `requiresState` | skip the run unless an item in `.ana/issues/` has this `state` (e.g. `ready` for a worker) |
-| `requiresMissing` | with `requiresState`, only count items where this frontmatter field is empty (e.g. `reviewVerdict` for a reviewer) |
+| `requiresState` | for a scheduled agent: skip the run unless an item in `.ana/issues/` has this `state` (e.g. `ready` for a worker) |
+| `requiresMissing` | with `triggerState` or `requiresState`, only count items where this frontmatter field is empty (e.g. `reviewVerdict` for a reviewer) |
 | `enabled` | an agent is on by default; `false` turns this one off (the project's own switch is `autopilot.enabled` in `.ana/settings.json`) |
 
 ## Rules
