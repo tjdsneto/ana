@@ -16,6 +16,9 @@ not depend on the autopilot. A change to a definition is:
 - otherwise asked, so Tiago approves it in an interactive session, and a headless session (`claude -p`,
   which has no one to ask) is refused.
 
+An autopilot run of an agent that is not the shipper (`ANA_NO_MERGE=1`, from an agent without `mayMerge`)
+is denied `git merge`, `git push` (whatever git options precede them) and `gh pr merge`.
+
 Writes into a project's `.claude/skills|commands|agents/` are protected by Claude Code even when allowed.
 An autopilot run whose agent opts in (`editClaudeFolders: true`, passed as `ANA_EDIT_CLAUDE_FOLDERS=1`)
 is allowed those writes inside its project. Settings files are never covered.
@@ -180,12 +183,47 @@ def bash_touches_definitions(command: str, cwd: str) -> bool:
     return sensitive and not _read_only(command)
 
 
+# git's own options that take a separate value, before its subcommand (`git -C repo merge`).
+GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
+NO_MERGE_GIT = {"merge", "push"}
+GIT_MERGE_FALLBACK = re.compile(r"\bgit\b[^;&|]*\s(?:merge|push)(?:\s|$)|\bgh\s+pr\s+merge\b")
+
+
+def merges_or_pushes(command: str) -> bool:
+    """True when a segment runs `git merge`, `git push` (whatever git options precede them) or `gh pr merge`,
+    also inside `sh -c '…'`. `git merge-base` and the words inside an argument do not count."""
+    for segment in _segments(command):
+        try:
+            words = shlex.split(segment)
+        except ValueError:
+            if GIT_MERGE_FALLBACK.search(segment):
+                return True  # cannot tell the words apart: err on the side of the rule
+            continue
+        for i, word in enumerate(words):
+            head = os.path.basename(word)
+            if head in SHELLS and i + 2 < len(words) and words[i + 1] == "-c" and merges_or_pushes(words[i + 2]):
+                return True
+            if head == "gh" and words[i + 1:i + 3] == ["pr", "merge"]:
+                return True
+            if head != "git":
+                continue
+            rest = words[i + 1:]
+            while rest and rest[0].startswith("-"):
+                rest = rest[2:] if rest[0] in GIT_VALUE_OPTIONS else rest[1:]
+            if rest[:1] and rest[0] in NO_MERGE_GIT:
+                return True
+    return False
+
+
 def decide(event: dict, env: dict) -> tuple[str, str] | None:
     """(decision, reason) for this tool call, or None to leave it to the normal permission rules."""
     tool = event.get("tool_name", "")
     data = event.get("tool_input") or {}
     cwd = event.get("cwd") or os.getcwd()
     root = env.get("CLAUDE_PROJECT_DIR") or cwd
+    if tool == "Bash" and env.get("ANA_AGENT") and env.get("ANA_NO_MERGE") == "1" and merges_or_pushes(data.get("command", "")):
+        return "deny", (f"ana rule: only the project's shipper merges or pushes; the autopilot agent {env['ANA_AGENT']!r} "
+                        "may not (git merge, git push, gh pr merge). Leave the branch for review and shipping.")
     if tool in EDIT_TOOLS:
         path = data.get("file_path") or data.get("notebook_path") or ""
         if not path:

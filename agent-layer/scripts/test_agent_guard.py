@@ -168,9 +168,28 @@ def test_registered() -> None:
         check(any("agent-guard" in c for c in commands), f"agent-guard not registered for {event}")
 
 
+def test_no_merge(root: Path) -> None:
+    """An autopilot agent without mayMerge (ANA_NO_MERGE=1) may not merge or push; the shipper may."""
+    reviewer = {"ANA_AGENT": "reviewer", "ANA_NO_MERGE": "1"}
+    shipper = {"ANA_AGENT": "shipper"}
+    merges = [
+        "git merge feat", "git -C repo merge --no-ff tn/feat/0139", "git push origin master",
+        "git -C /x/repo -c core.editor=true merge feat", "git --git-dir=.git push", "gh pr merge 12 --merge",
+        "cd repo && git merge feat", "bash -c 'git -C repo push'", "/usr/bin/git push",
+    ]
+    for command in merges:
+        check(decision(root, "Bash", {"command": command}, reviewer) == "deny", f"merge/push not denied to a non-shipper: {command}")
+        check(decision(root, "Bash", {"command": command}, shipper) is None, f"shipper refused: {command}")
+        check(decision(root, "Bash", {"command": command}, {"ANA_NO_MERGE": "1"}) is None, f"refused outside an autopilot run: {command}")
+    for command in ["git merge-base master feat", "git -C repo log --merges", "git checkout --detach feat",
+                    "git commit -m 'explain the push'", "grep -n 'git push' notes.md", "git fetch origin"]:
+        check(decision(root, "Bash", {"command": command}, reviewer) is None, f"harmless git refused: {command}")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as t:
         root = make_project(Path(t).resolve())
+        test_no_merge(root)
         test_edit_tools(root)
         test_claude_folders(root)
         test_bash(root)
