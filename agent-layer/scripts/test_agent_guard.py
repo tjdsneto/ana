@@ -87,6 +87,8 @@ def test_bash(root: Path) -> None:
         "ls .ana/agents && rm -r .ana/agents/peer",
         "perl -pi -e 's/a/b/' .ana/agents/*/agent.md",
         "~/projects/ana/autopilot/autopilot agent rename am-videos worker builder",
+        "python3 autopilot/autopilot --registry r.json agent install p src.md",
+        "bash -c '~/projects/ana/autopilot/autopilot agent rename p a b'",
         "cat .ana/agents/worker/agent.md > /tmp/copy",
         "tee .ana/agents/worker/SKILL.md < x",
     ]
@@ -104,6 +106,9 @@ def test_bash(root: Path) -> None:
         "mkdir -p .ana/agents/worker/plans",
         "echo x >> .ana/agents/worker/plans/notes.md",
         "~/projects/ana/autopilot/autopilot skills sync am-videos",
+        # Words that only mention the command, inside an argument, change nothing.
+        "agt registry intent \"ana: autopilot agent permissions (dev-env claim)\"",
+        "grep -n 'autopilot agent' docs/notes.md",
         "npm test",
         "git commit -m 'x'",
     ]

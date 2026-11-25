@@ -139,8 +139,35 @@ def _read_only(command: str) -> bool:
     return True
 
 
+SHELLS = {"sh", "bash", "zsh", "dash"}
+
+
+def runs_autopilot_agent(command: str) -> bool:
+    """True when a segment runs the autopilot's `agent` subcommand (which writes definitions), also inside
+    `sh -c '…'`. The words merely appearing inside an argument (a message, a grep pattern) do not count."""
+    for segment in _segments(command):
+        try:
+            words = shlex.split(segment)
+        except ValueError:
+            if AUTOPILOT_AGENT.search(segment):
+                return True  # cannot tell the words apart: err on the side of the rule
+            continue
+        for i, word in enumerate(words):
+            head = os.path.basename(word)
+            if head in SHELLS and i + 2 < len(words) and words[i + 1] == "-c" and runs_autopilot_agent(words[i + 2]):
+                return True
+            if head != "autopilot":
+                continue
+            rest = words[i + 1:]
+            while rest and rest[0].startswith("--"):
+                rest = rest[1:] if "=" in rest[0] else rest[2:]  # the CLI's global options take a value
+            if rest[:1] == ["agent"]:
+                return True
+    return False
+
+
 def bash_touches_definitions(command: str, cwd: str) -> bool:
-    sensitive = AUTOPILOT_AGENT.search(command) is not None
+    sensitive = runs_autopilot_agent(command)
     sensitive = sensitive or any(_sensitive_agents_mention(m.group(0)) for m in AGENTS_MENTION.finditer(command))
     sensitive = sensitive or BOUNDARIES_MENTION.search(command) is not None
     for m in SUBAGENT_MENTION.finditer(command):
