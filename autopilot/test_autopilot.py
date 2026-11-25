@@ -249,6 +249,34 @@ def test_item_trigger() -> None:
         check(actions(low).get("proj/reviewer") == "wait", f"fired with no free slot: {low}")
 
 
+def test_item_project_cap() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {
+            "a": {"triggerState": "ready"}, "b": {"triggerState": "ready"}, "c": {"triggerState": "ready"},
+            "digest": {"triggerState": "ready", "essential": "true"},
+        }, settings={"enabled": True, "maxAgents": 2})
+        config["presets"] = {**config["presets"], "high": {"maxAgents": 5}}  # the project cap is the limit here
+        (root / ".ana" / "issues" / "0001-x.md").write_text(core.ana_items.dump({"id": "0001", "title": "x", "state": "ready"}, "\n"))
+        state = core.empty_state()
+        got = actions(core.tick(config, state, registry, at(-1, "21:00")))
+        fired = sorted(k for k, v in got.items() if v == "fire")
+        check(fired == ["proj/a", "proj/b", "proj/digest"], f"project cap of 2 not respected: {got}")
+        check(got.get("proj/c") == "wait", f"the third agent was not held: {got}")
+        running = [r for r in state["running"] if not r.get("essential")]
+        check(len(running) == 2, f"more than 2 non-essential runs in state: {state['running']}")
+        # Still held on the next tick while both run.
+        if all(core.pid_alive(r["pid"]) and not (Path(r["runDir"]) / "exit_code").exists() for r in running):
+            check(actions(core.tick(config, state, registry, at(-1, "21:01"), dry_run=True)).get("proj/c") == "wait", "cap leaked")
+        for _ in range(50):
+            core.reap(state)
+            if not state["running"]:
+                break
+            time.sleep(0.1)
+        got = actions(core.tick(config, state, registry, at(-1, "21:02")))
+        check(got.get("proj/c") == "fire", f"held agent did not fire once a slot freed: {got}")
+
+
 def test_item_retries() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -636,6 +664,7 @@ def main() -> None:
     test_project_cap_and_disabled()
     test_requires_ready_and_broken_agent()
     test_item_trigger()
+    test_item_project_cap()
     test_item_retries()
     test_dispatch_and_reap()
     test_reap_posts_to_inbox()
