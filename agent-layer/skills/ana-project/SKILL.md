@@ -100,6 +100,12 @@ Each agent (`.ana/agents/<name>/agent.md`) is also installed as a skill named `<
 
 What an agent keeps for others is in `.ana/agents/<name>/` (for example the project-manager's weekly plans in `.ana/agents/project-manager/plans/`); read those first when the answer may already be written down.
 
+## Agents are standing roles
+
+An agent in `.ana/agents/` is a role the autopilot runs for the life of the project (project-manager, worker, reviewer), not a way to schedule one session's task. Do not create an agent, and do not turn one on or off (`enabled`), unless Tiago asks for that agent by name.
+
+When Tiago asks a session to keep working on something overnight or while he is away, the session does that work itself. To survive rate limits and sleep, register it with the `session-waker` skill (`agt waker`). If the work will outlive the session, leave it as items (`.ana/issues/`) or a handoff, not as a new agent. Backlog work runs unattended through the existing roles: an item in `ready` is picked up by the worker.
+
 ## What introducing `.ana/` creates
 
 - `.ana/settings.json` — `{"version": 1}` until real properties exist. Do not invent keys.
