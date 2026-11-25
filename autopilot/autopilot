@@ -122,7 +122,7 @@ def cmd_ask(args, config, state) -> int:
 
 
 def cmd_claim(args, config, state) -> int:
-    code, out = core.claim(config, dict(os.environ), args.dir, args.task, branch=args.branch, registry=args.registry)
+    code, out = core.claim(config, dict(os.environ), args.dir, args.task, branch=args.branch)
     print(out)
     return code
 

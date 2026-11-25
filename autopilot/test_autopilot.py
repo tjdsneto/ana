@@ -520,12 +520,12 @@ def test_dev_env_claims() -> None:
         else:
             fail("claim outside an autopilot run did not refuse")
         try:
-            core.claim(config, {**env, "ANA_AGENT": "worker"}, "/x/main", "ship 0139", registry=registry)
+            core.claim(config, {**env, "ANA_AGENT": "worker"}, "/x/main", "ship 0139")
         except core.AutopilotError:
             pass
         else:
             fail("an agent without devEnv claimed")
-        code, out = core.claim(config, env, "/x/main", "ship 0139", branch="tn/feat/0139", registry=registry)
+        code, out = core.claim(config, env, "/x/main", "ship 0139", branch="tn/feat/0139")
         check(code == 0 and "dev-env says hi" in out, f"claim did not pass dev-env through: {code} {out}")
         args = json.loads(log.read_text().splitlines()[-1])
         check(args == ["claim", "/x/main", "--who", run["sessionId"], "--pid", str(run["pid"]),
@@ -533,11 +533,11 @@ def test_dev_env_claims() -> None:
         check(json.loads((run_dir / "claims.json").read_text()) == ["/x/main"], "claim not recorded in the run folder")
         os.environ["FAKE_DEV_ENV_EXIT"] = "4"
         try:
-            code, _ = core.claim(config, env, "/x/other", "busy", registry=registry)
+            code, _ = core.claim(config, env, "/x/other", "busy")
         finally:
             del os.environ["FAKE_DEV_ENV_EXIT"]
         check(code == 4 and json.loads((run_dir / "claims.json").read_text()) == ["/x/main"], "a refused claim was recorded or its code lost")
-        code, _ = core.claim(config, env, "/x/second", "also", registry=registry)
+        code, _ = core.claim(config, env, "/x/second", "also")
 
         code, _ = core.release(config, env, "/x/main")
         check(code == 0 and json.loads(log.read_text().splitlines()[-1]) == ["release", "/x/main", "--who", run["sessionId"]], "release args wrong")

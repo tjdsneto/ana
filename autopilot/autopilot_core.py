@@ -459,7 +459,7 @@ def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None 
     """The environment of an autopilot run: names the agent for the ana plugin's agent-guard hook, passes
     the agent's opt-in to edit the project's .claude/skills|commands|agents folders, and names the run's
     session and folder for `autopilot claim`. ANA_RUN_PID is set by whoever owns the run's process."""
-    env = {**os.environ, "ANA_AGENT": agent.name, "ANA_PROJECT": agent.project}
+    env = {**os.environ, "ANA_AGENT": agent.name, "ANA_PROJECT": agent.project, "ANA_ROOT": str(agent.root)}
     for key in ("ANA_EDIT_CLAUDE_FOLDERS", *RUN_ENV):
         env.pop(key, None)  # never inherited from whoever started the daemon
     if agent.flag("editClaudeFolders"):
@@ -482,7 +482,7 @@ def dev_env_tools() -> list[str]:
 
 
 def _run_env(env: dict) -> tuple[str, str, Path]:
-    missing = [k for k in ("ANA_PROJECT", "ANA_AGENT", *RUN_ENV) if not env.get(k)]
+    missing = [k for k in ("ANA_PROJECT", "ANA_AGENT", "ANA_ROOT", *RUN_ENV) if not env.get(k)]
     if missing:
         raise AutopilotError(f"claim and release run only inside an autopilot run ({', '.join(missing)} not set)")
     return env["ANA_SESSION_ID"], env["ANA_RUN_PID"], Path(env["ANA_RUN_DIR"])
@@ -502,15 +502,15 @@ def _dev_env(config: dict, *args: str) -> tuple[int, str]:
     return proc.returncode, (proc.stdout + proc.stderr).strip()
 
 
-def claim(config: dict, env: dict, directory: str, task: str, branch: str | None = None,
-          registry: Path | None = None) -> tuple[int, str]:
+def claim(config: dict, env: dict, directory: str, task: str, branch: str | None = None) -> tuple[int, str]:
     """Claim a runnable dir for this run with `dev-env claim`, as the run's session, with the pid of the run's
     own process, so a run that dies is freed by dev-env's reaper and one that ends is released by `reap`.
     Never queues (`--wait`) or jumps the queue: a busy dir is reported back, and a later run tries again."""
     session_id, pid, run_dir = _run_env(env)
-    if registry is None:
-        raise AutopilotError("claim needs the registry to check the agent")
-    agent = find_agent(registry, env["ANA_PROJECT"], env["ANA_AGENT"])
+    # The agent is read from the run's own project, so a claim does not depend on which registry launched it.
+    agent = next((a for a in load_agents(env["ANA_PROJECT"], Path(env["ANA_ROOT"])) if a.name == env["ANA_AGENT"]), None)
+    if agent is None:
+        raise AutopilotError(f"{env['ANA_PROJECT']} has no agent {env['ANA_AGENT']!r}")
     if not agent.flag("devEnv"):
         raise AutopilotError(f"{agent.key} may not claim a runnable dir (it has no `devEnv: true`)")
     directory = os.path.abspath(os.path.expanduser(directory))
