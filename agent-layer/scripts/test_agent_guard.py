@@ -127,6 +127,12 @@ def test_subagents(root: Path) -> None:
         check(decision(root, "Bash", {"command": f"echo x >> {path}"}, agent) == "deny", f"Bash write to {path} not denied")
         check(decision(root, "Bash", {"command": f"cat {path}"}, agent) is None, f"reading {path} refused")
     check(decision(root, "Edit", {"file_path": ".claude/agents/helper.md"}, agent) is None, "the project's own subagent was guarded")
+    for path in (".ana/boundaries.md", ".claude/rules/ana.md"):
+        check(decision(root, "Edit", {"file_path": path}, agent) == "deny", f"autopilot edit of {path} not denied")
+        check(decision(root, "Edit", {"file_path": path}) == "ask", f"interactive edit of {path} not asked")
+        check(decision(root, "Bash", {"command": f"sed -i '' 's/a/b/' {path}"}, agent) == "deny", f"Bash edit of {path} not denied")
+        check(decision(root, "Bash", {"command": f"cat {path}"}, agent) is None, f"reading {path} refused")
+    check(decision(root, "Edit", {"file_path": ".claude/rules/style.md"}, agent) is None, "another rules file was guarded")
     check(decision(root, "Edit", {"file_path": ".claude/agents/helper.md"}, opted) == "allow", "the project's own subagent closed to an opted-in agent")
 
 

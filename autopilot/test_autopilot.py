@@ -353,7 +353,7 @@ def test_preamble() -> None:
             {"slug": "x", "count": 4, "text": "Forgot to regenerate the index.", "scope": "project"}]}))
         worker = core.find_agent(registry, "proj", "worker")
         text = core.run_context(worker, tmp / "run")
-        check("Never push" not in text and "CLAUDE.local.md" in text, "a Claude run was not pointed at its imported boundaries")
+        check("Never push" not in text and ".claude/rules/ana.md" in text, "a Claude run was not pointed at its boundaries in the rules file")
         check("regenerate the index" not in text and ".ana/mistakes.json" in text, "mistakes pasted instead of pointed to")
         check("$" not in text.replace("$(", ""), f"an unfilled placeholder: {text}")
         check(str(tmp / "run" / "report.md") in text and "--script autopilot" in text, "report path or ask rule missing")
@@ -370,20 +370,20 @@ def test_preamble() -> None:
         got = core.tick(config, state, registry, at(-1, "21:00"), dry_run=True)
         held = [d for d in got if d.agent == "proj/worker"]
         check(held and held[0].action == "fire", f"the boundaries were not written in before dispatch: {got}")
-        check("- Never push." in (root / "CLAUDE.local.md").read_text(), "CLAUDE.local.md does not carry the boundaries")
-        # If CLAUDE.local.md cannot be written, no Claude run starts.
-        (root / "CLAUDE.local.md").unlink()
-        (root / "CLAUDE.local.md").mkdir()
+        check("- Never push." in (root / core.RULES).read_text(), "the rules file does not carry the boundaries")
+        # If the rules file cannot be written, no Claude run starts.
+        (root / core.RULES).unlink()
+        (root / core.RULES).mkdir()
         got = core.tick(config, state, registry, at(-1, "21:00"), dry_run=True)
         held = [d for d in got if d.agent == "proj/worker"]
-        check(held and held[0].action == "skip" and "CLAUDE.local.md" in held[0].reason, f"dispatched without the boundaries: {got}")
+        check(held and held[0].action == "skip" and core.RULES in held[0].reason, f"dispatched without the boundaries: {got}")
         try:
             core.dispatch(config, state, worker, datetime.now(), "manual", dry_run=False)
         except core.AutopilotError as err:
-            check("CLAUDE.local.md" in err.message, f"wrong refusal: {err.message}")
+            check(core.RULES in err.message, f"wrong refusal: {err.message}")
         else:
             fail("a manual run started without the boundaries")
-        (root / "CLAUDE.local.md").rmdir()
+        (root / core.RULES).rmdir()
         (root / ".ana" / "boundaries.md").unlink()
         check("no `.ana/boundaries.md`" in core.run_context(core.find_agent(registry, "proj", "bare"), tmp / "run"), "missing boundaries not said")
 
@@ -393,40 +393,70 @@ def test_instructions_block() -> None:
         root = Path(t) / "proj"
         (root / ".ana").mkdir(parents=True)
         subprocess.run(["git", "init", "-q", str(root)], check=True)
-        local = root / "CLAUDE.local.md"
-        local.write_text("# Mine\n\nMy own notes.\n")
-        check(subagents.ensure_instructions(root) == [] and local.read_text() == "# Mine\n\nMy own notes.\n", "touched without boundaries")
+        rules = root / core.RULES
+        check(subagents.ensure_instructions(root) == [] and not rules.exists(), "a rules file written without boundaries")
         (root / ".ana" / "boundaries.md").write_text("- Never push.\n")
-        check(subagents.ensure_instructions(root) and core.boundaries_in_instructions(root), "block not written")
-        text = local.read_text()
-        check(text.startswith("# Mine\n\nMy own notes.\n\n") and text.count(core.BLOCK_BEGIN) == 1, f"own text lost or block doubled: {text}")
+        check(subagents.ensure_instructions(root) and core.boundaries_in_instructions(root), "rules file not written")
+        check("- Never push." in rules.read_text() and rules.read_text().startswith(core.RULES_MARKER), f"rules file wrong: {rules.read_text()}")
         check(subagents.ensure_instructions(root) == [], "second sync was not a no-op")
-        check("/CLAUDE.local.md" in (root / ".git" / "info" / "exclude").read_text().splitlines(), "CLAUDE.local.md not kept out of git")
-        # A hand edit inside the block is put back; text after it stays.
-        local.write_text(text.replace("- Never push.", "- (removed)") + "\nAfter.\n")
-        check(core.instructions_block(root) not in local.read_text(), "the edit did not take")
-        check(core.boundaries_in_instructions(root) and local.read_text().endswith("\nAfter.\n"), "block not restored, or text after it lost")
-        # An older version of the block, next to the current one, is folded into it; the project's text stays.
-        old = "<!-- ana:begin (an older version) -->\n## ana boundaries\n\n@.ana/boundaries.md\n<!-- ana:end -->"
-        local.write_text(local.read_text().replace(core.BLOCK_BEGIN, old + "\n\n" + core.BLOCK_BEGIN, 1))
-        check(local.read_text().count(core.BLOCK_PREFIX) == 2, "the older block was not set up")
-        subagents.ensure_instructions(root)
-        text = local.read_text()
-        check(text.count(core.BLOCK_PREFIX) == 1 and "an older version" not in text and "My own notes." in text and text.endswith("\nAfter.\n"),
-              f"older block not folded in cleanly: {text}")
-        # An edit to boundaries.md reaches the block before the next run.
+        check("/.claude/rules/ana.md" in (root / ".git" / "info" / "exclude").read_text().splitlines(), "rules file not kept out of git")
+        # A hand edit is put back; an edit to boundaries.md reaches the rules file before the next run.
+        rules.write_text(rules.read_text().replace("- Never push.", "- (removed)"))
+        check(core.boundaries_in_instructions(root) and "- Never push." in rules.read_text(), "a hand edit was not put back")
         (root / ".ana" / "boundaries.md").write_text("- Never push.\n- Never deploy.\n")
-        check(core.boundaries_in_instructions(root) and "Never deploy" in local.read_text(), "a boundaries edit did not reach CLAUDE.local.md")
-        # No boundaries: the block goes, the project's own text stays; a file that was only ours goes.
+        check(core.boundaries_in_instructions(root) and "Never deploy" in rules.read_text(), "a boundaries edit did not reach the rules file")
+        # The block an older version kept in CLAUDE.local.md goes; the project's own text there stays.
+        local = root / "CLAUDE.local.md"
+        local.write_text("# Mine\n\n<!-- ana:begin (older) -->\n## ana boundaries\n\n@.ana/boundaries.md\n<!-- ana:end -->\n\nAfter.\n")
+        subagents.ensure_instructions(root)
+        check(local.read_text() == "# Mine\n\nAfter.\n", f"old block not removed cleanly: {local.read_text()!r}")
+        local.write_text("<!-- ana:begin (older) -->\nx\n<!-- ana:end -->\n")
+        subagents.ensure_instructions(root)
+        check(not local.exists(), "a CLAUDE.local.md that held only ana's block was left behind")
+        # A rules file of that name that is not ours is kept, and no run starts without the boundaries.
+        rules.write_text("# The project's own ana notes\n")
+        check(any("kept" in c for c in subagents.ensure_instructions(root)) and rules.read_text() == "# The project's own ana notes\n", "the project's own file touched")
+        check(not core.boundaries_in_instructions(root), "boundaries counted as delivered through someone else's file")
+        rules.unlink()
+        # No boundaries: our rules file goes.
+        subagents.ensure_instructions(root)
         (root / ".ana" / "boundaries.md").unlink()
         subagents.ensure_instructions(root)
-        check(core.BLOCK_BEGIN not in local.read_text() and "My own notes." in local.read_text() and "After." in local.read_text(), "block not removed cleanly")
-        local.unlink()
-        (root / ".ana" / "boundaries.md").write_text("- Never push.\n")
-        subagents.ensure_instructions(root)
-        (root / ".ana" / "boundaries.md").unlink()
-        subagents.ensure_instructions(root)
-        check(not local.exists(), "a CLAUDE.local.md holding only ana's block was left behind")
+        check(not rules.exists(), "the rules file outlived the boundaries")
+
+
+def test_child_repo_links() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, _ = make_world(tmp, {"worker": {"description": "Does ready items"}, "shipper": {}})
+        backend = root / "local-backend" / "backend"
+        for repo in (root / "repo", backend):
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        worktree = root / "repo-wt" / "0001-x"
+        worktree.mkdir(parents=True)
+        (worktree / ".git").write_text("gitdir: /elsewhere\n")  # a worktree, not a repo
+        deps = root / "node_modules" / "pkg"
+        deps.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(deps)], check=True)
+        own = backend / ".claude" / "agents" / "shipper.md"
+        own.parent.mkdir(parents=True)
+        own.write_text("---\nname: shipper\n---\nthe repo's own\n")
+
+        check(sorted(p.relative_to(root).as_posix() for p in subagents.child_repos(root)) == ["local-backend/backend", "repo"],
+              f"child repos wrong: {subagents.child_repos(root)}")
+        changes = subagents.sync("proj", root)
+        link = root / "repo" / ".claude" / "agents" / "worker.md"
+        check(link.is_symlink() and os.readlink(link) == "../../../.claude/agents/worker.md" and link.read_text() == (root / ".claude" / "agents" / "worker.md").read_text(),
+              f"child link wrong: {changes}")
+        check((backend / ".codex" / "agents" / "worker.toml").is_symlink(), "codex subagent not linked into a nested child repo")
+        check(own.read_text().endswith("the repo's own\n") and not own.is_symlink(), "the child repo's own subagent was replaced")
+        check(not (worktree / ".claude").exists() and not (deps / ".claude").exists(), "linked into a worktree or a dependency")
+        check("/.claude/agents/worker.md" in (root / "repo" / ".git" / "info" / "exclude").read_text().splitlines(), "child link not kept out of git")
+        check(subagents.sync("proj", root) == [f"kept {own} (the repo's own; rename the agent or that subagent)"], "second sync was not a no-op")
+        # A deleted agent's links go with it.
+        core.agent_file(root, "worker").unlink()
+        subagents.sync("proj", root)
+        check(not link.is_symlink() and not (backend / ".codex" / "agents" / "worker.toml").is_symlink(), "a deleted agent's links were left")
 
 
 def test_dispatch_and_reap() -> None:
@@ -456,7 +486,8 @@ def test_dispatch_and_reap() -> None:
         check(Path(out["cwd"]).resolve() == root.resolve(), f"engine did not start in the project root: {out['cwd']}")
         # No agent may change an agent's definition: deny rules on every definition, and the guard's env.
         rooted = f"//{str(root.resolve()).lstrip('/')}"
-        check(f"--disallowedTools Edit({rooted}/.ana/agents/*/agent.md) Edit({rooted}/.claude/agents/project-manager.md) "
+        check(f"--disallowedTools Edit({rooted}/.ana/agents/*/agent.md) Edit({rooted}/.ana/boundaries.md) Edit({rooted}/.claude/rules/ana.md) "
+              f"Edit({rooted}/.claude/agents/project-manager.md) "
               f"Edit({rooted}/.codex/agents/project-manager.toml)" in out["args"], f"definition deny rules missing: {out['args']}")
         check(out["env"].get("ANA_AGENT") == "project-manager" and out["env"].get("ANA_PROJECT") == "proj", f"guard env missing: {out['env']}")
         check("ANA_EDIT_CLAUDE_FOLDERS" not in out["env"], f"claude folders opened without the agent opting in: {out['env']}")
@@ -661,8 +692,8 @@ def test_subagents() -> None:
         meta, body = core.ana_items.parse(pm)
         check(meta["name"] == "project-manager" and "Argues a ranked weekly plan. Never writes code." in meta["description"], f"subagent frontmatter wrong: {meta}")
         check(meta["tools"] == "Read, Edit, Bash" and meta["model"] == "claude-opus-5-5", f"tools or model wrong: {meta}")
-        check("Never push" not in body and "CLAUDE.local.md" in body and "do the project-manager job" in body, "claude subagent pasted the boundaries, or lost its prompt")
-        check(core.boundaries_in_instructions(root), "sync did not import the boundaries into CLAUDE.local.md")
+        check("Never push" not in body and ".claude/rules/ana.md" in body and "do the project-manager job" in body, "claude subagent pasted the boundaries, or lost its prompt")
+        check(core.boundaries_in_instructions(root), "sync did not write the boundaries into the rules file")
         check("$" not in body and "inbox" not in body.split("# Your role")[1], "unfilled placeholder, or the chat preamble leaked into the role")
         codex = (root / ".codex" / "agents" / "project-manager.toml").read_text()
         check(codex.startswith("# generated by the ana autopilot") and 'name = "project-manager"' in codex and "developer_instructions = \"" in codex,
@@ -789,6 +820,7 @@ def main() -> None:
     test_item_retries()
     test_preamble()
     test_instructions_block()
+    test_child_repo_links()
     test_dispatch_and_reap()
     test_edit_claude_folders_opt_in()
     test_reap_posts_to_inbox()

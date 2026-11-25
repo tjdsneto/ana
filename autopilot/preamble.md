@@ -16,7 +16,7 @@ Recurring mistakes are in `.ana/mistakes.json` and the project's learnings in `.
 
 - Write your report for Tiago to `$report`: what you did, what you checked, and where you are unsure. Your prompt may say what else it covers. A run without a report counts as failed.
 - Documents you keep for later runs or for others go in `$documents/`; scratch goes in `$scratch/`. Write nothing else loose in `.ana/`.
-- You may not change any agent's definition (`.ana/agents/*/agent.md` and `SKILL.md`, or their `.claude/skills` and `.agents/skills` links); a hook refuses it. Propose such a change in your report instead.
+- You may not change any agent's definition (`.ana/agents/*/agent.md`, or the subagents generated from it) nor the boundaries (`.ana/boundaries.md`, `.claude/rules/ana.md`); a hook refuses it. Propose such a change in your report instead.
 - Dates come from `date +%Y-%m-%d`, never from memory.
 
 ## When you need Tiago
