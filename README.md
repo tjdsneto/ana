@@ -18,6 +18,8 @@ python3 autopilot/test_autopilot.py
 python3 agent-layer/scripts/test_ana_items.py
 python3 agent-layer/scripts/test_ana_protocol.py
 python3 agent-layer/scripts/test_ana_registry.py
+python3 agent-layer/scripts/test_ana_rules.py
+python3 agent-layer/scripts/test_agent_guard.py
 ./x npm test        # server: ingest, files, API (needs the ana_test database)
 ```
 
