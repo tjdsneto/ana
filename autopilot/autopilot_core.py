@@ -678,7 +678,9 @@ def engine_options(agent: Agent) -> list[str]:
     opts: list[str] = []
     if agent.meta.get("model"):
         opts += ["--model", agent.meta["model"]]
-    tools = [t.strip() for t in agent.meta.get("allowedTools", "").split(",") if t.strip()]
+    # `:*` matches only with a space or the end after its prefix, so `Bash(mv .ana/issues/:*)` never matches a
+    # path that goes on after the slash; such a rule is passed as the glob `Bash(mv .ana/issues/*)`.
+    tools = [re.sub(r"/:\*\)$", "/*)", t.strip()) for t in agent.meta.get("allowedTools", "").split(",") if t.strip()]
     ana_tools = ANA_TOOLS + (dev_env_tools() if agent.flag("devEnv") else [])
     opts += ["--allowedTools", *tools, *(t for t in ana_tools if t not in tools)]
     if agent.meta.get("engine", "claude") == "claude":

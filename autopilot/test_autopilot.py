@@ -507,6 +507,16 @@ def test_dispatch_and_reap() -> None:
         check("inboxPost" not in meta, "posted to the inbox without an inbox command configured")
 
 
+def test_slash_prefix_rules() -> None:
+    """`Bash(mv .ana/issues/:*)` never matches `mv .ana/issues/0139-x.md …` (`:*` needs a space or the end after the
+    prefix), so a rule whose prefix ends in `/` is passed on as the glob `Bash(mv .ana/issues/*)`, which does."""
+    with tempfile.TemporaryDirectory() as t:
+        root, registry, config = make_world(Path(t), {"shipper": {"allowedTools": "Read, Bash(mv .ana/issues/:*), Bash(cd repo-wt/:*), Bash(git log:*)"}})
+        opts = core.engine_options(core.find_agent(registry, "proj", "shipper"))
+        check("Bash(mv .ana/issues/*)" in opts and "Bash(cd repo-wt/*)" in opts, f"slash prefix rules not rewritten: {opts}")
+        check("Bash(mv .ana/issues/:*)" not in opts and "Bash(git log:*)" in opts, f"rules rewritten wrongly: {opts}")
+
+
 def test_edit_claude_folders_opt_in() -> None:
     with tempfile.TemporaryDirectory() as t:
         root, registry, config = make_world(Path(t), {"worker": {"editClaudeFolders": "true"}, "reviewer": {}})
@@ -979,6 +989,7 @@ def main() -> None:
     test_child_repo_links()
     test_dispatch_and_reap()
     test_edit_claude_folders_opt_in()
+    test_slash_prefix_rules()
     test_dev_env_claims()
     test_live_check_guards()
     test_reap_posts_to_inbox()
