@@ -85,13 +85,13 @@ def cmd_daemon(args, config, state) -> int:
         except Exception as err:  # keep the daemon alive; the next tick retries
             print(f"{datetime.now():%Y-%m-%d %H:%M:%S} ERROR {err}", flush=True)
         try:
-            # An agent file that appears, changes or goes away gets its skill updated within a tick.
-            import skills
+            # An agent file that appears, changes or goes away gets its subagents updated within a tick.
+            import subagents
 
-            for change in skills.sync_all(args.registry):
-                print(f"{datetime.now():%Y-%m-%d %H:%M:%S} SKILL {change}", flush=True)
+            for change in subagents.sync_all(args.registry):
+                print(f"{datetime.now():%Y-%m-%d %H:%M:%S} SUBAGENT {change}", flush=True)
         except Exception as err:
-            print(f"{datetime.now():%Y-%m-%d %H:%M:%S} ERROR skills: {err}", flush=True)
+            print(f"{datetime.now():%Y-%m-%d %H:%M:%S} ERROR subagents: {err}", flush=True)
         time.sleep(args.interval)
 
 
@@ -120,17 +120,17 @@ def cmd_ask(args, config, state) -> int:
     return 0 if code == 0 else 1
 
 
-def cmd_skills(args, config, state) -> int:
-    import skills
+def cmd_subagents(args, config, state) -> int:
+    import subagents
 
     if args.project:
         root = next((r for p, r in core.registry_projects(args.registry) if p == args.project), None)
         if root is None:
             raise core.AutopilotError(f"no project {args.project!r} in the registry")
-        changes = skills.sync(args.project, root)
+        changes = subagents.sync(args.project, root)
     else:
-        changes = skills.sync_all(args.registry)
-    print("\n".join(changes) if changes else "agent skills up to date")
+        changes = subagents.sync_all(args.registry)
+    print("\n".join(changes) if changes else "subagents up to date")
     return 0
 
 
@@ -167,11 +167,11 @@ def cmd_intensity(args, config, state) -> int:
 
 
 def cmd_scan(args, config, state) -> int:
-    import skills
+    import subagents
 
     cmd = [sys.executable, str(UPDATER), "--registry", str(args.registry), "--discover", str(Path(args.base).expanduser())]
     code = subprocess.run(cmd).returncode
-    for change in skills.sync_all(args.registry):
+    for change in subagents.sync_all(args.registry):
         print(change)
     return code
 
@@ -217,7 +217,7 @@ def main() -> int:
     p.add_argument("project")
     p.add_argument("agent")
     p.add_argument("question", nargs="*", help="the question; read from stdin when omitted")
-    p = sub.add_parser("skills", help="install each project agent as a skill a chat can call")
+    p = sub.add_parser("subagents", aliases=["skills"], help="install each project agent as a subagent a chat session can dispatch")
     p.add_argument("action", choices=["sync"])
     p.add_argument("project", nargs="?")
     p = sub.add_parser("agent", help="install an agent under a name, or rename one")
@@ -243,7 +243,7 @@ def main() -> int:
     args = parser.parse_args()
 
     handlers = {
-        "status": cmd_status, "tick": cmd_tick, "daemon": cmd_daemon, "run": cmd_run, "ask": cmd_ask, "skills": cmd_skills, "agent": cmd_agent,
+        "status": cmd_status, "tick": cmd_tick, "daemon": cmd_daemon, "run": cmd_run, "ask": cmd_ask, "subagents": cmd_subagents, "skills": cmd_subagents, "agent": cmd_agent,
         "intensity": cmd_intensity, "scan": cmd_scan, "index": cmd_index, "service": cmd_service,
     }
     try:

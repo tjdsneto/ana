@@ -419,11 +419,14 @@ def run_context(agent: Agent, run_dir: Path) -> str:
 
 def guard_rules(agent: Agent) -> list[str]:
     """Deny rules for every agent definition in the project: an ana agent never changes its own or a fellow
-    agent's definition. They hold in every permission mode, cover the .claude/skills links (Claude Code
-    checks the resolved path too) and Bash redirects, sed -i and cp. The ana plugin's agent-guard hook
-    enforces the same rule for sessions the autopilot did not start."""
-    agents = f"//{str(agent.root.resolve()).lstrip('/')}/.ana/agents/*"
-    return [f"Edit({agents}/agent.md)", f"Edit({agents}/SKILL.md)"]
+    agent's definition: its agent.md, and the subagents generated from it. They hold in every permission
+    mode. The ana plugin's agent-guard hook enforces the same rule for sessions the autopilot did not
+    start, and covers Bash as well."""
+    root = f"//{str(agent.root.resolve()).lstrip('/')}"
+    rules = [f"Edit({root}/.ana/agents/*/agent.md)"]
+    for other in load_agents(agent.project, agent.root):
+        rules += [f"Edit({root}/.claude/agents/{other.name}.md)", f"Edit({root}/.codex/agents/{other.name}.toml)"]
+    return rules
 
 
 def guard_env(agent: Agent) -> dict:

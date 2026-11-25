@@ -1,8 +1,8 @@
 """Install an agent into a project under the name Tiago picks, or rename one already there.
 
 An agent's name is its folder (`.ana/agents/<name>/`, holding `agent.md`), its `name` field, its
-skill, and the key the daemon tracks it by. Installing or
-renaming keeps all of them in step, then syncs the project's skills.
+subagents, and the key the daemon tracks it by. Installing or
+renaming keeps all of them in step, then syncs the project's subagents.
 """
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 import autopilot_core as core
-import skills
+import subagents
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
@@ -34,7 +34,7 @@ def install(project: str, root: Path, source: Path, name: str | None = None) -> 
     meta["name"] = name
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(core.ana_items.dump(meta, body))
-    return [f"installed {target}", *skills.sync(project, root)]
+    return [f"installed {target}", *subagents.sync(project, root)]
 
 
 def rename(project: str, root: Path, old: str, new: str, state: dict) -> list[str]:
@@ -64,4 +64,4 @@ def rename(project: str, root: Path, old: str, new: str, state: dict) -> list[st
         keys = state.get(table, {})
         if f"{project}/{old}" in keys:
             keys[f"{project}/{new}"] = keys.pop(f"{project}/{old}")
-    return changes + skills.sync(project, root)
+    return changes + subagents.sync(project, root)

@@ -12,6 +12,7 @@ Dependency-free Python, like `agent-layer/`. Item files are read with `agent-lay
 | `service.py` | the macOS LaunchAgent `com.tjdsneto.autopilot` that keeps the daemon running from login |
 | `autopilot_core.py` | intensity, agent files, due checks, dispatch, run records |
 | `cron.py` | five-field cron expressions |
+| `subagents.py`, `preamble-chat.md` | each agent as a subagent a chat session can dispatch, for Claude, Codex and Cursor (see Subagents) |
 | `preamble.md` | what every ana agent is told at dispatch, filled in per run: the project's `boundaries.md` (pasted), the recurring mistakes, where the report and documents go, and how to ask Tiago (the `agent-inbox` skill's "Unattended agents" rules). An agent's own `agent.md` says only its role in its project. Every agent may also use `date` and `agt inbox ask|get|wait|reply`, whatever its `allowedTools` say |
 | `config.json` | intensity presets, the schedule, how each engine is launched, and the `inbox` command runs are posted to |
 | `state/` | gitignored: manual override, when each agent last fired, running runs |
@@ -60,12 +61,12 @@ The prompt the agent runs with.
 
 ### No agent changes an agent
 
-An ana agent may do what its `allowedTools` allow, except change its own or a fellow agent's definition: `.ana/agents/<name>/agent.md` and `SKILL.md`, also when reached through the `.claude/skills/<name>` and `.agents/skills/<name>` links. The rest of an agent's folder (plans, notes) stays writable. Two layers enforce it, so the rule does not depend on how the session was started:
+An ana agent may do what its `allowedTools` allow, except change its own or a fellow agent's definition: `.ana/agents/<name>/agent.md` and the subagents generated from it (`.claude/agents/<name>.md`, `.codex/agents/<name>.toml`, recognised by their marker line). The rest of an agent's folder (plans, notes) stays writable. Two layers enforce it, so the rule does not depend on how the session was started:
 
 - **Every Claude session with the ana plugin** runs its `agent-guard` hook (`agent-layer/plugins/claude/hooks/agent-guard`), from any folder. A change to a definition is refused in an autopilot run (`ANA_AGENT` set) and in a session without permission prompts (bypass, dontAsk). Anywhere else it is asked, so Tiago approves it in an interactive session, and a headless `claude -p` (another agent's spawn, say) is refused because there is no one to ask. Bash is checked by what the command names: a command that names a definition, an agent's folder or `autopilot agent` and is not plainly read-only counts as a change. A script that builds the path itself is not seen.
 - **Every autopilot run and ask** also gets `--disallowedTools` deny rules on all definitions in the project. They hold in every permission mode and also stop Bash redirects, `sed -i` and `cp` into them (checked 2026-11-25), though not a write from an interpreter (`python3 -c`).
 
-The daemon writes definitions itself (`autopilot agent install|rename`, `skills sync`); those are not tool calls and are unaffected. A worker that should touch nearly anything in the project can use `allowedTools: "Read, Glob, Grep, Edit(**), Bash"` (`Edit(**)` also covers Write, relative to the project root); unrestricted `Bash` reaches outside the project too, so give it only where that is acceptable.
+The daemon writes definitions itself (`autopilot agent install|rename`, `subagents sync`); those are not tool calls and are unaffected. A worker that should touch nearly anything in the project can use `allowedTools: "Read, Glob, Grep, Edit(**), Bash"` (`Edit(**)` also covers Write, relative to the project root); unrestricted `Bash` reaches outside the project too, so give it only where that is acceptable.
 
 ## Rules
 
@@ -78,13 +79,14 @@ The daemon writes definitions itself (`autopilot agent install|rename`, `skills 
 - `autopilot run PROJECT AGENT` launches one agent now and ignores schedule and intensity: you asked for it. The daemon still reaps it and posts it to the inbox.
 - `autopilot ask PROJECT AGENT "question"` resumes the agent's latest session (`--resume`, same session id) with the question, under the agent's own model and `allowedTools`, in the foreground, and prints the answer. It is recorded as a run with trigger `question from Tiago` and is not posted to the inbox. It refuses an agent with no run yet or one still running. Permission checks stay on.
 
-## Agent skills
+## Subagents
 
-Every agent is also installed as a skill in its project, so a chat there can talk to it ("ask the project-manager why …", or `/project-manager`). `skills.py` writes one thin `SKILL.md` per agent into the agent's own folder, `.ana/agents/<name>/SKILL.md` next to `agent.md`, and links it in as `.claude/skills/<name>` (Claude) and `.agents/skills/<name>` (Codex; Cursor reads one of the two). The links are relative, so there is one copy of each skill. It relays the question through `autopilot ask`. The daemon syncs every tick, so adding, changing or deleting an agent file updates its skill within a minute; `autopilot skills sync [PROJECT]` does it by hand, and `scan` does it too. Claude, Codex and Cursor were each checked to load a skill through the link (2026-11-24, am-videos).
+Every agent is also installed as a subagent in its project, so a chat session there can dispatch it ("have the reviewer look at 0131", or the tool's own way of picking a subagent). The agent file stays plain; `subagents.py` generates, per agent, `.claude/agents/<name>.md` (Claude Code; Cursor reads that folder too) and `.codex/agents/<name>.toml` (Codex: `name`, `description`, `developer_instructions`). Each holds the chat preamble (`preamble-chat.md`: the project's boundaries pasted in, the recurring mistakes, where kept documents go, and that its final message is its report) followed by the agent's prompt under "Your role". Claude and Codex were each checked to list all four am-videos agents (2026-11-25); Cursor was not checked.
 
-- A generated skill carries a marker comment, and a generated link points into `.ana/agents/`. Anything else under an agent's name is the project's own and is never overwritten or removed. A real folder that an earlier version copied the skill into is replaced by the link.
-- In a git repo the links are added to `.git/info/exclude` without a trailing slash (git treats a link as a file, so a `dir/` rule would not hide it); the project's `.gitignore` is untouched. A wrapper with no git at its root needs nothing.
-- The description is a plain (unquoted) YAML value, like the skills that already work in these projects. With many skills installed, a session's skill list may show some by name only (seen with both quoted and plain descriptions, so it looks like a listing budget, not parsing); asking for the agent by name still invoked the skill in a test.
+- **Tools.** A subagent's tool list takes bare names, so `Bash(git -C repo log:*)` becomes `Bash`: the finer limits an agent has in an autopilot run come from the dispatching session's own permissions here. The Claude model is kept for Claude; Codex picks its own.
+- **Kept in step.** The daemon syncs every tick, so a new, changed or deleted agent file, or a change to `boundaries.md`, reaches the subagents within a minute; `autopilot subagents sync [PROJECT]` does it by hand, and `scan` does it too. A broken agent file keeps its existing subagents until it is fixed.
+- **Ours only.** A generated file carries a marker line, and anything else under an agent's name (the project's own `video-critic.md`, say) is never overwritten or removed. In a git repo the generated files are added to `.git/info/exclude`; the project's `.gitignore` is untouched.
+- **The relay skills are gone.** Earlier versions installed a skill per agent that relayed questions through `autopilot ask` (`.ana/agents/<name>/SKILL.md`, linked from `.claude/skills/` and `.agents/skills/`); sync removes those. `autopilot ask` itself still works from a shell.
 
 ## Installing and renaming agents
 
