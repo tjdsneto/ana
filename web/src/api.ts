@@ -99,7 +99,8 @@ export interface LogEvent {
 	runUsage?: Usage | null
 }
 
-export const INBOX_URL = "http://127.0.0.1:8797"
+// On the tailnet the inbox is served on port 8444 of the same host (`tailscale serve`, set up in agent-tools).
+export const INBOX_URL = location.hostname.endsWith(".ts.net") ? `https://${location.hostname}:8444` : "http://127.0.0.1:8797"
 
 export async function get<T>(path: string): Promise<T> {
 	const res = await fetch(path, { headers: { accept: "application/json" } })
