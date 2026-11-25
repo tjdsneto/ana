@@ -486,6 +486,9 @@ def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None 
         env["ANA_EDIT_CLAUDE_FOLDERS"] = "1"
     if not agent.flag("mayMerge"):
         env["ANA_NO_MERGE"] = "1"  # the agent-guard refuses git merge, git push and gh pr merge
+    # `autopilot claim` / `release` by their bare name, as an agent's prompt may write them.
+    path = [p for p in env.get("PATH", "").split(os.pathsep) if p and p != str(HERE)]
+    env["PATH"] = os.pathsep.join([str(HERE), *path])
     if session_id:
         env["ANA_SESSION_ID"] = session_id
     if run_dir:
@@ -505,7 +508,8 @@ NO_MERGE_RULES = ["Bash(git merge:*)", "Bash(git push:*)", "Bash(gh pr merge:*)"
 
 def dev_env_tools() -> list[str]:
     """The commands an agent with `devEnv: true` may run to claim and free a runnable dir."""
-    return [f"Bash({CLI} claim:*)", f"Bash({CLI} release:*)"]
+    # Both spellings: the full path, and the bare name the run's PATH resolves (guard_env puts HERE first).
+    return [f"Bash({CLI} claim:*)", f"Bash({CLI} release:*)", "Bash(autopilot claim:*)", "Bash(autopilot release:*)"]
 
 
 def _run_env(env: dict) -> tuple[str, str, Path]:

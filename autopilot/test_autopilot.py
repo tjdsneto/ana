@@ -503,6 +503,9 @@ def test_dev_env_claims() -> None:
         claim_rule = f"Bash({core.CLI} claim:*)"
         check(claim_rule in core.engine_options(shipper) and f"Bash({core.CLI} release:*)" in core.engine_options(shipper), "devEnv agent not allowed claim/release")
         check(claim_rule not in core.engine_options(worker), "an agent without devEnv may claim")
+        # A prompt may type the bare `autopilot claim`: the run's PATH starts with the autopilot dir, and the rule allows it.
+        check("Bash(autopilot claim:*)" in core.engine_options(shipper) and "Bash(autopilot release:*)" in core.engine_options(shipper), "bare autopilot claim not allowed")
+        check(core.guard_env(shipper)["PATH"].split(os.pathsep)[0] == str(core.HERE), "autopilot dir not first on the run's PATH")
         check("autopilot claim" in core.run_context(shipper, tmp) or f"{core.CLI} claim" in core.run_context(shipper, tmp), "devEnv agent not told how to claim")
         check(f"{core.CLI} claim" not in core.run_context(worker, tmp), "agent without devEnv told how to claim")
 
