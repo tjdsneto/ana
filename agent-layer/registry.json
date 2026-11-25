@@ -5,8 +5,8 @@
       "path": "/Users/tjdsneto/projects/am-videos",
       "name": "am-videos",
       "layout": "wrapper",
-      "appliedVersion": 0,
-      "appliedAt": "2026-11-18"
+      "appliedVersion": 1,
+      "appliedAt": "2026-11-25"
     },
     {
       "path": "/Users/tjdsneto/projects/cockpit",
@@ -19,8 +19,8 @@
       "path": "/Users/tjdsneto/projects/tjdsneto-setup",
       "name": "tjdsneto-setup",
       "layout": "wrapper-git",
-      "appliedVersion": 0,
-      "appliedAt": "2026-11-18"
+      "appliedVersion": 1,
+      "appliedAt": "2026-11-25"
     },
     {
       "path": "/Users/tjdsneto/projects/tray",
@@ -32,13 +32,6 @@
     {
       "path": "/Users/tjdsneto/projects/goflow",
       "name": "goflow",
-      "layout": "local",
-      "appliedVersion": 1,
-      "appliedAt": "2026-11-18"
-    },
-    {
-      "path": "/Users/tjdsneto/projects/agent-registry",
-      "name": "agent-registry",
       "layout": "local",
       "appliedVersion": 1,
       "appliedAt": "2026-11-18"
@@ -77,6 +70,13 @@
       "layout": "local",
       "appliedVersion": 1,
       "appliedAt": "2026-11-18"
+    },
+    {
+      "path": "/Users/tjdsneto/projects/agent-tools",
+      "name": "agent-tools",
+      "layout": "local",
+      "appliedVersion": 1,
+      "appliedAt": "2026-11-19"
     }
   ]
 }
