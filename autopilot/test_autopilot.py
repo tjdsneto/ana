@@ -166,12 +166,14 @@ def test_requires_ready_and_broken_agent() -> None:
             "reviewer": {"triggerSchedule": "*/20 * * * *", "requiresState": "review", "requiresMissing": "reviewVerdict"},
             "broken": {"triggerSchedule": "nope"},
             "typo": {"triggerSchedule": "0 * * * *", "requiresState": "redy"},
+            "newer": {"triggerState": "review", "requiresApproval": "yes"},
         })
         state = core.empty_state()
         state["lastFired"] = {"proj/worker": at(-1, "20:00").isoformat(), "proj/reviewer": at(-1, "20:00").isoformat()}
         got = actions(core.tick(config, state, registry, at(-1, "21:00"), dry_run=True))
         check(got.get("proj/worker") == "skip", f"worker ran with no ready item: {got}")
         check(got.get("proj/broken") == "skip" and got.get("proj/typo") == "skip", f"broken agents not reported: {got}")
+        check(got.get("proj/newer") == "skip", f"an agent with an unknown key was not held: {got}")
         issues = root / ".ana" / "issues"
         (issues / "0001-x.md").write_text(core.ana_items.dump({"id": "0001", "title": "x", "state": "ready"}, "\n"))
         (issues / "0002-y.md").write_text(core.ana_items.dump({"id": "0002", "title": "y", "state": "review", "reviewVerdict": "pass"}, "\n"))
@@ -248,6 +250,16 @@ def test_item_trigger() -> None:
         # No free slot: it waits, and fires once one frees.
         low = core.tick(config, state, registry, at(0, "10:00"), dry_run=True)
         check(actions(low).get("proj/reviewer") == "wait", f"fired with no free slot: {low}")
+
+
+def test_item_field_checks() -> None:
+    m = {"state": "review", "reviewVerdict": "pass", "approved": "2026-11-25"}
+    check(core.item_matches(m, "review", present="reviewVerdict=pass, approved"), "approved passing item not matched")
+    check(not core.item_matches({**m, "reviewVerdict": "fail"}, "review", present="reviewVerdict=pass, approved"), "a failed verdict matched =pass")
+    check(not core.item_matches({**m, "approved": ""}, "review", present="reviewVerdict=pass, approved"), "an empty approval matched")
+    check(not core.item_matches({**m, "shippedAs": "abc"}, "review", "shippedAs, shipBlocked", "approved"), "a shipped item matched")
+    check(not core.item_matches({**m, "shipBlocked": "conflict"}, "review", "shippedAs, shipBlocked"), "the second missing field was ignored")
+    check(not core.item_matches(m, "ready", present="approved"), "the state was ignored")
 
 
 def test_item_project_cap() -> None:
@@ -690,6 +702,7 @@ def main() -> None:
     test_project_cap_and_disabled()
     test_requires_ready_and_broken_agent()
     test_item_trigger()
+    test_item_field_checks()
     test_item_project_cap()
     test_item_retries()
     test_dispatch_and_reap()

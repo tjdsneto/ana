@@ -81,6 +81,7 @@ export interface AgentRow {
 	requiresState: string | null
 	triggerState: string | null
 	requiresMissing: string | null
+	requiresFields: string | null
 	problem: string | null
 	projectEnabled: boolean
 	lastFired: string | null

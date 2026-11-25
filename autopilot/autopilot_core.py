@@ -134,6 +134,14 @@ def registry_projects(registry: Path) -> list[tuple[str, Path]]:
     return [(entry["name"], Path(entry["path"])) for entry in data["projects"]]
 
 
+# Every key an agent file may carry. A key outside this set is reported rather than ignored: an agent
+# written for a newer daemon (say, a gate this one does not know) must not run with the gate dropped.
+AGENT_KEYS = {
+    "name", "description", "enabled", "essential", "engine", "model", "allowedTools", "editClaudeFolders",
+    "triggerSchedule", "triggerState", "requiresState", "requiresMissing", "requiresFields", "retries",
+}
+
+
 def agent_file(root: Path, name: str) -> Path:
     """Where an agent lives: its own folder, which also holds its skill and what it keeps."""
     return root / ".ana" / "agents" / name / "agent.md"
@@ -155,6 +163,9 @@ def load_agents(project: str, root: Path) -> list[Agent]:
             agents.append(Agent(project, root, name, path, {}, "", problems=[str(err)]))
             continue
         agent = Agent(project, root, name, path, meta, body.strip())
+        unknown = sorted(set(meta) - AGENT_KEYS)
+        if unknown:
+            agent.problems.append(f"unknown {'key' if len(unknown) == 1 else 'keys'} {', '.join(unknown)}; the daemon may be older than this file")
         if meta.get("name") and meta["name"] != name:
             agent.problems.append(f"name {meta['name']!r} does not match its folder {name!r}")
         for key in ("requiresState", "triggerState"):
@@ -171,22 +182,34 @@ def load_agents(project: str, root: Path) -> list[Agent]:
     return agents
 
 
-def waiting_items(root: Path, state: str, missing: str | None = None) -> list[Path]:
-    """The items in `state` whose `missing` field, if one is named, is empty."""
+def _fields(spec: str | None) -> list[str]:
+    return [f.strip() for f in (spec or "").split(",") if f.strip()]
+
+
+def item_matches(meta: dict, state: str, missing: str | None = None, present: str | None = None) -> bool:
+    """`missing`: fields that must be empty. `present`: fields that must be set, or `field=value` to equal."""
+    if meta["state"] != state or any(meta.get(f) for f in _fields(missing)):
+        return False
+    for cond in _fields(present):
+        key, eq, value = (part.strip() for part in cond.partition("="))
+        if not meta.get(key) or (eq and meta[key] != value):
+            return False
+    return True
+
+
+def waiting_items(root: Path, state: str, missing: str | None = None, present: str | None = None) -> list[Path]:
+    """The items in `state` that pass the `missing` and `present` field checks."""
     issues = root / ".ana" / "issues"
     if not issues.is_dir():
         return []
     try:
-        return [
-            path for path, meta in ana_items.items(issues)
-            if meta["state"] == state and not (missing and meta.get(missing))
-        ]
+        return [path for path, meta in ana_items.items(issues) if item_matches(meta, state, missing, present)]
     except ana_items.ItemError:
         return []
 
 
-def has_waiting_item(root: Path, state: str, missing: str | None = None) -> bool:
-    return bool(waiting_items(root, state, missing))
+def has_waiting_item(root: Path, state: str, missing: str | None = None, present: str | None = None) -> bool:
+    return bool(waiting_items(root, state, missing, present))
 
 
 def items_fingerprint(paths: list[Path]) -> str:
@@ -582,7 +605,7 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
                 decisions.append(Decision(agent.key, "skip", "engine not allowed by project settings"))
                 continue
             wanted = agent.meta.get("requiresState")
-            if wanted and not has_waiting_item(root, wanted, agent.meta.get("requiresMissing")):
+            if wanted and not has_waiting_item(root, wanted, agent.meta.get("requiresMissing"), agent.meta.get("requiresFields")):
                 last_fired[agent.key] = now.isoformat(timespec="seconds")
                 decisions.append(Decision(agent.key, "skip", f"no item in state {wanted}"))
                 continue
@@ -614,7 +637,7 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
     each time after that. And its `triggerSchedule`, if it has one, retries when it comes due.
     """
     wanted = agent.meta["triggerState"]
-    waiting = waiting_items(agent.root, wanted, agent.meta.get("requiresMissing"))
+    waiting = waiting_items(agent.root, wanted, agent.meta.get("requiresMissing"), agent.meta.get("requiresFields"))
     last_fired = state.setdefault("lastFired", {})
     retry_due = None
     if agent.cron is not None:
@@ -630,7 +653,9 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
         # as new. Not during a run: a run that moves its item out and back must not refire itself.
         if not running and not dry_run:
             seen.pop(agent.key, None)
-        return Decision(agent.key, "skip", f"no item in state {wanted}")
+        conditions = [f"with {agent.meta['requiresFields']}"] if agent.meta.get("requiresFields") else []
+        conditions += [f"without {agent.meta['requiresMissing']}"] if agent.meta.get("requiresMissing") else []
+        return Decision(agent.key, "skip", " ".join([f"no item in state {wanted}", *conditions]))
     count = f"{len(waiting)} {wanted} {'item' if len(waiting) == 1 else 'items'}"
     if running:
         return Decision(agent.key, "wait", "its previous run is still going")

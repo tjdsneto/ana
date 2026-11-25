@@ -49,6 +49,8 @@ An item is ready when four things hold:
 
 Priority is ranked inside a project. Across projects, each project gets a share (its agent count); there is no global ranking.
 
+**Dependencies.** An item that builds on another item's unshipped work records it as `dependsOn: "NNNN"`. That does not stop it being ready: the worker branches from the other item's branch instead of the main line (recording `baseBranch`), and the reviewer reviews only its own diff against that base. What it does stop is shipping: an item is never shipped before everything it depends on. The project manager records these links and says in the plan which item has to be approved and shipped first. An item that depends on two or more unshipped items is not ready.
+
 ## 5. The project manager agent
 
 Visits each project, analyses the situation, and does what a project manager ordinarily does: ingests `todo.md` lines into item files, clarifies and splits vague items, drafts done criteria, ranks, proposes new work, and reports status.
@@ -69,6 +71,7 @@ A project that uses GitHub issues documents, in its manager's instructions, how 
 - **Output varies by project and task:** a branch in an isolated worktree plus a written report (projects without pull requests); a draft pull request (projects with them); merge and deploy where the project allows it. The task itself can state what done means and what is held until approval.
 - **When stuck:** the worker consults a senior peer (a stronger model) once. If that does not unstick it, the item is parked as blocked with what was tried and what is needed, and the worker moves to the next item.
 - **Review before Tiago sees it:** defined by each project's reviewer instructions in `.ana/skills/` or `.ana/workflows/`.
+- **Three roles, defined per project.** The worker does an item, the reviewer gives a verdict (`reviewVerdict`), and the shipper ships what Tiago approved. Each project's own agent files and boundaries say what each role does there, because the work differs: in one project shipping means merging a pull request, in am-videos (no pull requests) it means merging the branch into `master`, re-testing, reloading what changed, and removing the worktree and branch. The shipper runs only on items with a passing verdict and Tiago's approval (`approved: <date>`, set by him alone), records `shippedAs`, and closes the item; a merge it cannot finish sets `shipBlocked` and waits for him.
 - **Boundaries:** prose the agents read, plus the short hard-never list enforced mechanically by a pre-tool hook wherever the engine supports one. Projects allowing unattended deploy should require an engine that can enforce.
 
 ## 7. Tokens: intensity, schedule, budget

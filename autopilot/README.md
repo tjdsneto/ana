@@ -52,7 +52,8 @@ The prompt the agent runs with.
 | `description` | one line on what the agent does; it goes into the agent's skill |
 | `essential` | `true` runs even when intensity is `off` and does not use an agent slot |
 | `requiresState` | for a scheduled agent: skip the run unless an item in `.ana/issues/` has this `state` (e.g. `ready` for a worker) |
-| `requiresMissing` | with `triggerState` or `requiresState`, only count items where this frontmatter field is empty (e.g. `reviewVerdict` for a reviewer) |
+| `requiresMissing` | with `triggerState` or `requiresState`, only count items where these frontmatter fields are empty, comma-separated (e.g. `reviewVerdict` for a reviewer, `shippedAs, shipBlocked` for a shipper) |
+| `requiresFields` | with `triggerState` or `requiresState`, only count items where these fields are set, comma-separated; `field=value` must equal (e.g. `reviewVerdict=pass, approved` for a shipper) |
 | `enabled` | an agent is on by default; `false` turns this one off (the project's own switch is `autopilot.enabled` in `.ana/settings.json`) |
 | `editClaudeFolders` | `true` lets this agent's runs edit files under any `.claude/skills/`, `.claude/commands/` or `.claude/agents/` folder inside the project (a craft skill, say). Claude Code refuses those writes in unattended runs even when `allowedTools` allows them; the ana plugin's agent-guard approves them for an agent that opts in, through the Edit and Write tools only (a Bash write there stays refused; the run's instructions say so). Settings files and agent definitions are never covered |
 

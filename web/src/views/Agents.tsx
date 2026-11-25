@@ -48,7 +48,7 @@ export function Agents() {
 											{a.triggerState ? (
 												<div>
 													<div>
-														a {a.triggerState} item is waiting{a.requiresMissing && <span className="muted"> without {a.requiresMissing}</span>}
+														a {a.triggerState} item is waiting{a.requiresFields && <span className="muted"> with {a.requiresFields}</span>}{a.requiresMissing && <span className="muted"> without {a.requiresMissing}</span>}
 													</div>
 													{a.schedule && <div className="muted small">retries unchanged items on <span className="mono">{a.schedule}</span></div>}
 												</div>

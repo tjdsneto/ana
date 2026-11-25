@@ -181,6 +181,7 @@ export interface AgentInfo {
 	requiresState: string | null
 	triggerState: string | null
 	requiresMissing: string | null
+	requiresFields: string | null
 	problem: string | null
 }
 
@@ -223,6 +224,7 @@ export function readAgents(project: Project): AgentInfo[] {
 			requiresState: meta.requiresState ?? null,
 			triggerState: meta.triggerState ?? null,
 			requiresMissing: meta.requiresMissing ?? null,
+			requiresFields: meta.requiresFields ?? null,
 			problem,
 		}]
 	})
