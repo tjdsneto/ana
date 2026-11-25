@@ -215,6 +215,8 @@ def test_item_trigger() -> None:
             if not state["running"]:
                 break
             time.sleep(0.1)
+        # The fake engine writes no report, so its run counts as failed; retries are test_item_retries.
+        state["failures"].pop("proj/worker", None)
 
         # The run left the item as it was: no refire until it changes.
         got = core.tick(config, state, registry, at(-1, "21:03"), dry_run=True)
@@ -245,6 +247,59 @@ def test_item_trigger() -> None:
         # No free slot: it waits, and fires once one frees.
         low = core.tick(config, state, registry, at(0, "10:00"), dry_run=True)
         check(actions(low).get("proj/reviewer") == "wait", f"fired with no free slot: {low}")
+
+
+def test_item_retries() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {"triggerState": "ready", "retries": "2"}})
+        config["retryAfterMinutes"] = 10
+        item = root / ".ana" / "issues" / "0001-x.md"
+        item.write_text(core.ana_items.dump({"id": "0001", "title": "x", "state": "ready"}, "\n"))
+        state = core.empty_state()
+        state["lastItems"] = {"proj/worker": core.items_fingerprint([item])}
+
+        def end_run(code: str, ended: datetime) -> None:
+            run_dir = tmp / f"run-{len(list(tmp.glob('run-*')))}"
+            run_dir.mkdir()
+            (run_dir / "exit_code").write_text(code + "\n")
+            if code == "0":
+                (run_dir / "report.md").write_text("done\n")
+            core.save_json(run_dir / "meta.json", {"ended": ended.isoformat(timespec="seconds")})
+            state["running"] = [{"project": "proj", "agent": "worker", "runDir": str(run_dir), "pid": 1}]
+            core.reap(state)
+
+        def decide(when: datetime) -> core.Decision:
+            # A real tick, so what it saw is recorded, with dispatch stubbed so nothing launches.
+            real, core.dispatch = core.dispatch, lambda *a, **k: {}
+            try:
+                return core.tick(config, state, registry, when)[0]
+            finally:
+                core.dispatch = real
+
+        end_run("1", at(-1, "21:00"))
+        check(state["failures"]["proj/worker"]["count"] == 1, f"failure not counted: {state.get('failures')}")
+        d = decide(at(-1, "21:05"))
+        check(d.action == "wait" and "retry 1 of 2 at 21:10" in d.reason, f"retried before its delay: {d}")
+        d = decide(at(-1, "21:10"))
+        check(d.action == "fire" and d.reason.startswith("retry 1 of 2"), f"did not retry a failed run: {d}")
+        end_run("1", at(-1, "21:15"))
+        d = decide(at(-1, "21:30"))
+        check(d.action == "wait" and "at 21:35" in d.reason, f"second retry did not wait twice as long: {d}")
+        end_run("1", at(-1, "21:40"))
+        d = decide(at(-1, "23:59"))
+        check(d.action == "wait" and d.reason.startswith("gave up after 3"), f"kept retrying past its limit: {d}")
+
+        # The item changes: new work, a fresh count.
+        item.write_text(item.read_text().replace("\n\n", "\nclarified\n"))
+        check(decide(at(-1, "23:59")).action == "fire", "an edited item did not fire after giving up")
+        check("proj/worker" not in state["failures"], "new work did not start a fresh count")
+        # A retry that finishes clears the count.
+        end_run("1", at(0, "00:00"))
+        check(decide(at(0, "00:10")).reason.startswith("retry 1 of 2"), "did not retry after a fresh count")
+        end_run("0", at(0, "00:20"))
+        check("proj/worker" not in state["failures"], "a finished run did not clear the failures")
+        check(decide(at(0, "00:30")).reason.endswith("unchanged since its last run"), "retried after a finished run")
 
 
 def test_dispatch_and_reap() -> None:
@@ -581,6 +636,7 @@ def main() -> None:
     test_project_cap_and_disabled()
     test_requires_ready_and_broken_agent()
     test_item_trigger()
+    test_item_retries()
     test_dispatch_and_reap()
     test_reap_posts_to_inbox()
     test_ask_resumes_latest_session()

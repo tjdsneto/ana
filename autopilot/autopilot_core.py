@@ -328,8 +328,16 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
                 meta["usage"] = usage
             if config and config.get("inbox") and "inboxPost" not in meta:
                 meta["inboxPost"] = post_to_inbox(config, run, meta)
+            outcome = "lost" if code is None else ("finished" if code == "0" and (run_dir / "report.md").is_file() else "failed")
+            key = f"{run['project']}/{run['agent']}"
+            failures = state.setdefault("failures", {})
+            if outcome == "finished":
+                failures.pop(key, None)
+            elif not meta.get("failureCounted"):
+                # Consecutive failures, so an item-triggered agent knows when to retry and when to give up.
+                failures[key] = {"count": failures.get(key, {}).get("count", 0) + 1, "at": meta["ended"]}
+                meta["failureCounted"] = True
             if config and config.get("dispatchLog") and not meta.get("endLogged"):
-                outcome = "lost" if code is None else ("finished" if code == "0" and (run_dir / "report.md").is_file() else "failed")
                 log_event(config, {
                     "event": "run.end", "project": run["project"], "agent": run["agent"], "runDir": str(run_dir),
                     "sessionId": run.get("sessionId"), "exitCode": code, "outcome": outcome,
@@ -575,8 +583,9 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
 
     It fires as soon as an item is in that state, one run at a time, and again after each run while
     items are still waiting. If a run leaves the waiting items exactly as it found them, it would only
-    repeat itself, so it waits until one of them changes; its `triggerSchedule`, if it has one, is
-    then a retry: when that comes due, it fires even though nothing changed.
+    repeat itself, so it waits until one of them changes, with two exceptions. A failed run is retried
+    up to `retries` times (default 3), after `retryAfterMinutes` (config, default 15) and twice as long
+    each time after that. And its `triggerSchedule`, if it has one, retries when it comes due.
     """
     wanted = agent.meta["triggerState"]
     waiting = waiting_items(agent.root, wanted, agent.meta.get("requiresMissing"))
@@ -600,8 +609,23 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
     if running:
         return Decision(agent.key, "wait", "its previous run is still going")
     fingerprint = items_fingerprint(waiting)
-    if seen.get(agent.key) == fingerprint and retry_due is None:
-        return Decision(agent.key, "wait", f"{count} unchanged since its last run")
+    unchanged = seen.get(agent.key) == fingerprint
+    reason = count
+    if unchanged:
+        failed = state.get("failures", {}).get(agent.key)
+        tries = int(agent.meta.get("retries", 3))
+        if retry_due is not None:
+            reason = f"retry {agent.cron.expr} due {retry_due:%Y-%m-%d %H:%M}"
+        elif failed and failed["count"] <= tries:
+            wait = timedelta(minutes=int(config.get("retryAfterMinutes", 15)) * 2 ** (failed["count"] - 1))
+            at = datetime.fromisoformat(failed["at"]) + wait
+            if now < at:
+                return Decision(agent.key, "wait", f"its last run failed; retry {failed['count']} of {tries} at {at:%H:%M}")
+            reason = f"retry {failed['count']} of {tries} after a failed run"
+        elif failed:
+            return Decision(agent.key, "wait", f"gave up after {failed['count']} failed runs; waiting for one of the {count} to change")
+        else:
+            return Decision(agent.key, "wait", f"{count} unchanged since its last run")
     engines = settings.get("engines")
     if engines and agent.meta.get("engine", "claude") not in engines:
         return Decision(agent.key, "skip", "engine not allowed by project settings")
@@ -612,9 +636,11 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
         return Decision(agent.key, "wait", f"intensity {intensity} has no free agent slot")
     if not essential and in_project >= project_cap:
         return Decision(agent.key, "wait", f"project at its cap of {project_cap}")
-    reason = f"retry {agent.cron.expr} due {retry_due:%Y-%m-%d %H:%M}" if seen.get(agent.key) == fingerprint else count
     dispatch(config, state, agent, now, reason, dry_run)
     if not dry_run:
+        if not unchanged:
+            # New work starts a fresh count of failures.
+            state.setdefault("failures", {}).pop(agent.key, None)
         seen[agent.key] = fingerprint
         last_fired[agent.key] = now.isoformat(timespec="seconds")
     return Decision(agent.key, "fire", reason)
