@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shlex
 import subprocess
 import sys
@@ -120,6 +121,18 @@ def cmd_ask(args, config, state) -> int:
     return 0 if code == 0 else 1
 
 
+def cmd_claim(args, config, state) -> int:
+    code, out = core.claim(config, dict(os.environ), args.dir, args.task, branch=args.branch, registry=args.registry)
+    print(out)
+    return code
+
+
+def cmd_release(args, config, state) -> int:
+    code, out = core.release(config, dict(os.environ), args.dir)
+    print(out)
+    return code
+
+
 def cmd_subagents(args, config, state) -> int:
     import subagents
 
@@ -217,6 +230,12 @@ def main() -> int:
     p.add_argument("project")
     p.add_argument("agent")
     p.add_argument("question", nargs="*", help="the question; read from stdin when omitted")
+    p = sub.add_parser("claim", help="inside a run of an agent with devEnv: claim a runnable dir with dev-env")
+    p.add_argument("dir")
+    p.add_argument("--task", required=True, help="what the claim is for")
+    p.add_argument("--branch")
+    p = sub.add_parser("release", help="inside a run: release a dir this run claimed")
+    p.add_argument("dir")
     p = sub.add_parser("subagents", aliases=["skills"], help="install each project agent as a subagent a chat session can dispatch")
     p.add_argument("action", choices=["sync"])
     p.add_argument("project", nargs="?")
@@ -243,7 +262,7 @@ def main() -> int:
     args = parser.parse_args()
 
     handlers = {
-        "status": cmd_status, "tick": cmd_tick, "daemon": cmd_daemon, "run": cmd_run, "ask": cmd_ask, "subagents": cmd_subagents, "skills": cmd_subagents, "agent": cmd_agent,
+        "status": cmd_status, "tick": cmd_tick, "daemon": cmd_daemon, "run": cmd_run, "ask": cmd_ask, "claim": cmd_claim, "release": cmd_release, "subagents": cmd_subagents, "skills": cmd_subagents, "agent": cmd_agent,
         "intensity": cmd_intensity, "scan": cmd_scan, "index": cmd_index, "service": cmd_service,
     }
     try:

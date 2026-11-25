@@ -480,6 +480,77 @@ def test_edit_claude_folders_opt_in() -> None:
         check("--disallowedTools" not in core.build_command(config, reviewer, "sid", Path(t)), "Claude deny rules passed to another engine")
 
 
+def test_dev_env_claims() -> None:
+    """An agent with `devEnv: true` claims a runnable dir through `autopilot claim`, which names the run's
+    session and a pid that lives exactly as long as the run, so no variable has to pass the permission check."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"shipper": {"devEnv": "true"}, "worker": {}})
+        log = tmp / "dev-env.log"
+        fake = tmp / "fake-dev-env"
+        fake.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                        f"open({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                        "print('dev-env says hi'); sys.exit(int(os.environ.get('FAKE_DEV_ENV_EXIT', '0')))\n")
+        fake.chmod(0o755)
+        config["devEnv"] = [str(fake)]
+        shipper = core.find_agent(registry, "proj", "shipper")
+        worker = core.find_agent(registry, "proj", "worker")
+        claim_rule = f"Bash({core.CLI} claim:*)"
+        check(claim_rule in core.engine_options(shipper) and f"Bash({core.CLI} release:*)" in core.engine_options(shipper), "devEnv agent not allowed claim/release")
+        check(claim_rule not in core.engine_options(worker), "an agent without devEnv may claim")
+        check("autopilot claim" in core.run_context(shipper, tmp) or f"{core.CLI} claim" in core.run_context(shipper, tmp), "devEnv agent not told how to claim")
+        check(f"{core.CLI} claim" not in core.run_context(worker, tmp), "agent without devEnv told how to claim")
+
+        # The run's env names its session, folder and pid; the pid is the run's own process.
+        state = core.empty_state()
+        run = core.dispatch(config, state, shipper, datetime.now(), "manual", dry_run=False)
+        run_dir = Path(run["runDir"])
+        for _ in range(50):
+            if (run_dir / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+        env = json.loads((run_dir / "output.json").read_text())["env"]
+        check(env.get("ANA_SESSION_ID") == run["sessionId"] and env.get("ANA_RUN_DIR") == str(run_dir), f"run env incomplete: {env}")
+        check(env.get("ANA_RUN_PID") == str(run["pid"]), f"run pid is not the run's process: {env} vs {run['pid']}")
+
+        try:
+            core.claim(config, {}, "/x/main", "ship 0139")
+        except core.AutopilotError:
+            pass
+        else:
+            fail("claim outside an autopilot run did not refuse")
+        try:
+            core.claim(config, {**env, "ANA_AGENT": "worker"}, "/x/main", "ship 0139", registry=registry)
+        except core.AutopilotError:
+            pass
+        else:
+            fail("an agent without devEnv claimed")
+        code, out = core.claim(config, env, "/x/main", "ship 0139", branch="tn/feat/0139", registry=registry)
+        check(code == 0 and "dev-env says hi" in out, f"claim did not pass dev-env through: {code} {out}")
+        args = json.loads(log.read_text().splitlines()[-1])
+        check(args == ["claim", "/x/main", "--who", run["sessionId"], "--pid", str(run["pid"]),
+                       "--task", "proj/shipper: ship 0139", "--branch", "tn/feat/0139"], f"dev-env claim args wrong: {args}")
+        check(json.loads((run_dir / "claims.json").read_text()) == ["/x/main"], "claim not recorded in the run folder")
+        os.environ["FAKE_DEV_ENV_EXIT"] = "4"
+        try:
+            code, _ = core.claim(config, env, "/x/other", "busy", registry=registry)
+        finally:
+            del os.environ["FAKE_DEV_ENV_EXIT"]
+        check(code == 4 and json.loads((run_dir / "claims.json").read_text()) == ["/x/main"], "a refused claim was recorded or its code lost")
+        code, _ = core.claim(config, env, "/x/second", "also", registry=registry)
+
+        code, _ = core.release(config, env, "/x/main")
+        check(code == 0 and json.loads(log.read_text().splitlines()[-1]) == ["release", "/x/main", "--who", run["sessionId"]], "release args wrong")
+        check(json.loads((run_dir / "claims.json").read_text()) == ["/x/second"], "release not recorded")
+
+        # A claim the run left behind is released when the run is reaped.
+        core.reap(state, config)
+        check(json.loads(log.read_text().splitlines()[-1]) == ["release", "/x/second", "--who", run["sessionId"]], "leftover claim not released on reap")
+        meta = json.loads((run_dir / "meta.json").read_text())
+        check(meta.get("claimsReleased") == [{"dir": "/x/second", "exitCode": 0}], f"leftover release not recorded: {meta.get('claimsReleased')}")
+        check(json.loads((run_dir / "claims.json").read_text()) == [], "claims.json not emptied on reap")
+
+
 def test_ask_resumes_latest_session() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -505,6 +576,7 @@ def test_ask_resumes_latest_session() -> None:
         check("--model opus" in out["args"] and "--allowedTools Read Edit(.ana/**)" in out["args"], f"agent's model and tools not kept: {out['args']}")
         check("--dangerously-skip-permissions" not in out["args"], "ask turned permission checks off")
         check("--disallowedTools" in out["args"] and out["env"].get("ANA_AGENT") == "project-manager", f"ask lost the definition guard: {out}")
+        check(out["env"].get("ANA_SESSION_ID") == run["sessionId"] and out["env"].get("ANA_RUN_PID") == str(os.getpid()), f"ask run env incomplete: {out['env']}")
         meta = json.loads((run_dir / "meta.json").read_text())
         check(meta["trigger"] == "question from Tiago" and meta["sessionId"] == run["sessionId"] and meta["exitCode"] == "0", f"ask not recorded: {meta}")
         # A resumed session reports its running total; the ask run records only its own share.
@@ -785,6 +857,7 @@ def main() -> None:
     test_child_repo_links()
     test_dispatch_and_reap()
     test_edit_claude_folders_opt_in()
+    test_dev_env_claims()
     test_reap_posts_to_inbox()
     test_ask_resumes_latest_session()
     test_dispatch_log()

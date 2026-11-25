@@ -138,7 +138,7 @@ def registry_projects(registry: Path) -> list[tuple[str, Path]]:
 # written for a newer daemon (say, a gate this one does not know) must not run with the gate dropped.
 AGENT_KEYS = {
     "name", "description", "enabled", "essential", "engine", "model", "allowedTools", "editClaudeFolders",
-    "triggerSchedule", "triggerState", "requiresState", "requiresMissing", "requiresFields", "retries",
+    "devEnv", "triggerSchedule", "triggerState", "requiresState", "requiresMissing", "requiresFields", "retries",
 }
 
 
@@ -349,6 +349,8 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
             usage = run_usage(run_dir)
             if usage:
                 meta["usage"] = usage
+            if config is not None:
+                release_leftovers(config, run, meta)
             if config and config.get("inbox") and "inboxPost" not in meta:
                 meta["inboxPost"] = post_to_inbox(config, run, meta)
             outcome = "lost" if code is None else ("finished" if code == "0" and (run_dir / "report.md").is_file() else "failed")
@@ -423,6 +425,12 @@ def run_context(agent: Agent, run_dir: Path) -> str:
     if agent.flag("editClaudeFolders"):
         extra = ("\nYou may edit files under the project's `.claude/skills`, `.claude/commands` and `.claude/agents` "
                  "folders, with the Edit or Write tool only: Bash writes there are refused.\n")
+    if agent.flag("devEnv"):
+        extra += (f"\n## Claiming a runnable dir\n\nClaim a runnable dir (a main checkout) with `{CLI} claim <dir> --task \"<what>\"` "
+                  f"(add `--branch <branch>` when you test one), and free it with `{CLI} release <dir>` as soon as you are done, "
+                  "also when you stop early. The command names this run's session and process for you; never call `dev-env` "
+                  "yourself. A refused claim means the dir is busy: do not wait or force it; say so in your report, and a "
+                  "later run tries again. Whatever you leave claimed is released when this run ends.\n")
     paste = agent.meta.get("engine", "claude") != "claude"
     return Template(PREAMBLE.read_text()).safe_substitute(
         agent=agent.name, project=agent.project, root=agent.root, agent_file=agent.path, run_dir=run_dir,
@@ -444,14 +452,101 @@ def guard_rules(agent: Agent) -> list[str]:
     return rules
 
 
-def guard_env(agent: Agent) -> dict:
-    """The environment of an autopilot run: names the agent for the ana plugin's agent-guard hook, and passes
-    the agent's opt-in to edit the project's .claude/skills|commands|agents folders."""
+RUN_ENV = ("ANA_SESSION_ID", "ANA_RUN_DIR", "ANA_RUN_PID")
+
+
+def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None = None) -> dict:
+    """The environment of an autopilot run: names the agent for the ana plugin's agent-guard hook, passes
+    the agent's opt-in to edit the project's .claude/skills|commands|agents folders, and names the run's
+    session and folder for `autopilot claim`. ANA_RUN_PID is set by whoever owns the run's process."""
     env = {**os.environ, "ANA_AGENT": agent.name, "ANA_PROJECT": agent.project}
-    env.pop("ANA_EDIT_CLAUDE_FOLDERS", None)
+    for key in ("ANA_EDIT_CLAUDE_FOLDERS", *RUN_ENV):
+        env.pop(key, None)  # never inherited from whoever started the daemon
     if agent.flag("editClaudeFolders"):
         env["ANA_EDIT_CLAUDE_FOLDERS"] = "1"
+    if session_id:
+        env["ANA_SESSION_ID"] = session_id
+    if run_dir:
+        env["ANA_RUN_DIR"] = str(run_dir)
     return env
+
+
+# ---------- claiming a runnable dir (Watts's dev-env) ----------
+
+CLI = HERE / "autopilot"
+
+
+def dev_env_tools() -> list[str]:
+    """The commands an agent with `devEnv: true` may run to claim and free a runnable dir."""
+    return [f"Bash({CLI} claim:*)", f"Bash({CLI} release:*)"]
+
+
+def _run_env(env: dict) -> tuple[str, str, Path]:
+    missing = [k for k in ("ANA_PROJECT", "ANA_AGENT", *RUN_ENV) if not env.get(k)]
+    if missing:
+        raise AutopilotError(f"claim and release run only inside an autopilot run ({', '.join(missing)} not set)")
+    return env["ANA_SESSION_ID"], env["ANA_RUN_PID"], Path(env["ANA_RUN_DIR"])
+
+
+def _claims(run_dir: Path) -> list[str]:
+    return load_json(run_dir / "claims.json", [])
+
+
+def _dev_env(config: dict, *args: str) -> tuple[int, str]:
+    import subprocess
+
+    try:
+        proc = subprocess.run([*config.get("devEnv", ["dev-env"]), *args], capture_output=True, text=True)
+    except OSError as err:
+        return 127, f"dev-env could not start: {err}"
+    return proc.returncode, (proc.stdout + proc.stderr).strip()
+
+
+def claim(config: dict, env: dict, directory: str, task: str, branch: str | None = None,
+          registry: Path | None = None) -> tuple[int, str]:
+    """Claim a runnable dir for this run with `dev-env claim`, as the run's session, with the pid of the run's
+    own process, so a run that dies is freed by dev-env's reaper and one that ends is released by `reap`.
+    Never queues (`--wait`) or jumps the queue: a busy dir is reported back, and a later run tries again."""
+    session_id, pid, run_dir = _run_env(env)
+    if registry is None:
+        raise AutopilotError("claim needs the registry to check the agent")
+    agent = find_agent(registry, env["ANA_PROJECT"], env["ANA_AGENT"])
+    if not agent.flag("devEnv"):
+        raise AutopilotError(f"{agent.key} may not claim a runnable dir (it has no `devEnv: true`)")
+    directory = os.path.abspath(os.path.expanduser(directory))
+    args = ["claim", directory, "--who", session_id, "--pid", pid, "--task", f"{agent.key}: {task}"]
+    if branch:
+        args += ["--branch", branch]
+    code, out = _dev_env(config, *args)
+    if code == 0:
+        claims = _claims(run_dir)
+        if directory not in claims:
+            save_json(run_dir / "claims.json", [*claims, directory])
+    return code, out
+
+
+def release(config: dict, env: dict, directory: str) -> tuple[int, str]:
+    """Release a dir this run claimed (`dev-env release`, which also dials the next waiter)."""
+    session_id, _, run_dir = _run_env(env)
+    directory = os.path.abspath(os.path.expanduser(directory))
+    code, out = _dev_env(config, "release", directory, "--who", session_id)
+    if code == 0:
+        save_json(run_dir / "claims.json", [d for d in _claims(run_dir) if d != directory])
+    return code, out
+
+
+def release_leftovers(config: dict, run: dict, meta: dict) -> None:
+    """Release what a finished run claimed and did not release, and record it in meta.json."""
+    run_dir = Path(run["runDir"])
+    claims = _claims(run_dir)
+    if not claims or not run.get("sessionId"):
+        return
+    released = []
+    for directory in claims:
+        code, _ = _dev_env(config, "release", directory, "--who", run["sessionId"])
+        released.append({"dir": directory, "exitCode": code})
+    meta["claimsReleased"] = meta.get("claimsReleased", []) + released
+    save_json(run_dir / "claims.json", [])
 
 
 def engine_options(agent: Agent) -> list[str]:
@@ -460,7 +555,8 @@ def engine_options(agent: Agent) -> list[str]:
     if agent.meta.get("model"):
         opts += ["--model", agent.meta["model"]]
     tools = [t.strip() for t in agent.meta.get("allowedTools", "").split(",") if t.strip()]
-    opts += ["--allowedTools", *tools, *(t for t in ANA_TOOLS if t not in tools)]
+    ana_tools = ANA_TOOLS + (dev_env_tools() if agent.flag("devEnv") else [])
+    opts += ["--allowedTools", *tools, *(t for t in ana_tools if t not in tools)]
     if agent.meta.get("engine", "claude") == "claude":
         opts += ["--disallowedTools", *guard_rules(agent)]
     return opts
@@ -498,11 +594,12 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     save_json(run_dir / "meta.json", meta)
     # The engine starts in the project root, like `ask`: Claude Code resolves relative permission rules
     # (Edit(.ana/**), Bash(git -C repo …)) against its cwd, so starting in the run folder denied every write.
-    # The run files are addressed through the run folder ($0) instead.
-    shell = '"$@" < "$0/prompt.md" > "$0/output.json" 2> "$0/stderr.log"; echo $? > "$0/exit_code"'
+    # The run files are addressed through the run folder ($0) instead. ANA_RUN_PID is this shell, which lives
+    # exactly as long as the run: the pid `autopilot claim` hands dev-env.
+    shell = 'ANA_RUN_PID=$$; export ANA_RUN_PID; "$@" < "$0/prompt.md" > "$0/output.json" 2> "$0/stderr.log"; echo $? > "$0/exit_code"'
     proc = subprocess.Popen(
         ["/bin/sh", "-c", shell, str(run_dir), *cmd],
-        cwd=agent.root, env=guard_env(agent), start_new_session=True,
+        cwd=agent.root, env=guard_env(agent, session_id, run_dir), start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     run["pid"] = proc.pid
@@ -570,7 +667,9 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
         "event": "run.start", "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
         "sessionId": session_id, "trigger": meta["trigger"], "model": agent.meta.get("model"),
     })
-    proc = subprocess.run(cmd, cwd=agent.root, env=guard_env(agent), input=question, capture_output=True, text=True)
+    # Asked in the foreground: this process lives as long as the asked session, so it is the run's pid.
+    env = {**guard_env(agent, session_id, run_dir), "ANA_RUN_PID": str(os.getpid())}
+    proc = subprocess.run(cmd, cwd=agent.root, env=env, input=question, capture_output=True, text=True)
     (run_dir / "output.json").write_text(proc.stdout)
     (run_dir / "stderr.log").write_text(proc.stderr)
     (run_dir / "exit_code").write_text(f"{proc.returncode}\n")
