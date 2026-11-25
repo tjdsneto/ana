@@ -46,17 +46,17 @@ export function Agents() {
 										</td>
 										<td data-label="Runs when">
 											{a.triggerState ? (
-												<>
+												<div>
 													<div>
 														a {a.triggerState} item is waiting{a.requiresMissing && <span className="muted"> without {a.requiresMissing}</span>}
 													</div>
 													{a.schedule && <div className="muted small">retries unchanged items on <span className="mono">{a.schedule}</span></div>}
-												</>
+												</div>
 											) : a.schedule ? (
-												<>
-													<span className="mono nowrap">{a.schedule}</span>
+												<div>
+													<div className="mono nowrap">{a.schedule}</div>
 													{a.requiresState && <div className="muted small">if a {a.requiresState} item is waiting</div>}
-												</>
+												</div>
 											) : (
 												<span className="muted">only by hand</span>
 											)}
