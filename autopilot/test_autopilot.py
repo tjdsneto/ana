@@ -80,8 +80,8 @@ def test_intensity() -> None:
 
 
 FAKE_ENGINE = f"""#!{sys.executable}
-import json, sys
-print(json.dumps({{"args": " ".join(sys.argv[1:]), "prompt": sys.stdin.read().strip()}}))
+import json, os, sys
+print(json.dumps({{"args": " ".join(sys.argv[1:]), "prompt": sys.stdin.read().strip(), "cwd": os.getcwd()}}))
 """
 
 
@@ -270,6 +270,8 @@ def test_dispatch_and_reap() -> None:
         check(f"--session-id {run['sessionId']}" in out["args"], "session id not passed")
         check("--model sonnet" in out["args"] and "--allowedTools Read Bash(git -C repo log:*)" in out["args"], f"agent options not passed: {out['args']}")
         check(str(run_dir) in out["args"], "run context does not name the run directory")
+        # The engine starts in the project root, so relative permission rules (Edit(.ana/**)) resolve there.
+        check(Path(out["cwd"]).resolve() == root.resolve(), f"engine did not start in the project root: {out['cwd']}")
         finished = core.reap(state)
         check(len(finished) == 1 and state["running"] == [], "finished run not reaped")
         meta = json.loads((run_dir / "meta.json").read_text())

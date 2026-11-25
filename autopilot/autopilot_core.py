@@ -391,7 +391,10 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     (run_dir / "prompt.md").write_text(agent.prompt + "\n")
     meta = {**run, "engine": agent.meta.get("engine", "claude"), "model": agent.meta.get("model"), "command": cmd}
     save_json(run_dir / "meta.json", meta)
-    shell = 'cd "$0" && "$@" < prompt.md > output.json 2> stderr.log; echo $? > exit_code'
+    # The engine starts in the project root, like `ask`: Claude Code resolves relative permission rules
+    # (Edit(.ana/**), Bash(git -C repo …)) against its cwd, so starting in the run folder denied every write.
+    # The run files are addressed through the run folder ($0) instead.
+    shell = '"$@" < "$0/prompt.md" > "$0/output.json" 2> "$0/stderr.log"; echo $? > "$0/exit_code"'
     proc = subprocess.Popen(
         ["/bin/sh", "-c", shell, str(run_dir), *cmd],
         cwd=agent.root, start_new_session=True,
