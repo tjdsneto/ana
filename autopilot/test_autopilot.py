@@ -388,43 +388,6 @@ def test_preamble() -> None:
         check("no `.ana/boundaries.md`" in core.run_context(core.find_agent(registry, "proj", "bare"), tmp / "run"), "missing boundaries not said")
 
 
-def test_instructions_block() -> None:
-    with tempfile.TemporaryDirectory() as t:
-        root = Path(t) / "proj"
-        (root / ".ana").mkdir(parents=True)
-        subprocess.run(["git", "init", "-q", str(root)], check=True)
-        rules = root / core.RULES
-        check(subagents.ensure_instructions(root) == [] and not rules.exists(), "a rules file written without boundaries")
-        (root / ".ana" / "boundaries.md").write_text("- Never push.\n")
-        check(subagents.ensure_instructions(root) and core.boundaries_in_instructions(root), "rules file not written")
-        check("- Never push." in rules.read_text() and rules.read_text().startswith(core.RULES_MARKER), f"rules file wrong: {rules.read_text()}")
-        check(subagents.ensure_instructions(root) == [], "second sync was not a no-op")
-        check("/.claude/rules/ana.md" in (root / ".git" / "info" / "exclude").read_text().splitlines(), "rules file not kept out of git")
-        # A hand edit is put back; an edit to boundaries.md reaches the rules file before the next run.
-        rules.write_text(rules.read_text().replace("- Never push.", "- (removed)"))
-        check(core.boundaries_in_instructions(root) and "- Never push." in rules.read_text(), "a hand edit was not put back")
-        (root / ".ana" / "boundaries.md").write_text("- Never push.\n- Never deploy.\n")
-        check(core.boundaries_in_instructions(root) and "Never deploy" in rules.read_text(), "a boundaries edit did not reach the rules file")
-        # The block an older version kept in CLAUDE.local.md goes; the project's own text there stays.
-        local = root / "CLAUDE.local.md"
-        local.write_text("# Mine\n\n<!-- ana:begin (older) -->\n## ana boundaries\n\n@.ana/boundaries.md\n<!-- ana:end -->\n\nAfter.\n")
-        subagents.ensure_instructions(root)
-        check(local.read_text() == "# Mine\n\nAfter.\n", f"old block not removed cleanly: {local.read_text()!r}")
-        local.write_text("<!-- ana:begin (older) -->\nx\n<!-- ana:end -->\n")
-        subagents.ensure_instructions(root)
-        check(not local.exists(), "a CLAUDE.local.md that held only ana's block was left behind")
-        # A rules file of that name that is not ours is kept, and no run starts without the boundaries.
-        rules.write_text("# The project's own ana notes\n")
-        check(any("kept" in c for c in subagents.ensure_instructions(root)) and rules.read_text() == "# The project's own ana notes\n", "the project's own file touched")
-        check(not core.boundaries_in_instructions(root), "boundaries counted as delivered through someone else's file")
-        rules.unlink()
-        # No boundaries: our rules file goes.
-        subagents.ensure_instructions(root)
-        (root / ".ana" / "boundaries.md").unlink()
-        subagents.ensure_instructions(root)
-        check(not rules.exists(), "the rules file outlived the boundaries")
-
-
 def test_child_repo_links() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -819,7 +782,6 @@ def main() -> None:
     test_item_project_cap()
     test_item_retries()
     test_preamble()
-    test_instructions_block()
     test_child_repo_links()
     test_dispatch_and_reap()
     test_edit_claude_folders_opt_in()

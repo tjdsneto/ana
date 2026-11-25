@@ -125,43 +125,9 @@ def _exclude(root: Path, rel_paths: list[str]) -> None:
         exclude.write_text("\n".join(lines + block + missing) + "\n")
 
 
-def _drop_old_block(root: Path) -> list[str]:
-    """Remove the boundaries block an older version kept in CLAUDE.local.md; the project's own text stays."""
-    path = root / core.OLD_INSTRUCTIONS
-    if not path.is_file():
-        return []
-    original = text = path.read_text()
-    while (begin := text.find(core.BLOCK_PREFIX)) >= 0 and (end := text.find(core.BLOCK_END, begin)) >= 0:
-        before, after = text[:begin].rstrip("\n"), text[end + len(core.BLOCK_END):].lstrip("\n")
-        text = before + ("\n\n" if before and after else "") + after
-    if text == original:
-        return []
-    if text.strip():
-        path.write_text(text.strip("\n") + "\n")
-        return [f"removed ana's block from {path} (the boundaries moved to {core.RULES})"]
-    path.unlink()
-    return [f"removed {path} (it held only ana's block; the boundaries moved to {core.RULES})"]
-
-
 def ensure_instructions(root: Path) -> list[str]:
-    """Keep `.claude/rules/ana.md` matching `.ana/boundaries.md`, and gone when the project has none.
-    A rules file of that name without ana's marker is the project's own and is never touched."""
-    changes = _drop_old_block(root)
-    path = root / core.RULES
-    text = core.rules_text(root)
-    if path.exists() and not is_generated(path):
-        return changes + [f"kept {path} (not generated; the boundaries cannot be written there)"]
-    if text is None:
-        if path.is_file():
-            path.unlink()
-            changes.append(f"removed {path} (no boundaries)")
-        return changes
-    if path.is_file() and path.read_text() == text:
-        return changes
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
-    _exclude(root, [core.RULES])
-    return changes + [f"wrote the boundaries into {path}"]
+    """Keep the project's `.claude/rules/ana.md` current (see agent-layer/scripts/ana_rules.py)."""
+    return core.ana_rules.ensure(root)
 
 
 def _old_skill_link(link: Path, root: Path) -> bool:

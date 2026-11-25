@@ -108,6 +108,7 @@ When Tiago asks a session to keep working on something overnight or while he is 
 - `.ana/memory/` — Claude's auto-memory, via `autoMemoryDirectory` in `.claude/settings.json` or `.claude/settings.local.json`. Claude does not discover `.ana/` by itself.
 - A SessionStart hook that runs `inject-mistakes`.
 - `tmp/` where the project is a git repo, gitignored.
+- `.claude/rules/ana.md` (`ana_rules.py`), which Claude Code loads in every session started in the project or any folder below it (child repos included), in headless runs and in subagents. It says the folder is an ana project and where its mistakes and learnings are, and carries a copy of `.ana/boundaries.md` when there is one. Ana and the autopilot keep it in step; edit `.ana/boundaries.md`, never the copy. Kept out of git through `.git/info/exclude`. A `CLAUDE.md` is never written to.
 - On a personal wrapper with no `CLAUDE.md` yet, a personal stub. An existing `CLAUDE.md` is never overwritten.
 
 ## Layouts
