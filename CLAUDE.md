@@ -20,7 +20,7 @@ The design for all of it is `docs/autonomous-backlog-design.md`. Read it before 
 | `agent-layer/` | the `.ana` protocol (skill, scripts, plugins, hooks, registry) |
 | `autopilot/` | the daemon, its CLI (`autopilot status`, `run`, `intensity`, …), the LaunchAgent, config and tests |
 | `server/` | `@ana/server`: ingest (log and run folders into Postgres), the read API, the WebSocket; `server/migrations/*.sql` |
-| `web/` | `@ana/web`: the React + Vite app (Now, Runs, Run, Agents, Log); `web/PRODUCT.md` is its product context |
+| `web/` | `@ana/web`: the React + Vite app (Now, Runs, Run, Agents, Projects, Log); `web/PRODUCT.md` is its product context |
 | `docs/autonomous-backlog-design.md` | the design, including open points O1–O8 |
 | `.ana/` | this repo's own ana layer (todo, issues, notes); gitignored |
 | `tmp/` | scratch and finished handoffs (`tmp/handone/`); gitignored |
