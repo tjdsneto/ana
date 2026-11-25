@@ -480,6 +480,11 @@ def test_edit_claude_folders_opt_in() -> None:
         check("--disallowedTools" not in core.build_command(config, reviewer, "sid", Path(t)), "Claude deny rules passed to another engine")
 
 
+def held(run_dir: Path) -> list[str]:
+    """The dirs a run still holds, from its claims.json."""
+    return [c["dir"] for c in json.loads((run_dir / "claims.json").read_text()) if not c.get("released")]
+
+
 def test_dev_env_claims() -> None:
     """An agent with `devEnv: true` claims a runnable dir through `autopilot claim`, which names the run's
     session and a pid that lives exactly as long as the run, so no variable has to pass the permission check."""
@@ -530,25 +535,92 @@ def test_dev_env_claims() -> None:
         args = json.loads(log.read_text().splitlines()[-1])
         check(args == ["claim", "/x/main", "--who", run["sessionId"], "--pid", str(run["pid"]),
                        "--task", "proj/shipper: ship 0139", "--branch", "tn/feat/0139"], f"dev-env claim args wrong: {args}")
-        check(json.loads((run_dir / "claims.json").read_text()) == ["/x/main"], "claim not recorded in the run folder")
+        check(held(run_dir) == ["/x/main"], "claim not recorded in the run folder")
         os.environ["FAKE_DEV_ENV_EXIT"] = "4"
         try:
             code, _ = core.claim(config, env, "/x/other", "busy")
         finally:
             del os.environ["FAKE_DEV_ENV_EXIT"]
-        check(code == 4 and json.loads((run_dir / "claims.json").read_text()) == ["/x/main"], "a refused claim was recorded or its code lost")
+        check(code == 4 and held(run_dir) == ["/x/main"], "a refused claim was recorded or its code lost")
         code, _ = core.claim(config, env, "/x/second", "also")
 
         code, _ = core.release(config, env, "/x/main")
         check(code == 0 and json.loads(log.read_text().splitlines()[-1]) == ["release", "/x/main", "--who", run["sessionId"]], "release args wrong")
-        check(json.loads((run_dir / "claims.json").read_text()) == ["/x/second"], "release not recorded")
+        check(held(run_dir) == ["/x/second"], "release not recorded")
 
         # A claim the run left behind is released when the run is reaped.
         core.reap(state, config)
         check(json.loads(log.read_text().splitlines()[-1]) == ["release", "/x/second", "--who", run["sessionId"]], "leftover claim not released on reap")
         meta = json.loads((run_dir / "meta.json").read_text())
         check(meta.get("claimsReleased") == [{"dir": "/x/second", "exitCode": 0}], f"leftover release not recorded: {meta.get('claimsReleased')}")
-        check(json.loads((run_dir / "claims.json").read_text()) == [], "claims.json not emptied on reap")
+        check(held(run_dir) == [], "a claim is still held after reap")
+
+
+def test_live_check_guards() -> None:
+    """A claimed checkout must be back where it was claimed: release refuses otherwise, and a run that ends with
+    it elsewhere is released anyway and reported urgently. Only an agent with `mayMerge: true` merges or pushes."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"shipper": {"devEnv": "true", "mayMerge": "true"}, "reviewer": {"devEnv": "true"}})
+        fake = tmp / "fake-dev-env"
+        log = tmp / "dev-env.log"
+        fake.write_text(f"#!{sys.executable}\nimport json, sys\nopen({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n")
+        fake.chmod(0o755)
+        inbox_log = tmp / "inbox.log"
+        inbox = tmp / "fake-inbox"
+        inbox.write_text(f"#!{sys.executable}\nimport json, sys\nopen({str(inbox_log)!r}, 'a').write(sys.stdin.read() + '\\n')\nprint(json.dumps({{'entry': 'ib-1'}}))\n")
+        inbox.chmod(0o755)
+        config.update({"devEnv": [str(fake)], "inbox": [str(inbox)]})
+
+        main = tmp / "main"
+        git = lambda *a: subprocess.run(["git", "-C", str(main), *a], capture_output=True, text=True, check=True).stdout.strip()
+        main.mkdir()
+        git("init", "-q", "-b", "master")
+        git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "base")
+        git("branch", "feat")
+
+        run_dir = root / ".ana" / "runs" / "20261125-190000-reviewer"
+        run_dir.mkdir(parents=True)
+        env = {"ANA_PROJECT": "proj", "ANA_AGENT": "reviewer", "ANA_ROOT": str(root), "ANA_SESSION_ID": "sid-r",
+               "ANA_RUN_DIR": str(run_dir), "ANA_RUN_PID": "999999"}
+        code, _ = core.claim(config, env, str(main), "live check 0139", branch="feat")
+        entry = json.loads((run_dir / "claims.json").read_text())[0]
+        check(code == 0 and entry["ref"] == "refs/heads/master", f"restore ref not recorded: {entry}")
+
+        git("checkout", "-q", "--detach", "feat")
+        code, out = core.release(config, env, str(main))
+        check(code != 0 and "master" in out and held(run_dir) == [str(main)], f"release allowed while detached: {code} {out}")
+        check(not any(json.loads(line)[0] == "release" for line in log.read_text().splitlines()), "dev-env released a detached checkout")
+        git("checkout", "-q", "master")
+        code, out = core.release(config, env, str(main))
+        check(code == 0 and held(run_dir) == [], f"release refused after restore: {code} {out}")
+
+        # A run that ends with the checkout detached: released, and reported urgently.
+        core.claim(config, env, str(main), "live check again", branch="feat")
+        git("checkout", "-q", "--detach", "feat")
+        (run_dir / "exit_code").write_text("0\n")
+        core.save_json(run_dir / "meta.json", {"agent": "reviewer"})
+        state = {"running": [{"project": "proj", "agent": "reviewer", "runDir": str(run_dir), "pid": 999999, "sessionId": "sid-r"}]}
+        core.reap(state, config)
+        meta = json.loads((run_dir / "meta.json").read_text())
+        check(meta.get("checkoutsLeft") and meta["checkoutsLeft"][0]["dir"] == str(main), f"left checkout not recorded: {meta}")
+        posts = [json.loads(line) for line in inbox_log.read_text().splitlines() if line.strip()]
+        alert = [p for p in posts if p.get("priority") == "urgent"]
+        check(alert and str(main) in alert[0]["summary"] and "master" in alert[0]["summary"], f"no urgent alert for the left checkout: {posts}")
+        check(json.loads(log.read_text().splitlines()[-1])[:2] == ["release", str(main)], "left checkout not released on reap")
+
+        # Merge and push: denied to every agent but one with mayMerge.
+        shipper = core.find_agent(registry, "proj", "shipper")
+        reviewer = core.find_agent(registry, "proj", "reviewer")
+        check(core.guard_env(reviewer).get("ANA_NO_MERGE") == "1" and "ANA_NO_MERGE" not in core.guard_env(shipper), "ANA_NO_MERGE wrong")
+        os.environ["ANA_NO_MERGE"] = "1"
+        try:
+            check("ANA_NO_MERGE" not in core.guard_env(shipper), "a shipper inherited ANA_NO_MERGE")
+        finally:
+            del os.environ["ANA_NO_MERGE"]
+        check("Bash(git merge:*)" in core.engine_options(reviewer) and "Bash(git push:*)" in core.engine_options(reviewer), "reviewer not denied merge/push")
+        check("Bash(git merge:*)" not in core.engine_options(shipper), "shipper denied merge")
+        check("Testing a branch on a claimed dir" in core.run_context(reviewer, tmp), "devEnv agent not told the live-check protocol")
 
 
 def test_ask_resumes_latest_session() -> None:
@@ -858,6 +930,7 @@ def main() -> None:
     test_dispatch_and_reap()
     test_edit_claude_folders_opt_in()
     test_dev_env_claims()
+    test_live_check_guards()
     test_reap_posts_to_inbox()
     test_ask_resumes_latest_session()
     test_dispatch_log()

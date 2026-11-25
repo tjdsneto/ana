@@ -138,7 +138,7 @@ def registry_projects(registry: Path) -> list[tuple[str, Path]]:
 # written for a newer daemon (say, a gate this one does not know) must not run with the gate dropped.
 AGENT_KEYS = {
     "name", "description", "enabled", "essential", "engine", "model", "allowedTools", "editClaudeFolders",
-    "devEnv", "triggerSchedule", "triggerState", "requiresState", "requiresMissing", "requiresFields", "retries",
+    "devEnv", "mayMerge", "triggerSchedule", "triggerState", "requiresState", "requiresMissing", "requiresFields", "retries",
 }
 
 
@@ -279,10 +279,15 @@ def run_post(run: dict, meta: dict) -> dict:
 
 def post_to_inbox(config: dict, run: dict, meta: dict) -> str:
     """Post a finished run to the inbox when `inbox` is configured. Returns the entry id or the error."""
+    return post_entry(config, Path(run["runDir"]).parents[2], run_post(run, meta))
+
+
+def post_entry(config: dict, root: Path, entry: dict) -> str:
+    """Post one entry to the `inbox` command as script `autopilot`. Returns the entry id or the error."""
     import subprocess
 
-    request = json.dumps(run_post(run, meta))
-    root = str(Path(run["runDir"]).parents[2])
+    request = json.dumps(entry)
+    root = str(root)
     try:
         out = subprocess.run(
             [*config["inbox"], "post", "--script", "autopilot", "--cwd", root],
@@ -350,7 +355,7 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
             if usage:
                 meta["usage"] = usage
             if config is not None:
-                release_leftovers(config, run, meta)
+                settle_claims(config, run, meta)
             if config and config.get("inbox") and "inboxPost" not in meta:
                 meta["inboxPost"] = post_to_inbox(config, run, meta)
             outcome = "lost" if code is None else ("finished" if code == "0" and (run_dir / "report.md").is_file() else "failed")
@@ -430,7 +435,22 @@ def run_context(agent: Agent, run_dir: Path) -> str:
                   f"(add `--branch <branch>` when you test one), and free it with `{CLI} release <dir>` as soon as you are done, "
                   "also when you stop early. The command names this run's session and process for you; never call `dev-env` "
                   "yourself. A refused claim means the dir is busy: do not wait or force it; say so in your report, and a "
-                  "later run tries again. Whatever you leave claimed is released when this run ends.\n")
+                  "later run tries again. Whatever you leave claimed is released when this run ends.\n"
+                  "\n### Testing a branch on a claimed dir\n\n"
+                  "When your prompt has you check a branch live on a claimed checkout, do all of it, in this order:\n\n"
+                  "1. Preflight, and release and report instead if any of it fails: the checkout is on its default branch and "
+                  "clean; nothing is mid-step there (your project says how to tell); the branch adds no migration or other "
+                  "change that checking out the default branch again would not undo.\n"
+                  "2. `git -C <dir> checkout --detach <branch tip>`.\n"
+                  "3. Rebuild only what the branch touched (`git diff --name-only <base>...<tip>`), the way your project says.\n"
+                  "4. Run the checks your item names, with a time limit, and keep the evidence in this run's folder.\n"
+                  "5. Restore: check out the branch the checkout was on, rebuild the same parts, and confirm it is healthy.\n"
+                  f"6. `{CLI} release <dir>`. It refuses while the checkout is not back where you claimed it.\n\n"
+                  "Never merge, push or commit there. If you cannot restore it, say so first in your report; when the run "
+                  "ends with the checkout elsewhere, Tiago gets an urgent inbox entry.\n")
+    if not agent.flag("mayMerge"):
+        extra += ("\nYou may not merge or push (`git merge`, `git push`, `gh pr merge`); only the project's shipper does. "
+                  "A hook refuses them.\n")
     paste = agent.meta.get("engine", "claude") != "claude"
     return Template(PREAMBLE.read_text()).safe_substitute(
         agent=agent.name, project=agent.project, root=agent.root, agent_file=agent.path, run_dir=run_dir,
@@ -460,10 +480,12 @@ def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None 
     the agent's opt-in to edit the project's .claude/skills|commands|agents folders, and names the run's
     session and folder for `autopilot claim`. ANA_RUN_PID is set by whoever owns the run's process."""
     env = {**os.environ, "ANA_AGENT": agent.name, "ANA_PROJECT": agent.project, "ANA_ROOT": str(agent.root)}
-    for key in ("ANA_EDIT_CLAUDE_FOLDERS", *RUN_ENV):
+    for key in ("ANA_EDIT_CLAUDE_FOLDERS", "ANA_NO_MERGE", *RUN_ENV):
         env.pop(key, None)  # never inherited from whoever started the daemon
     if agent.flag("editClaudeFolders"):
         env["ANA_EDIT_CLAUDE_FOLDERS"] = "1"
+    if not agent.flag("mayMerge"):
+        env["ANA_NO_MERGE"] = "1"  # the agent-guard refuses git merge, git push and gh pr merge
     if session_id:
         env["ANA_SESSION_ID"] = session_id
     if run_dir:
@@ -474,6 +496,11 @@ def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None 
 # ---------- claiming a runnable dir (Watts's dev-env) ----------
 
 CLI = HERE / "autopilot"
+
+
+# Denied to every agent without `mayMerge: true`. Prefix rules catch the plain forms; the agent-guard hook
+# (ANA_NO_MERGE) parses the rest, such as `git -C repo merge`.
+NO_MERGE_RULES = ["Bash(git merge:*)", "Bash(git push:*)", "Bash(gh pr merge:*)"]
 
 
 def dev_env_tools() -> list[str]:
@@ -488,8 +515,41 @@ def _run_env(env: dict) -> tuple[str, str, Path]:
     return env["ANA_SESSION_ID"], env["ANA_RUN_PID"], Path(env["ANA_RUN_DIR"])
 
 
-def _claims(run_dir: Path) -> list[str]:
-    return load_json(run_dir / "claims.json", [])
+def _claims(run_dir: Path) -> list[dict]:
+    """The run's claims: {dir, ref, sha, released}. An older run folder holds bare dir strings."""
+    return [c if isinstance(c, dict) else {"dir": c} for c in load_json(run_dir / "claims.json", [])]
+
+
+def checkout_state(directory: str) -> tuple[str | None, str | None]:
+    """(symbolic ref, commit) of a git checkout: ("refs/heads/master", sha), (None, sha) when detached, and
+    (None, None) for a dir that is not a git checkout."""
+    import subprocess
+
+    def git(*args: str) -> str | None:
+        try:
+            out = subprocess.run(["git", "-C", directory, *args], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else None
+
+    return git("symbolic-ref", "-q", "HEAD"), git("rev-parse", "HEAD")
+
+
+def restored(entry: dict) -> tuple[bool, str]:
+    """Whether a claimed checkout is back where it was claimed, and where it is now. A checkout claimed on a
+    branch must be on that branch again (its tip may have moved, as after a merge); one claimed detached, on
+    that commit. A dir that was not a git checkout has nothing to restore."""
+    if not entry.get("ref") and not entry.get("sha"):
+        return True, ""
+    ref, sha = checkout_state(entry["dir"])
+    here = ref or (f"detached at {sha[:12]}" if sha else "unreadable")
+    if entry.get("ref"):
+        return ref == entry["ref"], here
+    return ref is None and sha == entry.get("sha"), here
+
+
+def _where(entry: dict) -> str:
+    return entry.get("ref") or f"commit {str(entry.get('sha'))[:12]}"
 
 
 def _dev_env(config: dict, *args: str) -> tuple[int, str]:
@@ -519,34 +579,67 @@ def claim(config: dict, env: dict, directory: str, task: str, branch: str | None
         args += ["--branch", branch]
     code, out = _dev_env(config, *args)
     if code == 0:
-        claims = _claims(run_dir)
-        if directory not in claims:
-            save_json(run_dir / "claims.json", [*claims, directory])
+        # Where the checkout is now is where it must be again before it is released (the restore ref).
+        ref, sha = checkout_state(directory)
+        claims = [c for c in _claims(run_dir) if not (c["dir"] == directory and not c.get("released"))]
+        save_json(run_dir / "claims.json", [*claims, {"dir": directory, "ref": ref, "sha": sha, "released": False}])
     return code, out
 
 
 def release(config: dict, env: dict, directory: str) -> tuple[int, str]:
-    """Release a dir this run claimed (`dev-env release`, which also dials the next waiter)."""
+    """Release a dir this run claimed (`dev-env release`, which also dials the next waiter). Refused while the
+    checkout is not back on the ref it was claimed on, so a live check cannot hand on a checkout left on a branch."""
     session_id, _, run_dir = _run_env(env)
     directory = os.path.abspath(os.path.expanduser(directory))
+    claims = _claims(run_dir)
+    entry = next((c for c in claims if c["dir"] == directory and not c.get("released")), None)
+    if entry is not None:
+        ok, here = restored(entry)
+        if not ok:
+            return 3, (f"REFUSED: {directory} is on {here}, not {_where(entry)} where this run claimed it. "
+                       f"Check out {_where(entry)} again (and rebuild what you changed), then release.")
     code, out = _dev_env(config, "release", directory, "--who", session_id)
-    if code == 0:
-        save_json(run_dir / "claims.json", [d for d in _claims(run_dir) if d != directory])
+    if code == 0 and entry is not None:
+        entry["released"] = True
+        save_json(run_dir / "claims.json", claims)
     return code, out
 
 
-def release_leftovers(config: dict, run: dict, meta: dict) -> None:
-    """Release what a finished run claimed and did not release, and record it in meta.json."""
+def settle_claims(config: dict, run: dict, meta: dict) -> None:
+    """When a run ends: release what it still holds, and report urgently any checkout it left away from where
+    it claimed it (a live check that crashed mid-way), so nobody builds on a checkout left on a branch.
+    The release happens either way; dev-env's reaper would free a dead holder anyway, and every claimer's
+    preflight refuses a checkout that is not on its default branch."""
     run_dir = Path(run["runDir"])
     claims = _claims(run_dir)
-    if not claims or not run.get("sessionId"):
+    held = [c for c in claims if not c.get("released")]
+    if not held or not run.get("sessionId"):
         return
-    released = []
-    for directory in claims:
-        code, _ = _dev_env(config, "release", directory, "--who", run["sessionId"])
-        released.append({"dir": directory, "exitCode": code})
+    released, left = [], []
+    for entry in held:
+        ok, here = restored(entry)
+        if not ok:
+            left.append({"dir": entry["dir"], "claimedOn": _where(entry), "leftOn": here})
+        code, _ = _dev_env(config, "release", entry["dir"], "--who", run["sessionId"])
+        released.append({"dir": entry["dir"], "exitCode": code})
+        entry["released"] = True
     meta["claimsReleased"] = meta.get("claimsReleased", []) + released
-    save_json(run_dir / "claims.json", [])
+    save_json(run_dir / "claims.json", claims)
+    if not left:
+        return
+    meta["checkoutsLeft"] = meta.get("checkoutsLeft", []) + left
+    lines = [f"- `{c['dir']}` is on {c['leftOn']}; it was claimed on {c['claimedOn']}" for c in left]
+    request = {
+        "title": f"{run['project']}/{run['agent']} left a checkout off its branch",
+        "summary": "A run ended with a checkout it claimed not restored:\n" + "\n".join(lines)
+                   + "\n\nIt has been released. Restore it (check out the branch, rebuild) before anyone builds on it.",
+        "detail": f"Run folder: `{run_dir}`",
+        "priority": "urgent",
+    }
+    if config.get("inbox"):
+        meta["checkoutAlert"] = post_entry(config, run_dir.parents[2], request)
+    log_event(config, {"event": "checkout.left", "project": run["project"], "agent": run["agent"],
+                       "runDir": str(run_dir), "checkouts": left, "inboxPost": meta.get("checkoutAlert")})
 
 
 def engine_options(agent: Agent) -> list[str]:
@@ -558,7 +651,8 @@ def engine_options(agent: Agent) -> list[str]:
     ana_tools = ANA_TOOLS + (dev_env_tools() if agent.flag("devEnv") else [])
     opts += ["--allowedTools", *tools, *(t for t in ana_tools if t not in tools)]
     if agent.meta.get("engine", "claude") == "claude":
-        opts += ["--disallowedTools", *guard_rules(agent)]
+        no_merge = [] if agent.flag("mayMerge") else NO_MERGE_RULES
+        opts += ["--disallowedTools", *guard_rules(agent), *no_merge]
     return opts
 
 
