@@ -13,7 +13,7 @@
       "name": "cockpit",
       "layout": "local",
       "appliedVersion": 1,
-      "appliedAt": "2026-11-18"
+      "appliedAt": "2026-11-25"
     },
     {
       "path": "/Users/tjdsneto/projects/tjdsneto-setup",
@@ -27,56 +27,56 @@
       "name": "tray",
       "layout": "local",
       "appliedVersion": 1,
-      "appliedAt": "2026-11-18"
+      "appliedAt": "2026-11-25"
     },
     {
       "path": "/Users/tjdsneto/projects/goflow",
       "name": "goflow",
       "layout": "local",
       "appliedVersion": 1,
-      "appliedAt": "2026-11-18"
+      "appliedAt": "2026-11-25"
     },
     {
       "path": "/Users/tjdsneto/projects/atlas",
       "name": "atlas",
       "layout": "local",
       "appliedVersion": 1,
-      "appliedAt": "2026-11-18"
+      "appliedAt": "2026-11-25"
     },
     {
       "path": "/Users/tjdsneto/projects/obra-manager",
       "name": "obra-manager",
       "layout": "wrapper",
       "appliedVersion": 1,
-      "appliedAt": "2026-11-18"
+      "appliedAt": "2026-11-25"
     },
     {
       "path": "/Users/tjdsneto/projects/home-finance-web",
       "name": "home-finance-web",
       "layout": "local",
       "appliedVersion": 1,
-      "appliedAt": "2026-11-18"
+      "appliedAt": "2026-11-25"
     },
     {
       "path": "/Users/tjdsneto/projects/tjdsneto-infra",
       "name": "tjdsneto-infra",
       "layout": "wrapper",
       "appliedVersion": 1,
-      "appliedAt": "2026-11-18"
+      "appliedAt": "2026-11-25"
     },
     {
       "path": "/Users/tjdsneto/projects/ana",
       "name": "ana",
       "layout": "local",
       "appliedVersion": 1,
-      "appliedAt": "2026-11-18"
+      "appliedAt": "2026-11-25"
     },
     {
       "path": "/Users/tjdsneto/projects/agent-tools",
       "name": "agent-tools",
       "layout": "local",
       "appliedVersion": 1,
-      "appliedAt": "2026-11-19"
+      "appliedAt": "2026-11-25"
     }
   ]
 }
