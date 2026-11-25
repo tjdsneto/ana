@@ -290,6 +290,52 @@ def test_item_project_cap() -> None:
         check(got.get("proj/c") == "fire", f"held agent did not fire once a slot freed: {got}")
 
 
+def test_busy_claim_retries() -> None:
+    """A run whose claim found the checkout busy (dev-env 2 or 3) is retried with a growing wait even though
+    its items did not change, without counting as a failure; a run that got its claim clears it."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"shipper": {"triggerState": "review", "devEnv": "true"}})
+        config["busyRetryMinutes"] = 10
+        item = root / ".ana" / "issues" / "0001-x.md"
+        item.write_text(core.ana_items.dump({"id": "0001", "title": "x", "state": "review"}, "\n"))
+        state = core.empty_state()
+        state["lastItems"] = {"proj/shipper": core.items_fingerprint([item])}
+
+        def end_run(claims: list, ended: datetime) -> None:
+            run_dir = tmp / f"run-{len(list(tmp.glob('run-*')))}"
+            run_dir.mkdir()
+            (run_dir / "exit_code").write_text("0\n")
+            (run_dir / "report.md").write_text("main was busy\n")
+            core.save_json(run_dir / "claims.json", claims)
+            core.save_json(run_dir / "meta.json", {"ended": ended.isoformat(timespec="seconds")})
+            state["running"] = [{"project": "proj", "agent": "shipper", "runDir": str(run_dir), "pid": 1, "sessionId": "s"}]
+            core.reap(state, {})
+
+        def decide(when: datetime) -> core.Decision:
+            real, core.dispatch = core.dispatch, lambda *a, **k: {}
+            try:
+                return core.tick(config, state, registry, when)[0]
+            finally:
+                core.dispatch = real
+
+        busy = [{"dir": "/x/main", "busy": 2}]
+        end_run(busy, at(-1, "21:00"))
+        check("proj/shipper" not in state.get("failures", {}), "a busy checkout counted as a failure")
+        d = decide(at(-1, "21:05"))
+        check(d.action == "wait" and "busy" in d.reason and "21:10" in d.reason, f"busy retry not scheduled: {d}")
+        d = decide(at(-1, "21:10"))
+        check(d.action == "fire" and "busy" in d.reason, f"busy retry did not fire: {d}")
+        end_run(busy, at(-1, "21:11"))
+        d = decide(at(-1, "21:25"))
+        check(d.action == "wait" and "21:31" in d.reason, f"second busy retry did not wait twice as long: {d}")
+        # It got the checkout this time: no more busy retries.
+        end_run([{"dir": "/x/main", "busy": 2}, {"dir": "/x/main", "ref": "refs/heads/master", "released": True}], at(-1, "21:40"))
+        check("proj/shipper" not in state.get("busy", {}), "a run that got its claim is still marked busy")
+        d = decide(at(-1, "23:00"))
+        check(d.action == "wait" and "unchanged" in d.reason, f"retried after a run that got its claim: {d}")
+
+
 def test_item_retries() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -482,7 +528,7 @@ def test_edit_claude_folders_opt_in() -> None:
 
 def held(run_dir: Path) -> list[str]:
     """The dirs a run still holds, from its claims.json."""
-    return [c["dir"] for c in json.loads((run_dir / "claims.json").read_text()) if not c.get("released")]
+    return [c["dir"] for c in json.loads((run_dir / "claims.json").read_text()) if not c.get("released") and "busy" not in c]
 
 
 def test_dev_env_claims() -> None:
@@ -928,6 +974,7 @@ def main() -> None:
     test_item_field_checks()
     test_item_project_cap()
     test_item_retries()
+    test_busy_claim_retries()
     test_preamble()
     test_child_repo_links()
     test_dispatch_and_reap()

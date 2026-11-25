@@ -367,6 +367,14 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
                 # Consecutive failures, so an item-triggered agent knows when to retry and when to give up.
                 failures[key] = {"count": failures.get(key, {}).get("count", 0) + 1, "at": meta["ended"]}
                 meta["failureCounted"] = True
+            # A run that found the checkout it needed busy is retried later (item_trigger), not counted as failed.
+            busy = busy_dirs(run_dir)
+            if busy:
+                previous = state.setdefault("busy", {}).get(key, {})
+                state["busy"][key] = {"count": previous.get("count", 0) + 1, "at": meta["ended"], "dir": busy[0]}
+                meta["busy"] = busy
+            else:
+                state.get("busy", {}).pop(key, None)
             if config and config.get("dispatchLog") and not meta.get("endLogged"):
                 log_event(config, {
                     "event": "run.end", "project": run["project"], "agent": run["agent"], "runDir": str(run_dir),
@@ -519,9 +527,25 @@ def _run_env(env: dict) -> tuple[str, str, Path]:
     return env["ANA_SESSION_ID"], env["ANA_RUN_PID"], Path(env["ANA_RUN_DIR"])
 
 
+# dev-env claim's exit codes for a dir that is claimed by someone else (2) or a kind at its cap (3).
+DEV_ENV_BUSY = (2, 3)
+
+
 def _claims(run_dir: Path) -> list[dict]:
-    """The run's claims: {dir, ref, sha, released}. An older run folder holds bare dir strings."""
+    """The run's claims: {dir, ref, sha, released}, or {dir, busy} for a claim refused as busy. An older run
+    folder holds bare dir strings."""
     return [c if isinstance(c, dict) else {"dir": c} for c in load_json(run_dir / "claims.json", [])]
+
+
+def _holds(entry: dict) -> bool:
+    return not entry.get("released") and "busy" not in entry
+
+
+def busy_dirs(run_dir: Path) -> list[str]:
+    """Dirs this run found busy and never got."""
+    claims = _claims(run_dir)
+    got = {c["dir"] for c in claims if "busy" not in c}
+    return sorted({c["dir"] for c in claims if "busy" in c} - got)
 
 
 def checkout_state(directory: str) -> tuple[str | None, str | None]:
@@ -585,8 +609,11 @@ def claim(config: dict, env: dict, directory: str, task: str, branch: str | None
     if code == 0:
         # Where the checkout is now is where it must be again before it is released (the restore ref).
         ref, sha = checkout_state(directory)
-        claims = [c for c in _claims(run_dir) if not (c["dir"] == directory and not c.get("released"))]
+        claims = [c for c in _claims(run_dir) if not (c["dir"] == directory and _holds(c))]
         save_json(run_dir / "claims.json", [*claims, {"dir": directory, "ref": ref, "sha": sha, "released": False}])
+    elif code in DEV_ENV_BUSY:
+        # Recorded so the daemon retries this agent later: its items did not change, but the checkout may free.
+        save_json(run_dir / "claims.json", [*_claims(run_dir), {"dir": directory, "busy": code}])
     return code, out
 
 
@@ -596,7 +623,7 @@ def release(config: dict, env: dict, directory: str) -> tuple[int, str]:
     session_id, _, run_dir = _run_env(env)
     directory = os.path.abspath(os.path.expanduser(directory))
     claims = _claims(run_dir)
-    entry = next((c for c in claims if c["dir"] == directory and not c.get("released")), None)
+    entry = next((c for c in claims if c["dir"] == directory and _holds(c)), None)
     if entry is not None:
         ok, here = restored(entry)
         if not ok:
@@ -616,7 +643,7 @@ def settle_claims(config: dict, run: dict, meta: dict) -> None:
     preflight refuses a checkout that is not on its default branch."""
     run_dir = Path(run["runDir"])
     claims = _claims(run_dir)
-    held = [c for c in claims if not c.get("released")]
+    held = [c for c in claims if _holds(c)]
     if not held or not run.get("sessionId"):
         return
     released, left = [], []
@@ -909,8 +936,16 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
     if unchanged:
         failed = state.get("failures", {}).get(agent.key)
         tries = int(agent.meta.get("retries", 3))
+        busy = state.get("busy", {}).get(agent.key)
         if retry_due is not None:
             reason = f"retry {agent.cron.expr} due {retry_due:%Y-%m-%d %H:%M}"
+        elif busy:
+            # 10, 20, 40 minutes, then hourly, until a run gets the checkout it needs.
+            wait = timedelta(minutes=min(int(config.get("busyRetryMinutes", 10)) * 2 ** (busy["count"] - 1), 60))
+            at = datetime.fromisoformat(busy["at"]) + wait
+            if now < at:
+                return Decision(agent.key, "wait", f"{busy['dir']} was busy; retry at {at:%H:%M}")
+            reason = f"retry: {busy['dir']} was busy"
         elif failed and failed["count"] <= tries:
             wait = timedelta(minutes=int(config.get("retryAfterMinutes", 15)) * 2 ** (failed["count"] - 1))
             at = datetime.fromisoformat(failed["at"]) + wait
