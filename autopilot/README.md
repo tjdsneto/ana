@@ -12,6 +12,7 @@ Dependency-free Python, like `agent-layer/`. Item files are read with `agent-lay
 | `service.py` | the macOS LaunchAgent `com.tjdsneto.autopilot` that keeps the daemon running from login |
 | `autopilot_core.py` | intensity, agent files, due checks, dispatch, run records |
 | `cron.py` | five-field cron expressions |
+| `preamble.md` | what every ana agent is told at dispatch, filled in per run: the project's `boundaries.md` (pasted), the recurring mistakes, where the report and documents go, and how to ask Tiago (the `agent-inbox` skill's "Unattended agents" rules). An agent's own `agent.md` says only its role in its project. Every agent may also use `date` and `agt inbox ask|get|wait|reply`, whatever its `allowedTools` say |
 | `config.json` | intensity presets, the schedule, how each engine is launched, and the `inbox` command runs are posted to |
 | `state/` | gitignored: manual override, when each agent last fired, running runs |
 | `test_autopilot.py` | contract tests; the engine is a fake script |

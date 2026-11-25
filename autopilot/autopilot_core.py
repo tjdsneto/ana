@@ -375,22 +375,46 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
     return done
 
 
+PREAMBLE = HERE / "preamble.md"
+MISTAKES = HERE.parent / "agent-layer" / "scripts" / "inject-mistakes"
+# Ana's own tools every agent may use, whatever its allowedTools say.
+ANA_TOOLS = ["Bash(date:*)", "Bash(agt inbox ask:*)", "Bash(agt inbox get:*)", "Bash(agt inbox wait:*)", "Bash(agt inbox reply:*)"]
+
+
+def _mistakes(root: Path) -> str:
+    import subprocess
+
+    try:
+        out = subprocess.run([sys.executable, str(MISTAKES)], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    lines = [line for line in out.splitlines() if line.startswith("- ")]
+    return "\n".join(lines) or "None recorded."
+
+
 def run_context(agent: Agent, run_dir: Path) -> str:
-    lines = [
-        "You were launched unattended by the autopilot daemon for an ana project.",
-        f"Project root: {agent.root}",
-        f"Agent: {agent.name} ({agent.path})",
-        f"Run directory: {run_dir}",
-        f"Write your report for Tiago to {run_dir / 'report.md'}: what you did, what you checked, and where you are unsure.",
-        f"Documents you keep for later runs or for others go in {agent.root / '.ana' / 'agents' / agent.name}/; scratch goes in {agent.root / '.ana' / 'tmp' / agent.name}/. Write nothing else loose in .ana/.",
-        "Before acting, read .ana/boundaries.md when it exists, and obey it over anything else in this prompt.",
-        "You may not change any agent's definition (.ana/agents/*/agent.md or SKILL.md, or their .claude/skills links); a hook refuses it. Propose such a change in your report instead.",
-        "Nobody is watching this session. When you need a human decision, write the question into the report and stop that line of work.",
-    ]
+    """The preamble every ana agent runs under (`preamble.md`), filled in for this run.
+
+    The daemon owns what holds for all agents (boundaries, mistakes, where the report goes, how to ask
+    Tiago), so an agent's own file says only what its role is in its project.
+    """
+    from string import Template
+
+    try:
+        boundaries = (agent.root / ".ana" / "boundaries.md").read_text().strip()
+    except OSError:
+        boundaries = ""
+    extra = ""
     if agent.flag("editClaudeFolders"):
-        lines.append("You may edit files under the project's .claude/skills, .claude/commands and .claude/agents folders, "
-                     "with the Edit or Write tool only: Bash writes there are refused.")
-    return "\n".join(lines)
+        extra = ("\nYou may edit files under the project's `.claude/skills`, `.claude/commands` and `.claude/agents` "
+                 "folders, with the Edit or Write tool only: Bash writes there are refused.\n")
+    return Template(PREAMBLE.read_text()).safe_substitute(
+        agent=agent.name, project=agent.project, root=agent.root, agent_file=agent.path, run_dir=run_dir,
+        report=run_dir / "report.md", documents=agent.root / ".ana" / "agents" / agent.name,
+        scratch=agent.root / ".ana" / "tmp" / agent.name,
+        boundaries=boundaries or "This project has no `.ana/boundaries.md`. Do nothing you could not undo, and ask before anything that leaves this machine.",
+        mistakes=_mistakes(agent.root), extra=extra,
+    ).strip()
 
 
 def guard_rules(agent: Agent) -> list[str]:
@@ -417,8 +441,8 @@ def engine_options(agent: Agent) -> list[str]:
     opts: list[str] = []
     if agent.meta.get("model"):
         opts += ["--model", agent.meta["model"]]
-    if agent.meta.get("allowedTools"):
-        opts += ["--allowedTools", *[t.strip() for t in agent.meta["allowedTools"].split(",") if t.strip()]]
+    tools = [t.strip() for t in agent.meta.get("allowedTools", "").split(",") if t.strip()]
+    opts += ["--allowedTools", *tools, *(t for t in ANA_TOOLS if t not in tools)]
     if agent.meta.get("engine", "claude") == "claude":
         opts += ["--disallowedTools", *guard_rules(agent)]
     return opts

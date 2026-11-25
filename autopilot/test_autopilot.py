@@ -343,6 +343,28 @@ def test_item_retries() -> None:
         check(decide(at(0, "00:30")).reason.endswith("unchanged since its last run"), "retried after a finished run")
 
 
+def test_preamble() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {"allowedTools": "Read, Bash(agt inbox get:*)"}, "bare": {}})
+        (root / ".ana" / "boundaries.md").write_text("# Boundaries\n\n- Never push.\n")
+        (root / ".ana" / "mistakes.json").write_text(json.dumps({"mistakes": [
+            {"slug": "x", "count": 4, "text": "Forgot to regenerate the index.", "scope": "project"}]}))
+        worker = core.find_agent(registry, "proj", "worker")
+        text = core.run_context(worker, tmp / "run")
+        check("- Never push." in text, "boundaries not pasted into the preamble")
+        check("$" not in text.replace("$(", ""), f"an unfilled placeholder: {text}")
+        check(str(tmp / "run" / "report.md") in text and "--script autopilot" in text, "report path or ask rule missing")
+        check("regenerate the index" in text, f"project mistakes not in the preamble: {text[text.find('Mistakes'):][:400]}")
+        cmd = core.build_command(config, worker, "sid", tmp / "run")
+        tools = cmd[cmd.index("--allowedTools") + 1:cmd.index("--disallowedTools")]
+        check(tools.count("Bash(agt inbox get:*)") == 1 and "Bash(agt inbox ask:*)" in tools, f"ana tools not added once: {tools}")
+        bare = core.build_command(config, core.find_agent(registry, "proj", "bare"), "sid", tmp / "run")
+        check("Bash(agt inbox ask:*)" in bare, f"an agent without allowedTools cannot ask: {bare}")
+        (root / ".ana" / "boundaries.md").unlink()
+        check("no `.ana/boundaries.md`" in core.run_context(core.find_agent(registry, "proj", "bare"), tmp / "run"), "missing boundaries not said")
+
+
 def test_dispatch_and_reap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -705,6 +727,7 @@ def main() -> None:
     test_item_field_checks()
     test_item_project_cap()
     test_item_retries()
+    test_preamble()
     test_dispatch_and_reap()
     test_edit_claude_folders_opt_in()
     test_reap_posts_to_inbox()
