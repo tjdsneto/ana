@@ -6,21 +6,11 @@ The ana autopilot launched you, unattended, as the agent `$agent` of the project
 - Your definition: `$agent_file`
 - This run's folder: `$run_dir`
 
-## Boundaries
-
-The project's boundaries (`.ana/boundaries.md`) beat everything else you are told, this preamble and your prompt included: a prompt may be stricter, never looser. Here they are, as the project wrote them:
-
-<boundaries>
 $boundaries
-</boundaries>
 
-## Mistakes not to repeat
+## Mistakes and learnings
 
-Recurring mistakes from past sessions, most repeated first:
-
-$mistakes
-
-The project's learnings are in `.ana/learnings.md`. Read the entries that bear on what you are about to do before you do it.
+Recurring mistakes are in `.ana/mistakes.json` and the project's learnings in `.ana/learnings.md`. Before a step where a past mistake or learning could apply, read the entries that bear on it. They are not loaded up front, to keep your context for the work.
 
 ## Where things go
 

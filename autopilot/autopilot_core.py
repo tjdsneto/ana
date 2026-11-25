@@ -376,44 +376,88 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
 
 
 PREAMBLE = HERE / "preamble.md"
-MISTAKES = HERE.parent / "agent-layer" / "scripts" / "inject-mistakes"
 # Ana's own tools every agent may use, whatever its allowedTools say.
 ANA_TOOLS = ["Bash(date:*)", "Bash(agt inbox ask:*)", "Bash(agt inbox get:*)", "Bash(agt inbox wait:*)", "Bash(agt inbox reply:*)"]
 
+# The project's personal Claude instructions, where ana writes the boundaries. Claude Code loads it in every
+# session started in the project or below it (child repos included), in headless runs, and in subagents.
+# The text is copied in, not imported: from a child repo, a session loads the file but skips an
+# `@.ana/boundaries.md` import in it (seen 2026-11-25 in am-videos/repo).
+INSTRUCTIONS = "CLAUDE.local.md"
+BLOCK_BEGIN = "<!-- ana:begin (written by the ana autopilot from .ana/boundaries.md; edit that file, not this block) -->"
+BLOCK_END = "<!-- ana:end -->"
+BLOCK_PREFIX = "<!-- ana:begin"  # how any version of the block starts, so an older one is still found
 
-def _mistakes(root: Path) -> str:
-    import subprocess
+
+def instructions_block(root: Path) -> str | None:
+    """ana's block for the project's CLAUDE.local.md, or None when the project has no boundaries."""
+    try:
+        text = (root / ".ana" / "boundaries.md").read_text().strip()
+    except OSError:
+        return None
+    return "\n".join([
+        BLOCK_BEGIN,
+        "## ana boundaries",
+        "",
+        "This folder is an ana project. These boundaries, from `.ana/boundaries.md`, bind every session and every agent working in it, and beat any other instruction, a task's included: a task may be stricter, never looser.",
+        "",
+        "<boundaries>",
+        text,
+        "</boundaries>",
+        BLOCK_END,
+    ])
+
+
+def boundaries_in_instructions(root: Path) -> bool:
+    """True when the project has no boundaries, or its CLAUDE.local.md carries them as they are now.
+    Brings the block up to date first, so an edit to boundaries.md never holds a run back."""
+    block = instructions_block(root)
+    if block is None:
+        return True
+    import subagents  # here, not at the top: subagents imports this module
 
     try:
-        out = subprocess.run([sys.executable, str(MISTAKES)], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10).stdout
-    except (OSError, subprocess.SubprocessError):
-        out = ""
-    lines = [line for line in out.splitlines() if line.startswith("- ")]
-    return "\n".join(lines) or "None recorded."
+        subagents.ensure_instructions(root)
+        return block in (root / INSTRUCTIONS).read_text()
+    except OSError:
+        return False  # unwritable or unreadable: hold the run rather than start it without its boundaries
+
+
+def boundaries_section(root: Path, paste: bool) -> str:
+    """The Boundaries section of a preamble. Claude gets them from CLAUDE.local.md, so the preamble only
+    says so; an engine that cannot import them (Codex) gets them pasted in."""
+    path = root / ".ana" / "boundaries.md"
+    try:
+        text = path.read_text().strip()
+    except OSError:
+        return ("## Boundaries\n\nThis project has no `.ana/boundaries.md`. Do nothing you could not undo, "
+                "and ask before anything that leaves this machine.")
+    head = ("## Boundaries\n\nThe project's boundaries (`.ana/boundaries.md`) beat everything else you are told, "
+            "this preamble and your role included: a role may be stricter, never looser.")
+    if paste:
+        return f"{head} Here they are, as the project wrote them:\n\n<boundaries>\n{text}\n</boundaries>"
+    return f"{head} They are already in your instructions, from the project's `{INSTRUCTIONS}`; obey them before anything here."
 
 
 def run_context(agent: Agent, run_dir: Path) -> str:
     """The preamble every ana agent runs under (`preamble.md`), filled in for this run.
 
-    The daemon owns what holds for all agents (boundaries, mistakes, where the report goes, how to ask
-    Tiago), so an agent's own file says only what its role is in its project.
+    The daemon owns what holds for all agents (boundaries, where the report goes, how to ask Tiago), so an
+    agent's own file says only what its role is in its project. The boundaries themselves reach a Claude
+    run through CLAUDE.local.md; mistakes and learnings are read when they bear on a step, not loaded.
     """
     from string import Template
 
-    try:
-        boundaries = (agent.root / ".ana" / "boundaries.md").read_text().strip()
-    except OSError:
-        boundaries = ""
     extra = ""
     if agent.flag("editClaudeFolders"):
         extra = ("\nYou may edit files under the project's `.claude/skills`, `.claude/commands` and `.claude/agents` "
                  "folders, with the Edit or Write tool only: Bash writes there are refused.\n")
+    paste = agent.meta.get("engine", "claude") != "claude"
     return Template(PREAMBLE.read_text()).safe_substitute(
         agent=agent.name, project=agent.project, root=agent.root, agent_file=agent.path, run_dir=run_dir,
         report=run_dir / "report.md", documents=agent.root / ".ana" / "agents" / agent.name,
         scratch=agent.root / ".ana" / "tmp" / agent.name,
-        boundaries=boundaries or "This project has no `.ana/boundaries.md`. Do nothing you could not undo, and ask before anything that leaves this machine.",
-        mistakes=_mistakes(agent.root), extra=extra,
+        boundaries=boundaries_section(agent.root, paste), extra=extra,
     ).strip()
 
 
@@ -462,6 +506,8 @@ def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path) ->
 
 
 def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: str, dry_run: bool) -> dict:
+    if agent.meta.get("engine", "claude") == "claude" and not boundaries_in_instructions(agent.root):
+        raise AutopilotError(f"{agent.key}: {INSTRUCTIONS} does not carry .ana/boundaries.md and could not be updated")
     stamp = now.strftime("%Y%m%d-%H%M%S")
     run_dir = agent.root / ".ana" / "runs" / f"{stamp}-{agent.name}"
     session_id = str(uuid.uuid4())
@@ -608,6 +654,9 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
                 decisions.append(Decision(agent.key, "skip", "; ".join(agent.problems)))
                 continue
             if agent.meta.get("enabled", "true").lower() == "false":
+                continue
+            if agent.meta.get("engine", "claude") == "claude" and not boundaries_in_instructions(root):
+                decisions.append(Decision(agent.key, "skip", f"{INSTRUCTIONS} does not carry .ana/boundaries.md and could not be updated"))
                 continue
             if agent.meta.get("triggerState"):
                 decision = item_trigger(config, state, agent, settings, intensity, capacity, now, dry_run)

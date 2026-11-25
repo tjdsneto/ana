@@ -2,9 +2,10 @@
 
 For every agent (`.ana/agents/<name>/agent.md`) the project gets a generated subagent in each tool's own
 format: `.claude/agents/<name>.md` (Claude Code; Cursor reads that folder too) and
-`.codex/agents/<name>.toml` (Codex). Each holds the chat preamble (`preamble-chat.md`: the project's
-boundaries, the recurring mistakes, where things go) and then the agent's own prompt, so the agent file
-stays plain. A file this module wrote carries a marker line; a file without it is the project's own and
+`.codex/agents/<name>.toml` (Codex). Each holds the chat preamble (`preamble-chat.md`: boundaries,
+where mistakes and learnings are, where things go) and then the agent's own prompt, so the agent file
+stays plain. Claude gets the boundaries through the project's CLAUDE.local.md, where this module keeps
+a copy of `.ana/boundaries.md`; Codex stops at a child repo's root, so its file has them pasted in. A file this module wrote carries a marker line; a file without it is the project's own and
 is never touched. The daemon re-syncs every tick, so a changed agent file or boundaries.md reaches the
 subagents within a minute.
 
@@ -45,17 +46,12 @@ def description(agent: core.Agent) -> str:
     return f"This project's ana {agent.name}. {_summary(agent)}. Dispatch it for work in that role; it reports back when done."
 
 
-def instructions(agent: core.Agent) -> str:
+def instructions(agent: core.Agent, paste_boundaries: bool) -> str:
     """The chat preamble, filled in for this agent, then the agent's own prompt."""
-    try:
-        boundaries = (agent.root / ".ana" / "boundaries.md").read_text().strip()
-    except OSError:
-        boundaries = ""
     preamble = Template(CHAT_PREAMBLE.read_text()).safe_substitute(
         agent=agent.name, project=agent.project,
         documents=agent.root / ".ana" / "agents" / agent.name, scratch=agent.root / ".ana" / "tmp" / agent.name,
-        boundaries=boundaries or "This project has no `.ana/boundaries.md`. Do nothing you could not undo, and ask before anything that leaves this machine.",
-        mistakes=core._mistakes(agent.root),
+        boundaries=core.boundaries_section(agent.root, paste_boundaries),
     ).strip()
     return f"{preamble}\n\n{agent.prompt.strip()}\n"
 
@@ -77,7 +73,7 @@ def render_claude(agent: core.Agent) -> str:
         lines.append(f"tools: {', '.join(tool_names(agent))}")
     if agent.meta.get("model"):
         lines.append(f"model: {agent.meta['model']}")
-    lines += ["---", "", f"<!-- {MARKER.format(name=agent.name)} -->", "", instructions(agent)]
+    lines += ["---", "", f"<!-- {MARKER.format(name=agent.name)} -->", "", instructions(agent, paste_boundaries=False)]
     return "\n".join(lines)
 
 
@@ -88,7 +84,7 @@ def render_codex(agent: core.Agent) -> str:
         f"# {MARKER.format(name=agent.name)}\n"
         f"name = {json.dumps(agent.name)}\n"
         f"description = {json.dumps(description(agent), ensure_ascii=False)}\n"
-        f"developer_instructions = {json.dumps(instructions(agent), ensure_ascii=False)}\n"
+        f"developer_instructions = {json.dumps(instructions(agent, paste_boundaries=True), ensure_ascii=False)}\n"
     )
 
 
@@ -129,6 +125,41 @@ def _exclude(root: Path, rel_paths: list[str]) -> None:
         exclude.write_text("\n".join(lines + block + missing) + "\n")
 
 
+def ensure_instructions(root: Path) -> list[str]:
+    """Keep ana's block in the project's CLAUDE.local.md: present and matching `.ana/boundaries.md` while
+    the project has one, gone when it has none. Text outside the block is the project's own."""
+    path = root / core.INSTRUCTIONS
+    original = text = path.read_text() if path.is_file() else ""
+    # Every block of ours, older versions included, collapses into one: drop the first while there are several.
+    while text.count(core.BLOCK_PREFIX) > 1:
+        begin = text.find(core.BLOCK_PREFIX)
+        end = text.find(core.BLOCK_END, begin)
+        if end < 0:
+            break
+        text = text[:begin] + text[end + len(core.BLOCK_END):].lstrip("\n")
+    begin, end = text.find(core.BLOCK_PREFIX), text.find(core.BLOCK_END)
+    has_block = 0 <= begin < end
+    block = core.instructions_block(root)
+    if block is not None:
+        if has_block:
+            new = text[:begin] + block + text[end + len(core.BLOCK_END):]
+        else:
+            new = (text.rstrip("\n") + "\n\n" if text.strip() else "") + block + "\n"
+    elif not has_block:
+        return []  # no boundaries and no block of ours: the file, if any, is the project's own
+    else:
+        outside = text[:begin] + text[end + len(core.BLOCK_END):]
+        new = outside.strip("\n") + "\n" if outside.strip() else ""
+    if new == original:
+        return []
+    if new:
+        path.write_text(new)
+        _exclude(root, [core.INSTRUCTIONS])
+        return [f"wrote the boundaries into {path}"]
+    path.unlink()
+    return [f"removed {path} (no boundaries, nothing else in it)"]
+
+
 def _old_skill_link(link: Path, root: Path) -> bool:
     """True when the entry is a relay-skill link an earlier version made (into .ana/agents/)."""
     if not link.is_symlink():
@@ -164,7 +195,7 @@ def sync(project: str, root: Path) -> list[str]:
     # A broken agent file keeps its existing subagents; they are neither rewritten nor removed until fixed.
     known = {a.name for a in agents}
     good = [a for a in agents if not a.problems]
-    changes = _remove_old_skills(root)
+    changes = _remove_old_skills(root) + ensure_instructions(root)
     written: list[str] = []
     for folder, suffix in TARGETS:
         base = root / folder
@@ -192,6 +223,6 @@ def sync(project: str, root: Path) -> list[str]:
 def sync_all(registry: Path) -> list[str]:
     changes: list[str] = []
     for project, root in core.registry_projects(registry):
-        if (root / ".ana" / "agents").is_dir():
+        if (root / ".ana" / "agents").is_dir() or (root / ".ana" / "boundaries.md").is_file():
             changes += sync(project, root)
     return changes
