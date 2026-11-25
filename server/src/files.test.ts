@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { parseFrontmatter, readAgents, readRun, readRunDetail, runOutcome } from "./files.js"
+import { parseFrontmatter, readAgents, readProjectInfo, readRun, readRunDetail, runOutcome } from "./files.js"
 
 function project(): { name: string; path: string } {
 	const path = mkdtempSync(join(tmpdir(), "ana-files-"))
@@ -96,5 +96,34 @@ describe("readAgents", () => {
 		expect(mid).toMatchObject({ name: "mid", problem: "rename it to agent.md" })
 		expect(pm).toMatchObject({ name: "project-manager", description: "Plans", schedule: "0 20 * * 0", enabled: true, problem: null })
 		expect(worker).toMatchObject({ name: "worker", enabled: false, problem: "empty prompt" })
+	})
+})
+
+describe("readProjectInfo", () => {
+	it("counts agents and items by state, and sees the autopilot switch and the rules file", () => {
+		const p = project()
+		writeFileSync(join(p.path, ".ana", "settings.json"), JSON.stringify({ version: 1, autopilot: { enabled: true, maxAgents: 2 } }))
+		mkdirSync(join(p.path, ".ana", "agents", "worker"))
+		writeFileSync(join(p.path, ".ana", "agents", "worker", "agent.md"), "---\nname: worker\n---\ndo it\n")
+		mkdirSync(join(p.path, ".ana", "agents", "off"))
+		writeFileSync(join(p.path, ".ana", "agents", "off", "agent.md"), "---\nname: off\nenabled: false\n---\nx\n")
+		mkdirSync(join(p.path, ".ana", "issues"))
+		writeFileSync(join(p.path, ".ana", "issues", "0001-a.md"), '---\nid: "0001"\nstate: ready\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0002-b.md"), '---\nid: "0002"\nstate: ready\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "closed-0003-c.md"), '---\nid: "0003"\nstate: done\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "index.md"), "# index\n")
+		const info = readProjectInfo(p)
+		expect(info.present).toBe(true)
+		expect(info.autopilot).toEqual({ enabled: true, maxAgents: 2 })
+		expect(info.agents).toEqual({ total: 2, on: 1, broken: 0 })
+		expect(info.items).toEqual({ ready: 2, done: 1 })
+		expect(info.boundaries).toBe(false)
+		expect(info.rulesFile).toBe(false)
+	})
+
+	it("says a project whose folder lost its .ana is not present", () => {
+		const info = readProjectInfo({ name: "gone", path: join(tmpdir(), "ana-no-such-project") })
+		expect(info.present).toBe(false)
+		expect(info.agents.total).toBe(0)
 	})
 })

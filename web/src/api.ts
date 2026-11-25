@@ -89,6 +89,23 @@ export interface AgentRow {
 	lastDecision: { action: string; reason: string } | null
 }
 
+export interface ProjectRow {
+	name: string
+	path: string
+	layout: string
+	appliedVersion: number
+	appliedAt: string | null
+	protocolVersion: number | null
+	status: "current" | "behind" | "missing"
+	present: boolean
+	autopilot: { enabled: boolean; maxAgents: number | null }
+	agents: { total: number; on: number; broken: number }
+	items: Record<string, number>
+	boundaries: boolean
+	rulesFile: boolean
+	lastRun: { agent: string; name: string; started: string | null; outcome: Outcome } | null
+}
+
 export interface LogEvent {
 	id: string
 	ts: string

@@ -234,3 +234,63 @@ export function projectEnabled(project: Project): boolean {
 	const settings = readJson<{ autopilot?: { enabled?: boolean } }>(join(project.path, ".ana", "settings.json"), {})
 	return settings.autopilot?.enabled === true
 }
+
+export interface RegistryEntry {
+	name: string
+	path: string
+	layout: string
+	appliedVersion: number
+	appliedAt: string | null
+}
+
+export function readRegistryFull(path: string): { protocolVersion: number | null; projects: RegistryEntry[] } {
+	const data = readJson<{ protocolVersion?: number; projects?: Partial<RegistryEntry>[] }>(path, {})
+	return {
+		protocolVersion: typeof data.protocolVersion === "number" ? data.protocolVersion : null,
+		projects: (data.projects ?? []).map((p) => ({
+			name: p.name ?? "",
+			path: p.path ?? "",
+			layout: p.layout ?? "",
+			appliedVersion: typeof p.appliedVersion === "number" ? p.appliedVersion : 0,
+			appliedAt: p.appliedAt ?? null,
+		})),
+	}
+}
+
+export interface ProjectInfo {
+	present: boolean
+	autopilot: { enabled: boolean; maxAgents: number | null }
+	agents: { total: number; on: number; broken: number }
+	items: Record<string, number>
+	boundaries: boolean
+	rulesFile: boolean
+}
+
+const ITEM_FILE_RE = /^(?:closed-|deferred-)?\d{4}-.*\.md$/
+
+// What a project's own folder says about it: whether .ana/ is there, its autopilot switch, its agents, and its
+// items by state. Item files are read only for their frontmatter.
+export function readProjectInfo(project: Project): ProjectInfo {
+	const ana = join(project.path, ".ana")
+	const settings = readJson<{ autopilot?: { enabled?: boolean; maxAgents?: number } }>(join(ana, "settings.json"), {})
+	const agents = readAgents(project)
+	const items: Record<string, number> = {}
+	let files: string[] = []
+	try {
+		files = readdirSync(join(ana, "issues")).filter((f) => ITEM_FILE_RE.test(f))
+	} catch {
+		files = []
+	}
+	for (const file of files) {
+		const state = parseFrontmatter(readText(join(ana, "issues", file)) ?? "").meta.state ?? "unknown"
+		items[state] = (items[state] ?? 0) + 1
+	}
+	return {
+		present: existsSync(ana),
+		autopilot: { enabled: settings.autopilot?.enabled === true, maxAgents: settings.autopilot?.maxAgents ?? null },
+		agents: { total: agents.length, on: agents.filter((a) => a.enabled && !a.problem).length, broken: agents.filter((a) => a.problem).length },
+		items,
+		boundaries: existsSync(join(ana, "boundaries.md")),
+		rulesFile: existsSync(join(project.path, ".claude", "rules", "ana.md")),
+	}
+}
