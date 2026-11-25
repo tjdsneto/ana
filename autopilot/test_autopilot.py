@@ -81,7 +81,8 @@ def test_intensity() -> None:
 
 FAKE_ENGINE = f"""#!{sys.executable}
 import json, os, sys
-print(json.dumps({{"args": " ".join(sys.argv[1:]), "prompt": sys.stdin.read().strip(), "cwd": os.getcwd()}}))
+env = {{k: v for k, v in os.environ.items() if k.startswith("ANA_")}}
+print(json.dumps({{"args": " ".join(sys.argv[1:]), "prompt": sys.stdin.read().strip(), "cwd": os.getcwd(), "env": env}}))
 """
 
 
@@ -355,11 +356,33 @@ def test_dispatch_and_reap() -> None:
         check(str(run_dir) in out["args"], "run context does not name the run directory")
         # The engine starts in the project root, so relative permission rules (Edit(.ana/**)) resolve there.
         check(Path(out["cwd"]).resolve() == root.resolve(), f"engine did not start in the project root: {out['cwd']}")
+        # No agent may change an agent's definition: deny rules on every definition, and the guard's env.
+        agents_glob = f"//{str(root.resolve()).lstrip('/')}/.ana/agents/*"
+        check(f"--disallowedTools Edit({agents_glob}/agent.md) Edit({agents_glob}/SKILL.md)" in out["args"], f"definition deny rules missing: {out['args']}")
+        check(out["env"].get("ANA_AGENT") == "project-manager" and out["env"].get("ANA_PROJECT") == "proj", f"guard env missing: {out['env']}")
+        check("ANA_EDIT_CLAUDE_FOLDERS" not in out["env"], f"claude folders opened without the agent opting in: {out['env']}")
         finished = core.reap(state)
         check(len(finished) == 1 and state["running"] == [], "finished run not reaped")
         meta = json.loads((run_dir / "meta.json").read_text())
         check(meta["exitCode"] == "0" and meta["ended"] and meta["sessionId"] == run["sessionId"], f"meta not stamped: {meta}")
         check("inboxPost" not in meta, "posted to the inbox without an inbox command configured")
+
+
+def test_edit_claude_folders_opt_in() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        root, registry, config = make_world(Path(t), {"worker": {"editClaudeFolders": "true"}, "reviewer": {}})
+        worker = core.find_agent(registry, "proj", "worker")
+        reviewer = core.find_agent(registry, "proj", "reviewer")
+        check(core.guard_env(worker).get("ANA_EDIT_CLAUDE_FOLDERS") == "1", "editClaudeFolders did not reach the guard")
+        os.environ["ANA_EDIT_CLAUDE_FOLDERS"] = "1"  # inherited from whoever started the daemon
+        try:
+            check("ANA_EDIT_CLAUDE_FOLDERS" not in core.guard_env(reviewer), "an agent that did not opt in inherited the opening")
+        finally:
+            del os.environ["ANA_EDIT_CLAUDE_FOLDERS"]
+        # A non-Claude engine has no use for Claude deny rules.
+        config["engines"]["codex"] = config["engines"]["claude"]
+        reviewer.meta["engine"] = "codex"
+        check("--disallowedTools" not in core.build_command(config, reviewer, "sid", Path(t)), "Claude deny rules passed to another engine")
 
 
 def test_ask_resumes_latest_session() -> None:
@@ -386,6 +409,7 @@ def test_ask_resumes_latest_session() -> None:
         check(f"--resume {run['sessionId']}" in out["args"], f"latest session not resumed: {out['args']}")
         check("--model opus" in out["args"] and "--allowedTools Read Edit(.ana/**)" in out["args"], f"agent's model and tools not kept: {out['args']}")
         check("--dangerously-skip-permissions" not in out["args"], "ask turned permission checks off")
+        check("--disallowedTools" in out["args"] and out["env"].get("ANA_AGENT") == "project-manager", f"ask lost the definition guard: {out}")
         meta = json.loads((run_dir / "meta.json").read_text())
         check(meta["trigger"] == "question from Tiago" and meta["sessionId"] == run["sessionId"] and meta["exitCode"] == "0", f"ask not recorded: {meta}")
         # A resumed session reports its running total; the ask run records only its own share.
@@ -667,6 +691,7 @@ def main() -> None:
     test_item_project_cap()
     test_item_retries()
     test_dispatch_and_reap()
+    test_edit_claude_folders_opt_in()
     test_reap_posts_to_inbox()
     test_ask_resumes_latest_session()
     test_dispatch_log()

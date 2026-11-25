@@ -54,6 +54,16 @@ The prompt the agent runs with.
 | `requiresState` | for a scheduled agent: skip the run unless an item in `.ana/issues/` has this `state` (e.g. `ready` for a worker) |
 | `requiresMissing` | with `triggerState` or `requiresState`, only count items where this frontmatter field is empty (e.g. `reviewVerdict` for a reviewer) |
 | `enabled` | an agent is on by default; `false` turns this one off (the project's own switch is `autopilot.enabled` in `.ana/settings.json`) |
+| `editClaudeFolders` | `true` lets this agent's runs edit files under any `.claude/skills/`, `.claude/commands/` or `.claude/agents/` folder inside the project (a craft skill, say). Claude Code refuses those writes in unattended runs even when `allowedTools` allows them; the ana plugin's agent-guard approves them for an agent that opts in. Settings files and agent definitions are never covered |
+
+### No agent changes an agent
+
+An ana agent may do what its `allowedTools` allow, except change its own or a fellow agent's definition: `.ana/agents/<name>/agent.md` and `SKILL.md`, also when reached through the `.claude/skills/<name>` and `.agents/skills/<name>` links. The rest of an agent's folder (plans, notes) stays writable. Two layers enforce it, so the rule does not depend on how the session was started:
+
+- **Every Claude session with the ana plugin** runs its `agent-guard` hook (`agent-layer/plugins/claude/hooks/agent-guard`), from any folder. A change to a definition is refused in an autopilot run (`ANA_AGENT` set) and in a session without permission prompts (bypass, dontAsk). Anywhere else it is asked, so Tiago approves it in an interactive session, and a headless `claude -p` (another agent's spawn, say) is refused because there is no one to ask. Bash is checked by what the command names: a command that names a definition, an agent's folder or `autopilot agent` and is not plainly read-only counts as a change. A script that builds the path itself is not seen.
+- **Every autopilot run and ask** also gets `--disallowedTools` deny rules on all definitions in the project. They hold in every permission mode and also stop Bash redirects, `sed -i` and `cp` into them (checked 2026-11-25), though not a write from an interpreter (`python3 -c`).
+
+The daemon writes definitions itself (`autopilot agent install|rename`, `skills sync`); those are not tool calls and are unaffected. A worker that should touch nearly anything in the project can use `allowedTools: "Read, Glob, Grep, Edit(**), Bash"` (`Edit(**)` also covers Write, relative to the project root); unrestricted `Bash` reaches outside the project too, so give it only where that is acceptable.
 
 ## Rules
 

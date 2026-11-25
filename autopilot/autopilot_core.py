@@ -361,9 +361,41 @@ def run_context(agent: Agent, run_dir: Path) -> str:
         f"Write your report for Tiago to {run_dir / 'report.md'}: what you did, what you checked, and where you are unsure.",
         f"Documents you keep for later runs or for others go in {agent.root / '.ana' / 'agents' / agent.name}/; scratch goes in {agent.root / '.ana' / 'tmp' / agent.name}/. Write nothing else loose in .ana/.",
         "Before acting, read .ana/boundaries.md when it exists, and obey it over anything else in this prompt.",
+        "You may not change any agent's definition (.ana/agents/*/agent.md or SKILL.md, or their .claude/skills links); a hook refuses it. Propose such a change in your report instead.",
         "Nobody is watching this session. When you need a human decision, write the question into the report and stop that line of work.",
     ]
     return "\n".join(lines)
+
+
+def guard_rules(agent: Agent) -> list[str]:
+    """Deny rules for every agent definition in the project: an ana agent never changes its own or a fellow
+    agent's definition. They hold in every permission mode, cover the .claude/skills links (Claude Code
+    checks the resolved path too) and Bash redirects, sed -i and cp. The ana plugin's agent-guard hook
+    enforces the same rule for sessions the autopilot did not start."""
+    agents = f"//{str(agent.root.resolve()).lstrip('/')}/.ana/agents/*"
+    return [f"Edit({agents}/agent.md)", f"Edit({agents}/SKILL.md)"]
+
+
+def guard_env(agent: Agent) -> dict:
+    """The environment of an autopilot run: names the agent for the ana plugin's agent-guard hook, and passes
+    the agent's opt-in to edit the project's .claude/skills|commands|agents folders."""
+    env = {**os.environ, "ANA_AGENT": agent.name, "ANA_PROJECT": agent.project}
+    env.pop("ANA_EDIT_CLAUDE_FOLDERS", None)
+    if agent.flag("editClaudeFolders"):
+        env["ANA_EDIT_CLAUDE_FOLDERS"] = "1"
+    return env
+
+
+def engine_options(agent: Agent) -> list[str]:
+    """Model, allowed tools and, for Claude, the definition deny rules; shared by a run and an ask."""
+    opts: list[str] = []
+    if agent.meta.get("model"):
+        opts += ["--model", agent.meta["model"]]
+    if agent.meta.get("allowedTools"):
+        opts += ["--allowedTools", *[t.strip() for t in agent.meta["allowedTools"].split(",") if t.strip()]]
+    if agent.meta.get("engine", "claude") == "claude":
+        opts += ["--disallowedTools", *guard_rules(agent)]
+    return opts
 
 
 def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path) -> list[str]:
@@ -371,12 +403,7 @@ def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path) ->
     base = config.get("engines", {}).get(engine)
     if not base:
         raise AutopilotError(f"{agent.key}: engine {engine!r} is not configured")
-    cmd = [*base, "--session-id", session_id]
-    if agent.meta.get("model"):
-        cmd += ["--model", agent.meta["model"]]
-    if agent.meta.get("allowedTools"):
-        tools = [t.strip() for t in agent.meta["allowedTools"].split(",") if t.strip()]
-        cmd += ["--allowedTools", *tools]
+    cmd = [*base, "--session-id", session_id, *engine_options(agent)]
     cmd += ["--append-system-prompt", run_context(agent, run_dir)]
     return cmd
 
@@ -405,7 +432,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     shell = '"$@" < "$0/prompt.md" > "$0/output.json" 2> "$0/stderr.log"; echo $? > "$0/exit_code"'
     proc = subprocess.Popen(
         ["/bin/sh", "-c", shell, str(run_dir), *cmd],
-        cwd=agent.root, start_new_session=True,
+        cwd=agent.root, env=guard_env(agent), start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     run["pid"] = proc.pid
@@ -455,11 +482,7 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
     base = config.get("engines", {}).get(engine)
     if not base:
         raise AutopilotError(f"{agent.key}: engine {engine!r} is not configured")
-    cmd = [*base, "--resume", session_id]
-    if agent.meta.get("model"):
-        cmd += ["--model", agent.meta["model"]]
-    if agent.meta.get("allowedTools"):
-        cmd += ["--allowedTools", *[t.strip() for t in agent.meta["allowedTools"].split(",") if t.strip()]]
+    cmd = [*base, "--resume", session_id, *engine_options(agent)]
     cmd += ["--append-system-prompt", ASK_CONTEXT]
 
     run_dir = agent.root / ".ana" / "runs" / f"{now:%Y%m%d-%H%M%S}-{agent.name}"
@@ -477,7 +500,7 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
         "event": "run.start", "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
         "sessionId": session_id, "trigger": meta["trigger"], "model": agent.meta.get("model"),
     })
-    proc = subprocess.run(cmd, cwd=agent.root, input=question, capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=agent.root, env=guard_env(agent), input=question, capture_output=True, text=True)
     (run_dir / "output.json").write_text(proc.stdout)
     (run_dir / "stderr.log").write_text(proc.stderr)
     (run_dir / "exit_code").write_text(f"{proc.returncode}\n")
