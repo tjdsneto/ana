@@ -49,7 +49,6 @@ export function Projects() {
 								<tr key={p.path} className={p.present ? "" : "row-off"}>
 									<td className="cell-primary" data-label="Project">
 										<span className="strong">{p.name}</span>
-										{p.boundaries && <span className="badge badge-muted" title=".ana/boundaries.md, copied into .claude/rules/ana.md">Boundaries</span>}
 										<div className="muted small mono">{p.path}</div>
 									</td>
 									<td data-label="Protocol">

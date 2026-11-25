@@ -385,7 +385,7 @@ def test_preamble() -> None:
             fail("a manual run started without the boundaries")
         (root / core.RULES).rmdir()
         (root / ".ana" / "boundaries.md").unlink()
-        check("no `.ana/boundaries.md`" in core.run_context(core.find_agent(registry, "proj", "bare"), tmp / "run"), "missing boundaries not said")
+        check("written no boundaries yet" in core.run_context(core.find_agent(registry, "proj", "bare"), tmp / "run"), "missing boundaries not said")
 
 
 def test_child_repo_links() -> None:

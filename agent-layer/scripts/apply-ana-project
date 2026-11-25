@@ -8,6 +8,7 @@ Idempotently sets up, for the current project:
   - a project mistakes store at <root>/.ana/mistakes.json (opts the repo in
     to the inject-mistakes / extract-learnings machinery)
   - a SessionStart hook running inject-mistakes
+  - .ana/boundaries.md, with no rules yet: what no session or agent may do here
   - .claude/rules/ana.md, which Claude Code loads in every session in the project
     and below it: that this is an ana project, where its mistakes and learnings
     are, and a copy of .ana/boundaries.md when there is one (see ana_rules.py)
@@ -295,6 +296,7 @@ def main() -> int:
     ensure_learnings(learnings, actions, args.dry_run)
     merge_settings(settings_path, mem_dir, actions, args.dry_run)
     ensure_tmp(root, actions, args.dry_run)
+    actions += ana_rules.ensure_boundaries(root, args.dry_run)
     actions += ana_rules.ensure(root, args.dry_run)
     if layout in ("wrapper", "wrapper-git"):
         ensure_claude_stub(root, actions, args.dry_run)

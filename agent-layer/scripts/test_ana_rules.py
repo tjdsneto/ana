@@ -73,6 +73,21 @@ def test_rules_file() -> None:
         check(local.read_text() == "# Mine, no block\n", "a CLAUDE.local.md without ana's block was touched")
 
 
+def test_boundaries_starter() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t) / "proj"
+        (root / ".ana").mkdir(parents=True)
+        check(ana_rules.ensure_boundaries(root) and (root / ".ana" / "boundaries.md").read_text() == ana_rules.STARTER, "starter not written")
+        check(ana_rules.ensure_boundaries(root) == [], "an existing boundaries file was touched")
+        check(ana_rules.boundaries_text(root) == "", "the starter's example lines counted as rules")
+        ana_rules.ensure(root)
+        check("<boundaries>" not in (root / ana_rules.RULES).read_text(), "an empty boundaries section was written")
+        (root / ".ana" / "boundaries.md").write_text(ana_rules.STARTER + "\n- Never push.\n")
+        check("- Never push." in ana_rules.boundaries_text(root), "a written rule was not seen")
+        ana_rules.ensure(root)
+        check("- Never push." in (root / ana_rules.RULES).read_text(), "a written rule did not reach the rules file")
+
+
 def test_apply_creates_it() -> None:
     with tempfile.TemporaryDirectory() as t:
         root = Path(t) / "proj"
@@ -85,6 +100,7 @@ def test_apply_creates_it() -> None:
         out = subprocess.run([sys.executable, str(APPLY), "--root", str(root), "--registry", str(registry)],
                              capture_output=True, text=True)
         check(out.returncode == 0 and (root / ana_rules.RULES).is_file(), f"apply did not create the rules file: {out.stdout}{out.stderr}")
+        check((root / ".ana" / "boundaries.md").read_text() == ana_rules.STARTER, "apply did not create the boundaries file")
         again = subprocess.run([sys.executable, str(APPLY), "--root", str(root), "--registry", str(registry)],
                                capture_output=True, text=True)
         check("rules" not in again.stdout, f"a re-run touched the rules file again: {again.stdout}")
@@ -92,6 +108,7 @@ def test_apply_creates_it() -> None:
 
 def main() -> None:
     test_rules_file()
+    test_boundaries_starter()
     test_apply_creates_it()
     print("ok: ana rules")
 

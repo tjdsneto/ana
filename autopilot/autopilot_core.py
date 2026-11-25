@@ -387,7 +387,7 @@ RULES = ana_rules.RULES
 def boundaries_in_instructions(root: Path) -> bool:
     """True when the project has no boundaries, or its rules file (`.claude/rules/ana.md`) carries them as
     they are now. Brings the file up to date first, so an edit to boundaries.md never holds a run back."""
-    if not (root / ".ana" / "boundaries.md").is_file():
+    if not ana_rules.boundaries_text(root):
         return True
     try:
         ana_rules.ensure(root)
@@ -397,13 +397,11 @@ def boundaries_in_instructions(root: Path) -> bool:
 
 
 def boundaries_section(root: Path, paste: bool) -> str:
-    """The Boundaries section of a preamble. Claude gets them from CLAUDE.local.md, so the preamble only
-    says so; an engine that cannot import them (Codex) gets them pasted in."""
-    path = root / ".ana" / "boundaries.md"
-    try:
-        text = path.read_text().strip()
-    except OSError:
-        return ("## Boundaries\n\nThis project has no `.ana/boundaries.md`. Do nothing you could not undo, "
+    """The Boundaries section of a preamble. Claude gets them from the rules file, so the preamble only
+    says so; an engine that cannot load it (Codex) gets them pasted in."""
+    text = ana_rules.boundaries_text(root)
+    if not text:
+        return ("## Boundaries\n\nThis project has written no boundaries yet. Do nothing you could not undo, "
                 "and ask before anything that leaves this machine.")
     head = ("## Boundaries\n\nThe project's boundaries (`.ana/boundaries.md`) beat everything else you are told, "
             "this preamble and your role included: a role may be stricter, never looser.")
