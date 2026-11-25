@@ -294,3 +294,70 @@ export function readProjectInfo(project: Project): ProjectInfo {
 		rulesFile: existsSync(join(project.path, ".claude", "rules", "ana.md")),
 	}
 }
+
+// The same test as agent-layer/scripts/ana_rules.py: a boundaries file holding only headings and comments
+// (the starter every project gets) has no rules yet.
+export function hasRules(text: string): boolean {
+	return text
+		.replace(/<!--[\s\S]*?-->/g, "")
+		.split("\n")
+		.some((line) => line.trim() !== "" && !line.trimStart().startsWith("#"))
+}
+
+export interface Mistake {
+	slug: string
+	text: string
+	count: number
+	firstSeen: string | null
+	lastSeen: string | null
+}
+
+export interface OpenItem {
+	id: string
+	title: string
+	state: string
+	priority: string | null
+	file: string
+}
+
+export interface ProjectDetail {
+	boundaries: { text: string; hasRules: boolean } | null
+	learnings: string | null
+	mistakes: Mistake[]
+	openItems: OpenItem[]
+}
+
+const STATE_ORDER = ["ready", "in-progress", "review", "blocked", "backlog", "proposed"]
+
+// A project's own documents, for its page: boundaries, learnings and mistakes as written, and its open
+// items (everything not done or deferred), in the order work moves through them.
+export function readProjectDetail(project: Project): ProjectDetail {
+	const ana = join(project.path, ".ana")
+	const boundaries = readText(join(ana, "boundaries.md"))
+	const store = readJson<{ mistakes?: { slug?: string; text?: string; count?: number; first_seen?: string; last_seen?: string }[] }>(join(ana, "mistakes.json"), {})
+	const mistakes = (store.mistakes ?? [])
+		.map((m) => ({ slug: m.slug ?? "", text: m.text ?? "", count: m.count ?? 1, firstSeen: m.first_seen ?? null, lastSeen: m.last_seen ?? null }))
+		.sort((a, b) => b.count - a.count || (b.lastSeen ?? "").localeCompare(a.lastSeen ?? ""))
+	let files: string[] = []
+	try {
+		files = readdirSync(join(ana, "issues")).filter((f) => ITEM_FILE_RE.test(f))
+	} catch {
+		files = []
+	}
+	const openItems = files
+		.map((file) => {
+			const { meta } = parseFrontmatter(readText(join(ana, "issues", file)) ?? "")
+			return { id: meta.id ?? file.slice(0, 4), title: meta.title ?? file, state: meta.state ?? "unknown", priority: meta.priority ?? null, file }
+		})
+		.filter((item) => item.state !== "done" && item.state !== "deferred")
+		.sort((a, b) => {
+			const rank = (s: string) => (STATE_ORDER.indexOf(s) + 1 || STATE_ORDER.length + 1)
+			return rank(a.state) - rank(b.state) || Number(a.priority ?? 99) - Number(b.priority ?? 99) || a.id.localeCompare(b.id)
+		})
+	return {
+		boundaries: boundaries === null ? null : { text: boundaries, hasRules: hasRules(boundaries) },
+		learnings: readText(join(ana, "learnings.md")),
+		mistakes,
+		openItems,
+	}
+}

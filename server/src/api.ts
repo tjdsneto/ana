@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
 import type { Config } from "./config.js"
 import type { Db } from "./db.js"
-import { projectEnabled, readAgents, readJson, readProjectInfo, readRegistry, readRegistryFull, readRunDetail, RUN_NAME_RE } from "./files.js"
+import { projectEnabled, readAgents, readJson, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRunDetail, RUN_NAME_RE } from "./files.js"
 
 // The read API. Read-only by design (docs/autonomous-backlog-design.md 10b): levers come later, through
 // the autopilot CLI's own code paths.
@@ -100,6 +100,25 @@ export async function projects(config: Config, db: Db): Promise<Json> {
 	})
 }
 
+export async function project(config: Config, db: Db, name: string): Promise<Json | null> {
+	const { protocolVersion, projects: entries } = readRegistryFull(config.registry)
+	const entry = entries.find((p) => p.name === name)
+	if (!entry) return null
+	const info = readProjectInfo(entry)
+	const status = !info.present ? "missing" : protocolVersion !== null && entry.appliedVersion < protocolVersion ? "behind" : "current"
+	const runs = (await db.query(
+		`SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post
+		FROM runs WHERE project = $1 ORDER BY started DESC NULLS LAST, name DESC LIMIT 10`,
+		[name],
+	)).rows
+	return {
+		...entry, protocolVersion, status, ...info, ...readProjectDetail(entry),
+		agentList: readAgents(entry).map((a) => ({ name: a.name, description: a.description, enabled: a.enabled, problem: a.problem })),
+		recentRuns: runs,
+		lastRun: runs[0] ? { agent: runs[0].agent, name: runs[0].name, started: runs[0].started, outcome: runs[0].outcome } : null,
+	}
+}
+
 export async function log(db: Db, url: URL): Promise<Json> {
 	const where: string[] = []
 	const args: unknown[] = []
@@ -143,6 +162,10 @@ export async function handle(config: Config, db: Db, req: IncomingMessage, res: 
 			send(res, detail ? 200 : 404, detail ?? { error: "no such run" })
 		} else if (url.pathname === "/api/agents") send(res, 200, await agents(config, db))
 		else if (url.pathname === "/api/projects") send(res, 200, await projects(config, db))
+		else if (parts.length === 3 && parts[1] === "projects") {
+			const detail = await project(config, db, parts[2]!)
+			send(res, detail ? 200 : 404, detail ?? { error: "no such project" })
+		}
 		else if (url.pathname === "/api/log") send(res, 200, await log(db, url))
 		else send(res, 404, { error: "no such route" })
 	} catch (err) {

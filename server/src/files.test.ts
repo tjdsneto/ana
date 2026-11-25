@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { parseFrontmatter, readAgents, readProjectInfo, readRun, readRunDetail, runOutcome } from "./files.js"
+import { hasRules, parseFrontmatter, readAgents, readProjectDetail, readProjectInfo, readRun, readRunDetail, runOutcome } from "./files.js"
 
 function project(): { name: string; path: string } {
 	const path = mkdtempSync(join(tmpdir(), "ana-files-"))
@@ -125,5 +125,32 @@ describe("readProjectInfo", () => {
 		const info = readProjectInfo({ name: "gone", path: join(tmpdir(), "ana-no-such-project") })
 		expect(info.present).toBe(false)
 		expect(info.agents.total).toBe(0)
+	})
+})
+
+describe("readProjectDetail", () => {
+	it("reads boundaries, learnings and mistakes, and lists open items in work order", () => {
+		const p = project()
+		writeFileSync(join(p.path, ".ana", "boundaries.md"), "# Boundaries\n\n<!--\n- an example, not a rule\n-->\n")
+		writeFileSync(join(p.path, ".ana", "learnings.md"), "# Learnings\n\n- one\n")
+		writeFileSync(join(p.path, ".ana", "mistakes.json"), JSON.stringify({ mistakes: [
+			{ slug: "a", text: "once", count: 1, last_seen: "2026-11-20" },
+			{ slug: "b", text: "often", count: 4, last_seen: "2026-11-01" },
+		] }))
+		mkdirSync(join(p.path, ".ana", "issues"))
+		writeFileSync(join(p.path, ".ana", "issues", "0003-c.md"), '---\nid: "0003"\ntitle: "Third"\nstate: backlog\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0002-b.md"), '---\nid: "0002"\ntitle: "Second"\nstate: ready\npriority: "2"\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0001-a.md"), '---\nid: "0001"\ntitle: "First"\nstate: ready\npriority: "5"\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "closed-0004-d.md"), '---\nid: "0004"\ntitle: "Done"\nstate: done\n---\n')
+		const detail = readProjectDetail(p)
+		expect(detail.boundaries).toEqual({ text: expect.stringContaining("# Boundaries"), hasRules: false })
+		expect(detail.learnings).toContain("- one")
+		expect(detail.mistakes.map((m) => m.slug)).toEqual(["b", "a"])
+		expect(detail.openItems.map((i) => i.id)).toEqual(["0002", "0001", "0003"])
+	})
+
+	it("tells a rule from the starter's comments and headings", () => {
+		expect(hasRules("# Boundaries\n\n<!-- - not yet -->\n")).toBe(false)
+		expect(hasRules("# Boundaries\n\n- Never push.\n")).toBe(true)
 	})
 })

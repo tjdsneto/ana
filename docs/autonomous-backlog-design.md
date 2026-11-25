@@ -146,6 +146,7 @@ This setup needs a web app of its own: the place to see what the daemon is doing
 | Run | One run in layers: the report rendered first, then outcome, duration and usage, then prompt, meta, stderr and raw output; the inbox entry it posted; the session id with its resume command |
 | Agents | Per project: each agent's schedule, last fired, next due, enabled or not, and the reason from the latest tick when it is waiting or skipped |
 | Projects | Every project in the ana registry: its layout, whether it is current with the protocol, behind or missing, its autopilot switch and cap, its agents (on, broken), its open items by state, whether it has boundaries and a rules file, and its latest run |
+| Project | One project: its active items (backlog folded), its agents, its recent runs, and its own documents as written: boundaries, recurring mistakes and learnings, long ones folded |
 | Log | The dispatch log, newest first, filterable; the answer to "why didn't X run?" |
 
 **First version (built 2026-11-24, http://localhost:8796):**

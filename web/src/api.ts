@@ -106,6 +106,15 @@ export interface ProjectRow {
 	lastRun: { agent: string; name: string; started: string | null; outcome: Outcome } | null
 }
 
+export interface ProjectDetail extends Omit<ProjectRow, "boundaries"> {
+	boundaries: { text: string; hasRules: boolean } | null
+	learnings: string | null
+	mistakes: { slug: string; text: string; count: number; firstSeen: string | null; lastSeen: string | null }[]
+	openItems: { id: string; title: string; state: string; priority: string | null; file: string }[]
+	agentList: { name: string; description: string; enabled: boolean; problem: string | null }[]
+	recentRuns: RunRow[]
+}
+
 export interface LogEvent {
 	id: string
 	ts: string

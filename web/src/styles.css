@@ -324,6 +324,8 @@ code,
 .list li + li {
 	border-top: 1px solid var(--line);
 }
+/* A list row that is not a link: the same layout, no hover. */
+.row-static,
 .row-link {
 	display: flex;
 	align-items: center;
@@ -347,6 +349,11 @@ code,
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+}
+/* An item title is the item: wrap it rather than cut it. */
+.row-title-wrap {
+	white-space: normal;
+	overflow-wrap: anywhere;
 }
 .row-sub {
 	font-size: 0.8125rem;

@@ -1,13 +1,6 @@
-import DOMPurify from "dompurify"
-import { marked } from "marked"
 import { useState } from "react"
 import { INBOX_URL, type RunDetail } from "../api"
-import { clock, cost, duration, href, OutcomeBadge, Problem, Skeleton, tokens, useData } from "../lib"
-
-function Markdown({ text }: { text: string }) {
-	const html = DOMPurify.sanitize(marked.parse(text, { async: false }))
-	return <div className="prose" dangerouslySetInnerHTML={{ __html: html }} />
-}
+import { clock, cost, duration, href, Markdown, OutcomeBadge, Problem, Skeleton, tokens, useData } from "../lib"
 
 function Copy({ text, label }: { text: string; label: string }) {
 	const [done, setDone] = useState(false)

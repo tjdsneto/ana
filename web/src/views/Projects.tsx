@@ -5,7 +5,7 @@ import { ago, href, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
 const OPEN_STATES = ["ready", "in-progress", "review", "blocked", "backlog", "proposed"] as const
 const CLOSED_STATES = new Set(["done", "deferred"])
 
-const STATUS = {
+export const STATUS = {
 	current: { label: "Current", badge: "badge-finished", hint: "Has every change of the ana protocol" },
 	behind: { label: "Behind", badge: "badge-running", hint: "Run update-ana-projects --apply to bring it up to date" },
 	missing: { label: "Missing", badge: "badge-failed", hint: "The folder or its .ana/ is gone; prune it from the registry" },
@@ -48,7 +48,7 @@ export function Projects() {
 							return (
 								<tr key={p.path} className={p.present ? "" : "row-off"}>
 									<td className="cell-primary" data-label="Project">
-										<span className="strong">{p.name}</span>
+										<a className="strong" href={href("projects", p.name)}>{p.name}</a>
 										<div className="muted small mono">{p.path}</div>
 									</td>
 									<td data-label="Protocol">

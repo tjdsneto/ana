@@ -1,3 +1,5 @@
+import DOMPurify from "dompurify"
+import { marked } from "marked"
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react"
 import { get, type Outcome } from "./api"
 
@@ -144,4 +146,9 @@ export function Skeleton({ rows = 4 }: { rows?: number }) {
 			))}
 		</div>
 	)
+}
+
+export function Markdown({ text }: { text: string }) {
+	const html = DOMPurify.sanitize(marked.parse(text, { async: false }))
+	return <div className="prose" dangerouslySetInnerHTML={{ __html: html }} />
 }
