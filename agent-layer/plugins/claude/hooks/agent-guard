@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""PreToolUse guard: ana agents may not change their own or their fellow agents' definitions.
+
+An agent's definition is `.ana/agents/<name>/agent.md` and the generated `.ana/agents/<name>/SKILL.md`,
+also reached through the `.claude/skills/<name>` and `.agents/skills/<name>` links. Everything else in
+an agent's folder (plans, notes) stays writable.
+
+This runs in every Claude session that has the ana plugin, however it was launched, so the rule does
+not depend on the autopilot. A change to a definition is:
+
+- denied when the session is an autopilot run (`ANA_AGENT` set) or runs without permission prompts
+  (bypassPermissions, dontAsk), since nobody would see a prompt;
+- otherwise asked, so Tiago approves it in an interactive session, and a headless session (`claude -p`,
+  which has no one to ask) is refused.
+
+Writes into a project's `.claude/skills|commands|agents/` are protected by Claude Code even when allowed.
+An autopilot run whose agent opts in (`editClaudeFolders: true`, passed as `ANA_EDIT_CLAUDE_FOLDERS=1`)
+is allowed those writes inside its project. Settings files are never covered.
+
+Bash is checked by what the command names, so it is a best effort: a command that names a definition,
+an agent folder or `autopilot agent` and is not plainly read-only counts as a change. A script that
+builds the path itself is not seen. On any internal error the guard stays silent, so a bug here does not
+block every session on the machine; the autopilot also passes deny rules of its own.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import sys
+
+EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+DEFINITION_FILES = {"agent.md", "skill.md"}
+CLAUDE_FOLDERS = {"skills", "commands", "agents"}
+NO_PROMPT_MODES = {"bypassPermissions", "dontAsk"}
+
+READ_ONLY = {
+    "cat", "head", "tail", "less", "more", "ls", "grep", "rg", "egrep", "fgrep", "wc", "diff", "cmp",
+    "stat", "file", "readlink", "realpath", "basename", "dirname", "test", "[", "true", "md5", "shasum",
+    "sha256sum", "jq", "yq", "sort", "uniq", "cut", "tr", "column", "tree", "du", "echo", "printf", "pwd",
+}
+READ_ONLY_GIT = {"log", "show", "diff", "status", "blame", "ls-files", "grep", "rev-parse", "cat-file"}
+FIND_WRITES = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"}
+
+AGENTS_MENTION = re.compile(r"\.ana/agents(?:/[^\s'\"|;&<>()]*)?", re.IGNORECASE)
+SKILL_LINK_MENTION = re.compile(r"(?:\.claude|\.agents)/skills/([^\s/'\"|;&<>()]+)", re.IGNORECASE)
+AUTOPILOT_AGENT = re.compile(r"autopilot\S*\s+(?:--\S+\s+\S+\s+)*agent\b")
+# An output redirection to a file; `2>&1` and `> /dev/null` write nothing.
+REDIRECT = re.compile(r"(?<!>)>>?(?!\s*(?:&|/dev/null))")
+
+
+def is_definition(path: str, cwd: str) -> bool:
+    """True when the path, after following links, is an agent's agent.md or SKILL.md."""
+    full = os.path.realpath(os.path.join(cwd, os.path.expanduser(path)))
+    parts = full.split(os.sep)
+    if len(parts) < 4 or parts[-1].lower() not in DEFINITION_FILES:
+        return False
+    return parts[-4].lower() == ".ana" and parts[-3].lower() == "agents"
+
+
+def claude_folder(path: str, cwd: str, root: str) -> bool:
+    """True when the path is inside the project and under a `.claude/skills|commands|agents/` folder."""
+    full = os.path.realpath(os.path.join(cwd, os.path.expanduser(path)))
+    root = os.path.realpath(root)
+    if not (full == root or full.startswith(root + os.sep)):
+        return False
+    parts = os.path.relpath(full, root).split(os.sep)
+    return any(p == ".claude" and i + 1 < len(parts) - 1 and parts[i + 1] in CLAUDE_FOLDERS for i, p in enumerate(parts))
+
+
+def _sensitive_agents_mention(mention: str) -> bool:
+    rest = mention[len(".ana/agents"):].strip("/")
+    if not rest or any(c in rest for c in "*?[{"):
+        return True  # the agents folder itself, or a glob that may reach definitions
+    segments = [s for s in rest.split("/") if s]
+    if len(segments) == 1:
+        return True  # an agent's folder itself (mv, rm -r, cd into it)
+    return segments[-1].lower() in DEFINITION_FILES
+
+
+def _segments(command: str) -> list[str]:
+    return [s.strip() for s in re.split(r"&&|\|\||[;|\n]", command) if s.strip()]
+
+
+def _read_only(command: str) -> bool:
+    if "$(" in command or "`" in command or REDIRECT.search(command):
+        return False
+    for segment in _segments(command):
+        try:
+            words = shlex.split(segment)
+        except ValueError:
+            return False
+        while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+            words = words[1:]
+        if not words:
+            continue
+        head = os.path.basename(words[0])
+        if head == "git":
+            args = [w for w in words[1:] if not w.startswith("-")]
+            if words[1:2] == ["-C"]:
+                args = [w for w in words[3:] if not w.startswith("-")]
+            if not args or args[0] not in READ_ONLY_GIT:
+                return False
+        elif head == "find":
+            if any(w in FIND_WRITES for w in words):
+                return False
+        elif head not in READ_ONLY:
+            return False
+    return True
+
+
+def bash_touches_definitions(command: str, cwd: str) -> bool:
+    sensitive = AUTOPILOT_AGENT.search(command) is not None
+    sensitive = sensitive or any(_sensitive_agents_mention(m.group(0)) for m in AGENTS_MENTION.finditer(command))
+    for m in SKILL_LINK_MENTION.finditer(command):
+        link = os.path.realpath(os.path.join(cwd, m.group(0)))
+        if "/.ana/agents/" in link.lower() + "/":
+            sensitive = True
+    return sensitive and not _read_only(command)
+
+
+def decide(event: dict, env: dict) -> tuple[str, str] | None:
+    """(decision, reason) for this tool call, or None to leave it to the normal permission rules."""
+    tool = event.get("tool_name", "")
+    data = event.get("tool_input") or {}
+    cwd = event.get("cwd") or os.getcwd()
+    root = env.get("CLAUDE_PROJECT_DIR") or cwd
+    if tool in EDIT_TOOLS:
+        path = data.get("file_path") or data.get("notebook_path") or ""
+        if not path:
+            return None
+        touches = is_definition(path, cwd)
+    elif tool == "Bash":
+        touches = bash_touches_definitions(data.get("command", ""), cwd)
+    else:
+        return None
+    if touches:
+        agent = env.get("ANA_AGENT")
+        reason = (
+            "ana rule: an ana agent may not change its own or another agent's definition "
+            "(.ana/agents/<name>/agent.md, SKILL.md, or their .claude/skills links). "
+        )
+        if agent:
+            return "deny", reason + f"This session is the autopilot agent {agent!r}; write the change you want into your report for Tiago."
+        if event.get("permission_mode") in NO_PROMPT_MODES:
+            return "deny", reason + "This session runs without permission prompts, so the change is refused."
+        return "ask", reason + "Approve only if Tiago asked for this change himself."
+    if tool in EDIT_TOOLS and env.get("ANA_AGENT") and env.get("ANA_EDIT_CLAUDE_FOLDERS") == "1":
+        path = data.get("file_path") or data.get("notebook_path") or ""
+        if claude_folder(path, cwd, root):
+            return "allow", "ana: this autopilot agent may edit the project's .claude skills, commands and agents"
+    return None
+
+
+def main() -> int:
+    try:
+        event = json.loads(sys.stdin.read() or "{}")
+        verdict = decide(event, dict(os.environ))
+    except Exception:  # noqa: BLE001 - a broken guard must not block every session
+        return 0
+    if not verdict:
+        return 0
+    decision, reason = verdict
+    if event.get("hook_event_name") == "PermissionRequest":
+        # Claude Code is about to prompt (or, headless, refuse). Only allow and deny answer it; ask leaves the prompt.
+        if decision == "ask":
+            return 0
+        behavior = {"behavior": decision} if decision == "allow" else {"behavior": "deny", "message": reason}
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": behavior}}))
+        return 0
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": decision, "permissionDecisionReason": reason,
+    }}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

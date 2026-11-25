@@ -1,5 +1,5 @@
 {
-  "description": "Record learnings and counted mistakes when a Claude session stops.",
+  "description": "Record learnings and counted mistakes when a Claude session stops; keep ana agents from changing agent definitions.",
   "hooks": {
     "Stop": [
       {
@@ -7,6 +7,28 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/extract-learnings\""
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-guard\""
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-guard\""
           }
         ]
       }

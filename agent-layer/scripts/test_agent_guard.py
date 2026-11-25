@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Contract test for the ana plugin's agent-guard hook: no ana agent changes an agent's definition."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+GUARD_PATH = ROOT / "plugins" / "claude" / "hooks" / "agent-guard"
+HOOKS_JSON = ROOT / "plugins" / "claude" / "hooks" / "hooks.json"
+guard = SourceFileLoader("agent_guard", str(GUARD_PATH)).load_module()
+
+FAILURES: list[str] = []
+
+
+def check(cond: bool, msg: str) -> None:
+    if not cond:
+        FAILURES.append(msg)
+
+
+def make_project(tmp: Path) -> Path:
+    """The am-videos layout: agent folders, their .claude/skills links, and a nested craft .claude folder."""
+    root = tmp / "proj"
+    for name in ("worker", "peer"):
+        folder = root / ".ana" / "agents" / name
+        folder.mkdir(parents=True)
+        (folder / "agent.md").write_text("orig\n")
+        (folder / "SKILL.md").write_text("orig\n")
+        for skills in (".claude/skills", ".agents/skills"):
+            (root / skills).mkdir(parents=True, exist_ok=True)
+            (root / skills / name).symlink_to(f"../../.ana/agents/{name}", target_is_directory=True)
+    (root / ".ana" / "agents" / "worker" / "plans").mkdir()
+    craft = root / "repo" / "craft" / ".claude" / "skills" / "edit"
+    craft.mkdir(parents=True)
+    (craft / "SKILL.md").write_text("orig\n")
+    return root
+
+
+def decision(root: Path, tool: str, tool_input: dict, env: dict | None = None, mode: str = "default") -> str | None:
+    event = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input,
+             "cwd": str(root), "permission_mode": mode}
+    verdict = guard.decide(event, {"CLAUDE_PROJECT_DIR": str(root), **(env or {})})
+    return verdict[0] if verdict else None
+
+
+def test_edit_tools(root: Path) -> None:
+    agent = {"ANA_AGENT": "worker"}
+    for path in (".ana/agents/worker/agent.md", ".ana/agents/peer/SKILL.md", ".claude/skills/peer/SKILL.md",
+                 ".agents/skills/worker/agent.md", str(root / ".ana/agents/peer/agent.md"),
+                 ".ANA/Agents/peer/AGENT.md", ".ana/agents/new-agent/agent.md"):
+        check(decision(root, "Edit", {"file_path": path}) == "ask", f"interactive edit of {path} not asked")
+        check(decision(root, "Write", {"file_path": path}, agent) == "deny", f"autopilot write of {path} not denied")
+        check(decision(root, "Edit", {"file_path": path}, mode="bypassPermissions") == "deny", f"bypass edit of {path} not denied")
+    check(decision(root, "MultiEdit", {"file_path": ".ana/agents/peer/agent.md"}, agent) == "deny", "MultiEdit not covered")
+    for path in (".ana/agents/worker/plans/2026-W48.md", ".ana/agents/worker/notes.md", "src/app.ts", ".ana/issues/0001-x.md"):
+        check(decision(root, "Write", {"file_path": path}, agent) is None, f"ordinary write of {path} was touched")
+
+
+def test_claude_folders(root: Path) -> None:
+    opted = {"ANA_AGENT": "worker", "ANA_EDIT_CLAUDE_FOLDERS": "1"}
+    craft = "repo/craft/.claude/skills/edit/SKILL.md"
+    check(decision(root, "Edit", {"file_path": craft}, opted) == "allow", "opted-in agent not allowed its craft skill")
+    check(decision(root, "Write", {"file_path": ".claude/commands/x.md"}, opted) == "allow", "opted-in agent not allowed .claude/commands")
+    check(decision(root, "Edit", {"file_path": craft}, {"ANA_AGENT": "worker"}) is None, "craft skill opened without opting in")
+    check(decision(root, "Edit", {"file_path": craft}, {"ANA_EDIT_CLAUDE_FOLDERS": "1"}) is None, "craft skill opened outside an autopilot run")
+    for path in (".claude/settings.json", ".claude/settings.local.json", "repo/craft/.claude/settings.json", ".claude/skills"):
+        check(decision(root, "Write", {"file_path": path}, opted) is None, f"{path} opened by editClaudeFolders")
+    check(decision(root, "Write", {"file_path": "/tmp/elsewhere/.claude/skills/x/SKILL.md"}, opted) is None, "a .claude folder outside the project opened")
+    check(decision(root, "Edit", {"file_path": ".claude/skills/peer/SKILL.md"}, opted) == "deny", "an agent skill opened through its link")
+
+
+def test_bash(root: Path) -> None:
+    agent = {"ANA_AGENT": "worker"}
+    writes = [
+        "echo x >> .ana/agents/peer/agent.md",
+        "sed -i '' 's/a/b/' .ana/agents/worker/agent.md",
+        "python3 -c \"open('.ana/agents/peer/agent.md','a').write('x')\"",
+        "cp notes.md .claude/skills/peer/SKILL.md",
+        "rm -rf .ana/agents/peer",
+        "mv .ana/agents/peer .ana/agents/old",
+        "cd .ana/agents/peer && vim agent.md",
+        "ls .ana/agents && rm -r .ana/agents/peer",
+        "perl -pi -e 's/a/b/' .ana/agents/*/agent.md",
+        "~/projects/ana/autopilot/autopilot agent rename am-videos worker builder",
+        "cat .ana/agents/worker/agent.md > /tmp/copy",
+        "tee .ana/agents/worker/SKILL.md < x",
+    ]
+    for command in writes:
+        check(decision(root, "Bash", {"command": command}, agent) == "deny", f"Bash change not denied: {command}")
+        check(decision(root, "Bash", {"command": command}) == "ask", f"Bash change not asked: {command}")
+    reads = [
+        "cat .ana/agents/worker/agent.md",
+        "grep -n allowedTools .ana/agents/*/agent.md 2>/dev/null",
+        "ls -la .ana/agents",
+        "head -5 .claude/skills/peer/SKILL.md | wc -l",
+        "git -C repo log -- .ana/agents/worker/agent.md",
+        "diff .ana/agents/worker/agent.md .ana/agents/peer/agent.md > /dev/null",
+        "find .ana/agents -name agent.md",
+        "mkdir -p .ana/agents/worker/plans",
+        "echo x >> .ana/agents/worker/plans/notes.md",
+        "~/projects/ana/autopilot/autopilot skills sync am-videos",
+        "npm test",
+        "git commit -m 'x'",
+    ]
+    for command in reads:
+        check(decision(root, "Bash", {"command": command}, agent) is None, f"harmless Bash refused: {command}")
+
+
+def test_hook_output(root: Path) -> None:
+    """The script end to end: PreToolUse answers with a permissionDecision, PermissionRequest with a decision."""
+    env = {**os.environ, "ANA_AGENT": "worker", "ANA_EDIT_CLAUDE_FOLDERS": "1", "CLAUDE_PROJECT_DIR": str(root)}
+
+    def run(event: dict) -> dict | None:
+        out = subprocess.run([sys.executable, str(GUARD_PATH)], input=json.dumps(event), capture_output=True, text=True, env=env)
+        check(out.returncode == 0, f"guard exited {out.returncode}: {out.stderr}")
+        return json.loads(out.stdout) if out.stdout.strip() else None
+
+    base = {"cwd": str(root), "permission_mode": "default"}
+    got = run({**base, "hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": ".ana/agents/peer/agent.md"}})
+    check(got and got["hookSpecificOutput"]["permissionDecision"] == "deny", f"PreToolUse deny not emitted: {got}")
+    got = run({**base, "hook_event_name": "PermissionRequest", "tool_name": "Edit", "tool_input": {"file_path": "repo/craft/.claude/skills/edit/SKILL.md"}})
+    check(got and got["hookSpecificOutput"]["decision"] == {"behavior": "allow"}, f"PermissionRequest allow not emitted: {got}")
+    got = run({**base, "hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": "src/app.ts"}})
+    check(got is None, f"ordinary edit got an answer: {got}")
+    broken = subprocess.run([sys.executable, str(GUARD_PATH)], input="not json", capture_output=True, text=True, env=env)
+    check(broken.returncode == 0 and not broken.stdout.strip(), "a broken event blocked the session instead of staying silent")
+
+
+def test_registered() -> None:
+    hooks = json.loads(HOOKS_JSON.read_text())["hooks"]
+    for event in ("PreToolUse", "PermissionRequest"):
+        commands = [h["command"] for entry in hooks.get(event, []) for h in entry["hooks"]]
+        check(any("agent-guard" in c for c in commands), f"agent-guard not registered for {event}")
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory() as t:
+        root = make_project(Path(t).resolve())
+        test_edit_tools(root)
+        test_claude_folders(root)
+        test_bash(root)
+        test_hook_output(root)
+    test_registered()
+    for msg in FAILURES:
+        print(f"FAIL: {msg}")
+    if FAILURES:
+        return 1
+    print("ok: agent-guard")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
