@@ -673,6 +673,50 @@ def settle_claims(config: dict, run: dict, meta: dict) -> None:
                        "runDir": str(run_dir), "checkouts": left, "inboxPost": meta.get("checkoutAlert")})
 
 
+PATH_TOOLS = {"Edit", "Write", "Read", "MultiEdit", "NotebookEdit"}
+RULE_RE = re.compile(r"^(\w+)\((.*)\)$", re.DOTALL)
+
+
+def anchored(rule: str, root: str) -> str | None:
+    """The rule anchored at the project root, or None when it has no relative path. Claude Code resolves a
+    relative rule against the session's *current* dir, so `Edit(repo-wt/**)` stops matching once the agent
+    cds into its worktree (seen in am-videos, 2026-11-25). Path tools get the `//abs` form; in a Bash rule each
+    word that names something at the project root (a folder, or a word with a slash or a leading dot) gets its
+    absolute path, so `git -C /…/repo log` matches as well as `git -C repo log`."""
+    m = RULE_RE.match(rule)
+    if not m:
+        return None
+    tool, body = m.groups()
+    if tool in PATH_TOOLS:
+        if not body or body.startswith(("/", "~")):
+            return None
+        return f"{tool}(//{root.lstrip('/')}/{body[2:] if body.startswith('./') else body})"
+    if tool != "Bash":
+        return None
+    words, changed = body.split(" "), False
+    for i, word in enumerate(words):
+        if not word or word.startswith(("-", "/", "~", "$")):
+            continue
+        bare = word[2:] if word.startswith("./") else word
+        stem = re.sub(r"(?::?\*)+$", "", bare).rstrip("/")
+        if not stem or "*" in stem:
+            continue
+        target = Path(root) / stem
+        is_path = word.startswith("./") or "/" in bare or bare.startswith(".") or target.is_dir()
+        if is_path and target.exists():
+            words[i] = f"{root}/{bare}"
+            changed = True
+    return f"Bash({' '.join(words)})" if changed else None
+
+
+def root_anchored(tools: list[str], root: Path) -> list[str]:
+    """Root-anchored twins of the relative rules, for the root as written and resolved (Claude Code checks an
+    allow rule against both the requested and the resolved path)."""
+    roots = list(dict.fromkeys([str(root.resolve()), str(root)]))
+    twins = [a for r in roots for a in (anchored(t, r) for t in tools) if a]
+    return [t for t in dict.fromkeys(twins) if t not in tools]
+
+
 def engine_options(agent: Agent) -> list[str]:
     """Model, allowed tools and, for Claude, the definition deny rules; shared by a run and an ask."""
     opts: list[str] = []
@@ -681,6 +725,8 @@ def engine_options(agent: Agent) -> list[str]:
     # `:*` matches only with a space or the end after its prefix, so `Bash(mv .ana/issues/:*)` never matches a
     # path that goes on after the slash; such a rule is passed as the glob `Bash(mv .ana/issues/*)`.
     tools = [re.sub(r"/:\*\)$", "/*)", t.strip()) for t in agent.meta.get("allowedTools", "").split(",") if t.strip()]
+    if agent.meta.get("engine", "claude") == "claude":
+        tools += root_anchored(tools, agent.root)
     ana_tools = ANA_TOOLS + (dev_env_tools() if agent.flag("devEnv") else [])
     opts += ["--allowedTools", *tools, *(t for t in ana_tools if t not in tools)]
     if agent.meta.get("engine", "claude") == "claude":

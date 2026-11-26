@@ -517,6 +517,27 @@ def test_slash_prefix_rules() -> None:
         check("Bash(mv .ana/issues/:*)" not in opts and "Bash(git log:*)" in opts, f"rules rewritten wrongly: {opts}")
 
 
+def test_rules_anchored_at_root() -> None:
+    """Claude Code resolves a relative rule against the session's current dir, which moves when the agent cds
+    into a worktree. Each relative path rule also goes out anchored at the project root."""
+    with tempfile.TemporaryDirectory() as t:
+        root, registry, config = make_world(Path(t), {"worker": {"allowedTools":
+            "Read, Edit(.ana/**), Edit(./repo-wt/**), Read(//etc/hosts), Edit(~/x/**), Bash(git -C repo log:*), "
+            "Bash(cd repo-wt/:*), Bash(mv .ana/issues/:*), Bash(npm test:*), Bash(git status:*)"}})
+        (root / "repo").mkdir()
+        (root / "repo-wt").mkdir()
+        r = str(root.resolve())
+        opts = core.engine_options(core.find_agent(registry, "proj", "worker"))
+        want = [f"Edit(//{r.lstrip('/')}/.ana/**)", f"Edit(//{r.lstrip('/')}/repo-wt/**)",
+                f"Bash(git -C {r}/repo log:*)", f"Bash(cd {r}/repo-wt/*)", f"Bash(mv {r}/.ana/issues/*)"]
+        for rule in want:
+            check(rule in opts, f"no root-anchored twin {rule}: {opts}")
+        for rule in ("Edit(.ana/**)", "Bash(git -C repo log:*)", "Read(//etc/hosts)", "Edit(~/x/**)", "Bash(npm test:*)", "Bash(git status:*)"):
+            check(rule in opts, f"original rule lost: {rule}")
+        check(not any(o.startswith("Read(//") and "etc/hosts" in o and o != "Read(//etc/hosts)" for o in opts), "an absolute rule got a twin")
+        check(not any("npm " + r in o or "status " + r in o for o in opts), f"a word that is not a path got anchored: {opts}")
+
+
 def test_edit_claude_folders_opt_in() -> None:
     with tempfile.TemporaryDirectory() as t:
         root, registry, config = make_world(Path(t), {"worker": {"editClaudeFolders": "true"}, "reviewer": {}})
@@ -989,6 +1010,7 @@ def main() -> None:
     test_child_repo_links()
     test_dispatch_and_reap()
     test_edit_claude_folders_opt_in()
+    test_rules_anchored_at_root()
     test_slash_prefix_rules()
     test_dev_env_claims()
     test_live_check_guards()
