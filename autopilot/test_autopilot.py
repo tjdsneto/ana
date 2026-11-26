@@ -948,8 +948,8 @@ else:
         answer.write_text(json.dumps({"id": "ib-7", "answer": {"value": "split it in two", "via": "web"}}))
         core.route_items(config, "proj", root)
         meta = core.ana_items.read(issues / "0003-bouncing.md")
-        check((meta["state"], meta["assignee"], meta["handoffs"], meta.get("answered"), meta.get("inbox"))
-              == ("ready", "project-manager", "0", "ib-7", None), f"the answer did not send it back: {meta}")
+        check((meta["state"], meta["assignee"], meta["handoffs"], meta.get("answered"), meta.get("inbox"), meta.get("handedBy"))
+              == ("ready", "project-manager", "0", "ib-7", None, None), f"the answer did not send it back: {meta}")
         check("| ready | project-manager |" in (issues / "index.md").read_text(), "the index was not refreshed with the assignee")
 
         # A split whose parts are all done is closed, and a closed split can finish its own parent.
@@ -959,6 +959,30 @@ else:
         core.route_items(config, "proj", root)
         check((issues / "closed-0021-sub.md").is_file() and (issues / "closed-0020-epic.md").is_file(),
               f"finished splits not closed: {sorted(p.name for p in issues.iterdir())}")
+
+
+def test_agent_templates() -> None:
+    """Every template loads as a valid agent once copied, starts off, and is never overwritten."""
+    ana = HERE.parent / "agent-layer" / "bin" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {})
+        names = sorted(p.parent.name for p in (HERE.parent / "agent-layer" / "templates" / "agents").glob("*/agent.md"))
+        check(names == ["project-manager", "reviewer", "shipper", "worker"], f"templates: {names}")
+        for name in names:
+            out = subprocess.run([sys.executable, str(ana), "agent", "add", name, "--dir", str(root), "--project", "demo"], capture_output=True, text=True)
+            check(out.returncode == 0, f"add {name} failed: {out.stderr}")
+        again = subprocess.run([sys.executable, str(ana), "agent", "add", "worker", "--dir", str(root)], capture_output=True, text=True)
+        check(again.returncode == 1 and "never overwritten" in again.stderr, f"an existing agent was overwritten: {again}")
+        loaded = core.load_agents("proj", root)
+        check(sorted(a.name for a in loaded) == names, f"not all loaded: {[a.name for a in loaded]}")
+        for agent in loaded:
+            check(not agent.problems, f"template {agent.name} is broken: {agent.problems}")
+            check(agent.meta.get("enabled") == "false", f"template {agent.name} does not start off")
+            check("$project" not in agent.prompt and "for demo" in agent.prompt, f"{agent.name}: project name not filled in")
+            origin = json.loads((agent.path.parent / "template.json").read_text())
+            check(origin["template"] == agent.name and len(origin["sha256"]) == 64, f"origin not recorded: {origin}")
+        check(core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True) == [], "a template agent decided while off")
 
 
 def test_subagents() -> None:
@@ -1127,6 +1151,7 @@ def main() -> None:
     test_live_check_guards()
     test_reap_posts_to_inbox()
     test_assignment_and_hand_over()
+    test_agent_templates()
     test_ask_resumes_latest_session()
     test_dispatch_log()
     test_subagents()

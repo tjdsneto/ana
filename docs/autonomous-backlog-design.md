@@ -59,7 +59,7 @@ Priority is ranked inside a project. Across projects, each project gets a share 
 | Hand over | an agent that needs another one first: it writes `## Hand-over to <agent>` notes in the item, then `ana issue hand-over <id> --to <agent>` | `state: ready`, `assignee: <agent>`, `handedBy: <it>`, `handoffs` + 1 |
 | Hand back | the receiver, when done: `## Hand-back` notes, then `--to back` | the same, towards `handedBy` |
 | Ask Tiago | an agent that needs a decision: `agt inbox ask --script autopilot`, the question in the item, then `--to human --inbox <entry>` | `state: blocked`, `assignee: human`, `inbox: <entry>` |
-| Answered | the daemon, when the entry has an answer | `state: ready`, `assignee: <handedBy>`, `answered: <entry>`, `handoffs: 0`; that agent reads the answer and writes the decision into the item |
+| Answered | the daemon, when the entry has an answer | `state: ready`, `assignee: <handedBy>`, `handedBy` cleared, `answered: <entry>`, `handoffs: 0`; that agent reads the answer and writes the decision into the item |
 | Stalled | the daemon, when a run ends with an item it took still in progress | back to `ready` for the same agent, `handoffs` + 1, and Tiago is told |
 | Bouncing | the daemon, when a ready item reaches `handoffLimit` hand-overs (config, default 3) | to Tiago with a question; his answer goes back to the agent it was assigned to |
 

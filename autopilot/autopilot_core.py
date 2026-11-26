@@ -415,7 +415,8 @@ def route_items(config: dict, project: str, root: Path) -> None:
                 continue
 
             def back(m: dict) -> None:
-                m.update(state="ready", assignee=m.get("handedBy"), handoffs="0", answered=m["inbox"], inbox=None)
+                # handedBy is cleared: the item is the asker's own again, not one handed to it to hand back.
+                m.update(state="ready", assignee=m.get("handedBy"), handedBy=None, handoffs="0", answered=m["inbox"], inbox=None)
             _item_change(config, root, item["id"], back, {**event, "event": "item.answered", "inbox": item["inbox"],
                                                          "assignee": item.get("handedBy")})
     # A split item is finished when all its parts are; a closed split can finish its own parent in turn.
