@@ -33,4 +33,8 @@ Items are the `.ana/issues/` files. A `ready` item waits for its `assignee` (an 
 - **When an item was handed to you** (`handedBy` names another agent): read the last hand-over section, do what it asks, write what you did under `## Hand-back (YYYY-MM-DD)`, then `ana issue hand-over <id> --to back`, unless your role says how such an item moves on (a worker sends an item the reviewer failed back to review, for instance).
 - **When only Tiago can decide:** ask (above), write the question in the item, then `ana issue hand-over <id> --to human --inbox <entry id>`. When he answers, the item comes back to you as `ready` with the entry id in `answered`: read the answer with `agt inbox get <id>`, write the decision into the item, and carry on.
 - An item handed over three times goes to Tiago instead, with a question; his answer sends it back.
+
+## The item log
+
+When you record a verdict, move an item to review, finish work a reviewer sent back, or record a ship, append a line at the end of `## Log` in the item, creating the section if it is missing: `- YYYY-MM-DD — <your name> — <what happened>`. Newest line last. The date comes from `date +%Y-%m-%d`. Frontmatter keeps the current state. Who may set `approved` is your role and the project's boundaries; a role that leaves the date for Tiago is the stricter rule and wins.
 $extra

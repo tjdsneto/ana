@@ -28,6 +28,8 @@ Dependency-free Python, like `agent-layer/`. Item files are read with `agent-lay
 
 Nothing runs for a project without `"enabled": true`.
 
+A project may also set `reviewMode` to `ship`. Absent, or any other value, the mode is `human`: the reviewer records a pass and Tiago sets `approved` before the shipper runs. `ship` lets the reviewer set that date on a pass, and only when the project's boundaries say the reviewer may. An item with `reviewMode: human` still waits for Tiago. An item cannot set `ship` to skip him while the project is `human`.
+
 ## Agent files
 
 Each agent has its own folder, `.ana/agents/<name>/`. The definition is `agent.md` in it: flat frontmatter, then the prompt. The same folder holds the agent's generated skill (`SKILL.md`) and whatever it keeps for later (the project-manager's `plans/`). A file left in an older layout (`.ana/agents/<name>.md`, or `<name>/<name>.md`) is reported as broken rather than ignored. The folder name is the agent's name; a `name` field that disagrees is reported too.

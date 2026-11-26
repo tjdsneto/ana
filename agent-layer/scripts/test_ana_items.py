@@ -26,6 +26,18 @@ def check(cond: bool, msg: str) -> None:
         fail(msg)
 
 
+def test_review_mode() -> None:
+    check(ana_items.effective_review_mode(None, None) == "human", "a missing mode was not human")
+    check(ana_items.effective_review_mode("", "ship") == "human", "an item saying ship skipped a human project")
+    check(ana_items.effective_review_mode("human", "ship") == "human", "an item saying ship skipped human")
+    check(ana_items.effective_review_mode("SHIP", None) == "human", "a capitalised ship was accepted")
+    check(ana_items.effective_review_mode("ship", None) == "ship", "a ship project with no item override was human")
+    check(ana_items.effective_review_mode("ship", "ship") == "ship", "a ship item under a ship project was human")
+    check(ana_items.effective_review_mode(" ship ", "other") == "ship", "a padded ship, or an unknown item value, was human")
+    check(ana_items.effective_review_mode("ship", "human") == "human", "an item could not require Tiago under a ship project")
+    check(ana_items.effective_review_mode("ship", " human ") == "human", "a padded human override was ignored")
+
+
 def test_round_trip() -> None:
     meta = {"id": "0007", "title": 'Quote "this": and # that', "state": "ready", "extra": "kept"}
     text = ana_items.dump(meta, "\n# 0007 — body\n")
@@ -261,6 +273,7 @@ def test_migrate_in_place_plain_heading() -> None:
 
 
 def main() -> None:
+    test_review_mode()
     test_round_trip()
     test_invalid()
     test_index_keeps_hand_text()

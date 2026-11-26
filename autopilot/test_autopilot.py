@@ -881,6 +881,7 @@ def test_assignment_and_hand_over() -> None:
         text = core.run_context(core.find_agent(registry, "proj", "project-manager"), tmp / "run", ["0001"])
         check("started for item 0001" in text, "the preamble does not name the run's item")
         check("Taking and handing over items" in text, "the preamble does not carry the hand-over protocol")
+        check("## The item log" in text and "leaves the date for Tiago" in text, "the preamble does not carry the item log")
 
         # Its item unchanged since its last run, the manager still runs on its schedule.
         state["lastItems"]["proj/project-manager"] = core.items_fingerprint([handed])

@@ -61,6 +61,19 @@ def dump(meta: dict[str, str], body: str) -> str:
     return "---\n" + "\n".join(lines) + "\n---\n" + body
 
 
+def effective_review_mode(project_mode: str | None, item_mode: str | None) -> str:
+    """`ship` only when the project says ship and the item does not require a human.
+
+    A missing mode, an unknown value, or an item that says `ship` under a human project is `human`:
+    an item can pull Tiago in, and cannot skip him when the project requires him.
+    """
+    if (project_mode or "").strip() != "ship":
+        return "human"
+    if (item_mode or "").strip() == "human":
+        return "human"
+    return "ship"
+
+
 def invalid_reason(meta: dict[str, str]) -> str | None:
     for key in ("id", "title", "state"):
         if not meta.get(key):
