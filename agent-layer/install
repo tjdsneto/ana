@@ -31,3 +31,18 @@ if [ "$DRY_RUN" = true ]; then
     plugin_args+=(--dry-run)
 fi
 python3 "$ROOT/scripts/install-plugins" "${plugin_args[@]}"
+
+echo "commands:"
+BIN="$HOME/.local/bin"
+link="$BIN/ana"
+if [ "$(readlink "$link" 2>/dev/null)" = "$ROOT/bin/ana" ]; then
+    echo "  ok $link"
+elif [ -e "$link" ] && [ ! -L "$link" ]; then
+    echo "  kept $link (not a link; remove it to install ana there)" >&2
+elif [ "$DRY_RUN" = true ]; then
+    echo "  WOULD link $link -> $ROOT/bin/ana"
+else
+    mkdir -p "$BIN"
+    ln -sfn "$ROOT/bin/ana" "$link"
+    echo "  linked $link -> $ROOT/bin/ana"
+fi

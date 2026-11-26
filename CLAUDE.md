@@ -37,6 +37,7 @@ The daemon and the agent layer are Python 3 standard library only; run them and 
 | Typecheck | `./x npm run typecheck` |
 | Run the app | `docker compose up -d --build server`, then http://localhost:8796 |
 | Python tests | `python3 autopilot/test_autopilot.py`, `python3 agent-layer/scripts/test_*.py` |
+| The protocol's command line (`agent-layer/bin/ana`: `ana issue new`, `ana issue index`) | `./agent-layer/install` links it into `~/.local/bin` |
 
 ## Conventions
 
