@@ -2,6 +2,7 @@
 """Contract tests for .ana/issues item files and the issue migration."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ sys.path.insert(0, str(SCRIPTS))
 import ana_items
 
 MIGRATE = SCRIPTS / "migrate-issues"
+BIN = SCRIPTS.parent / "bin"
 
 
 def fail(msg: str) -> None:
@@ -93,6 +95,52 @@ def test_new_item_and_duplicates() -> None:
         check(list(ana_items.duplicate_ids(d)) == ["0009"], f"duplicate not found: {ana_items.duplicate_ids(d)}")
         out = subprocess.run([sys.executable, str(SCRIPTS / "ana_items.py"), "index", str(d)], capture_output=True, text=True)
         check(out.returncode == 1 and "id 0009" in out.stderr and (d / "index.md").is_file(), f"index did not flag it: {out.stderr}")
+
+
+def test_take_and_hand_over() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "0001-x.md").write_text(ana_items.dump({"id": "0001", "title": "X", "state": "ready", "priority": "2"}, "\nbody kept\n"))
+
+        def refused(fn, *args) -> str:
+            try:
+                fn(d, *args)
+            except ana_items.ItemError as err:
+                return err.message
+            fail(f"{fn.__name__}{args} was not refused")
+
+        meta = ana_items.take(d, "1", "worker", "20261126-1200-worker")
+        check(meta["state"] == "in-progress" and meta["assignee"] == "worker" and meta["takenBy"] == "20261126-1200-worker",
+              f"take wrong: {meta}")
+        check("taken by run 20261126-1200-worker" in refused(ana_items.take, "0001", "worker", "other-run"), "a taken item was taken again")
+        check("priority: \"2\"" in (d / "0001-x.md").read_text() and "body kept" in (d / "0001-x.md").read_text(), "other keys or the body lost")
+
+        meta = ana_items.hand_over(d, "0001", "worker", "project-manager")
+        check((meta["state"], meta["assignee"], meta["handedBy"], meta["handoffs"]) == ("ready", "project-manager", "worker", "1"),
+              f"hand-over wrong: {meta}")
+        check("takenBy" not in meta, "takenBy left after a hand-over")
+        check("assigned to project-manager" in refused(ana_items.take, "0001", "worker", "r2"), "the worker took the manager's item")
+        check("itself" in refused(ana_items.hand_over, "0001", "project-manager", "project-manager"), "handed to itself")
+        check("--inbox" in refused(ana_items.hand_over, "0001", "project-manager", "human"), "human without a question accepted")
+
+        ana_items.take(d, "0001", "project-manager", "r3")
+        meta = ana_items.hand_over(d, "0001", "project-manager", "back")
+        check((meta["state"], meta["assignee"], meta["handedBy"], meta["handoffs"]) == ("ready", "worker", "project-manager", "2"),
+              f"hand back wrong: {meta}")
+        meta = ana_items.hand_over(d, "0001", "worker", "human", inbox="ib-abcd")
+        check((meta["state"], meta["assignee"], meta["inbox"], meta["handoffs"]) == ("blocked", "human", "ib-abcd", "3"),
+              f"hand to human wrong: {meta}")
+
+        # Through the command line, as an agent in a run calls it.
+        (d / "0002-y.md").write_text(ana_items.dump({"id": "0002", "title": "Y", "state": "ready"}, "\n"))
+        env = {**os.environ, "ANA_AGENT": "worker", "ANA_RUN_DIR": "/x/runs/20261126-1300-worker"}
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "take", "2", "--dir", str(d)], env=env, capture_output=True, text=True)
+        check(out.returncode == 0 and ana_items.read(d / "0002-y.md")["takenBy"] == "20261126-1300-worker", f"cli take: {out.stderr}")
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "take", "2", "--dir", str(d)], env=env, capture_output=True, text=True)
+        check(out.returncode == 1 and "not ready" in out.stderr, f"cli take twice not refused: {out}")
+        bare = {k: v for k, v in env.items() if k != "ANA_AGENT"}
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "hand-over", "2", "--to", "back", "--dir", str(d)], env=bare, capture_output=True, text=True)
+        check(out.returncode == 1 and "--as" in out.stderr, f"no actor not refused: {out}")
 
 
 def write_issue(d: Path, name: str, number: str, status: str | None, severity: str = "medium — why") -> str:
@@ -181,6 +229,7 @@ def main() -> None:
     test_invalid()
     test_index_keeps_hand_text()
     test_new_item_and_duplicates()
+    test_take_and_hand_over()
     test_migrate_apply()
     test_migrate_in_place_plain_heading()
     print("ok: ana items")

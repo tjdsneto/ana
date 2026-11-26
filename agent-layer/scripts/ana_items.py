@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 from pathlib import Path
 
 STATES = (
@@ -102,12 +103,12 @@ def index_tables(entries: list[tuple[Path, dict[str, str]]]) -> str:
         rows = [(p, m) for p, m in entries if belongs(m["state"])]
         rows.sort(key=lambda pm: pm[1]["id"], reverse=True)
         out.append(f"## {heading}\n")
-        out.append("| # | Title | State | Severity |")
-        out.append("|---|---|---|---|")
+        out.append("| # | Title | State | Assignee | Severity |")
+        out.append("|---|---|---|---|---|")
         for path, meta in rows:
             out.append(
                 f"| [{meta['id']}]({path.name}) | {_cell(meta['title'])} "
-                f"| {meta['state']} | {_cell(meta.get('severity', ''))} |"
+                f"| {meta['state']} | {_cell(meta.get('assignee', ''))} | {_cell(meta.get('severity', ''))} |"
             )
         out.append("")
     return "\n".join(out)
@@ -144,12 +145,21 @@ def duplicate_ids(issues_dir: Path) -> dict[str, list[str]]:
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 
+@contextmanager
+def _locked(issues_dir: Path):
+    """The issues folder's lock: one writer at a time, across sessions and runs."""
+    import fcntl
+
+    issues_dir.mkdir(parents=True, exist_ok=True)
+    with (issues_dir / ".lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def new_item(issues_dir: Path, slug: str, title: str, state: str = "backlog", severity: str | None = None) -> Path:
     """Create the next item file and return its path. Two sessions filing at once took the same number when
     each picked max + 1 and wrote the file later; here the number is picked and the file created under one
     lock, so the next caller sees it."""
-    import fcntl
-
     if not SLUG_RE.match(slug):
         raise ItemError(f"slug {slug!r} must be lowercase letters, digits and dashes")
     meta = {"id": "0000", "title": title, "state": state}
@@ -158,14 +168,84 @@ def new_item(issues_dir: Path, slug: str, title: str, state: str = "backlog", se
     reason = invalid_reason(meta)
     if reason:
         raise ItemError(reason)
-    issues_dir.mkdir(parents=True, exist_ok=True)
-    with (issues_dir / ".lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _locked(issues_dir):
         taken = [int(m.group(2)) for p in issues_dir.glob("*.md") if (m := FILE_RE.match(p.name))]
         meta["id"] = f"{max(taken, default=0) + 1:04d}"
         path = issues_dir / f"{meta['id']}-{slug}.md"
         path.write_text(dump(meta, f"\n# {meta['id']} — {title}\n\n**Summary:** \n"))
     return path
+
+
+# ---------- routing: who an item is waiting for ----------
+#
+# `assignee` names who a ready item waits for: an agent, or `human` (Tiago) for a blocked one. An agent
+# starting on it takes it (`in-progress`, `takenBy` its run), so no second run is sent. An agent that needs
+# another one first hands it over (`handedBy` says where it goes back, `handoffs` counts the moves); one that
+# needs Tiago asks the inbox and hands it to `human` with the entry id in `inbox`, and the daemon hands it
+# back when he answers (`answered`). These fields change only through the functions below, under the lock.
+
+HUMAN = "human"
+BACK = "back"
+
+
+def handoffs(meta: dict) -> int:
+    """How many times the item was handed over; a hand-edited value that is not a number counts as 0."""
+    value = str(meta.get("handoffs") or "0").strip()
+    return int(value) if value.isdigit() else 0
+
+
+def find(issues_dir: Path, item_id: str) -> Path:
+    item_id = item_id.zfill(4)
+    found = [p for p in issues_dir.glob(f"{item_id}-*.md") if FILE_RE.match(p.name)]
+    if len(found) != 1:
+        raise ItemError(f"item {item_id}: {'no open file' if not found else 'several files'} in {issues_dir}")
+    return found[0]
+
+
+def update(issues_dir: Path, item_id: str, change) -> dict[str, str]:
+    """Apply `change(meta)` to one item under the lock and write it back. `change` edits `meta` in place and
+    may raise ItemError to refuse; a key set to None is removed. Returns the new frontmatter."""
+    with _locked(issues_dir):
+        path = find(issues_dir, item_id)
+        meta, body = parse(path.read_text())
+        change(meta)
+        meta = {k: v for k, v in meta.items() if v is not None}
+        reason = invalid_reason(meta)
+        if reason:
+            raise ItemError(f"{path.name}: {reason}")
+        path.write_text(dump(meta, body))
+    return meta
+
+
+def take(issues_dir: Path, item_id: str, agent: str, run: str) -> dict[str, str]:
+    """`agent` starts on a ready item in run `run`: it becomes in-progress and theirs."""
+    def change(meta: dict) -> None:
+        if meta.get("state") != "ready":
+            by = f", taken by run {meta['takenBy']}" if meta.get("takenBy") else ""
+            raise ItemError(f"item {meta.get('id')} is {meta.get('state')}{by}, not ready")
+        if meta.get("assignee") not in (None, "", agent):
+            raise ItemError(f"item {meta['id']} is assigned to {meta['assignee']}, not {agent}")
+        meta.update(state="in-progress", assignee=agent, takenBy=run)
+    return update(issues_dir, item_id, change)
+
+
+def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | None = None) -> dict[str, str]:
+    """`by` hands the item to agent `to`, to `back` (whoever handed it to `by`), or to `human` with the
+    inbox entry that asks him. The item becomes ready for an agent and blocked for a human."""
+    def change(meta: dict) -> None:
+        target = meta.get("handedBy") if to == BACK else to
+        if not target:
+            raise ItemError(f"item {meta.get('id')} has no handedBy to go back to")
+        if target == by:
+            raise ItemError(f"item {meta.get('id')}: {by} cannot hand an item to itself")
+        if target == HUMAN and not inbox:
+            raise ItemError("a hand-over to human needs --inbox <entry id>, the question that asks him")
+        meta.update(
+            assignee=target, handedBy=by, handoffs=str(handoffs(meta) + 1),
+            state="blocked" if target == HUMAN else "ready", takenBy=None, answered=None,
+            inbox=inbox if target == HUMAN else None,
+        )
+    return update(issues_dir, item_id, change)
 
 
 if __name__ == "__main__":

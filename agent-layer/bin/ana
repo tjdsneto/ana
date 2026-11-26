@@ -3,6 +3,8 @@
 
   ana issue new <slug> "<title>" [--state S] [--severity X]   create the next item file, print its path
   ana issue index                                             regenerate .ana/issues/index.md
+  ana issue take <id>                                         start on a ready item (in-progress, yours)
+  ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…]   hand it on; human needs the question's id
 
 Run it anywhere inside an ana project: it finds the nearest `.ana/issues` above the current folder
 (`--dir` names one). `./agent-layer/install` links it into ~/.local/bin.
@@ -10,6 +12,7 @@ Run it anywhere inside an ana project: it finds the nearest `.ana/issues` above 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -29,6 +32,29 @@ def issues_dir(given: Path | None) -> Path:
 
 def cmd_new(args) -> int:
     print(ana_items.new_item(issues_dir(args.dir), args.slug, args.title, args.state, args.severity))
+    return 0
+
+
+def _as(args) -> str:
+    """Who is acting: --as, else the agent of the autopilot run this is called from."""
+    who = args.who or os.environ.get("ANA_AGENT")
+    if not who:
+        raise ana_items.ItemError("say who is acting with --as <agent> (outside an autopilot run)")
+    return who
+
+
+def cmd_take(args) -> int:
+    run = args.run or Path(os.environ.get("ANA_RUN_DIR", "")).name
+    if not run:
+        raise ana_items.ItemError("name the run with --run (outside an autopilot run)")
+    meta = ana_items.take(issues_dir(args.dir), args.id, _as(args), run)
+    print(f"{meta['id']} taken by {meta['assignee']} (run {run}); state in-progress")
+    return 0
+
+
+def cmd_hand_over(args) -> int:
+    meta = ana_items.hand_over(issues_dir(args.dir), args.id, _as(args), args.to, args.inbox)
+    print(f"{meta['id']} handed to {meta['assignee']} by {meta['handedBy']}; state {meta['state']}, hand-over {meta['handoffs']}")
     return 0
 
 
@@ -56,6 +82,19 @@ def main() -> int:
     p = issue.add_parser("index", help="regenerate index.md; fails when two files share an id")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_index)
+    p = issue.add_parser("take", help="start on a ready item: in-progress, assigned to you, taken by this run")
+    p.add_argument("id")
+    p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
+    p.add_argument("--run", help="the run taking it (default: this autopilot run's folder name)")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_take)
+    p = issue.add_parser("hand-over", help="hand an item to another agent, back to whoever handed it to you, or to human")
+    p.add_argument("id")
+    p.add_argument("--to", required=True, help="an agent name, `back`, or `human`")
+    p.add_argument("--inbox", help="with --to human: the inbox entry id that asks him")
+    p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_hand_over)
     args = parser.parse_args()
     try:
         return args.handler(args)
