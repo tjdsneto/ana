@@ -91,6 +91,33 @@ def test_bash(root: Path) -> None:
         "bash -c '~/projects/ana/autopilot/autopilot agent rename p a b'",
         "cat .ana/agents/worker/agent.md > /tmp/copy",
         "tee .ana/agents/worker/SKILL.md < x",
+        # A quoted operator or a read-only start does not open what follows.
+        "grep -n \"a|b\" x; rm .ana/agents/peer/agent.md",
+        "cd /x; echo x > .ana/agents/peer/agent.md",
+        "ls .ana/agents 2>/dev/null; cp x .ana/agents/peer/agent.md",
+        "ls .ana/agents\nrm -rf .ana/agents/peer",
+        "ls .ana/agents | tee .ana/agents/peer/agent.md",
+        "ls .ana/agents | xargs rm",
+        "echo 'unclosed > .ana/agents/peer/agent.md",
+        # Every way a redirection writes a file.
+        "cat x >| .ana/agents/peer/agent.md",
+        "cat x &> .ana/agents/peer/agent.md",
+        "cat x 2> .ana/agents/peer/agent.md",
+        "echo x >& .ana/agents/peer/agent.md",
+        "echo x 1>>.ana/agents/peer/agent.md",
+        # Read-only commands told to write, and commands that write.
+        "sed -ni 's/a/b/' .ana/agents/peer/agent.md",
+        "sed --in-place 's/a/b/' .ana/agents/peer/agent.md",
+        "sed -n 's/a/b/w .ana/agents/peer/agent.md' x",
+        "sort -o .ana/agents/peer/agent.md x",
+        "uniq x .ana/agents/peer/agent.md",
+        "yq -i '.a = 1' .ana/agents/peer/agent.md",
+        "git diff --output=.ana/agents/peer/agent.md",
+        "find .ana/agents -name agent.md -exec rm {} \\;",
+        "chmod 000 .ana/agents/peer/agent.md",
+        "ln -sf x .ana/agents/peer/agent.md",
+        "truncate -s 0 .ana/agents/peer/agent.md",
+        "node rewrite.js .ana/agents/peer/agent.md",
     ]
     for command in writes:
         check(decision(root, "Bash", {"command": command}, agent) == "deny", f"Bash change not denied: {command}")
@@ -111,9 +138,25 @@ def test_bash(root: Path) -> None:
         "grep -n 'autopilot agent' docs/notes.md",
         "npm test",
         "git commit -m 'x'",
+        # Two commands a bypass session was refused: a `|` inside a grep pattern, and a leading cd.
+        "cd /Users/tjdsneto/projects/am-videos; ls .claude/agents .ana/agents .claude/rules 2>/dev/null; "
+        "grep -rniE \"report|summary\" .claude/rules/*.md .ana/agents/*project-manager* .claude/agents/*project* 2>/dev/null | head -30",
+        "ls /Users/tjdsneto/projects/am-videos/.ana/agents /Users/tjdsneto/projects/agent-tools/skills/conversation/tests; "
+        "grep -rliE \"density|recap\" /Users/tjdsneto/projects/agent-tools/skills/conversation/tests | head",
+        "cd .ana/agents/peer && cat agent.md",
+        "sed -n '1,20p' .ana/agents/worker/agent.md",
+        "grep 'a;b' .ana/agents/worker/agent.md",
+        "grep '>' .ana/agents/worker/agent.md",
+        "cat .ana/agents/worker/agent.md 2>&1 | head",
+        "ls .ana/agents &>/dev/null",
+        "git log --oneline -- .ana/agents/worker/agent.md 2>/dev/null | head",
+        "sort .ana/agents/worker/agent.md | uniq -c",
+        "find .ana/agents -name agent.md -print 2>/dev/null",
+        "tree .ana/agents",
     ]
     for command in reads:
         check(decision(root, "Bash", {"command": command}, agent) is None, f"harmless Bash refused: {command}")
+        check(decision(root, "Bash", {"command": command}, mode="bypassPermissions") is None, f"harmless Bash refused in bypass: {command}")
 
 
 def test_subagents(root: Path) -> None:
