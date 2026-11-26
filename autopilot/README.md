@@ -4,11 +4,11 @@ The daemon that works through the backlogs of `.ana` projects. Design: [`docs/au
 
 No model runs inside it. It reads the project registry, launches each project's agents when their `triggerSchedule` comes due or an item is waiting for them (`triggerState`), and holds them back when the token intensity has no free slot. Every judgment happens in the agents it launches.
 
-Dependency-free Python, like `agent-layer/`. Item files are read with `agent-layer/scripts/ana_items.py`.
+Dependency-free Python, like `agent-layer/`. Item files are read with `agent-layer/scripts/ana_items.py`. The commands below are typed as `ana <verb>`. `autopilot <verb>` still runs: the login service starts `autopilot daemon`, and a run already in flight may call this file.
 
 | Path | What |
 |---|---|
-| `autopilot` | the command-line tool (`status`, `tick`, `daemon`, `run`, `ask`, `skills`, `agent`, `intensity`, `scan`, `index`, `service`) |
+| `autopilot` | the daemon process the login service starts (`autopilot daemon`), its config and tests. The verbs live on `ana`: `ana status`, `ana run`, `ana ask`, `ana intensity`, `ana service`, and the rest below |
 | `service.py` | the macOS LaunchAgent `com.tjdsneto.autopilot` that keeps the daemon running from login |
 | `autopilot_core.py` | intensity, agent files, due checks, dispatch, run records |
 | `cron.py` | five-field cron expressions |

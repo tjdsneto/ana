@@ -104,7 +104,7 @@ Read `todo.md` before changing it, when choosing work, or when asked what is ope
 
 Each agent (`.ana/agents/<name>/agent.md`) is also installed as a subagent named `<name>` in the project (by the autopilot): `.claude/agents/<name>.md` for Claude Code and Cursor, `.codex/agents/<name>.toml` for Codex. When Tiago wants work done in one of those roles (for example "have the reviewer look at 0131"), dispatch that subagent with the task rather than doing the role yourself. It reports back in its final message; relay what it says, and any question it raises for Tiago.
 
-What an agent keeps for others is in `.ana/agents/<name>/` (for example the project-manager's weekly plans in `.ana/agents/project-manager/plans/`); read those first when the answer may already be written down. To ask an agent about one of its unattended runs in that run's own session, `~/projects/ana/autopilot/autopilot ask <project> <agent> "<question>"` still works.
+What an agent keeps for others is in `.ana/agents/<name>/` (for example the project-manager's weekly plans in `.ana/agents/project-manager/plans/`); read those first when the answer may already be written down. To ask an agent about one of its unattended runs in that run's own session, `ana ask <project> <agent> "<question>"`.
 
 ## Agents are standing roles
 

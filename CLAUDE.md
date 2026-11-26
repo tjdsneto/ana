@@ -7,7 +7,7 @@ Read before working anywhere in this repo. This is a **self-contained git repo**
 Three parts, all personal to Tiago:
 
 - **`agent-layer/`** owns the `.ana` marker other repositories carry as their personal agent layer: the `ana-project` skill, the scripts that apply and update it, the registry of ana projects (`agent-layer/registry.json`, the source of truth for which projects exist), and the issue-file tooling. Changes here reach every ana project, so test them (`agent-layer/scripts/test_*.py`).
-- **`autopilot/`** is the daemon that works through the backlogs of ana projects. It contains no model: it reads each project's agents (`.ana/agents/<name>/agent.md`), launches them on their `triggerSchedule` within the current intensity, records each run in the project's `.ana/runs/`, and posts finished runs to the inbox. It runs at login as the LaunchAgent `com.tjdsneto.autopilot`; after changing its code, or the `agent-layer/scripts/` modules it imports (`ana_items.py`, `ana_registry.py`, `ana_rules.py`), run `autopilot/autopilot service install` to restart it: until then it keeps running the old code every tick, and can undo a change made by hand.
+- **`autopilot/`** is the daemon that works through the backlogs of ana projects. It contains no model: it reads each project's agents (`.ana/agents/<name>/agent.md`), launches them on their `triggerSchedule` within the current intensity, records each run in the project's `.ana/runs/`, and posts finished runs to the inbox. It runs at login as the LaunchAgent `com.tjdsneto.autopilot`, which starts `autopilot/autopilot daemon`. Its verbs are on `ana` (`ana status`, `ana run`, `ana service install`). After changing its code, or the `agent-layer/scripts/` modules it imports (`ana_items.py`, `ana_registry.py`, `ana_rules.py`), run `ana service install` to restart it: until then it keeps running the old code every tick, and can undo a change made by hand.
 
 - **`server/` and `web/`** are the web app that shows what the daemon dispatched: a TypeScript server that ingests `autopilot/state/dispatch.jsonl` and every registered project's `.ana/runs/` into Postgres and serves a read-only API plus a WebSocket, and a React app on top. It runs in Compose (`docker compose up -d --build server`, then http://localhost:8796). Postgres is the host's always-on Homebrew instance (port 5433, database `ana`; tests use `ana_test`), not a container, because the daemon runs on the host and must not depend on Docker.
 
@@ -19,7 +19,7 @@ The design for all of it is `docs/autonomous-backlog-design.md`. Read it before 
 |---|---|
 | `agent-layer/` | the `.ana` protocol (skill, scripts, plugins, hooks, registry) |
 | `cli/` | the `ana` command. `agent-layer/bin/ana` forwards here so a run already in flight keeps working |
-| `autopilot/` | the daemon, its CLI (`autopilot status`, `run`, `intensity`, …), the LaunchAgent, config and tests |
+| `autopilot/` | the daemon the login service starts (`autopilot/autopilot daemon`), its config and tests. The verbs are `ana status`, `ana run`, `ana intensity`, and the rest |
 | `server/` | `@ana/server`: ingest (log and run folders into Postgres), the read API, the WebSocket; `server/migrations/*.sql` |
 | `web/` | `@ana/web`: the React + Vite app (Now, Runs, Run, Agents, Projects, Log); `web/PRODUCT.md` is its product context |
 | `docs/autonomous-backlog-design.md` | the design, including open points O1–O8 |

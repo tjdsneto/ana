@@ -9,10 +9,15 @@
   ana issue take <id>                                         start on a ready item (in-progress, yours)
   ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…]   hand it on; human needs the question's id
   ana runs [--poll] [--json]                                  what is running, then the newest finished runs
+  ana status | tick | run | ask | intensity | scan | service  the daemon's verbs
+  ana claim | release                                         a runnable dir, inside a run
+  ana agent install | rename                                  copy or rename an agent in a project
+  ana index PROJECT                                           regenerate that project's issue index
+  ana skills sync [PROJECT]                                   install each agent as a subagent
 
-Run it anywhere inside an ana project: it finds the nearest `.ana` above the current folder
-(`--dir` names the issues folder, or the project root for `agent add`). `./agent-layer/install`
-links it into ~/.local/bin.
+The login service still starts `autopilot/autopilot daemon`. Run this anywhere inside an ana project:
+it finds the nearest `.ana` above the current folder (`--dir` names the issues folder, or the project
+root for `agent add`). `./agent-layer/install` links it into ~/.local/bin.
 """
 from __future__ import annotations
 
@@ -129,6 +134,37 @@ def cmd_index(args) -> int:
     return 1 if dupes else 0
 
 
+def load_daemon():
+    import types
+    path = ROOT / "autopilot" / "autopilot"
+    mod = types.ModuleType("autopilot_cli")
+    mod.__file__ = str(path)
+    exec(compile(path.read_text(), str(path), "exec"), mod.__dict__)
+    return mod
+
+
+_DAEMON = None
+
+
+def daemon():
+    global _DAEMON
+    if _DAEMON is None:
+        _DAEMON = load_daemon()
+    return _DAEMON
+
+
+def add_daemon_paths(parser) -> None:
+    parser.add_argument("--config", type=Path, default=ROOT / "autopilot" / "config.json")
+    parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    parser.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY)
+
+
+def cmd_daemon_verb(args) -> int:
+    config = autopilot_core.load_json(args.config, {})
+    state = autopilot_core.load_json(args.state, autopilot_core.empty_state())
+    return getattr(daemon(), args.daemon_fn)(args, config, state)
+
+
 def format_runs(snapshot: dict) -> str:
     lines = ["running"]
     if not snapshot["running"]:
@@ -215,6 +251,20 @@ def main() -> int:
     p.add_argument("--project", help="the name the prompt uses (default: the project folder's name)")
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
     p.set_defaults(handler=cmd_agent_add)
+    for action, help_text in (
+        ("install", "copy an agent file into a project under a name"),
+        ("rename", "rename an agent, its runs and the daemon's record of it"),
+    ):
+        p = agent.add_parser(action, help=help_text)
+        p.add_argument("project")
+        if action == "install":
+            p.add_argument("source", help="an agent file to copy in")
+            p.add_argument("--name", help="the name it gets in this project (default: its own)")
+        else:
+            p.add_argument("old")
+            p.add_argument("new")
+        add_daemon_paths(p)
+        p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_agent")
     p = sub.add_parser("runs", help="what is running, then the newest finished runs")
     p.add_argument("--poll", action="store_true", help="keep printing a snapshot whenever the list changes")
     p.add_argument("--interval", type=float, default=2, help="seconds between polls (default 2)")
@@ -223,6 +273,62 @@ def main() -> int:
     p.add_argument("--registry", type=Path, help="project registry (default: this repo's)")
     p.add_argument("--state", type=Path, help="daemon state (default: this repo's)")
     p.set_defaults(handler=cmd_runs)
+    p = sub.add_parser("status", help="intensity, running runs, enabled projects and agents")
+    add_daemon_paths(p)
+    p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_status")
+    p = sub.add_parser("tick", help="one pass: fire every due agent that fits")
+    p.add_argument("--dry-run", action="store_true")
+    add_daemon_paths(p)
+    p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_tick")
+    p = sub.add_parser("daemon", help="tick forever; the login service starts this through autopilot/autopilot")
+    p.add_argument("--interval", type=int, default=60)
+    add_daemon_paths(p)
+    p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_daemon")
+    p = sub.add_parser("run", help="launch one agent now, ignoring schedule and intensity")
+    p.add_argument("project")
+    p.add_argument("agent")
+    p.add_argument("--dry-run", action="store_true")
+    add_daemon_paths(p)
+    p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_run")
+    p = sub.add_parser("ask", help="resume an agent's latest session with a question")
+    p.add_argument("project")
+    p.add_argument("agent")
+    p.add_argument("question", nargs="*", help="the question; read from stdin when omitted")
+    add_daemon_paths(p)
+    p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_ask")
+    p = sub.add_parser("claim", help="inside a run of an agent with devEnv: claim a runnable dir")
+    p.add_argument("dir")
+    p.add_argument("--task", required=True, help="what the claim is for")
+    p.add_argument("--branch")
+    add_daemon_paths(p)
+    p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_claim")
+    p = sub.add_parser("release", help="inside a run: release a dir this run claimed")
+    p.add_argument("dir")
+    add_daemon_paths(p)
+    p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_release")
+    p = sub.add_parser("subagents", aliases=["skills"], help="install each project agent as a subagent")
+    p.add_argument("action", choices=["sync"])
+    p.add_argument("project", nargs="?")
+    add_daemon_paths(p)
+    p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_subagents")
+    p = sub.add_parser("intensity", help="manual lever; auto returns to the schedule")
+    p.add_argument("level", choices=[*autopilot_core.INTENSITIES, "auto"])
+    p.add_argument("--for", dest="for_", default=None)
+    add_daemon_paths(p)
+    p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_intensity")
+    p = sub.add_parser("scan", help="discover .ana projects into the registry")
+    p.add_argument("--base", default="~/projects")
+    add_daemon_paths(p)
+    p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_scan")
+    p = sub.add_parser("index", help="regenerate one project's issue index, by its registry name")
+    p.add_argument("project")
+    add_daemon_paths(p)
+    p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_index")
+    p = sub.add_parser("service", help="run the daemon at login (macOS LaunchAgent)")
+    p.add_argument("action", choices=["install", "uninstall", "print"])
+    p.add_argument("--interval", type=int, default=60)
+    add_daemon_paths(p)
+    p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_service")
     args = parser.parse_args()
     try:
         return args.handler(args)

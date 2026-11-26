@@ -658,8 +658,8 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None) -> 
         extra = ("\nYou may edit files under the project's `.claude/skills`, `.claude/commands` and `.claude/agents` "
                  "folders, with the Edit or Write tool only: Bash writes there are refused.\n")
     if agent.flag("devEnv"):
-        extra += (f"\n## Claiming a runnable dir\n\nClaim a runnable dir (a main checkout) with `{CLI} claim <dir> --task \"<what>\"` "
-                  f"(add `--branch <branch>` when you test one), and free it with `{CLI} release <dir>` as soon as you are done, "
+        extra += (f"\n## Claiming a runnable dir\n\nClaim a runnable dir (a main checkout) with `ana claim <dir> --task \"<what>\"` "
+                  f"(add `--branch <branch>` when you test one), and free it with `ana release <dir>` as soon as you are done, "
                   "also when you stop early. The command names this run's session and process for you; never call `dev-env` "
                   "yourself. A refused claim means the dir is busy: do not wait or force it; say so in your report, and a "
                   "later run tries again. Whatever you leave claimed is released when this run ends.\n"
@@ -672,7 +672,7 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None) -> 
                   "3. Rebuild only what the branch touched (`git diff --name-only <base>...<tip>`), the way your project says.\n"
                   "4. Run the checks your item names, with a time limit, and keep the evidence in this run's folder.\n"
                   "5. Restore: check out the branch the checkout was on, rebuild the same parts, and confirm it is healthy.\n"
-                  f"6. `{CLI} release <dir>`. It refuses while the checkout is not back where you claimed it.\n\n"
+                  f"6. `ana release <dir>`. It refuses while the checkout is not back where you claimed it.\n\n"
                   "Never merge, push or commit there. If you cannot restore it, say so first in your report; when the run "
                   "ends with the checkout elsewhere, Tiago gets an urgent inbox entry.\n")
     if not agent.flag("mayMerge"):
@@ -737,7 +737,9 @@ NO_MERGE_RULES = ["Bash(git merge:*)", "Bash(git push:*)", "Bash(gh pr merge:*)"
 def dev_env_tools() -> list[str]:
     """The commands an agent with `devEnv: true` may run to claim and free a runnable dir."""
     # Both spellings: the full path, and the bare name the run's PATH resolves (guard_env puts HERE first).
-    return [f"Bash({CLI} claim:*)", f"Bash({CLI} release:*)", "Bash(autopilot claim:*)", "Bash(autopilot release:*)"]
+    return [f"Bash({CLI} claim:*)", f"Bash({CLI} release:*)", "Bash(autopilot claim:*)", "Bash(autopilot release:*)",
+            f"Bash({ANA_BIN / 'ana'} claim:*)", f"Bash({ANA_BIN / 'ana'} release:*)",
+            "Bash(ana claim:*)", "Bash(ana release:*)"]
 
 
 def _run_env(env: dict) -> tuple[str, str, Path]:

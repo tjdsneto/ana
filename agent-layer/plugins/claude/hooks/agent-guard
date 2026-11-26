@@ -25,7 +25,7 @@ An autopilot run whose agent opts in (`editClaudeFolders: true`, passed as `ANA_
 is allowed those writes inside its project. Settings files are never covered.
 
 Bash is checked by what the command names, so it is a best effort: a command that names a definition,
-an agent folder or `autopilot agent` and is not plainly read-only counts as a change. A script that
+an agent folder or `autopilot agent` / `ana agent install|rename` and is not plainly read-only counts as a change. A script that
 builds the path itself is not seen. On any internal error the guard stays silent, so a bug here does not
 block every session on the machine; the autopilot also passes deny rules of its own.
 """
@@ -279,12 +279,16 @@ def runs_autopilot_agent(command: str) -> bool:
             head = os.path.basename(word)
             if head in SHELLS and i + 2 < len(words) and words[i + 1] == "-c" and runs_autopilot_agent(words[i + 2]):
                 return True
-            if head != "autopilot":
+            if head not in ("autopilot", "ana"):
                 continue
             rest = words[i + 1:]
             while rest and rest[0].startswith("--"):
                 rest = rest[1:] if "=" in rest[0] else rest[2:]  # the CLI's global options take a value
-            if rest[:1] == ["agent"]:
+            if rest[:1] != ["agent"]:
+                continue
+            # `autopilot agent` writes a definition. `ana agent` does too for install and rename;
+            # templates and add are the project's own commands and are not this rule.
+            if head == "autopilot" or rest[1:2] in (["install"], ["rename"]):
                 return True
     return False
 

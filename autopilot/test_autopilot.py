@@ -583,7 +583,7 @@ def test_dev_env_claims() -> None:
         # A prompt may type the bare `autopilot claim`: the run's PATH starts with the autopilot dir, and the rule allows it.
         check("Bash(autopilot claim:*)" in core.engine_options(shipper) and "Bash(autopilot release:*)" in core.engine_options(shipper), "bare autopilot claim not allowed")
         check(core.guard_env(shipper)["PATH"].split(os.pathsep)[0] == str(core.HERE), "autopilot dir not first on the run's PATH")
-        check("autopilot claim" in core.run_context(shipper, tmp) or f"{core.CLI} claim" in core.run_context(shipper, tmp), "devEnv agent not told how to claim")
+        check("ana claim" in core.run_context(shipper, tmp), "devEnv agent not told how to claim")
         check(f"{core.CLI} claim" not in core.run_context(worker, tmp), "agent without devEnv told how to claim")
 
         # The run's env names its session, folder and pid; the pid is the run's own process.
@@ -1216,6 +1216,34 @@ def test_ana_runs_command() -> None:
         check(help_out.returncode == 0 and "runs" in help_out.stdout, f"old ana path did not forward: {help_out.stdout}{help_out.stderr}")
 
 
+def test_ana_daemon_verbs() -> None:
+    """The daemon's verbs answer on ana. The autopilot file stays what the login service starts."""
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        _, registry, config = make_world(tmp, {"project-manager": {"triggerSchedule": "0 9 * * 1"}})
+        cfg = tmp / "config.json"
+        cfg.write_text(json.dumps(config))
+        state = tmp / "state.json"
+        flags = ["--config", str(cfg), "--state", str(state), "--registry", str(registry)]
+
+        def run(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(cli), *args, *flags], capture_output=True, text=True, timeout=20)
+
+        out = run("status")
+        check(out.returncode == 0 and "project proj: enabled" in out.stdout, f"ana status failed: {out.stdout}{out.stderr}")
+        out = run("run", "proj", "project-manager", "--dry-run")
+        check(out.returncode == 0 and "DRY RUN" in out.stdout, f"ana run --dry-run failed: {out.stdout}{out.stderr}")
+        out = run("intensity", "off", "--for", "2h")
+        check(out.returncode == 0 and "intensity: off (manual" in out.stdout, f"ana intensity failed: {out.stdout}{out.stderr}")
+        out = subprocess.run([sys.executable, str(cli), "agent"], capture_output=True, text=True, timeout=20)
+        check(out.returncode != 0 and "install" in out.stdout + out.stderr and "rename" in out.stdout + out.stderr, f"ana agent lost install/rename: {out.stdout}{out.stderr}")
+        _, shipper_registry, _ = make_world(tmp / "ship", {"shipper": {"devEnv": "true"}})
+        shipper = core.find_agent(shipper_registry, "proj", "shipper")
+        check("ana claim" in core.run_context(shipper, tmp), "a devEnv agent is not told to claim with ana")
+        check("Bash(ana claim:*)" in core.engine_options(shipper), "ana claim is not allowed")
+
+
 def test_cli() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -1268,6 +1296,7 @@ def main() -> None:
     test_run_list()
     test_ana_command_path()
     test_ana_runs_command()
+    test_ana_daemon_verbs()
     print("ok: autopilot")
 
 
