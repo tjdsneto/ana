@@ -1108,6 +1108,113 @@ def test_install_rename() -> None:
         check(core.latest_run(core.find_agent(registry, "proj", "pm"))[1]["sessionId"] == run["sessionId"], "renamed agent lost its session")
 
 
+def write_run(root: Path, name: str, meta: dict, exit_code: str | None = None, report: str | None = None) -> Path:
+    run = root / ".ana" / "runs" / name
+    run.mkdir(parents=True)
+    meta = {**meta, "runDir": str(run)}
+    (run / "meta.json").write_text(json.dumps(meta))
+    if exit_code is not None:
+        (run / "exit_code").write_text(exit_code + "\n")
+    if report is not None:
+        (run / "report.md").write_text(report)
+    return run
+
+
+def test_run_list() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, _ = make_world(tmp, {"worker": {}})
+        write_run(root, "20261126-150000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T15:00:00",
+            "ended": "2026-11-26T15:05:00", "trigger": "2 ready items",
+        }, exit_code="0", report="done\n")
+        write_run(root, "20261126-140000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T14:00:00",
+            "ended": "2026-11-26T14:02:00", "trigger": "1 ready item",
+        }, exit_code="0")
+        write_run(root, "20261126-130000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T13:00:00",
+            "ended": "2026-11-26T13:01:00", "trigger": "question from Tiago",
+        }, exit_code="0")
+        write_run(root, "20261126-120000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T12:00:00",
+            "ended": "2026-11-26T12:01:00", "trigger": "1 ready item",
+        })
+        write_run(root, "20261126-110000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T11:00:00",
+            "trigger": "still going",
+        })
+        running_dir = write_run(root, "20261126-160000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T16:00:00",
+            "trigger": "1 ready item",
+        })
+        state = {"running": [{
+            "project": "proj", "agent": "worker", "runDir": str(running_dir),
+            "started": "2026-11-26T16:00:00", "trigger": "1 ready item",
+        }]}
+        got = core.list_runs(registry, state, limit=2)
+        check([r["name"] for r in got["running"]] == ["20261126-160000-worker"], f"running list wrong: {got['running']}")
+        check(got["running"][0]["outcome"] == "running" and got["running"][0]["trigger"] == "1 ready item", f"running row wrong: {got['running']}")
+        names = [r["name"] for r in got["latest"]]
+        check(names == ["20261126-150000-worker", "20261126-140000-worker"], f"latest not newest-first or over the limit: {names}")
+        by_name = {r["name"]: r["outcome"] for r in core.list_runs(registry, state, limit=8)["latest"]}
+        check(by_name["20261126-150000-worker"] == "finished", f"a report did not finish the run: {by_name}")
+        check(by_name["20261126-140000-worker"] == "failed", f"exit 0 without a report counted as finished: {by_name}")
+        check(by_name["20261126-130000-worker"] == "finished", f"a question with no report counted as failed: {by_name}")
+        check(by_name["20261126-120000-worker"] == "lost", f"an ended run with no exit code was not lost: {by_name}")
+        check("20261126-160000-worker" not in by_name, "a running run was also listed as latest")
+        check("20261126-110000-worker" not in by_name, "a run the daemon is not running was listed")
+
+        state_path = tmp / "state.json"
+        state_path.write_text(json.dumps({"running": []}))
+        emitted: list[dict] = []
+
+        def change_after_sleep(_seconds: float) -> None:
+            state_path.write_text(json.dumps(state))
+
+        core.poll_runs(registry, state_path, limit=8, interval=2, sleep=change_after_sleep, emit=emitted.append, rounds=2)
+        check(len(emitted) == 2 and emitted[0]["running"] == [] and len(emitted[1]["running"]) == 1, f"poll did not stream the change: {emitted}")
+
+        emitted.clear()
+        slept: list[float] = []
+        core.poll_runs(registry, state_path, limit=8, interval=2, sleep=slept.append, emit=emitted.append, rounds=2)
+        check(len(emitted) == 1 and slept == [2], f"an unchanged list was streamed again: {len(emitted)} sleeps {slept}")
+
+
+def test_ana_command_path() -> None:
+    check(core.ANA_BIN == HERE.parent / "cli", f"ana command is not cli/: {core.ANA_BIN}")
+    allow = " ".join(core.ANA_TOOLS)
+    check(str(HERE.parent / "cli" / "ana") in allow and "issue take" in allow, f"allow-list does not name cli/ana: {allow}")
+
+
+def test_ana_runs_command() -> None:
+    cli = HERE.parent / "cli" / "ana"
+    shim = HERE.parent / "agent-layer" / "bin" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, _ = make_world(tmp, {"worker": {}})
+        write_run(root, "20261126-150000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T15:00:00",
+            "ended": "2026-11-26T15:05:00", "trigger": "2 ready items",
+        }, exit_code="0", report="done\n")
+        state_path = tmp / "state.json"
+        state_path.write_text(json.dumps({"running": []}))
+        out = subprocess.run(
+            [sys.executable, str(cli), "runs", "--json", "--registry", str(registry), "--state", str(state_path), "--limit", "8"],
+            capture_output=True, text=True, timeout=20,
+        )
+        check(out.returncode == 0, f"ana runs failed: {out.stdout}{out.stderr}")
+        data = json.loads(out.stdout)
+        check(data["latest"][0]["outcome"] == "finished" and data["latest"][0]["name"] == "20261126-150000-worker", f"ana runs json wrong: {data}")
+        created = subprocess.run(
+            [sys.executable, str(cli), "issue", "new", "thing", "A title", "--dir", str(root / ".ana" / "issues")],
+            capture_output=True, text=True, timeout=20,
+        )
+        check(created.returncode == 0 and "0001-thing.md" in created.stdout, f"issue new via cli/ana failed: {created.stdout}{created.stderr}")
+        help_out = subprocess.run([sys.executable, str(shim), "--help"], capture_output=True, text=True, timeout=20)
+        check(help_out.returncode == 0 and "runs" in help_out.stdout, f"old ana path did not forward: {help_out.stdout}{help_out.stderr}")
+
+
 def test_cli() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -1157,6 +1264,9 @@ def main() -> None:
     test_subagents()
     test_install_rename()
     test_cli()
+    test_run_list()
+    test_ana_command_path()
+    test_ana_runs_command()
     print("ok: autopilot")
 
 

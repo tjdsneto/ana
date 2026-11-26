@@ -18,6 +18,7 @@ The design for all of it is `docs/autonomous-backlog-design.md`. Read it before 
 | Path | What |
 |---|---|
 | `agent-layer/` | the `.ana` protocol (skill, scripts, plugins, hooks, registry) |
+| `cli/` | the `ana` command. `agent-layer/bin/ana` forwards here so a run already in flight keeps working |
 | `autopilot/` | the daemon, its CLI (`autopilot status`, `run`, `intensity`, …), the LaunchAgent, config and tests |
 | `server/` | `@ana/server`: ingest (log and run folders into Postgres), the read API, the WebSocket; `server/migrations/*.sql` |
 | `web/` | `@ana/web`: the React + Vite app (Now, Runs, Run, Agents, Projects, Log); `web/PRODUCT.md` is its product context |
@@ -37,7 +38,7 @@ The daemon and the agent layer are Python 3 standard library only; run them and 
 | Typecheck | `./x npm run typecheck` |
 | Run the app | `docker compose up -d --build server`, then http://localhost:8796 |
 | Python tests | `python3 autopilot/test_autopilot.py`, `python3 agent-layer/scripts/test_*.py` |
-| The protocol's command line (`agent-layer/bin/ana`: `ana issue new`, `ana issue index`) | `./agent-layer/install` links it into `~/.local/bin` |
+| The command line (`cli/ana`: `ana issue …`, `ana runs --poll`) | `./agent-layer/install` links it into `~/.local/bin` |
 
 ## Conventions
 

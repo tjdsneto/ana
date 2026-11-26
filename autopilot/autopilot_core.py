@@ -436,6 +436,86 @@ def route_items(config: dict, project: str, root: Path) -> None:
             break
 
 
+def run_outcome(meta: dict, exit_code: str | None, has_report: bool) -> str:
+    """Same rule as the web app: no exit is lost once the run ended, otherwise still running;
+    a zero exit finishes a run that wrote a report or answered a question."""
+    if exit_code is None:
+        return "lost" if meta.get("ended") else "running"
+    if exit_code != "0":
+        return "failed"
+    return "finished" if has_report or meta.get("trigger") == "question from Tiago" else "failed"
+
+
+def _resolved(path: str) -> str:
+    try:
+        return str(Path(path).resolve())
+    except OSError:
+        return path
+
+
+def list_runs(registry: Path, state: dict, limit: int = 8) -> dict:
+    """Running runs from the daemon's state, then the newest finished ones on disk.
+
+    A run the daemon still lists is not repeated in latest. A folder with no exit and no end
+    is still in progress, so it stays out of latest until the daemon is running it or it ends.
+    """
+    running = []
+    running_dirs = set()
+    for run in state.get("running") or []:
+        run_dir = str(run.get("runDir") or "")
+        if run_dir:
+            running_dirs.add(_resolved(run_dir))
+        running.append({
+            "project": run.get("project"), "agent": run.get("agent"), "name": Path(run_dir).name,
+            "runDir": run_dir, "started": run.get("started"), "ended": None,
+            "trigger": run.get("trigger"), "outcome": "running",
+        })
+    latest = []
+    for _project, root in registry_projects(registry):
+        runs = root / ".ana" / "runs"
+        if not runs.is_dir():
+            continue
+        for run_dir in runs.iterdir():
+            if not run_dir.is_dir() or not (run_dir / "meta.json").is_file():
+                continue
+            if _resolved(str(run_dir)) in running_dirs:
+                continue
+            meta = load_json(run_dir / "meta.json", {})
+            if not isinstance(meta, dict):
+                meta = {}
+            exit_file = run_dir / "exit_code"
+            exit_code = exit_file.read_text().strip() if exit_file.is_file() else None
+            outcome = run_outcome(meta, exit_code, (run_dir / "report.md").is_file())
+            if outcome == "running":
+                continue
+            latest.append({
+                "project": meta.get("project"), "agent": meta.get("agent"), "name": run_dir.name,
+                "runDir": str(run_dir), "started": meta.get("started"), "ended": meta.get("ended"),
+                "trigger": meta.get("trigger"), "outcome": outcome,
+            })
+    latest.sort(key=lambda row: (row.get("started") or "", row.get("name") or ""), reverse=True)
+    return {"running": running, "latest": latest[:limit]}
+
+
+def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sleep, emit, rounds: int | None = None) -> None:
+    """Emit a snapshot now, then again whenever the list changes. `rounds` stops a test."""
+    previous = None
+    n = 0
+    while rounds is None or n < rounds:
+        state = load_json(state_path, empty_state())
+        if not isinstance(state, dict):
+            state = empty_state()
+        snapshot = list_runs(registry, state, limit)
+        encoded = json.dumps(snapshot, sort_keys=True)
+        if encoded != previous:
+            emit(snapshot)
+            previous = encoded
+        n += 1
+        if rounds is not None and n >= rounds:
+            return
+        sleep(interval)
+
+
 def run_usage(run_dir: Path) -> dict | None:
     """Tokens, cost, turns and duration from the engine's JSON result, when it wrote one."""
     try:
@@ -526,7 +606,7 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
 
 PREAMBLE = HERE / "preamble.md"
 # Ana's own tools every agent may use, whatever its allowedTools say.
-ANA_BIN = HERE.parent / "agent-layer" / "bin"
+ANA_BIN = HERE.parent / "cli"
 ANA_TOOLS = ["Bash(date:*)", "Bash(agt inbox ask:*)", "Bash(agt inbox get:*)", "Bash(agt inbox wait:*)", "Bash(agt inbox reply:*)",
              *(f"Bash({ana} issue {verb}:*)" for ana in ("ana", ANA_BIN / "ana") for verb in ("take", "hand-over", "index"))]
 
