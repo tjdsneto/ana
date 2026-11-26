@@ -56,7 +56,7 @@ Groups are `##` headings. Use one when a split helps, and name it for the split 
 
 `.ana/notes/YYYY-MM-DD.md` is the day's record. The file name and the heading are that date, from `date +%Y-%m-%d`. New bullets go at the end. Worth a line: a decision, an outcome, a blocker, a pick, or a finish.
 
-Suggest a GitHub issue when `origin` is a GitHub remote and someone else might need the ticket. File it only after a yes, then add the URL to the todo line. When the item needs more than a line and should stay personal, write `.ana/issues/NNNN-short-kebab.md`. Four digits. The next number is one higher than the highest `NNNN` already there, including `closed-` and `deferred-` files.
+Suggest a GitHub issue when `origin` is a GitHub remote and someone else might need the ticket. File it only after a yes, then add the URL to the todo line. When the item needs more than a line and should stay personal, write `.ana/issues/NNNN-short-kebab.md`. Create it with `python3 ~/projects/ana/agent-layer/scripts/ana_items.py new .ana/issues <short-kebab> "<title>"` (add `--state` or `--severity` as needed), then fill in the body. It takes the next four-digit number (counting `closed-` and `deferred-` files) and creates the file under a lock. Never pick the number yourself: sessions that each took "the highest plus one" and wrote the file later ended up sharing it. The index command fails, naming the files, when two of them share an id.
 
 An issue file starts with flat YAML frontmatter, one `key: value` per line, then the body:
 

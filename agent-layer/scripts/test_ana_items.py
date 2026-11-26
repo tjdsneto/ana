@@ -63,6 +63,38 @@ def test_index_keeps_hand_text() -> None:
         check(cli.returncode == 0 and (d / "index.md").read_text() == first, f"index command failed: {cli.stderr}")
 
 
+def test_new_item_and_duplicates() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "closed-0007-old.md").write_text(ana_items.dump({"id": "0007", "title": "Old", "state": "done"}, "\n"))
+        path = ana_items.new_item(d, "next-one", "Next: one", severity="low")
+        meta, body = ana_items.parse(path.read_text())
+        check(path.name == "0008-next-one.md" and meta["id"] == "0008", f"closed file's number not counted: {path.name}")
+        check(meta == {"id": "0008", "title": "Next: one", "state": "backlog", "severity": "low"}, f"frontmatter wrong: {meta}")
+        check(body.startswith("\n# 0008 — Next: one\n"), f"heading wrong: {body!r}")
+        for bad in (("Bad Slug", "t"), ("ok", "")):
+            try:
+                ana_items.new_item(d, *bad)
+            except ana_items.ItemError:
+                continue
+            fail(f"new_item accepted {bad}")
+
+        # Many sessions filing at once each get their own number.
+        cli = [sys.executable, str(SCRIPTS / "ana_items.py"), "new", str(d)]
+        procs = [subprocess.Popen([*cli, f"race-{n}", f"Race {n}"], stdout=subprocess.PIPE, text=True) for n in range(12)]
+        outs = [p.communicate()[0].strip() for p in procs]
+        check(all(p.returncode == 0 for p in procs), "a concurrent new failed")
+        numbers = sorted(Path(o).name[:4] for o in outs)
+        check(numbers == [f"{n:04d}" for n in range(9, 21)], f"concurrent news collided: {numbers}")
+        check(ana_items.duplicate_ids(d) == {}, "duplicates reported where there are none")
+
+        # The index still writes, but names the duplicate and fails.
+        (d / "0009-same-number.md").write_text(ana_items.dump({"id": "0009", "title": "Same", "state": "backlog"}, "\n"))
+        check(list(ana_items.duplicate_ids(d)) == ["0009"], f"duplicate not found: {ana_items.duplicate_ids(d)}")
+        out = subprocess.run([sys.executable, str(SCRIPTS / "ana_items.py"), "index", str(d)], capture_output=True, text=True)
+        check(out.returncode == 1 and "id 0009" in out.stderr and (d / "index.md").is_file(), f"index did not flag it: {out.stderr}")
+
+
 def write_issue(d: Path, name: str, number: str, status: str | None, severity: str = "medium — why") -> str:
     lines = [f"# {number} — Title {number}", "", "**Summary:** s.", "", f"**Severity:** {severity}", ""]
     if status is not None:
@@ -148,6 +180,7 @@ def main() -> None:
     test_round_trip()
     test_invalid()
     test_index_keeps_hand_text()
+    test_new_item_and_duplicates()
     test_migrate_apply()
     test_migrate_in_place_plain_heading()
     print("ok: ana items")

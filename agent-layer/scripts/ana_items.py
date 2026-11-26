@@ -131,14 +131,68 @@ def write_index(issues_dir: Path) -> Path:
     return index
 
 
+def duplicate_ids(issues_dir: Path) -> dict[str, list[str]]:
+    """Ids two or more item files share (closed and deferred files included)."""
+    by_id: dict[str, list[str]] = {}
+    for path in sorted(issues_dir.glob("*.md")):
+        match = FILE_RE.match(path.name)
+        if match:
+            by_id.setdefault(match.group(2), []).append(path.name)
+    return {i: names for i, names in by_id.items() if len(names) > 1}
+
+
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+def new_item(issues_dir: Path, slug: str, title: str, state: str = "backlog", severity: str | None = None) -> Path:
+    """Create the next item file and return its path. Two sessions filing at once took the same number when
+    each picked max + 1 and wrote the file later; here the number is picked and the file created under one
+    lock, so the next caller sees it."""
+    import fcntl
+
+    if not SLUG_RE.match(slug):
+        raise ItemError(f"slug {slug!r} must be lowercase letters, digits and dashes")
+    meta = {"id": "0000", "title": title, "state": state}
+    if severity:
+        meta["severity"] = severity
+    reason = invalid_reason(meta)
+    if reason:
+        raise ItemError(reason)
+    issues_dir.mkdir(parents=True, exist_ok=True)
+    with (issues_dir / ".lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        taken = [int(m.group(2)) for p in issues_dir.glob("*.md") if (m := FILE_RE.match(p.name))]
+        meta["id"] = f"{max(taken, default=0) + 1:04d}"
+        path = issues_dir / f"{meta['id']}-{slug}.md"
+        path.write_text(dump(meta, f"\n# {meta['id']} — {title}\n\n**Summary:** \n"))
+    return path
+
+
 if __name__ == "__main__":
+    import argparse
     import sys
 
-    if len(sys.argv) != 3 or sys.argv[1] != "index":
-        print("usage: ana_items.py index <issues-dir>", file=sys.stderr)
-        sys.exit(2)
+    parser = argparse.ArgumentParser(prog="ana_items.py")
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("index", help="regenerate index.md; fails when two files share an id")
+    p.add_argument("issues_dir", type=Path)
+    p = sub.add_parser("new", help="create the next item file under a lock and print its path")
+    p.add_argument("issues_dir", type=Path)
+    p.add_argument("slug")
+    p.add_argument("title")
+    p.add_argument("--state", default="backlog")
+    p.add_argument("--severity")
+    args = parser.parse_args()
     try:
-        print(write_index(Path(sys.argv[2])))
+        if args.command == "new":
+            print(new_item(args.issues_dir, args.slug, args.title, args.state, args.severity))
+            sys.exit(0)
+        print(write_index(args.issues_dir))
+        dupes = duplicate_ids(args.issues_dir)
+        for item_id, names in dupes.items():
+            print(f"ana_items: id {item_id} is used by {', '.join(names)}; give the newer one "
+                  f"the next free id (`ana_items.py new`), and fix references to it", file=sys.stderr)
+        sys.exit(1 if dupes else 0)
     except ItemError as err:
         print(f"ana_items: {err.message}", file=sys.stderr)
         sys.exit(1)
