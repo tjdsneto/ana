@@ -1,5 +1,5 @@
 {
   "name": "ana-learnings",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "When a session stops, record the lesson in the learnings file and count it in the mistakes file. Keeps ana agents from changing their own or each other's definitions (agent-guard)."
 }
