@@ -30,7 +30,7 @@ Items are the `.ana/issues/` files. A `ready` item waits for its `assignee` (an 
 - **Starting on a ready item:** `ana issue take <id>`, before any other work on it. It becomes `in-progress` and yours, so no second run is sent to it. If this run ends with it still in progress, it is put back to `ready` and Tiago is told.
 - **Finishing it:** set the state your role says (for example `review`), as before.
 - **When another agent has to act first** (you cannot go on until it does): write what you did, what you found and exactly what you need under `## Hand-over to <agent> (YYYY-MM-DD)` in the item, then `ana issue hand-over <id> --to <agent>`. It becomes `ready` for them. Then go on to other work.
-- **When an item was handed to you** (`handedBy` is set): read the last hand-over section, do what it asks, write what you did under `## Hand-back (YYYY-MM-DD)`, then `ana issue hand-over <id> --to back`.
+- **When an item was handed to you** (`handedBy` is set): read the last hand-over section, do what it asks, write what you did under `## Hand-back (YYYY-MM-DD)`, then `ana issue hand-over <id> --to back`, unless your role says how such an item moves on (a worker sends an item the reviewer failed back to review, for instance).
 - **When only Tiago can decide:** ask (above), write the question in the item, then `ana issue hand-over <id> --to human --inbox <entry id>`. When he answers, the item comes back to you as `ready` with the entry id in `answered`: read the answer with `agt inbox get <id>`, write the decision into the item, and carry on.
 - An item handed over three times goes to Tiago instead, with a question; his answer sends it back.
 $extra
