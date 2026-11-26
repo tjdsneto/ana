@@ -138,7 +138,8 @@ def registry_projects(registry: Path) -> list[tuple[str, Path]]:
 # written for a newer daemon (say, a gate this one does not know) must not run with the gate dropped.
 AGENT_KEYS = {
     "name", "description", "enabled", "essential", "engine", "model", "allowedTools", "editClaudeFolders",
-    "devEnv", "mayMerge", "triggerSchedule", "triggerState", "requiresState", "requiresMissing", "requiresFields", "retries",
+    "devEnv", "mayMerge", "triggerSchedule", "triggerState", "triggerAssigned", "requiresState", "requiresMissing",
+    "requiresFields", "retries",
 }
 
 
@@ -186,9 +187,15 @@ def _fields(spec: str | None) -> list[str]:
     return [f.strip() for f in (spec or "").split(",") if f.strip()]
 
 
-def item_matches(meta: dict, state: str, missing: str | None = None, present: str | None = None) -> bool:
-    """`missing`: fields that must be empty. `present`: fields that must be set, or `field=value` to equal."""
+def item_matches(meta: dict, state: str, missing: str | None = None, present: str | None = None,
+                 agent: str | None = None, assigned_only: bool = False) -> bool:
+    """`missing`: fields that must be empty. `present`: fields that must be set, or `field=value` to equal.
+
+    A ready item waits for its `assignee`: with `agent`, one assigned to someone else does not match, and with
+    `assigned_only` neither does an unassigned one. Other states are not routed by assignee."""
     if meta["state"] != state or any(meta.get(f) for f in _fields(missing)):
+        return False
+    if agent and state == "ready" and meta.get("assignee") not in ((agent,) if assigned_only else (None, "", agent)):
         return False
     for cond in _fields(present):
         key, eq, value = (part.strip() for part in cond.partition("="))
@@ -197,19 +204,25 @@ def item_matches(meta: dict, state: str, missing: str | None = None, present: st
     return True
 
 
-def waiting_items(root: Path, state: str, missing: str | None = None, present: str | None = None) -> list[Path]:
-    """The items in `state` that pass the `missing` and `present` field checks."""
+def waiting_items(root: Path, state: str, missing: str | None = None, present: str | None = None,
+                  agent: str | None = None, assigned_only: bool = False) -> list[Path]:
+    """The items in `state` that pass the `missing` and `present` field checks, and wait for `agent`."""
     issues = root / ".ana" / "issues"
     if not issues.is_dir():
         return []
     try:
-        return [path for path, meta in ana_items.items(issues) if item_matches(meta, state, missing, present)]
+        return [path for path, meta in ana_items.items(issues) if item_matches(meta, state, missing, present, agent, assigned_only)]
     except ana_items.ItemError:
         return []
 
 
-def has_waiting_item(root: Path, state: str, missing: str | None = None, present: str | None = None) -> bool:
-    return bool(waiting_items(root, state, missing, present))
+def has_waiting_item(root: Path, state: str, missing: str | None = None, present: str | None = None,
+                     agent: str | None = None) -> bool:
+    return bool(waiting_items(root, state, missing, present, agent))
+
+
+def item_id(path: Path) -> str:
+    return path.name.split("-", 1)[0]
 
 
 def items_fingerprint(paths: list[Path]) -> str:
@@ -282,15 +295,16 @@ def post_to_inbox(config: dict, run: dict, meta: dict) -> str:
     return post_entry(config, Path(run["runDir"]).parents[2], run_post(run, meta))
 
 
-def post_entry(config: dict, root: Path, entry: dict) -> str:
-    """Post one entry to the `inbox` command as script `autopilot`. Returns the entry id or the error."""
+def post_entry(config: dict, root: Path, entry: dict, verb: str = "post") -> str:
+    """Post one entry (or, with verb `ask`, a question) to the `inbox` command as script `autopilot`.
+    Returns the entry id or the error."""
     import subprocess
 
     request = json.dumps(entry)
     root = str(root)
     try:
         out = subprocess.run(
-            [*config["inbox"], "post", "--script", "autopilot", "--cwd", root],
+            [*config["inbox"], verb, "--script", "autopilot", "--cwd", root],
             input=request, capture_output=True, text=True, timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired) as err:
@@ -301,6 +315,108 @@ def post_entry(config: dict, root: Path, entry: dict) -> str:
         return json.loads(out.stdout)["entry"]
     except (json.JSONDecodeError, KeyError, TypeError):
         return f"error: unexpected output: {out.stdout.strip()[:300]}"
+
+
+def inbox_answer(config: dict, entry_id: str) -> dict | None:
+    """The answer to an inbox question, or None while it is open or the inbox cannot be read."""
+    import subprocess
+
+    try:
+        out = subprocess.run([*config["inbox"], "get", entry_id], capture_output=True, text=True, timeout=30)
+        answer = json.loads(out.stdout).get("answer") if out.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, AttributeError):
+        return None
+    return answer if isinstance(answer, dict) and answer.get("value") not in (None, "") else None
+
+
+# ---------- routing items between agents and Tiago ----------
+#
+# Agents take and hand over items through `ana issue` (ana_items). The daemon does the rest, without judging:
+# it puts back an item a run left in progress, sends an item that keeps moving between agents to Tiago, and
+# gives an item back to the agent that asked him once he has answered.
+
+def _item_change(config: dict, root: Path, item: str, change, event: dict) -> bool:
+    issues = root / ".ana" / "issues"
+    try:
+        ana_items.update(issues, item, change)
+        ana_items.write_index(issues)
+    except (OSError, ana_items.ItemError) as err:
+        log_event(config, {**event, "error": str(err)})
+        return False
+    log_event(config, event)
+    return True
+
+
+def _open_items(root: Path) -> list[tuple[Path, dict]]:
+    issues = root / ".ana" / "issues"
+    try:
+        return ana_items.items(issues) if issues.is_dir() else []
+    except ana_items.ItemError:
+        return []
+
+
+def settle_items(config: dict, run: dict, meta: dict) -> None:
+    """An item this run took (`takenBy`) and left in progress goes back to ready, counted as a hand-over,
+    and Tiago is told: the run ended without finishing it or handing it on."""
+    if meta.get("itemsSettled"):
+        return
+    run_dir = Path(run["runDir"])
+    root = run_dir.parents[2]
+    reset = []
+    for _, item in _open_items(root):
+        if item["state"] != "in-progress" or item.get("takenBy") != run_dir.name:
+            continue
+
+        def change(m: dict) -> None:
+            m.update(state="ready", takenBy=None, handoffs=str(ana_items.handoffs(m) + 1))
+        if _item_change(config, root, item["id"], change, {"event": "item.reset", "project": run["project"],
+                                                            "agent": run["agent"], "item": item["id"], "runDir": str(run_dir)}):
+            reset.append(item["id"])
+    meta["itemsSettled"] = True
+    if not reset:
+        return
+    meta["itemsReset"] = reset
+    if config.get("inbox"):
+        ids = ", ".join(reset)
+        post_entry(config, root, {
+            "title": f"{run['project']}/{run['agent']} left {ids} in progress; put back to ready",
+            "summary": (f"Run {run_dir.name} ended (exit {meta.get('exitCode')}) with {ids} still in progress, neither finished "
+                        "nor handed on. It is ready again, for the same agent, and counted as a hand-over."),
+            "detail": f"Run folder: `{run_dir}`", "priority": "normal",
+        })
+
+
+def route_items(config: dict, project: str, root: Path) -> None:
+    """Between runs: an item handed over `handoffLimit` times (default 3) goes to Tiago with a question, and
+    an item waiting on his answer goes back to whoever asked him once he has answered."""
+    limit = int(config.get("handoffLimit", 3))
+    for path, item in _open_items(root):
+        who = item.get("assignee")
+        event = {"project": project, "item": item["id"]}
+        if item["state"] == "ready" and who and who != ana_items.HUMAN and ana_items.handoffs(item) >= limit:
+            asked = None
+            if config.get("inbox"):
+                asked = post_entry(config, root, {
+                    "title": f"{project} {item['id']} keeps moving between agents: what should happen?",
+                    "summary": (f"{item['id']} ({item['title']}) was handed over {item['handoffs']} times, last by "
+                                f"{item.get('handedBy', 'a run that stopped')} to {who}. Read its hand-over notes and say what "
+                                f"to do; your answer goes back to {who}."),
+                    "detail": f"Item: `{path}`", "priority": "normal", "control": {"type": "text"},
+                    "source": {"kind": "file", "ref": str(path)},
+                }, verb="ask")
+            asked = asked if asked and not asked.startswith("error:") else None
+
+            def to_human(m: dict, who=who, asked=asked) -> None:
+                m.update(state="blocked", assignee=ana_items.HUMAN, handedBy=who, inbox=asked, takenBy=None)
+            _item_change(config, root, item["id"], to_human, {**event, "event": "item.limit", "inbox": asked})
+        elif item["state"] == "blocked" and who == ana_items.HUMAN and item.get("inbox") and config.get("inbox"):
+            if inbox_answer(config, item["inbox"]) is None:
+                continue
+
+            def back(m: dict) -> None:
+                m.update(state="ready", assignee=m.get("handedBy"), handoffs="0", answered=m["inbox"], inbox=None)
+            _item_change(config, root, item["id"], back, {**event, "event": "item.answered", "inbox": item["inbox"],
+                                                         "assignee": item.get("handedBy")})
 
 
 def run_usage(run_dir: Path) -> dict | None:
@@ -356,6 +472,7 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
                 meta["usage"] = usage
             if config is not None:
                 settle_claims(config, run, meta)
+            settle_items(config or {}, run, meta)
             if config and config.get("inbox") and "inboxPost" not in meta:
                 meta["inboxPost"] = post_to_inbox(config, run, meta)
             outcome = "lost" if code is None else ("finished" if code == "0" and (run_dir / "report.md").is_file() else "failed")
@@ -392,7 +509,9 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
 
 PREAMBLE = HERE / "preamble.md"
 # Ana's own tools every agent may use, whatever its allowedTools say.
-ANA_TOOLS = ["Bash(date:*)", "Bash(agt inbox ask:*)", "Bash(agt inbox get:*)", "Bash(agt inbox wait:*)", "Bash(agt inbox reply:*)"]
+ANA_BIN = HERE.parent / "agent-layer" / "bin"
+ANA_TOOLS = ["Bash(date:*)", "Bash(agt inbox ask:*)", "Bash(agt inbox get:*)", "Bash(agt inbox wait:*)", "Bash(agt inbox reply:*)",
+             *(f"Bash({ana} issue {verb}:*)" for ana in ("ana", ANA_BIN / "ana") for verb in ("take", "hand-over", "index"))]
 
 import ana_rules  # noqa: E402  the project's .claude/rules/ana.md, owned by the ana protocol
 
@@ -425,7 +544,7 @@ def boundaries_section(root: Path, paste: bool) -> str:
     return f"{head} They are already in your instructions, from the project's `{RULES}`; obey them before anything here."
 
 
-def run_context(agent: Agent, run_dir: Path) -> str:
+def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None) -> str:
     """The preamble every ana agent runs under (`preamble.md`), filled in for this run.
 
     The daemon owns what holds for all agents (boundaries, where the report goes, how to ask Tiago), so an
@@ -435,6 +554,9 @@ def run_context(agent: Agent, run_dir: Path) -> str:
     from string import Template
 
     extra = ""
+    if items:
+        extra += (f"\n## This run\n\nYou were started for {'item' if len(items) == 1 else 'items'} {', '.join(items)}, "
+                  "waiting for you now. Your prompt says how to choose among them.\n")
     if agent.flag("editClaudeFolders"):
         extra = ("\nYou may edit files under the project's `.claude/skills`, `.claude/commands` and `.claude/agents` "
                  "folders, with the Edit or Write tool only: Bash writes there are refused.\n")
@@ -495,8 +617,9 @@ def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None 
     if not agent.flag("mayMerge"):
         env["ANA_NO_MERGE"] = "1"  # the agent-guard refuses git merge, git push and gh pr merge
     # `autopilot claim` / `release` by their bare name, as an agent's prompt may write them.
-    path = [p for p in env.get("PATH", "").split(os.pathsep) if p and p != str(HERE)]
-    env["PATH"] = os.pathsep.join([str(HERE), *path])
+    # `ana issue take` / `hand-over` by their bare name too.
+    path = [p for p in env.get("PATH", "").split(os.pathsep) if p and p not in (str(HERE), str(ANA_BIN))]
+    env["PATH"] = os.pathsep.join([str(HERE), str(ANA_BIN), *path])
     if session_id:
         env["ANA_SESSION_ID"] = session_id
     if run_dir:
@@ -735,28 +858,31 @@ def engine_options(agent: Agent) -> list[str]:
     return opts
 
 
-def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path) -> list[str]:
+def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path, items: list[str] | None = None) -> list[str]:
     engine = agent.meta.get("engine", "claude")
     base = config.get("engines", {}).get(engine)
     if not base:
         raise AutopilotError(f"{agent.key}: engine {engine!r} is not configured")
     cmd = [*base, "--session-id", session_id, *engine_options(agent)]
-    cmd += ["--append-system-prompt", run_context(agent, run_dir)]
+    cmd += ["--append-system-prompt", run_context(agent, run_dir, items)]
     return cmd
 
 
-def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: str, dry_run: bool) -> dict:
+def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: str, dry_run: bool,
+             items: list[str] | None = None) -> dict:
     if agent.meta.get("engine", "claude") == "claude" and not boundaries_in_instructions(agent.root):
         raise AutopilotError(f"{agent.key}: {RULES} does not carry .ana/boundaries.md and could not be updated")
     stamp = now.strftime("%Y%m%d-%H%M%S")
     run_dir = agent.root / ".ana" / "runs" / f"{stamp}-{agent.name}"
     session_id = str(uuid.uuid4())
-    cmd = build_command(config, agent, session_id, run_dir)
+    cmd = build_command(config, agent, session_id, run_dir, items)
     run = {
         "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
         "sessionId": session_id, "started": now.isoformat(timespec="seconds"),
         "trigger": trigger, "essential": agent.flag("essential"),
     }
+    if items:
+        run["items"] = items
     if dry_run:
         return run
     import subprocess
@@ -892,6 +1018,8 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
             continue
         project_cap = int(settings.get("maxAgents", 1))
         engines = settings.get("engines")
+        if not dry_run:
+            route_items(config, project, root)
         for agent in load_agents(project, root):
             if agent.problems:
                 decisions.append(Decision(agent.key, "skip", "; ".join(agent.problems)))
@@ -907,6 +1035,16 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
                     capacity -= 1
                 decisions.append(decision)
                 continue
+            assigned = None
+            if agent.flag("triggerAssigned"):
+                # Items handed to it fire it at once; its schedule, if it has one, still runs on its own.
+                assigned = item_trigger(config, state, agent, settings, intensity, capacity, now, dry_run, assigned=True)
+                busy = any(r["project"] == project and r["agent"] == agent.name for r in state.get("running", []))
+                if assigned.action == "fire" and not agent.flag("essential"):
+                    capacity -= 1
+                if assigned.action == "fire" or agent.cron is None or busy:
+                    decisions.append(assigned)
+                    continue
             if agent.cron is None:
                 continue
             previous = last_fired.get(agent.key)
@@ -917,6 +1055,8 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
                 continue
             due = agent.cron.last_at_or_before(now, datetime.fromisoformat(previous))
             if due is None:
+                if assigned:
+                    decisions.append(assigned)
                 continue
             essential = agent.flag("essential")
             in_project = sum(1 for r in state.get("running", []) if r["project"] == project and not r.get("essential"))
@@ -924,7 +1064,7 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
                 decisions.append(Decision(agent.key, "skip", "engine not allowed by project settings"))
                 continue
             wanted = agent.meta.get("requiresState")
-            if wanted and not has_waiting_item(root, wanted, agent.meta.get("requiresMissing"), agent.meta.get("requiresFields")):
+            if wanted and not has_waiting_item(root, wanted, agent.meta.get("requiresMissing"), agent.meta.get("requiresFields"), agent.name):
                 last_fired[agent.key] = now.isoformat(timespec="seconds")
                 decisions.append(Decision(agent.key, "skip", f"no item in state {wanted}"))
                 continue
@@ -946,7 +1086,7 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
 
 
 def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intensity: str, capacity: int,
-                 now: datetime, dry_run: bool) -> Decision:
+                 now: datetime, dry_run: bool, assigned: bool = False) -> Decision:
     """Decide an agent that runs when an item is waiting for it (`triggerState`).
 
     It fires as soon as an item is in that state, one run at a time, and again after each run while
@@ -954,12 +1094,19 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
     repeat itself, so it waits until one of them changes, with two exceptions. A failed run is retried
     up to `retries` times (default 3), after `retryAfterMinutes` (config, default 15) and twice as long
     each time after that. And its `triggerSchedule`, if it has one, retries when it comes due.
+
+    With `assigned` (an agent with `triggerAssigned`), the items are the ready ones assigned to it, and its
+    schedule is its own, not a retry: it is left to the caller.
     """
-    wanted = agent.meta["triggerState"]
-    waiting = waiting_items(agent.root, wanted, agent.meta.get("requiresMissing"), agent.meta.get("requiresFields"))
+    if assigned:
+        wanted = "ready"
+        waiting = waiting_items(agent.root, wanted, agent=agent.name, assigned_only=True)
+    else:
+        wanted = agent.meta["triggerState"]
+        waiting = waiting_items(agent.root, wanted, agent.meta.get("requiresMissing"), agent.meta.get("requiresFields"), agent.name)
     last_fired = state.setdefault("lastFired", {})
     retry_due = None
-    if agent.cron is not None:
+    if agent.cron is not None and not assigned:
         previous = last_fired.get(agent.key)
         if previous is None:
             last_fired[agent.key] = now.isoformat(timespec="seconds")
@@ -974,8 +1121,10 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
             seen.pop(agent.key, None)
         conditions = [f"with {agent.meta['requiresFields']}"] if agent.meta.get("requiresFields") else []
         conditions += [f"without {agent.meta['requiresMissing']}"] if agent.meta.get("requiresMissing") else []
+        if assigned:
+            return Decision(agent.key, "skip", "no ready item assigned to it")
         return Decision(agent.key, "skip", " ".join([f"no item in state {wanted}", *conditions]))
-    count = f"{len(waiting)} {wanted} {'item' if len(waiting) == 1 else 'items'}"
+    count = f"{len(waiting)} {wanted} {'item' if len(waiting) == 1 else 'items'}" + (" assigned to it" if assigned else "")
     if running:
         return Decision(agent.key, "wait", "its previous run is still going")
     fingerprint = items_fingerprint(waiting)
@@ -1014,13 +1163,14 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
         return Decision(agent.key, "wait", f"intensity {intensity} has no free agent slot")
     if not essential and in_project >= project_cap:
         return Decision(agent.key, "wait", f"project at its cap of {project_cap}")
-    dispatch(config, state, agent, now, reason, dry_run)
+    dispatch(config, state, agent, now, reason, dry_run, items=[item_id(p) for p in sorted(waiting)])
     if not dry_run:
         if not unchanged:
             # New work starts a fresh count of failures.
             state.setdefault("failures", {}).pop(agent.key, None)
         seen[agent.key] = fingerprint
-        last_fired[agent.key] = now.isoformat(timespec="seconds")
+        if not assigned:  # an assigned run must not push back the agent's own schedule
+            last_fired[agent.key] = now.isoformat(timespec="seconds")
     return Decision(agent.key, "fire", reason)
 
 

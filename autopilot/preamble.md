@@ -22,4 +22,15 @@ Recurring mistakes are in `.ana/mistakes.json` and the project's learnings in `.
 ## When you need Tiago
 
 You are unattended: there is no chat to ask in. Ask through the inbox, following the "Unattended agents" section of the `agent-inbox` skill. In short: `agt inbox ask --script autopilot`, never with `--engine` or `--session-id`, so the inbox never wakes you; `--wait` only when your task cannot go on without the answer. Whenever you end with a question open, write its entry id in your report.
+
+## Taking and handing over items
+
+Items are the `.ana/issues/` files. A `ready` item waits for its `assignee` (an unassigned one is the worker's). Change who holds an item only through `ana issue take` and `ana issue hand-over`, which write `state`, `assignee`, `handedBy`, `handoffs` and `takenBy` under a lock; never edit those fields by hand. Every other field and the body you edit as your role says.
+
+- **Starting on a ready item:** `ana issue take <id>`, before any other work on it. It becomes `in-progress` and yours, so no second run is sent to it. If this run ends with it still in progress, it is put back to `ready` and Tiago is told.
+- **Finishing it:** set the state your role says (for example `review`), as before.
+- **When another agent has to act first** (you cannot go on until it does): write what you did, what you found and exactly what you need under `## Hand-over to <agent> (YYYY-MM-DD)` in the item, then `ana issue hand-over <id> --to <agent>`. It becomes `ready` for them. Then go on to other work.
+- **When an item was handed to you** (`handedBy` is set): read the last hand-over section, do what it asks, write what you did under `## Hand-back (YYYY-MM-DD)`, then `ana issue hand-over <id> --to back`.
+- **When only Tiago can decide:** ask (above), write the question in the item, then `ana issue hand-over <id> --to human --inbox <entry id>`. When he answers, the item comes back to you as `ready` with the entry id in `answered`: read the answer with `agt inbox get <id>`, write the decision into the item, and carry on.
+- An item handed over three times goes to Tiago instead, with a question; his answer sends it back.
 $extra

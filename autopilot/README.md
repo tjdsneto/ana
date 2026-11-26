@@ -48,6 +48,7 @@ The prompt the agent runs with.
 |---|---|
 | `triggerSchedule` | five-field cron, local time |
 | `triggerState` | run as soon as an item in `.ana/issues/` has this `state` (e.g. `ready` for a worker, `review` for a reviewer), one run at a time, and again after each run while items are still waiting. It needs no schedule. A run that leaves the waiting items exactly as it found them is not repeated until one of them changes, except to retry a failed run (see `retries`); with a `triggerSchedule` as well, the schedule retries them too |
+| `triggerAssigned` | `true`: run as soon as a `ready` item is assigned to this agent (`assignee: <name>`), with the same one-at-a-time and unchanged-items rules as `triggerState`. A `triggerSchedule` beside it keeps running on its own (the project manager's weekly visit), not as a retry. With `triggerState`, a ready item assigned to another agent is not counted; see "Assignment and hand-over" in the design, section 4 |
 | `retries` | with `triggerState`: how many times a failed run is retried while its items are unchanged (default 3). The first retry waits `retryAfterMinutes` from `config.json` (default 15), each later one twice as long. A finished run, or a change to the items, resets the count |
 | `engine` | a key of `engines` in `config.json`; must be in the project's `engines` list when one is set |
 | `model`, `allowedTools` | passed to the engine (`--model`, `--allowedTools`). `allowedTools` is comma-separated, since a rule like `Bash(git log:*)` contains spaces |

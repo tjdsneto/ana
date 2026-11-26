@@ -850,6 +850,109 @@ def test_reap_posts_to_inbox() -> None:
         check(json.loads((Path(third["runDir"]) / "meta.json").read_text())["inboxPost"].startswith("error:"), "inbox failure not recorded")
 
 
+def test_assignment_and_hand_over() -> None:
+    """A ready item waits for its assignee: the worker leaves one handed to the manager, the manager fires on
+    it at once and keeps its own schedule, a run that leaves its item in progress has it put back, an item
+    past the hand-over limit goes to Tiago, and his answer sends it back to whoever asked."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {
+            "worker": {"triggerState": "ready"},
+            "project-manager": {"triggerAssigned": "true", "triggerSchedule": "0 20 * * 0"},
+        }, settings={"enabled": True, "maxAgents": 3})
+        issues = root / ".ana" / "issues"
+
+        def item(slug: str, **meta) -> Path:
+            path = issues / f"{meta['id']}-{slug}.md"
+            path.write_text(core.ana_items.dump({"title": slug, **meta}, "\nnotes\n"))
+            return path
+
+        def decide(when: datetime) -> dict:
+            return {d.agent: d for d in core.tick(config, state, registry, when, dry_run=True)}
+
+        state = core.empty_state()
+        handed = item("handed", id="0001", state="ready", assignee="project-manager", handedBy="worker", handoffs="1")
+        got = decide(at(-1, "19:00"))
+        check(got["proj/worker"].action == "skip", f"the worker took an item handed to the manager: {got}")
+        check(got["proj/project-manager"].action == "fire" and "assigned to it" in got["proj/project-manager"].reason,
+              f"the manager did not fire on its item: {got}")
+        run = core.dispatch(config, state, core.find_agent(registry, "proj", "project-manager"), at(-1, "19:00"), "x", True, items=["0001"])
+        check(run["items"] == ["0001"], f"the run was not told its items: {run}")
+        text = core.run_context(core.find_agent(registry, "proj", "project-manager"), tmp / "run", ["0001"])
+        check("started for item 0001" in text, "the preamble does not name the run's item")
+        check("Taking and handing over items" in text, "the preamble does not carry the hand-over protocol")
+
+        # Its item unchanged since its last run, the manager still runs on its schedule.
+        state["lastItems"]["proj/project-manager"] = core.items_fingerprint([handed])
+        state["lastFired"]["proj/project-manager"] = at(-2, "21:00").isoformat()
+        got = decide(at(-1, "19:30"))
+        check(got["proj/project-manager"].action == "wait", f"refired on an unchanged item: {got}")
+        got = decide(at(-1, "20:01"))
+        check(got["proj/project-manager"].action == "fire" and "due" in got["proj/project-manager"].reason,
+              f"the Sunday schedule was lost to the assigned trigger: {got}")
+
+        # An unassigned ready item is the worker's; the manager has none assigned.
+        handed.unlink()
+        item("free", id="0002", state="ready")
+        state["lastFired"]["proj/project-manager"] = at(-1, "20:00").isoformat()
+        got = decide(at(-1, "20:30"))
+        check(got["proj/worker"].action == "fire" and got["proj/project-manager"].action == "skip", f"unassigned item misrouted: {got}")
+        check(core.has_waiting_item(root, "ready", agent="worker"), "the schedule path does not see the worker's item")
+
+        # A run that ends with its item still in progress has it put back, counted, and Tiago told.
+        inbox_log = tmp / "inbox.log"
+        answer = tmp / "answer.json"
+        inbox = tmp / "fake-inbox"
+        inbox.write_text(f"""#!{sys.executable}
+import json, sys
+verb = sys.argv[1]
+if verb == "get":
+    print(open({str(answer)!r}).read() if __import__("os").path.exists({str(answer)!r}) else json.dumps({{"id": sys.argv[2], "answer": None}}))
+else:
+    open({str(inbox_log)!r}, "a").write(json.dumps({{"verb": verb, **json.loads(sys.stdin.read())}}) + "\\n")
+    print(json.dumps({{"entry": "ib-7"}}))
+""")
+        inbox.chmod(0o755)
+        config["inbox"] = [str(inbox)]
+        core.ana_items.take(issues, "0002", "worker", "20261122-2030-worker")
+        run_dir = root / ".ana" / "runs" / "20261122-2030-worker"
+        run_dir.mkdir(parents=True)
+        (run_dir / "exit_code").write_text("0\n")
+        (run_dir / "report.md").write_text("ran out of turns\n")
+        core.save_json(run_dir / "meta.json", {})
+        state["running"] = [{"project": "proj", "agent": "worker", "runDir": str(run_dir), "pid": 1, "sessionId": "s"}]
+        core.reap(state, config)
+        meta = core.ana_items.read(issues / "0002-free.md")
+        check((meta["state"], meta["assignee"], meta.get("handoffs"), meta.get("takenBy")) == ("ready", "worker", "1", None),
+              f"a stalled item was not put back: {meta}")
+        posts = [json.loads(line) for line in inbox_log.read_text().splitlines()]
+        check(any("left 0002 in progress" in p["title"] for p in posts), f"Tiago was not told of the stalled item: {posts}")
+        check(json.loads((run_dir / "meta.json").read_text()).get("itemsReset") == ["0002"], "the reset is not in the run record")
+
+        # Past the hand-over limit it goes to Tiago, with a question; his answer sends it back.
+        config.pop("engines")  # route only: no agent may start in these ticks
+        (issues / "0002-free.md").unlink()
+        item("odd", id="0004", state="ready", assignee="worker", handoffs="two")
+        core.route_items(config, "proj", root)  # a hand-edited count that is not a number must not crash the tick
+        check(core.ana_items.read(issues / "0004-odd.md")["state"] == "ready", "a non-numeric count was routed")
+        (issues / "0004-odd.md").unlink()
+        item("bouncing", id="0003", state="ready", assignee="project-manager", handedBy="worker", handoffs="3")
+        core.route_items(config, "proj", root)
+        meta = core.ana_items.read(issues / "0003-bouncing.md")
+        check((meta["state"], meta["assignee"], meta["handedBy"], meta.get("inbox")) == ("blocked", "human", "project-manager", "ib-7"),
+              f"an item past the limit was not sent to Tiago: {meta}")
+        asks = [json.loads(line) for line in inbox_log.read_text().splitlines() if json.loads(line)["verb"] == "ask"]
+        check(asks and asks[-1]["control"] == {"type": "text"} and "0003" in asks[-1]["title"], f"no question asked: {asks}")
+        core.route_items(config, "proj", root)
+        check(core.ana_items.read(issues / "0003-bouncing.md")["state"] == "blocked", "routed back before he answered")
+        answer.write_text(json.dumps({"id": "ib-7", "answer": {"value": "split it in two", "via": "web"}}))
+        core.route_items(config, "proj", root)
+        meta = core.ana_items.read(issues / "0003-bouncing.md")
+        check((meta["state"], meta["assignee"], meta["handoffs"], meta.get("answered"), meta.get("inbox"))
+              == ("ready", "project-manager", "0", "ib-7", None), f"the answer did not send it back: {meta}")
+        check("| ready | project-manager |" in (issues / "index.md").read_text(), "the index was not refreshed with the assignee")
+
+
 def test_subagents() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -1015,6 +1118,7 @@ def main() -> None:
     test_dev_env_claims()
     test_live_check_guards()
     test_reap_posts_to_inbox()
+    test_assignment_and_hand_over()
     test_ask_resumes_latest_session()
     test_dispatch_log()
     test_subagents()
