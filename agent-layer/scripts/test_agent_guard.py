@@ -55,7 +55,8 @@ def test_edit_tools(root: Path) -> None:
                  ".ANA/Agents/peer/AGENT.md", ".ana/agents/new-agent/agent.md"):
         check(decision(root, "Edit", {"file_path": path}) == "ask", f"interactive edit of {path} not asked")
         check(decision(root, "Write", {"file_path": path}, agent) == "deny", f"autopilot write of {path} not denied")
-        check(decision(root, "Edit", {"file_path": path}, mode="bypassPermissions") == "deny", f"bypass edit of {path} not denied")
+        check(decision(root, "Edit", {"file_path": path}, mode="bypassPermissions") is None, f"Tiago's bypass edit of {path} refused")
+        check(decision(root, "Edit", {"file_path": path}, agent, mode="bypassPermissions") == "deny", f"autopilot bypass edit of {path} not denied")
     check(decision(root, "MultiEdit", {"file_path": ".ana/agents/peer/agent.md"}, agent) == "deny", "MultiEdit not covered")
     for path in (".ana/agents/worker/plans/2026-W48.md", ".ana/agents/worker/notes.md", "src/app.ts", ".ana/issues/0001-x.md"):
         check(decision(root, "Write", {"file_path": path}, agent) is None, f"ordinary write of {path} was touched")

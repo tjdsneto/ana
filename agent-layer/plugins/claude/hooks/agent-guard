@@ -11,8 +11,9 @@ ana writes of them. Everything else in an agent's folder (plans, notes) stays wr
 This runs in every Claude session that has the ana plugin, however it was launched, so the rule does
 not depend on the autopilot. A change to a definition is:
 
-- denied when the session is an autopilot run (`ANA_AGENT` set) or runs without permission prompts
-  (bypassPermissions, dontAsk), since nobody would see a prompt;
+- denied when the session is an autopilot run (`ANA_AGENT` set, on a run and on an inbox resume);
+- let through in any other session that runs without permission prompts (bypassPermissions, dontAsk):
+  that is Tiago's own session, and he may have it change definitions;
 - otherwise asked, so Tiago approves it in an interactive session, and a headless session (`claude -p`,
   which has no one to ask) is refused.
 
@@ -362,7 +363,7 @@ def decide(event: dict, env: dict) -> tuple[str, str] | None:
         if agent:
             return "deny", reason + f"This session is the autopilot agent {agent!r}; write the change you want into your report for Tiago."
         if event.get("permission_mode") in NO_PROMPT_MODES:
-            return "deny", reason + "This session runs without permission prompts, so the change is refused."
+            return None  # Tiago's own session, run without prompts: his choice, not an autopilot agent's
         return "ask", reason + "Approve only if Tiago asked for this change himself."
     if tool in EDIT_TOOLS and env.get("ANA_AGENT") and env.get("ANA_EDIT_CLAUDE_FOLDERS") == "1":
         path = data.get("file_path") or data.get("notebook_path") or ""
