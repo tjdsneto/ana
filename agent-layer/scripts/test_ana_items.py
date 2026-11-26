@@ -143,6 +143,42 @@ def test_take_and_hand_over() -> None:
         check(out.returncode == 1 and "--as" in out.stderr, f"no actor not refused: {out}")
 
 
+def test_split_and_close() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "0001-big.md").write_text(ana_items.dump({"id": "0001", "title": "Big", "state": "in-progress",
+                                                         "assignee": "project-manager", "takenBy": "r1"}, "\nthe why\n"))
+        a = ana_items.new_item(d, "part-a", "Part A", state="ready", parent="1", assignee="worker")
+        meta = ana_items.read(a)
+        check(meta["parent"] == "0001" and meta["assignee"] == "worker" and meta["state"] == "ready", f"part wrong: {meta}")
+        parent = ana_items.read(d / "0001-big.md")
+        check(parent["state"] == "split" and "assignee" not in parent and "takenBy" not in parent, f"parent not split: {parent}")
+        check("the why" in (d / "0001-big.md").read_text(), "the parent's body was lost")
+        b = ana_items.new_item(d, "part-b", "Part B", parent="0001")
+        check(ana_items.finished_splits(d) == [] and ana_items.split_problems(d) == [], "an unfinished split flagged")
+        ana_items.close_item(d, "0002")
+        check(ana_items.finished_splits(d) == [], "split finished with a part still open")
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "close", "3", "--dir", str(d)], capture_output=True, text=True)
+        check(out.returncode == 0, f"cli close failed: {out.stderr}")
+        check((d / "closed-0003-part-b.md").is_file() and (d / "closed-0001-big.md").is_file(), "the last part did not close its split")
+        check(ana_items.read(d / "closed-0001-big.md")["state"] == "done", "the closed split is not done")
+        try:
+            ana_items.new_item(d, "late", "Late part", parent="0001")
+            fail("a part was filed under a closed parent")
+        except ana_items.ItemError:
+            pass
+        # What the index flags: an empty split, a part whose parent is gone, a finished split left open.
+        (d / "0010-empty.md").write_text(ana_items.dump({"id": "0010", "title": "Empty", "state": "split"}, "\n"))
+        (d / "0011-orphan.md").write_text(ana_items.dump({"id": "0011", "title": "Orphan", "state": "ready", "parent": "0099"}, "\n"))
+        (d / "0012-left.md").write_text(ana_items.dump({"id": "0012", "title": "Left", "state": "split"}, "\n"))
+        (d / "closed-0013-done-part.md").write_text(ana_items.dump({"id": "0013", "title": "P", "state": "done", "parent": "0012"}, "\n"))
+        problems = " | ".join(ana_items.split_problems(d))
+        check("split 0010: no item" in problems and "0011: its parent 0099" in problems and "split 0012: all its parts are done" in problems,
+              f"index problems wrong: {problems}")
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "index", "--dir", str(d)], capture_output=True, text=True)
+        check(out.returncode == 0 and "split 0012" in out.stderr, f"index did not flag the finished split: {out}")
+
+
 def write_issue(d: Path, name: str, number: str, status: str | None, severity: str = "medium — why") -> str:
     lines = [f"# {number} — Title {number}", "", "**Summary:** s.", "", f"**Severity:** {severity}", ""]
     if status is not None:
@@ -230,6 +266,7 @@ def main() -> None:
     test_index_keeps_hand_text()
     test_new_item_and_duplicates()
     test_take_and_hand_over()
+    test_split_and_close()
     test_migrate_apply()
     test_migrate_in_place_plain_heading()
     print("ok: ana items")

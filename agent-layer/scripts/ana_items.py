@@ -8,7 +8,7 @@ from pathlib import Path
 
 STATES = (
     "proposed", "backlog", "ready", "in-progress",
-    "review", "blocked", "deferred", "done",
+    "review", "blocked", "split", "deferred", "done",
 )
 # Frontmatter keys in the order they are written. Unknown keys are kept after these.
 KEY_ORDER = ("id", "title", "state", "severity", "priority", "permission")
@@ -156,24 +156,83 @@ def _locked(issues_dir: Path):
         yield
 
 
-def new_item(issues_dir: Path, slug: str, title: str, state: str = "backlog", severity: str | None = None) -> Path:
+def new_item(issues_dir: Path, slug: str, title: str, state: str = "backlog", severity: str | None = None,
+             parent: str | None = None, assignee: str | None = None) -> Path:
     """Create the next item file and return its path. Two sessions filing at once took the same number when
     each picked max + 1 and wrote the file later; here the number is picked and the file created under one
-    lock, so the next caller sees it."""
+    lock, so the next caller sees it.
+
+    With `parent`, the new item is a part of that open item, which becomes `split` (if it is not already):
+    it keeps the why and waits for its parts, and nobody holds it any more."""
     if not SLUG_RE.match(slug):
         raise ItemError(f"slug {slug!r} must be lowercase letters, digits and dashes")
     meta = {"id": "0000", "title": title, "state": state}
     if severity:
         meta["severity"] = severity
+    if assignee:
+        meta["assignee"] = assignee
     reason = invalid_reason(meta)
     if reason:
         raise ItemError(reason)
     with _locked(issues_dir):
+        if parent:
+            parent_path = find(issues_dir, parent)
+            parent_meta, parent_body = parse(parent_path.read_text())
+            if parent_meta.get("state") in ("done", "deferred"):
+                raise ItemError(f"item {parent_meta.get('id')} is {parent_meta.get('state')}; a part needs an open parent")
+            meta["parent"] = parent_meta["id"]
         taken = [int(m.group(2)) for p in issues_dir.glob("*.md") if (m := FILE_RE.match(p.name))]
         meta["id"] = f"{max(taken, default=0) + 1:04d}"
         path = issues_dir / f"{meta['id']}-{slug}.md"
         path.write_text(dump(meta, f"\n# {meta['id']} — {title}\n\n**Summary:** \n"))
+        if parent and parent_meta["state"] != "split":
+            parent_meta.update(state="split")
+            for key in ("assignee", "takenBy"):
+                parent_meta.pop(key, None)
+            parent_path.write_text(dump(parent_meta, parent_body))
     return path
+
+
+def close_item(issues_dir: Path, item_id: str) -> Path:
+    """Close an item: `state: done` and the `closed-` rename. Returns the new path."""
+    with _locked(issues_dir):
+        path = find(issues_dir, item_id)
+        meta, body = parse(path.read_text())
+        meta["state"] = "done"
+        for key in ("assignee", "takenBy"):
+            meta.pop(key, None)
+        closed = path.with_name(f"closed-{path.name}")
+        closed.write_text(dump(meta, body))
+        path.unlink()
+    return closed
+
+
+def parts(entries: list[tuple[Path, dict[str, str]]], item_id: str) -> list[dict[str, str]]:
+    return [m for _, m in entries if m.get("parent") == item_id]
+
+
+def finished_splits(issues_dir: Path) -> list[str]:
+    """Open `split` items whose parts are all done: each is finished and should be closed."""
+    entries = items(issues_dir)
+    found = []
+    for _, meta in entries:
+        if meta["state"] == "split":
+            children = parts(entries, meta["id"])
+            if children and all(c["state"] == "done" for c in children):
+                found.append(meta["id"])
+    return found
+
+
+def split_problems(issues_dir: Path) -> list[str]:
+    """What the index flags about splits: a finished split left open, a split with no parts, a part whose
+    parent is missing."""
+    entries = items(issues_dir)
+    ids = {m["id"] for _, m in entries}
+    problems = [f"split {i}: all its parts are done; close it (`ana issue close {i}`)" for i in finished_splits(issues_dir)]
+    problems += [f"split {m['id']}: no item names it as `parent`" for _, m in entries
+                 if m["state"] == "split" and not parts(entries, m["id"])]
+    problems += [f"{m['id']}: its parent {m['parent']} has no file" for _, m in entries if m.get("parent") and m["parent"] not in ids]
+    return problems
 
 
 # ---------- routing: who an item is waiting for ----------

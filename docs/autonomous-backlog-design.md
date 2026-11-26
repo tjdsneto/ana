@@ -36,7 +36,7 @@ Agent files are a separate concept from the roles: they describe scheduled entit
 
 ## 4. Item lifecycle
 
-Vocabulary: backlog → ready → in progress → review → done, plus blocked and proposed.
+Vocabulary: backlog → ready → in progress → review → done, plus blocked, proposed and split. A `split` item was broken into parts (items with `parent: <its id>`); it keeps the why, nobody works on it, and it closes when its last part does (the rules are in the `ana-project` skill, "What makes a good issue").
 
 An item is ready when four things hold:
 
