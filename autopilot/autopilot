@@ -51,6 +51,7 @@ def cmd_status(args, config, state) -> int:
                 continue
             last = state.get("lastFired", {}).get(agent.key, "never")
             triggers = [f"when an item is {agent.meta['triggerState']}"] if agent.meta.get("triggerState") else []
+            triggers += ["when a ready item is assigned to it"] if agent.flag("triggerAssigned") else []
             triggers += [agent.cron.expr] if agent.cron else []
             off = " (off: enabled: false)" if agent.meta.get("enabled", "true").lower() == "false" else ""
             print(f"  {agent.name}: {', '.join(triggers) or 'only by hand'}{off}; last fired {last}")
