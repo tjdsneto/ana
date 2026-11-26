@@ -5,6 +5,7 @@
   ana issue index                                             regenerate .ana/issues/index.md
   ana issue new … --parent <id> [--assignee worker]           file a part; the parent becomes `split`
   ana issue close <id>                                        close it; a split whose parts are all done closes too
+  ana agent templates | ana agent add <name>                  list templates; copy one into this project, off
   ana issue take <id>                                         start on a ready item (in-progress, yours)
   ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…]   hand it on; human needs the question's id
 
@@ -23,13 +24,20 @@ sys.path.insert(0, str(SCRIPTS))
 import ana_items  # noqa: E402
 
 
-def issues_dir(given: Path | None) -> Path:
+TEMPLATES = Path(__file__).resolve().parent.parent / "templates" / "agents"
+
+
+def project_root(given: Path | None = None) -> Path:
     if given:
         return given
     for folder in [Path.cwd(), *Path.cwd().parents]:
         if (folder / ".ana").is_dir():
-            return folder / ".ana" / "issues"
+            return folder
     raise ana_items.ItemError("not inside an ana project (no .ana folder here or above); pass --dir")
+
+
+def issues_dir(given: Path | None) -> Path:
+    return given if given else project_root() / ".ana" / "issues"
 
 
 def cmd_new(args) -> int:
@@ -66,6 +74,39 @@ def cmd_take(args) -> int:
 def cmd_hand_over(args) -> int:
     meta = ana_items.hand_over(issues_dir(args.dir), args.id, _as(args), args.to, args.inbox)
     print(f"{meta['id']} handed to {meta['assignee']} by {meta['handedBy']}; state {meta['state']}, hand-over {meta['handoffs']}")
+    return 0
+
+
+def cmd_agent_templates(args) -> int:
+    for path in sorted(TEMPLATES.glob("*/agent.md")):
+        meta, _ = ana_items.parse(path.read_text())
+        print(f"{path.parent.name}: {meta.get('description', '')}")
+    return 0
+
+
+def cmd_agent_add(args) -> int:
+    """Copy a template into the project as its own agent, off until the project fills it in and turns it on."""
+    import datetime
+    import hashlib
+    import json
+    from string import Template
+
+    source = TEMPLATES / args.name / "agent.md"
+    if not source.is_file():
+        names = ", ".join(sorted(p.parent.name for p in TEMPLATES.glob("*/agent.md")))
+        raise ana_items.ItemError(f"no template {args.name!r}; there are: {names}")
+    root = project_root(args.dir)
+    target = root / ".ana" / "agents" / args.name / "agent.md"
+    if target.exists():
+        raise ana_items.ItemError(f"{target} exists; the project's copy is its own, so it is never overwritten")
+    text = source.read_text()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(Template(text).safe_substitute(project=args.project or root.name))
+    (target.parent / "template.json").write_text(json.dumps({
+        "template": args.name, "sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "copied": datetime.date.today().isoformat(),
+    }, indent=2) + "\n")
+    print(f"{target} (enabled: false; fill in its \"This project\" section, then turn it on)")
     return 0
 
 
@@ -114,6 +155,14 @@ def main() -> int:
     p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_hand_over)
+    agent = sub.add_parser("agent", help="the project's standing agents (.ana/agents)").add_subparsers(dest="action", required=True)
+    p = agent.add_parser("templates", help="list the agent templates")
+    p.set_defaults(handler=cmd_agent_templates)
+    p = agent.add_parser("add", help="copy a template into the project as its own agent, turned off")
+    p.add_argument("name")
+    p.add_argument("--project", help="the name the prompt uses (default: the project folder's name)")
+    p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
+    p.set_defaults(handler=cmd_agent_add)
     args = parser.parse_args()
     try:
         return args.handler(args)

@@ -108,7 +108,7 @@ What an agent keeps for others is in `.ana/agents/<name>/` (for example the proj
 
 ## Agents are standing roles
 
-An agent in `.ana/agents/` is a role the autopilot runs for the life of the project (project-manager, worker, reviewer), not a way to schedule one session's task. Do not create an agent, and do not turn one on or off (`enabled`), unless Tiago asks for that agent by name.
+An agent in `.ana/agents/` is a role the autopilot runs for the life of the project (project-manager, worker, reviewer), not a way to schedule one session's task. Do not create an agent, and do not turn one on or off (`enabled`), unless Tiago asks for that agent by name. When he does, start from a template: `ana agent templates` lists them (worker, reviewer, shipper, project-manager), and `ana agent add <name>` copies one into `.ana/agents/<name>/`, turned off, with its origin in `template.json`. The copy is then the project's own: fill in its "This project" section, fit its tools, and turn it on when he says so.
 
 When Tiago asks a session to keep working on something overnight or while he is away, the session does that work itself. To survive rate limits and sleep, register it with the `session-waker` skill (`agt waker`). If the work will outlive the session, leave it as items (`.ana/issues/`) or a handoff, not as a new agent. Backlog work runs unattended through the existing roles: an item in `ready` is picked up by the worker.
 
