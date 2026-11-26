@@ -327,7 +327,7 @@ export interface ProjectDetail {
 	openItems: OpenItem[]
 }
 
-const STATE_ORDER = ["ready", "in-progress", "review", "blocked", "backlog", "proposed"]
+const STATE_ORDER = ["ready", "in-progress", "review", "blocked", "split", "backlog", "proposed"]
 
 // A project's own documents, for its page: boundaries, learnings and mistakes as written, and its open
 // items (everything not done or deferred), in the order work moves through them.

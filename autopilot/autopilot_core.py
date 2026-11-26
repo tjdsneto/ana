@@ -387,8 +387,9 @@ def settle_items(config: dict, run: dict, meta: dict) -> None:
 
 
 def route_items(config: dict, project: str, root: Path) -> None:
-    """Between runs: an item handed over `handoffLimit` times (default 3) goes to Tiago with a question, and
-    an item waiting on his answer goes back to whoever asked him once he has answered."""
+    """Between runs: an item handed over `handoffLimit` times (default 3) goes to Tiago with a question, an
+    item waiting on his answer goes back to whoever asked him once he has answered, and a split item whose
+    parts are all done is closed."""
     limit = int(config.get("handoffLimit", 3))
     for path, item in _open_items(root):
         who = item.get("assignee")
@@ -417,6 +418,21 @@ def route_items(config: dict, project: str, root: Path) -> None:
                 m.update(state="ready", assignee=m.get("handedBy"), handoffs="0", answered=m["inbox"], inbox=None)
             _item_change(config, root, item["id"], back, {**event, "event": "item.answered", "inbox": item["inbox"],
                                                          "assignee": item.get("handedBy")})
+    # A split item is finished when all its parts are; a closed split can finish its own parent in turn.
+    issues = root / ".ana" / "issues"
+    for _ in range(10):
+        try:
+            finished = ana_items.finished_splits(issues) if issues.is_dir() else []
+            for item_id in finished:
+                ana_items.close_item(issues, item_id)
+                log_event(config, {"event": "item.closed", "project": project, "item": item_id, "reason": "all its parts are done"})
+            if finished:
+                ana_items.write_index(issues)
+        except (OSError, ana_items.ItemError) as err:
+            log_event(config, {"event": "item.closed", "project": project, "error": str(err)})
+            break
+        if not finished:
+            break
 
 
 def run_usage(run_dir: Path) -> dict | None:

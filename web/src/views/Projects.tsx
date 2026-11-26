@@ -2,7 +2,7 @@ import type { ProjectRow } from "../api"
 import { ago, href, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
 
 // The states worth a glance, in the order work moves through them; done and deferred are not open.
-const OPEN_STATES = ["ready", "in-progress", "review", "blocked", "backlog", "proposed"] as const
+const OPEN_STATES = ["ready", "in-progress", "review", "blocked", "split", "backlog", "proposed"] as const
 const CLOSED_STATES = new Set(["done", "deferred"])
 
 export const STATUS = {

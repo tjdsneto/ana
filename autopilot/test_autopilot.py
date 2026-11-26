@@ -952,6 +952,14 @@ else:
               == ("ready", "project-manager", "0", "ib-7", None), f"the answer did not send it back: {meta}")
         check("| ready | project-manager |" in (issues / "index.md").read_text(), "the index was not refreshed with the assignee")
 
+        # A split whose parts are all done is closed, and a closed split can finish its own parent.
+        item("epic", id="0020", state="split")
+        item("sub", id="0021", state="split", parent="0020")
+        (issues / "closed-0022-leaf.md").write_text(core.ana_items.dump({"id": "0022", "title": "leaf", "state": "done", "parent": "0021"}, "\n"))
+        core.route_items(config, "proj", root)
+        check((issues / "closed-0021-sub.md").is_file() and (issues / "closed-0020-epic.md").is_file(),
+              f"finished splits not closed: {sorted(p.name for p in issues.iterdir())}")
+
 
 def test_subagents() -> None:
     with tempfile.TemporaryDirectory() as t:
