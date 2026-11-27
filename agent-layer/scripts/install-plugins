@@ -2,11 +2,11 @@
 """
 install-plugins - Enable the ana-learnings plugins and drop the old Stop command.
 
-Claude loads its plugin from this repo through the local "ana" marketplace.
-Codex copies the plugin into a cache and drops the skill symlink, so this
-script installs that plugin and writes the skill plus a script pointer into
-the cache. Cursor does not follow a symlink out of ~/.cursor/plugins/local,
-so that plugin is copied there and pointed back at this repo's script.
+Claude loads its plugin from this repo through the local "ana" marketplace, and also
+keeps a copy per version under its plugin cache. Codex copies the plugin into
+a cache and drops the skill symlink. Cursor does not follow a symlink out of
+~/.cursor/plugins/local, so that plugin is copied there. Each install refreshes
+the ana-project skill in every copy those three already have.
 
 The extract-learnings command is removed from each engine's global hook file
 so the plugin is the only copy that runs.
@@ -24,6 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "extract-learnings"
+SKILL_SRC = ROOT / "skills" / "ana-project"
 SCRIPT_NAME = "extract-learnings"
 MARKETPLACE = "ana"
 CLAUDE_PLUGIN = "ana-learnings@ana"
@@ -113,6 +114,41 @@ def strip_cursor(data: dict, event: str) -> bool:
     return True
 
 
+def refresh_skill_copy(plugin_dir: Path, dry: bool) -> None:
+    """Replace one installed plugin's ana-project skill with the canon copy."""
+    log(f"refresh skill in {plugin_dir}", dry)
+    if dry:
+        return
+    skill_dest = plugin_dir / "skills" / "ana-project"
+    if skill_dest.is_symlink() or skill_dest.exists():
+        if skill_dest.is_dir() and not skill_dest.is_symlink():
+            shutil.rmtree(skill_dest)
+        else:
+            skill_dest.unlink()
+    skill_dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(SKILL_SRC, skill_dest)
+
+
+def installed_plugin_dirs(home: Path) -> list[Path]:
+    """Plugin directories Claude, Codex, and Cursor already have. Missing ones are left alone."""
+    found = []
+    for cache in (
+        home / ".claude" / "plugins" / "cache" / MARKETPLACE / "ana-learnings",
+        home / ".codex" / "plugins" / "cache" / MARKETPLACE / "ana-learnings",
+    ):
+        if cache.is_dir():
+            found += sorted(path for path in cache.iterdir() if path.is_dir())
+    cursor = home / ".cursor" / "plugins" / "local" / "ana-learnings"
+    if cursor.is_dir():
+        found.append(cursor)
+    return found
+
+
+def refresh_installed_skills(home: Path, dry: bool) -> None:
+    for plugin_dir in installed_plugin_dirs(home):
+        refresh_skill_copy(plugin_dir, dry)
+
+
 def ensure_claude(dry: bool) -> None:
     path = Path.home() / ".claude" / "settings.json"
     data = load_json(path)
@@ -182,19 +218,10 @@ def ensure_codex_cache(dry: bool) -> None:
             return
         subprocess.run(["codex", "plugin", "add", CODEX_PLUGIN, "--json"], check=True)
         installs = sorted(p for p in cache_root.glob("*") if p.is_dir())
-    skill_src = ROOT / "skills" / "ana-project"
     for dest in installs:
-        log(f"materialize codex skill and hook pointer in {dest}", dry)
+        refresh_skill_copy(dest, dry)
         if dry:
             continue
-        skill_dest = dest / "skills" / "ana-project"
-        if skill_dest.is_symlink() or skill_dest.exists():
-            if skill_dest.is_dir() and not skill_dest.is_symlink():
-                shutil.rmtree(skill_dest)
-            else:
-                skill_dest.unlink()
-        skill_dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(skill_src, skill_dest)
         (dest / "hooks" / "script-path").write_text(str(SCRIPT) + "\n")
 
 
@@ -240,6 +267,7 @@ def main() -> int:
     ensure_codex_cache(args.dry_run)
     ensure_codex_hooks(args.dry_run)
     ensure_cursor(args.dry_run)
+    refresh_installed_skills(Path.home(), args.dry_run)
     return 0
 
 

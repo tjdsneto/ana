@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# Enable the learnings plugins. The skill text lives once, in skills/ana-project.
+# Enable the learnings plugins and refresh the ana-project skill in the
+# Claude, Codex, and Cursor copies. The skill text lives once, in skills/ana-project.
 # Each plugin points at that directory. Cursor's install copy materializes it,
 # because Cursor will not follow a symlink out of ~/.cursor/plugins/local.
 #
