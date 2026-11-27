@@ -561,6 +561,43 @@ def test_choose_launch() -> None:
         check(choice is None and "not allowed" in reason, f"project engines did not skip claude: {choice} {reason}")
 
 
+def test_dispatch_uses_fallback() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {
+            "triggerState": "ready", "engine": "claude", "model": "claude-opus-5-5",
+            "fallbacks": "codex/gpt-6-astra",
+        }})
+        (root / ".ana" / "issues" / "0001-one.md").write_text(
+            "---\nid: \"0001\"\ntitle: One\nstate: ready\npriority: \"1\"\n---\n\n# 0001 \u2014 One\n")
+        script = tmp / "budget"
+        script.write_text(
+            "#!" + sys.executable + "\n"
+            "import sys\n"
+            "a = sys.argv\n"
+            "key = a[a.index('--engine')+1] + '/' + a[a.index('--model')+1]\n"
+            "print('unavailable' if key.startswith('claude/') else 'available')\n"
+        )
+        script.chmod(0o755)
+        config["budget"] = [str(script)]
+        config["engines"]["codex"] = [config["engines"]["claude"][0], "exec"]
+        state = core.empty_state()
+        got = core.tick(config, state, registry, at(0, "21:00"), dry_run=False)
+        fires = [d for d in got if d.agent == "proj/worker" and d.action == "fire"]
+        check(len(fires) == 1 and "codex/gpt-6-astra" in fires[0].reason, f"did not fire the fallback: {got}")
+        run_dir = Path(state["running"][0]["runDir"])
+        for _ in range(50):
+            if (run_dir / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+        meta = json.loads((run_dir / "meta.json").read_text())
+        out = json.loads((run_dir / "output.json").read_text())
+        check(meta["engine"] == "codex" and meta["model"] == "gpt-6-astra", f"meta kept the primary: {meta}")
+        check("--model gpt-6-astra" in out["args"] and out["args"].rstrip().endswith("-"), f"argv wrong: {out['args']}")
+        text = (root / ".ana" / "agents" / "worker" / "agent.md").read_text()
+        check("model: claude-opus-5-5" in text, "the agent file was rewritten")
+
+
 def test_dispatch_and_reap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -1625,6 +1662,7 @@ def main() -> None:
     test_fallback_list()
     test_budget_answer()
     test_choose_launch()
+    test_dispatch_uses_fallback()
     test_dispatch_and_reap()
     test_codex_engine()
     test_edit_claude_folders_opt_in()

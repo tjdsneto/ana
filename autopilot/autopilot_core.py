@@ -1199,14 +1199,18 @@ def resolve_tool(name: str, home: Path | None = None) -> str:
     return name
 
 
-def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *, resume: bool, context: str) -> list[str]:
+def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *, resume: bool, context: str,
+                   choice: tuple[str, str | None] | None = None) -> list[str]:
     """The engine argv for a new run or an ask.
 
     Claude takes a session id we choose, the allow-list, and the preamble as a system prompt. Codex (`codex exec`)
     assigns the session id itself, takes the model only, and reads the prompt on stdin (the preamble is part of that
     prompt, because Codex has no separate system-prompt flag that keeps its own instructions).
     """
-    engine = agent.meta.get("engine", "claude")
+    if choice is None:
+        engine, model = agent.meta.get("engine", "claude"), agent.meta.get("model")
+    else:
+        engine, model = choice
     base = [str(part) for part in config.get("engines", {}).get(engine) or []]
     if not base:
         raise AutopilotError(f"{agent.key}: engine {engine!r} is not configured")
@@ -1218,27 +1222,36 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
             cmd += ["resume", session_id, "--json", "--skip-git-repo-check"]
         else:
             cmd += ["--json", "--color", "never", "--skip-git-repo-check"]
-        if agent.meta.get("model"):
-            cmd += ["--model", agent.meta["model"]]
+        if model:
+            cmd += ["--model", model]
         cmd += ["--output-last-message", str(Path(run_dir) / "last_message.md"), "-"]
         return cmd
-    cmd = [*base, "--resume" if resume else "--session-id", session_id, *engine_options(agent)]
+    cmd = [*base, "--resume" if resume else "--session-id", session_id]
+    if model:
+        cmd += ["--model", model]
+    opts = engine_options(agent)
+    if opts[:1] == ["--model"]:
+        opts = opts[2:]
+    cmd += opts
     cmd += ["--append-system-prompt", context]
     return cmd
 
 
-def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path, items: list[str] | None = None) -> list[str]:
-    return launch_command(config, agent, session_id, run_dir, resume=False, context=run_context(agent, run_dir, items))
+def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path, items: list[str] | None = None,
+                  choice: tuple[str, str | None] | None = None) -> list[str]:
+    return launch_command(config, agent, session_id, run_dir, resume=False, context=run_context(agent, run_dir, items),
+                          choice=choice)
 
 
 def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: str, dry_run: bool,
-             items: list[str] | None = None) -> dict:
-    if agent.meta.get("engine", "claude") == "claude" and not boundaries_in_instructions(agent.root):
+             items: list[str] | None = None, choice: tuple[str, str | None] | None = None) -> dict:
+    engine, model = choice if choice is not None else (agent.meta.get("engine", "claude"), agent.meta.get("model"))
+    if engine == "claude" and not boundaries_in_instructions(agent.root):
         raise AutopilotError(f"{agent.key}: {RULES} does not carry .ana/boundaries.md and could not be updated")
     stamp = now.strftime("%Y%m%d-%H%M%S")
     run_dir = agent.root / ".ana" / "runs" / f"{stamp}-{agent.name}"
     session_id = str(uuid.uuid4())
-    cmd = build_command(config, agent, session_id, run_dir, items)
+    cmd = build_command(config, agent, session_id, run_dir, items, choice=choice)
     run = {
         "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
         "sessionId": session_id, "started": now.isoformat(timespec="seconds"),
@@ -1253,10 +1266,10 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     run_dir.mkdir(parents=True, exist_ok=False)
     role = agent.prompt if agent.prompt.endswith("\n") else agent.prompt + "\n"
     # Codex reads one prompt on stdin. The preamble goes in front of the role; Claude gets it as a system prompt.
-    if agent.meta.get("engine", "claude") == "codex":
+    if engine == "codex":
         role = f"{run_context(agent, run_dir, items)}\n\n# Your role\n\n{role}"
     (run_dir / "prompt.md").write_text(role)
-    meta = {**run, "engine": agent.meta.get("engine", "claude"), "model": agent.meta.get("model"), "command": cmd}
+    meta = {**run, "engine": engine, "model": model, "command": cmd}
     save_json(run_dir / "meta.json", meta)
     # The engine starts in the project root, like `ask`: Claude Code resolves relative permission rules
     # (Edit(.ana/**), Bash(git -C repo …)) against its cwd, so starting in the run folder denied every write.
@@ -1274,7 +1287,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     state.setdefault("running", []).append(run)
     log_event(config, {
         "event": "run.start", "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
-        "sessionId": session_id, "trigger": trigger, "pid": proc.pid, "model": agent.meta.get("model"),
+        "sessionId": session_id, "trigger": trigger, "pid": proc.pid, "engine": engine, "model": model,
         **({"items": items} if items else {}),
     })
     return run
@@ -1384,7 +1397,6 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
         if not settings.get("enabled"):
             continue
         project_cap = int(settings.get("maxAgents", 1))
-        engines = settings.get("engines")
         if not dry_run:
             route_items(config, project, root)
         for agent in load_agents(project, root):
@@ -1427,9 +1439,6 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
                 continue
             essential = agent.flag("essential")
             in_project = sum(1 for r in state.get("running", []) if r["project"] == project and not r.get("essential"))
-            if engines and agent.meta.get("engine", "claude") not in engines:
-                decisions.append(Decision(agent.key, "skip", "engine not allowed by project settings"))
-                continue
             wanted = agent.meta.get("requiresState")
             if wanted and not has_waiting_item(root, wanted, agent.meta.get("requiresMissing"), agent.meta.get("requiresFields"), agent.name):
                 last_fired[agent.key] = now.isoformat(timespec="seconds")
@@ -1441,7 +1450,12 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
             if not essential and in_project >= project_cap:
                 decisions.append(Decision(agent.key, "wait", f"project at its cap of {project_cap}"))
                 continue
-            dispatch(config, state, agent, now, f"schedule {agent.cron.expr} due {due:%Y-%m-%d %H:%M}", dry_run)
+            choice, picked = choose_launch(config, state, agent, settings, now)
+            if choice is None:
+                decisions.append(Decision(agent.key, "wait", picked))
+                continue
+            trigger = f"schedule {agent.cron.expr} due {due:%Y-%m-%d %H:%M}; {picked}"
+            dispatch(config, state, agent, now, trigger, dry_run, choice=choice)
             if not dry_run:
                 last_fired[agent.key] = now.isoformat(timespec="seconds")
             if not essential:
@@ -1520,9 +1534,6 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
             return Decision(agent.key, "wait", f"gave up after {failed['count']} failed runs; waiting for one of the {count} to change")
         else:
             return Decision(agent.key, "wait", f"{count} unchanged since its last run")
-    engines = settings.get("engines")
-    if engines and agent.meta.get("engine", "claude") not in engines:
-        return Decision(agent.key, "skip", "engine not allowed by project settings")
     essential = agent.flag("essential")
     in_project = sum(1 for r in state.get("running", []) if r["project"] == agent.project and not r.get("essential"))
     project_cap = int(settings.get("maxAgents", 1))
@@ -1530,7 +1541,12 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
         return Decision(agent.key, "wait", f"intensity {intensity} has no free agent slot")
     if not essential and in_project >= project_cap:
         return Decision(agent.key, "wait", f"project at its cap of {project_cap}")
-    dispatch(config, state, agent, now, reason, dry_run, items=[item_id(p) for p in sorted(waiting)])
+    choice, picked = choose_launch(config, state, agent, settings, now)
+    if choice is None:
+        return Decision(agent.key, "wait", picked)
+    fire_reason = f"{reason}; {picked}"
+    dispatch(config, state, agent, now, fire_reason, dry_run, items=[item_id(p) for p in sorted(waiting)],
+             choice=choice)
     if not dry_run:
         if not unchanged:
             # New work starts a fresh count of failures.
@@ -1538,7 +1554,7 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
         seen[agent.key] = fingerprint
         if not assigned:  # an assigned run must not push back the agent's own schedule
             last_fired[agent.key] = now.isoformat(timespec="seconds")
-    return Decision(agent.key, "fire", reason)
+    return Decision(agent.key, "fire", fire_reason)
 
 
 def log_tick(config: dict, state: dict, intensity: str, decisions: list[Decision]) -> None:
