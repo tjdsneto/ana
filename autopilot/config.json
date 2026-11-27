@@ -38,6 +38,9 @@
     "codex": [
       "codex",
       "exec"
+    ],
+    "cursor": [
+      "agent"
     ]
   },
   "budget": ["agt", "budget"],

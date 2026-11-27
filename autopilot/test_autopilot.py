@@ -746,6 +746,67 @@ def test_exhausted_mark() -> None:
         check("claude/claude-opus-5-5" not in state.get("exhausted", {}).get("proj/worker", {}),
               f"mark left behind: {state.get('exhausted')}")
 
+        # A clock that has passed is not a budget read. unknown keeps the mark and does not relaunch.
+        state["exhausted"] = {"proj/worker": {"claude/claude-opus-5-5": {
+            "at": at(0, "21:00").isoformat(), "until": at(0, "21:30").isoformat(), "sawUnavailable": False,
+        }}}
+        script.write_text(
+            "#!" + sys.executable + "\n"
+            "import sys\n"
+            "a = sys.argv\n"
+            "key = a[a.index('--model')+1]\n"
+            "print('unknown' if 'opus' in key else 'available')\n"
+        )
+        script.chmod(0o755)
+        choice, reason = core.choose_launch(config, state, agent, {}, later)
+        check(choice == ("claude", "claude-sonnet-5-5"), f"unknown after the hold relaunched the spent model: {choice} {reason}")
+        check("claude/claude-opus-5-5" in state.get("exhausted", {}).get("proj/worker", {}),
+              f"an unread model was cleared: {state.get('exhausted')}")
+        check("waiting on availability" in reason, f"reason hid the missing read: {reason}")
+
+
+def test_try_again_reset() -> None:
+    now = datetime(2026, 11, 27, 16, 17, 15)
+    text = "You've hit your usage limit. try again at Nov 28th, 2026 10:57 AM."
+    got = core.reset_from(text, now)
+    check(got == datetime(2026, 11, 28, 10, 57), f"codex retry time not read: {got}")
+    check(core.reset_from("resets Nov 28 at 10:57am", now) == datetime(2026, 11, 28, 10, 57),
+          "the older resets phrase broke")
+
+
+def test_cursor_engine() -> None:
+    """Cursor is `agent -p`: the model, no approval prompt, and the preamble on stdin with the role."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {
+            "engine": "codex", "model": "gpt-6.2-sol",
+            "fallbacks": "cursor/claude-opus-5-5-medium",
+            "_prompt": "ship the item",
+        }}, settings={"enabled": True, "maxAgents": 1, "engines": ["codex", "cursor"]})
+        config["engines"]["cursor"] = [str(tmp / "fake-engine")]
+        config["engines"]["codex"] = [str(tmp / "fake-engine"), "exec"]
+        agent = core.find_agent(registry, "proj", "worker")
+        cmd = core.build_command(config, agent, "sid", tmp / "run", choice=("cursor", "claude-opus-5-5-medium"))
+        check(cmd[0] == str(tmp / "fake-engine"), f"cursor binary wrong: {cmd}")
+        check("--print" in cmd and "--output-format" in cmd and cmd[cmd.index("--output-format") + 1] == "json",
+              f"cursor is not a scripted run: {cmd}")
+        check("--force" in cmd and "--trust" in cmd, f"cursor would stop for approval: {cmd}")
+        check(cmd[cmd.index("--model") + 1] == "claude-opus-5-5-medium", f"cursor model wrong: {cmd}")
+        check("--allowedTools" not in cmd and "--append-system-prompt" not in cmd, f"claude flags passed to cursor: {cmd}")
+
+        state = core.empty_state()
+        run = core.dispatch(config, state, agent, datetime.now(), "manual", dry_run=False,
+                            choice=("cursor", "claude-opus-5-5-medium"))
+        run_dir = Path(run["runDir"])
+        for _ in range(50):
+            if (run_dir / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+        prompt = (run_dir / "prompt.md").read_text()
+        meta = json.loads((run_dir / "meta.json").read_text())
+        check(meta["engine"] == "cursor" and meta["model"] == "claude-opus-5-5-medium", f"cursor run not recorded: {meta}")
+        check("ship the item" in prompt and "Boundaries" in prompt, f"preamble missing from the cursor prompt: {prompt[:300]}")
+
 
 def test_dispatch_and_reap() -> None:
     with tempfile.TemporaryDirectory() as t:
@@ -1925,6 +1986,8 @@ def main() -> None:
     test_codex_fallback_pastes_boundaries()
     test_window_failure_tries_the_next_model()
     test_exhausted_mark()
+    test_try_again_reset()
+    test_cursor_engine()
     test_dispatch_and_reap()
     test_codex_engine()
     test_edit_claude_folders_opt_in()

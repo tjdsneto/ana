@@ -256,11 +256,16 @@ def choose_launch(config: dict, state: dict, agent: Agent, settings: dict, now: 
             if answer == "unavailable":
                 mark["sawUnavailable"] = True
             until = datetime.fromisoformat(mark["until"])
-            cleared = now >= until or (mark.get("sawUnavailable") and answer == "available")
+            # A passed clock is not a budget read. Only `available` lifts a model that already
+            # hit its window, and only once the hold is over or the tool has seen it unavailable.
+            cleared = answer == "available" and (now >= until or mark.get("sawUnavailable"))
             if cleared:
                 state["exhausted"][agent.key].pop(key, None)
             else:
-                notes.append(f"{key} out until {mark['until']}")
+                if now >= until:
+                    notes.append(f"{key} waiting on availability ({answer})")
+                else:
+                    notes.append(f"{key} out until {mark['until']}")
                 continue
         if answer == "unavailable":
             notes.append(f"{key} unavailable")
@@ -753,6 +758,10 @@ def log_event(config: dict | None, event: dict) -> None:
 _WINDOW_ERRORS = frozenset({"rate_limit", "rate_limit_error"})
 _TOO_LONG = ("prompt_too_long", "prompt is too long", "context_length", "maximum context", "token limit", "too many tokens")
 _RESET = re.compile(r"resets ([A-Za-z]+ \d+ at \d+(?::\d+)?[ap]m)", re.IGNORECASE)
+_TRY_AGAIN = re.compile(
+    r"try again at ([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,\s*(\d{4})\s+(\d{1,2}):(\d{2})\s*([ap]m)",
+    re.IGNORECASE,
+)
 
 
 def _json_errors(text: str) -> list[str]:
@@ -774,6 +783,14 @@ def _json_errors(text: str) -> list[str]:
 
 
 def reset_from(text: str, now: datetime) -> datetime | None:
+    again = _TRY_AGAIN.search(text)
+    if again:
+        month, day, year, hour, minute, ampm = again.groups()
+        raw = f"{month.title()} {int(day)} {year} {int(hour)}:{minute} {ampm.upper()}"
+        try:
+            return datetime.strptime(raw, "%b %d %Y %I:%M %p")
+        except ValueError:
+            pass
     match = _RESET.search(text)
     if not match:
         return None
@@ -1274,8 +1291,9 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
     """The engine argv for a new run or an ask.
 
     Claude takes a session id we choose, the allow-list, and the preamble as a system prompt. Codex (`codex exec`)
-    assigns the session id itself, takes the model only, and reads the prompt on stdin (the preamble is part of that
-    prompt, because Codex has no separate system-prompt flag that keeps its own instructions).
+    and Cursor (`agent -p`) assign the session themselves, take the model only, and read the prompt on stdin.
+    The preamble is part of that prompt: neither has a system-prompt flag that keeps its own instructions.
+    Cursor is `--force` and `--trust` so an unattended run does not stop on an approval or a trust prompt.
     """
     if choice is None:
         engine, model = agent.meta.get("engine", "claude"), agent.meta.get("model")
@@ -1295,6 +1313,13 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
         if model:
             cmd += ["--model", model]
         cmd += ["--output-last-message", str(Path(run_dir) / "last_message.md"), "-"]
+        return cmd
+    if engine == "cursor":
+        cmd = [*base, "--print", "--output-format", "json", "--force", "--trust"]
+        if resume and session_id:
+            cmd += ["--resume", session_id]
+        if model:
+            cmd += ["--model", model]
         return cmd
     cmd = [*base, "--resume" if resume else "--session-id", session_id]
     if model:
@@ -1336,8 +1361,8 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
 
     run_dir.mkdir(parents=True, exist_ok=False)
     role = agent.prompt if agent.prompt.endswith("\n") else agent.prompt + "\n"
-    # Codex reads one prompt on stdin. The preamble goes in front of the role; Claude gets it as a system prompt.
-    if engine == "codex":
+    # Codex and Cursor read one prompt on stdin. The preamble goes in front of the role; Claude gets it as a system prompt.
+    if engine in ("codex", "cursor"):
         role = f"{run_context(agent, run_dir, items, engine=engine)}\n\n# Your role\n\n{role}"
     (run_dir / "prompt.md").write_text(role)
     meta = {**run, "engine": engine, "model": model, "command": cmd}
@@ -1423,8 +1448,8 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
     })
     # Asked in the foreground: this process lives as long as the asked session, so it is the run's pid.
     env = {**guard_env(agent, session_id, run_dir), "ANA_RUN_PID": str(os.getpid())}
-    # Codex has no system-prompt flag, so the ask context rides in front of the question. Claude gets it as a flag.
-    prompt = f"{ASK_CONTEXT}\n\n{question}" if engine == "codex" else question
+    # Codex and Cursor have no system-prompt flag, so the ask context rides in front of the question. Claude gets it as a flag.
+    prompt = f"{ASK_CONTEXT}\n\n{question}" if engine in ("codex", "cursor") else question
     proc = subprocess.run(cmd, cwd=agent.root, env=env, input=prompt, capture_output=True, text=True)
     (run_dir / "output.json").write_text(proc.stdout)
     (run_dir / "stderr.log").write_text(proc.stderr)

@@ -36,7 +36,7 @@ For each candidate, in order:
 4. `unavailable` skips this candidate for this decision only. The daemon does not remember a budget `unavailable`. The next decision asks again.
 5. `available` or `unknown` launches this candidate. The run's `meta.json` and the `run.start` log record the engine and model actually started.
 
-`unknown` covers a model the tool cannot read, a missing `agt`, a non-zero exit, and any output that is not one of the three words. The daemon launches it. The failure rule below is what catches a limit the tool did not see.
+`unknown` covers a model the tool cannot read, a missing `agt`, a non-zero exit, and any output that is not one of the three words. The daemon launches it, unless that model is already marked out from a window failure. A marked model is not launched on `unknown`. The failure rule below is what catches a limit the tool did not see.
 
 When every candidate is skipped, the decision is `wait`. That wait does not increment the agent's failure count. The reason names each candidate and why it was skipped, so a later "why didn't this model run?" has an answer.
 
@@ -68,7 +68,7 @@ On a token-window failure, in the reap that notices it, before the tick decides 
 - The model is marked out.
 - The same tick then runs the walk. It may dispatch the next candidate.
 
-A reset time is taken from the same text when it matches `resets <Mon> <D> at <H>:<MM><am/pm>` or `resets <Mon> <D> at <H><am/pm>` (the shapes `claude-budget` already parses). No match means there is no reset time.
+A reset time is taken from the same text when it matches `resets <Mon> <D> at <H>:<MM><am/pm>` or `resets <Mon> <D> at <H><am/pm>` (the shapes `claude-budget` already parses), or Codex's `try again at <Mon> <D>, <YYYY> <H>:<MM> <am/pm>`. No match means there is no reset time. The clock is read as a local time with no timezone, because the message names none.
 
 ## What is remembered
 
@@ -79,10 +79,10 @@ The mark lives in the daemon's `state.json`, under `exhausted`, keyed by `projec
 On a later walk, the budget answer updates the mark:
 
 - `unavailable` sets `sawUnavailable`.
-- `sawUnavailable` and a later `available` clears the mark, and this candidate may launch.
-- When `now` is at or past `until`, the mark is cleared and the current budget answer is what counts.
+- `available` clears the mark when `now` is at or past `until`, or when `sawUnavailable` is set, and this candidate may launch.
+- `unknown` does not clear the mark and does not launch the model. A passed `until` is not a budget read.
 
-While the mark is in force, an `available` answer does not launch that model. This is what stops a tool that keeps saying `available` from starting the same model on the next tick.
+While the mark is in force and the answer is `available` before `until`, the model stays out. This is what stops a tool that keeps saying `available` from starting the same model on the next tick. After `until`, the same `available` answer is what lets it run.
 
 ## Launch
 
@@ -119,13 +119,14 @@ In `autopilot/test_autopilot.py`, with a fake budget command and a fake engine:
 - Output containing `prompt is too long` increments the failure count and does not launch the fallback.
 - An ordinary non-zero exit does the same as the prompt-too-long case.
 - A mark whose `until` is in the future skips that model while the fake budget says `available`.
-- A mark whose `until` is in the past follows the current budget answer.
+- A mark whose `until` is in the past follows an `available` answer, and stays in force when the answer is `unknown`.
+- Output containing `try again at Nov 28th, 2026 10:57 AM` stores that time as the hold.
 - `unavailable` and then `available` on a later decision clears the mark early.
 - `ana ask` uses the primary model and does not call the budget command.
 
 ## Follow-up this plan includes
 
-`fallbacks: codex/gpt-6-astra` on the am-videos worker, reviewer, shipper, and project-manager, after the daemon accepts the key. `gpt-6-astra` is the model in `~/.codex/config.toml`. The primary stays `claude-opus-5-5`.
+The Codex agents that were on `gpt-6-astra` run `gpt-6.2-sol`, with `fallbacks: cursor/claude-opus-5-5-medium`. Am-videos keeps Claude Opus as the primary and falls back through `codex/gpt-6.2-sol`, then that same Cursor Opus. `claude-opus-5-5-medium` is the Cursor id for plain Opus 5.5, not Fable. The Cursor command is `agent` (`agent -p`), added to `config.json` on 2026-11-27. A project whose `engines` list omits `cursor` skips the fallback.
 
 ## Out of scope
 
