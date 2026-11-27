@@ -17,10 +17,12 @@ SYSTEM_PATH = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/
 
 def plist_data(interval: int) -> dict:
     """launchd starts jobs with a minimal PATH, so carry the engine's directory explicitly."""
+    import autopilot_core as core
+
     path = []
-    for tool in ("claude", "git", "docker", "agt", "dev-env"):
-        found = shutil.which(tool)
-        if found and str(Path(found).parent) not in path:
+    for tool in ("claude", "codex", "git", "docker", "agt", "dev-env"):
+        found = core.resolve_tool(tool)
+        if os.sep in found and str(Path(found).parent) not in path:
             path.append(str(Path(found).parent))
     path += [p for p in SYSTEM_PATH if p not in path]
     return {
@@ -50,7 +52,9 @@ def loaded() -> bool:
 
 
 def install(interval: int) -> str:
-    if not shutil.which("claude"):
+    import autopilot_core as core
+
+    if os.sep not in core.resolve_tool("claude"):
         raise RuntimeError("claude is not on PATH; the daemon could not launch agents")
     LOG.parent.mkdir(parents=True, exist_ok=True)
     PLIST.parent.mkdir(parents=True, exist_ok=True)

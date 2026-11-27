@@ -1287,6 +1287,45 @@ def test_runs_look() -> None:
         check(any(r["name"] == "20261126-140000-worker" for r in data["latest"]), "a looked run left the history")
 
 
+def test_engine_found_off_path() -> None:
+    """A bare `claude` in the engine config becomes an absolute path, including when the daemon PATH lacks it."""
+    with tempfile.TemporaryDirectory() as t:
+        home = Path(t)
+        newest = home / ".nvm" / "versions" / "node" / "v24.2.1" / "bin" / "claude"
+        older = home / ".nvm" / "versions" / "node" / "v20.0.0" / "bin" / "claude"
+        for tool in (newest, older):
+            tool.parent.mkdir(parents=True)
+            tool.write_text("#!/bin/sh\n")
+            tool.chmod(0o755)
+        saved = os.environ.get("PATH")
+        os.environ["PATH"] = "/usr/bin:/bin"
+        try:
+            found = core.resolve_tool("claude", home)
+        finally:
+            if saved is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = saved
+        check(found == str(newest), f"claude stayed unresolved or picked an older nvm: {found}")
+        check(core.resolve_tool(str(newest), home) == str(newest), "an absolute engine path was rewritten")
+
+        on_path = Path(t) / "bin" / "claude"
+        on_path.parent.mkdir()
+        on_path.write_text("#!/bin/sh\n")
+        on_path.chmod(0o755)
+        os.environ["PATH"] = str(on_path.parent) + os.pathsep + "/usr/bin:/bin"
+        try:
+            root = home / "proj"
+            agent = core.Agent("proj", root, "worker", root / "agent.md", {}, "work\n")
+            cmd = core.build_command({"engines": {"claude": ["claude", "-p"]}}, agent, "sid", home / "run")
+        finally:
+            if saved is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = saved
+        check(cmd[0] == str(on_path) and cmd[1] == "-p", f"a run still launches the bare name: {cmd[:3]}")
+
+
 def test_issues_command() -> None:
     cli = HERE.parent / "cli" / "ana"
     with tempfile.TemporaryDirectory() as t:
@@ -1437,6 +1476,7 @@ def main() -> None:
     test_dispatch_log_names_items()
     test_take_records_the_issue()
     test_runs_look()
+    test_engine_found_off_path()
     test_issues_command()
     test_ana_command_path()
     test_ana_runs_command()

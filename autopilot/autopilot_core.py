@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import uuid
 from dataclasses import dataclass, field
@@ -1030,11 +1031,37 @@ def engine_options(agent: Agent) -> list[str]:
     return opts
 
 
+def resolve_tool(name: str, home: Path | None = None) -> str:
+    """The absolute path of an engine binary.
+
+    launchd's PATH is a short list captured at install, and `claude` lives under nvm, so a run
+    whose command is the bare name exits with "command not found". An absolute path is used as
+    given. Otherwise the daemon's PATH wins, then the newest nvm install, then the usual bins.
+    """
+    if os.sep in name:
+        return name
+    found = shutil.which(name)
+    if found:
+        return found
+    home = home or Path.home()
+    candidates: list[Path] = []
+    nvm = home / ".nvm" / "versions" / "node"
+    if nvm.is_dir():
+        candidates += [path for path in nvm.glob(f"*/bin/{name}") if path.is_file() and os.access(path, os.X_OK)]
+        candidates.sort(key=lambda path: [int(part) if part.isdigit() else 0 for part in path.parents[1].name.lstrip("v").split(".")], reverse=True)
+    candidates += [home / ".local" / "bin" / name, Path("/opt/homebrew/bin") / name, Path("/usr/local/bin") / name]
+    for path in candidates:
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    return name
+
+
 def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path, items: list[str] | None = None) -> list[str]:
     engine = agent.meta.get("engine", "claude")
-    base = config.get("engines", {}).get(engine)
+    base = [str(part) for part in config.get("engines", {}).get(engine) or []]
     if not base:
         raise AutopilotError(f"{agent.key}: engine {engine!r} is not configured")
+    base[0] = resolve_tool(base[0])
     cmd = [*base, "--session-id", session_id, *engine_options(agent)]
     cmd += ["--append-system-prompt", run_context(agent, run_dir, items)]
     return cmd
@@ -1118,9 +1145,10 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
         raise AutopilotError(f"{agent.key} is still running ({previous_dir.name}); ask when it finishes")
     session_id = previous["sessionId"]
     engine = agent.meta.get("engine", "claude")
-    base = config.get("engines", {}).get(engine)
+    base = [str(part) for part in config.get("engines", {}).get(engine) or []]
     if not base:
         raise AutopilotError(f"{agent.key}: engine {engine!r} is not configured")
+    base[0] = resolve_tool(base[0])
     cmd = [*base, "--resume", session_id, *engine_options(agent)]
     cmd += ["--append-system-prompt", ASK_CONTEXT]
 
