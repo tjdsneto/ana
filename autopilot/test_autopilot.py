@@ -1127,7 +1127,7 @@ def test_run_list() -> None:
         root, registry, _ = make_world(tmp, {"worker": {}})
         write_run(root, "20261126-150000-worker", {
             "project": "proj", "agent": "worker", "started": "2026-11-26T15:00:00",
-            "ended": "2026-11-26T15:05:00", "trigger": "2 ready items", "items": ["0001"],
+            "ended": "2026-11-26T15:05:00", "trigger": "2 ready items", "items": ["0001"], "taken": ["0001"],
         }, exit_code="0", report="done\n")
         write_run(root, "20261126-140000-worker", {
             "project": "proj", "agent": "worker", "started": "2026-11-26T14:00:00",
@@ -1149,6 +1149,9 @@ def test_run_list() -> None:
             "project": "proj", "agent": "worker", "started": "2026-11-26T16:00:00",
             "trigger": "1 ready item",
         })
+        (running_dir / "meta.json").write_text(json.dumps({
+            "project": "proj", "agent": "worker", "taken": ["0009"],
+        }))
         state = {"running": [{
             "project": "proj", "agent": "worker", "runDir": str(running_dir),
             "started": "2026-11-26T16:00:00", "trigger": "1 ready item", "items": ["0009"],
@@ -1160,6 +1163,13 @@ def test_run_list() -> None:
         check(got["running"][0]["items"] == ["0009"], f"a running run omitted its items: {got['running']}")
         check([r["name"] for r in got["needsLook"]] == ["20261126-140000-worker", "20261126-120000-worker"], f"needs a look wrong: {got['needsLook']}")
         check(got["latest"][0]["items"] == ["0001"], f"a finished run omitted its items: {got['latest']}")
+        (root / ".ana" / "issues" / "0004-kept.md").write_text(
+            core.ana_items.dump({"id": "0004", "title": "kept", "state": "in-progress", "takenBy": "20261126-140000-worker"}, "\n"))
+        seen = core.list_runs(registry, state, limit=8, now=when)
+        check(seen["latest"][0]["taken"] == ["0001"], f"a run that recorded its take omitted it: {seen['latest'][0]}")
+        by_taken = {r["name"]: r["taken"] for r in seen["latest"]}
+        check(by_taken["20261126-140000-worker"] == ["0004"], f"a take still on the item was not shown: {by_taken}")
+        check(seen["running"][0]["taken"] == ["0009"], f"a running run omitted the issue it took: {seen['running'][0]}")
         names = [r["name"] for r in got["latest"]]
         check(names == ["20261126-150000-worker", "20261126-140000-worker"], f"latest not newest-first or over the limit: {names}")
         by_name = {r["name"]: r["outcome"] for r in core.list_runs(registry, state, limit=8, now=when)["latest"]}
@@ -1209,6 +1219,42 @@ def test_dispatch_log_names_items() -> None:
         core.reap(state, config)
         ends = [e for e in (json.loads(line) for line in log.read_text().splitlines()) if e.get("event") == "run.end"]
         check(len(ends) == 1 and ends[0].get("items") == ["0007"], f"run.end omitted the issue: {ends}")
+
+
+def test_take_records_the_issue() -> None:
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, _ = make_world(tmp, {"worker": {}})
+        issues = root / ".ana" / "issues"
+        (issues / "0008-do.md").write_text(core.ana_items.dump({"id": "0008", "title": "do", "state": "ready"}, "\n"))
+        (issues / "0003-see.md").write_text(core.ana_items.dump(
+            {"id": "0003", "title": "see", "state": "review"}, "\n"))
+        run_dir = root / ".ana" / "runs" / "20261127-004000-worker"
+        run_dir.mkdir(parents=True)
+        (run_dir / "meta.json").write_text(json.dumps({"project": "proj", "agent": "worker"}))
+        env = {**os.environ, "ANA_RUN_DIR": str(run_dir), "ANA_AGENT": "worker"}
+
+        def ana(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(cli), *args], capture_output=True, text=True, env=env, timeout=20)
+
+        took = ana("issue", "take", "0008", "--dir", str(issues))
+        check(took.returncode == 0, f"take failed: {took.stdout}{took.stderr}")
+        noted = ana("issue", "working", "0003", "--dir", str(issues))
+        check(noted.returncode == 0, f"working failed: {noted.stdout}{noted.stderr}")
+        meta = json.loads((run_dir / "meta.json").read_text())
+        check(meta.get("taken") == ["0008", "0003"], f"the run did not record the issues: {meta}")
+        state_path = tmp / "state.json"
+        state_path.write_text(json.dumps({"running": [{
+            "project": "proj", "agent": "worker", "runDir": str(run_dir),
+            "started": "2026-11-27T00:40:00", "trigger": "2 ready items",
+        }]}))
+        listed = ana("runs", "--json", "--registry", str(registry), "--state", str(state_path), "--limit", "8")
+        check(listed.returncode == 0, f"ana runs failed: {listed.stdout}{listed.stderr}")
+        data = json.loads(listed.stdout)
+        check(data["running"][0]["taken"] == ["0008", "0003"], f"the running line omitted the issues: {data['running']}")
+        text = ana("runs", "--registry", str(registry), "--state", str(state_path), "--limit", "8")
+        check("issue 0008, 0003" in text.stdout or "issues 0008, 0003" in text.stdout, f"the list did not name the issues: {text.stdout}")
 
 
 def test_ana_command_path() -> None:
@@ -1325,6 +1371,7 @@ def main() -> None:
     test_cli()
     test_run_list()
     test_dispatch_log_names_items()
+    test_take_records_the_issue()
     test_ana_command_path()
     test_ana_runs_command()
     test_ana_daemon_verbs()

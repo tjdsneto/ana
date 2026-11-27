@@ -7,6 +7,7 @@
   ana issue close <id>                                        close it; a split whose parts are all done closes too
   ana agent templates | ana agent add <name>                  list templates; copy one into this project, off
   ana issue take <id>                                         start on a ready item (in-progress, yours)
+  ana issue working <id>                                      record the issue this run is on, without taking it
   ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…]   hand it on; human needs the question's id
   ana runs [--poll] [--json]                                  needs a look, running, then the newest finished runs
   ana status | tick | run | ask | intensity | scan | service  the daemon's verbs
@@ -58,9 +59,17 @@ def cmd_new(args) -> int:
     return 0
 
 
+def _note_this_run(item_id: str) -> None:
+    """A run that takes or names an issue records it on its own meta, so the run list can show it."""
+    run_dir = os.environ.get("ANA_RUN_DIR")
+    if run_dir and Path(run_dir).is_dir():
+        autopilot_core.note_taken(Path(run_dir), item_id)
+
+
 def cmd_close(args) -> int:
     folder = issues_dir(args.dir)
     print(ana_items.close_item(folder, args.id))
+    _note_this_run(args.id)
     for item_id in ana_items.finished_splits(folder):
         print(ana_items.close_item(folder, item_id))  # the last part closes its split
     ana_items.write_index(folder)
@@ -80,7 +89,19 @@ def cmd_take(args) -> int:
     if not run:
         raise ana_items.ItemError("name the run with --run (outside an autopilot run)")
     meta = ana_items.take(issues_dir(args.dir), args.id, _as(args), run)
+    _note_this_run(meta["id"])
     print(f"{meta['id']} taken by {meta['assignee']} (run {run}); state in-progress")
+    return 0
+
+
+def cmd_working(args) -> int:
+    """Name the issue this run is on, without taking it. A review or a ship is not a take."""
+    run_dir = os.environ.get("ANA_RUN_DIR")
+    if not run_dir or not Path(run_dir).is_dir():
+        raise ana_items.ItemError("ana issue working records the issue on this autopilot run")
+    item_id = ana_items.find(issues_dir(args.dir), args.id).name.split("-", 1)[0]
+    taken = autopilot_core.note_taken(Path(run_dir), item_id)
+    print(f"{item_id} on this run ({', '.join(taken)})")
     return 0
 
 
@@ -165,9 +186,12 @@ def cmd_daemon_verb(args) -> int:
     return getattr(daemon(), args.daemon_fn)(args, config, state)
 
 
-def _items_suffix(run: dict) -> str:
-    items = run.get("items") or []
-    return f"  items {', '.join(items)}" if items else ""
+def _issue_suffix(run: dict) -> str:
+    taken = run.get("taken") or []
+    if not taken:
+        return ""
+    label = "issue" if len(taken) == 1 else "issues"
+    return f"  {label} {', '.join(taken)}"
 
 
 def format_runs(snapshot: dict) -> str:
@@ -177,20 +201,20 @@ def format_runs(snapshot: dict) -> str:
     for run in snapshot.get("needsLook") or []:
         lines.append(
             f"  {run['agent']}  {run['project']}  {run['outcome']}  {run.get('trigger') or 'run'}"
-            f"  {run.get('started') or ''}–{run.get('ended') or ''}{_items_suffix(run)}"
+            f"  {run.get('started') or ''}–{run.get('ended') or ''}{_issue_suffix(run)}"
         )
     lines.append("running")
     if not snapshot["running"]:
         lines.append("  none")
     for run in snapshot["running"]:
-        lines.append(f"  {run['agent']}  {run['project']}  {run.get('trigger') or 'run'}  since {run.get('started') or ''}{_items_suffix(run)}")
+        lines.append(f"  {run['agent']}  {run['project']}  {run.get('trigger') or 'run'}  since {run.get('started') or ''}{_issue_suffix(run)}")
     lines.append("latest")
     if not snapshot["latest"]:
         lines.append("  none")
     for run in snapshot["latest"]:
         lines.append(
             f"  {run['agent']}  {run['project']}  {run['outcome']}  {run.get('trigger') or 'run'}"
-            f"  {run.get('started') or ''}–{run.get('ended') or ''}{_items_suffix(run)}"
+            f"  {run.get('started') or ''}–{run.get('ended') or ''}{_issue_suffix(run)}"
         )
     return "\n".join(lines)
 
@@ -249,6 +273,10 @@ def main() -> int:
     p.add_argument("--run", help="the run taking it (default: this autopilot run's folder name)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_take)
+    p = issue.add_parser("working", help="record the issue this run is on, without taking it")
+    p.add_argument("id")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_working)
     p = issue.add_parser("hand-over", help="hand an item to another agent, back to whoever handed it to you, or to human")
     p.add_argument("id")
     p.add_argument("--to", required=True, help="an agent name, `back`, or `human`")

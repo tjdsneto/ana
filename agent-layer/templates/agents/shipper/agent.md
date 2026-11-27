@@ -23,7 +23,7 @@ Replace each line with how $project does it, then delete this sentence.
 
 ## Steps
 
-1. **Pick one item:** among the items this run was started for (`state: review`, `reviewVerdict: pass`, an `approved` date, no `shippedAs` or `shipBlocked`), take the lowest `priority` number, then the lowest `id`. The approval date is already set, by Tiago or by the reviewer when the review mode and the boundaries allowed it. Never set `approved` yourself. Append `- YYYY-MM-DD — shipper — shipped` at the end of `## Log` when you record the ship.
+1. **Pick one item:** among the items this run was started for (`state: review`, `reviewVerdict: pass`, an `approved` date, no `shippedAs` or `shipBlocked`), take the lowest `priority` number, then the lowest `id`. Then `ana issue working <id>` so the run list shows it. That records the issue on this run and does not take it. The approval date is already set, by Tiago or by the reviewer when the review mode and the boundaries allowed it. Never set `approved` yourself. Append `- YYYY-MM-DD — shipper — shipped` at the end of `## Log` when you record the ship.
 2. **Dependencies first.** Every item its `dependsOn` names must already be shipped (`shippedAs` set). If one is not, say which in your report and stop. Never ship a branch that carries another item's unapproved work.
 3. **Ship it** (see "This project"). On a conflict, undo it, set `shipBlocked: merge conflict` with the conflicting files under `## Ship blocked (YYYY-MM-DD)`, and stop.
 4. **Re-test** after the merge. If it fails, undo the merge, set `shipBlocked: tests failed` with the failing output under `## Ship blocked (YYYY-MM-DD)`, and stop.

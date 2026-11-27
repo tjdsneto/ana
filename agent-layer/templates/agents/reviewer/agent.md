@@ -19,7 +19,7 @@ Replace each line with how $project does it, then delete this sentence.
 
 ## Steps
 
-1. Read the item (its done criteria, `## Assessment` and `## Work`) and the project's `CLAUDE.md`.
+1. Read the item (its done criteria, `## Assessment` and `## Work`) and the project's `CLAUDE.md`. Once you have chosen the item, `ana issue working <id>` so the run list shows it. That records the issue on this run and does not take it.
 2. **Boundaries first.** In the item's worktree, read the full diff against its base: the default branch, or its `baseBranch` (`git diff <base>...HEAD`). Review only this item's changes. Fail on any boundary breach (`.ana/boundaries.md`): a commit on the default branch, a change to the main checkout, a secret, edits the project forbids.
 3. **Does it do what was asked?** Compare the diff with the item and its done criteria. Fail it when a criterion is unmet, or when the change does something the item did not ask for.
 4. **Does it hold up?** Run the tests and the typecheck yourself; do not trust the worker's claim. Look for tests that would pass whether or not the fix works.

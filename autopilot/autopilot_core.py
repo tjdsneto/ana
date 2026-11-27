@@ -457,12 +457,50 @@ def _items(value) -> list:
     return [str(item) for item in value] if isinstance(value, list) else []
 
 
-def _run_row(project, agent, name, run_dir, started, ended, trigger, outcome, items) -> dict:
+def _run_row(project, agent, name, run_dir, started, ended, trigger, outcome, items, taken) -> dict:
     return {
         "project": project, "agent": agent, "name": name, "runDir": run_dir,
         "started": started, "ended": ended, "trigger": trigger, "outcome": outcome,
-        "items": _items(items),
+        "items": _items(items), "taken": _items(taken),
     }
+
+
+def note_taken(run_dir: Path, item_id: str) -> list[str]:
+    """Remember that this run took `item_id`. A second note of the same id leaves the list as it was."""
+    meta_path = Path(run_dir) / "meta.json"
+    meta = load_json(meta_path, {})
+    if not isinstance(meta, dict):
+        meta = {}
+    taken = _items(meta.get("taken"))
+    item_id = str(item_id).zfill(4) if str(item_id).isdigit() else str(item_id)
+    if item_id not in taken:
+        taken.append(item_id)
+        meta["taken"] = taken
+        save_json(meta_path, meta)
+    return taken
+
+
+def _taken_by(root: Path, run_name: str) -> list[str]:
+    """Issue ids whose `takenBy` is still this run. A later take of the same item replaces it."""
+    issues = root / ".ana" / "issues"
+    if not issues.is_dir():
+        return []
+    try:
+        entries = ana_items.items(issues)
+    except ana_items.ItemError:
+        return []
+    return [meta["id"] for _, meta in entries if meta.get("takenBy") == run_name and meta.get("id")]
+
+
+def run_taken(run_dir: Path) -> list[str]:
+    """The issues this run took, from its own record, or from an item that still names the run."""
+    meta = load_json(Path(run_dir) / "meta.json", {})
+    taken = _items(meta.get("taken")) if isinstance(meta, dict) else []
+    if taken:
+        return taken
+    path = Path(run_dir)
+    root = path.parents[2] if len(path.parents) > 2 else None
+    return _taken_by(root, path.name) if root is not None else []
 
 
 def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None = None) -> dict:
@@ -481,6 +519,7 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
         running.append(_run_row(
             run.get("project"), run.get("agent"), Path(run_dir).name, run_dir,
             run.get("started"), None, run.get("trigger"), "running", run.get("items"),
+            run_taken(Path(run_dir)) if run_dir else [],
         ))
     finished = []
     for _project, root in registry_projects(registry):
@@ -503,6 +542,7 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
             finished.append(_run_row(
                 meta.get("project"), meta.get("agent"), run_dir.name, str(run_dir),
                 meta.get("started"), meta.get("ended"), meta.get("trigger"), outcome, meta.get("items"),
+                run_taken(run_dir),
             ))
     finished.sort(key=lambda row: (row.get("started") or "", row.get("name") or ""), reverse=True)
     needs = []
@@ -616,6 +656,7 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
                     "sessionId": run.get("sessionId"), "exitCode": code, "outcome": outcome,
                     "usage": usage, "inboxPost": meta.get("inboxPost"),
                     **({"items": run["items"]} if run.get("items") else {}),
+                    **({"taken": meta["taken"]} if meta.get("taken") else {}),
                 })
                 meta["endLogged"] = True
             save_json(meta_path, meta)
@@ -630,7 +671,7 @@ PREAMBLE = HERE / "preamble.md"
 # Ana's own tools every agent may use, whatever its allowedTools say.
 ANA_BIN = HERE.parent / "cli"
 ANA_TOOLS = ["Bash(date:*)", "Bash(agt inbox ask:*)", "Bash(agt inbox get:*)", "Bash(agt inbox wait:*)", "Bash(agt inbox reply:*)",
-             *(f"Bash({ana} issue {verb}:*)" for ana in ("ana", ANA_BIN / "ana") for verb in ("take", "hand-over", "index"))]
+             *(f"Bash({ana} issue {verb}:*)" for ana in ("ana", ANA_BIN / "ana") for verb in ("take", "hand-over", "index", "working"))]
 
 import ana_rules  # noqa: E402  the project's .claude/rules/ana.md, owned by the ana protocol
 
