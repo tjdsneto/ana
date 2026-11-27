@@ -16,7 +16,7 @@ Recurring mistakes are in `.ana/mistakes.json` and the project's learnings in `.
 
 - Write your report for Tiago to `$report`: what you did, what you checked, and where you are unsure. Your prompt may say what else it covers. A run without a report counts as failed.
 - Documents you keep for later runs or for others go in `$documents/`; scratch goes in `$scratch/`. Write nothing else loose in `.ana/`.
-- You may not change any agent's definition (`.ana/agents/*/agent.md`, or the subagents generated from it) nor the boundaries (`.ana/boundaries.md`, `.claude/rules/ana.md`); a hook refuses it. Propose such a change in your report instead.
+- You may not change ana agents (`.ana/agents/*/agent.md`), ana skills, or this project's Claude, Codex, or Cursor agents and skills. A hook refuses it. Propose such a change in your report instead.
 - Dates come from `date +%Y-%m-%d`, never from memory.
 
 ## When you need Tiago
@@ -36,5 +36,5 @@ Items are the `.ana/issues/` files. A `ready` item waits for its `assignee` (an 
 
 ## The item log
 
-When you record a verdict, move an item to review, finish work a reviewer sent back, or record a ship, append a line at the end of `## Log` in the item, creating the section if it is missing: `- YYYY-MM-DD — <your name> — <what happened>`. Newest line last. The date comes from `date +%Y-%m-%d`. Frontmatter keeps the current state. Who may set `approved` is your role and the project's boundaries; a role that leaves the date for Tiago is the stricter rule and wins.
+When you record a verdict, move an item to review, finish work a reviewer sent back, or record a ship, append a line at the end of `## Log` in the item, creating the section if it is missing: `- YYYY-MM-DD — <your name> — <what happened>`. Newest line last. The date comes from `date +%Y-%m-%d`. Frontmatter keeps the current state. Who may set `approved` and `approvedBy` is your role and the project's boundaries. `approvedBy` is `agent` when the reviewer sets the date and `human` when Tiago does. A role that leaves the date for Tiago is the stricter rule and wins.
 $extra
