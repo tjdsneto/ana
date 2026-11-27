@@ -1717,6 +1717,42 @@ def test_nearest_ana_dir() -> None:
         check(not (inner / "index.md").exists(), "--dir <project> was taken as the issues folder")
 
 
+def test_project_set() -> None:
+    """ana project set writes one value at a dotted path of .ana/settings.json and keeps the rest."""
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t).resolve() / "proj"
+        (root / ".ana").mkdir(parents=True)
+        settings = root / ".ana" / "settings.json"
+        settings.write_text(json.dumps({"version": 1, "autopilot": {"enabled": True, "maxAgents": 1}}, indent=2) + "\n")
+        nested = root / "src" / "deep"
+        nested.mkdir(parents=True)
+
+        def ana(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(cli), *args], cwd=cwd, capture_output=True, text=True, timeout=20)
+
+        out = ana(root, "project", "set", "autopilot.maxAgents", "2")
+        check(out.returncode == 0, f"project set failed: {out.stdout}{out.stderr}")
+        data = json.loads(settings.read_text())
+        check(data["autopilot"]["maxAgents"] == 2, f"maxAgents was not set to the number 2: {data}")
+        check(data["version"] == 1 and data["autopilot"]["enabled"] is True, f"project set lost other keys: {data}")
+
+        out = ana(nested, "project", "set", "autopilot.engines", '["codex"]')
+        check(out.returncode == 0, f"project set from a nested folder failed: {out.stdout}{out.stderr}")
+        check(json.loads(settings.read_text())["autopilot"]["engines"] == ["codex"], "a nested folder did not edit its project")
+        check(not (nested / ".ana").exists(), "project set from a nested folder made a new .ana there")
+
+        out = ana(root, "project", "set", "autopilot.maxAgents.deeper", "1")
+        check(out.returncode != 0 and "maxAgents" in out.stderr, f"setting under a number did not refuse: {out.returncode} {out.stderr}")
+        check(json.loads(settings.read_text())["autopilot"]["maxAgents"] == 2, "a refused set changed the file")
+
+        settings.unlink()
+        out = ana(nested, "project", "set", "autopilot.maxAgents", "3")
+        check(out.returncode == 0, f"project set with no settings.json failed: {out.stdout}{out.stderr}")
+        check(json.loads(settings.read_text()) == {"version": 1, "autopilot": {"maxAgents": 3}},
+              f"a missing settings.json was not created with version 1 and the key: {settings.read_text()}")
+
+
 def test_runs_look() -> None:
     cli = HERE.parent / "cli" / "ana"
     with tempfile.TemporaryDirectory() as t:
@@ -2044,6 +2080,7 @@ def main() -> None:
     test_dispatch_log_names_items()
     test_take_records_the_issue()
     test_nearest_ana_dir()
+    test_project_set()
     test_runs_look()
     test_engine_found_off_path()
     test_issues_command()

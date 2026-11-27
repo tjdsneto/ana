@@ -10,6 +10,7 @@
   ana issue take <id>                                         start on a ready item (in-progress, yours)
   ana issue working <id>                                      record the issue this run is on, without taking it
   ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…]   hand it on; human needs the question's id
+  ana project set <key> <value>                               write one value in .ana/settings.json (dotted key)
   ana runs [--poll] [--json]                                  needs a look, running, then the newest finished runs
   ana runs look [project/name | path] [--all]                 mark runs looked at, so they leave needs a look
   ana status | tick | run | ask | intensity | scan | service  the daemon's verbs
@@ -180,6 +181,44 @@ def cmd_working(args) -> int:
 def cmd_hand_over(args) -> int:
     meta = ana_items.hand_over(issues_dir(args.dir), args.id, _as(args), args.to, args.inbox)
     print(f"{meta['id']} handed to {meta['assignee']} by {meta['handedBy']}; state {meta['state']}, hand-over {meta['handoffs']}")
+    return 0
+
+
+def set_setting(settings: dict, key: str, raw: str):
+    """Set one dotted key; the value is JSON when it parses (2, true, ["codex"]), else the plain string."""
+    parts = key.split(".")
+    if not all(parts):
+        raise ana_items.ItemError(f"{key!r} is not a settings key (dotted names, none empty)")
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        value = raw
+    node = settings
+    for depth, part in enumerate(parts[:-1]):
+        child = node.setdefault(part, {})
+        if not isinstance(child, dict):
+            raise ana_items.ItemError(f"{'.'.join(parts[:depth + 1])} is {json.dumps(child)}, not an object, so {key} cannot go under it")
+        node = child
+    node[parts[-1]] = value
+    return value
+
+
+def cmd_project_set(args) -> int:
+    path = project_root(args.dir) / ".ana" / "settings.json"
+    if path.exists():
+        try:
+            settings = json.loads(path.read_text())
+        except ValueError as err:
+            raise ana_items.ItemError(f"{path} is not JSON ({err}); fix it by hand first")
+        if not isinstance(settings, dict):
+            raise ana_items.ItemError(f"{path} is not a JSON object")
+    else:
+        settings = {"version": 1}
+    value = set_setting(settings, args.key, args.value)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(settings, indent=2) + "\n")
+    temp.replace(path)
+    print(f"{path}: {args.key} = {json.dumps(value)}")
     return 0
 
 
@@ -390,6 +429,12 @@ def main() -> int:
     p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_hand_over)
+    project = sub.add_parser("project", help="the project's settings (.ana/settings.json)").add_subparsers(dest="action", required=True)
+    p = project.add_parser("set", help="write one value at a dotted key, leaving the rest of the file")
+    p.add_argument("key", help="a dotted path, e.g. autopilot.maxAgents")
+    p.add_argument("value", help="JSON when it parses (2, true, [\"codex\"]), else a string")
+    p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
+    p.set_defaults(handler=cmd_project_set)
     agent = sub.add_parser("agent", help="the project's standing agents (.ana/agents)").add_subparsers(dest="action", required=True)
     p = agent.add_parser("templates", help="list the agent templates")
     p.set_defaults(handler=cmd_agent_templates)
