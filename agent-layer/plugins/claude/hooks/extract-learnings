@@ -13,6 +13,20 @@ def find_script() -> Path:
     in_repo = HERE.parents[3] / "scripts" / "extract-learnings"
     if in_repo.is_file():
         return in_repo
+    # The installed copy lives in the plugin cache, away from agent-layer/scripts.
+    # The marketplace checkout is recorded next to Claude's other plugin state.
+    marker = Path.home() / ".claude" / "plugins" / "known_marketplaces.json"
+    if marker.is_file():
+        import json
+        try:
+            data = json.loads(marker.read_text())
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        loc = (data.get("ana") or {}).get("installLocation")
+        if loc:
+            candidate = Path(loc) / "scripts" / "extract-learnings"
+            if candidate.is_file():
+                return candidate
     pointer = HERE.with_name("script-path")
     if pointer.is_file():
         target = Path(pointer.read_text().strip())

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ana: the command line for an ana project and for the daemon that runs them.
 
-  ana issues [--state ready,in-progress]                    this project's issues; open ones unless a state is named
+  ana issues [--state ready,in-progress] [--tag bug,cli] [--group tag]   this project's issues; open ones unless a state is named
   ana issue new <slug> "<title>" [--state S] [--severity X]   create the next item file, print its path
   ana issue index                                             regenerate .ana/issues/index.md
   ana issue new … --parent <id> [--assignee worker]           file a part; the parent becomes `split`
@@ -56,14 +56,30 @@ def issues_dir(given: Path | None) -> Path:
     return given if given else project_root() / ".ana" / "issues"
 
 
+def _flag_pieces(values: list[str] | None) -> list[str]:
+    pieces: list[str] = []
+    for value in values or []:
+        pieces += value.split(",")
+    return pieces
+
+
+def _issue_line(meta: dict) -> str:
+    who = f"  {meta['assignee']}" if meta.get("assignee") else ""
+    return f"{meta['id']}  {meta['state']}{who}  {meta['title']}"
+
+
 def cmd_issues(args) -> int:
     """List this project's issues. With no --state, the open ones (not done, not deferred)."""
-    states: list[str] = []
-    for value in args.state or []:
-        states += [part.strip() for part in value.split(",") if part.strip()]
+    states = [part.strip() for part in _flag_pieces(args.state) if part.strip()]
     unknown = [state for state in states if state not in ana_items.STATES]
     if unknown:
         raise ana_items.ItemError(f"state {unknown[0]!r} is not one of {', '.join(ana_items.STATES)}")
+    raw_tags = _flag_pieces(args.tag)
+    if any(not part.strip() for part in raw_tags):
+        raise ana_items.ItemError("tag is empty")
+    wanted_tags = [part.strip() for part in raw_tags]
+    if args.group is not None and args.group != "tag":
+        raise ana_items.ItemError(f"group {args.group!r} is not one of tag")
     folder = project_root(args.dir) / ".ana" / "issues"
     wanted = set(states) or None
     rows = []
@@ -73,6 +89,8 @@ def cmd_issues(args) -> int:
             if wanted is None and state in ("done", "deferred"):
                 continue
             if wanted is not None and state not in wanted:
+                continue
+            if wanted_tags and not any(tag in ana_items.tag_list(meta.get("tags")) for tag in wanted_tags):
                 continue
             rows.append(meta)
     order = ("ready", "in-progress", "review", "blocked", "split", "backlog", "proposed")
@@ -84,9 +102,23 @@ def cmd_issues(args) -> int:
     if not rows:
         print("none")
         return 0
+    if args.group != "tag":
+        for meta in rows:
+            print(_issue_line(meta))
+        return 0
+    grouped: dict[str, list] = {}
+    untagged = []
     for meta in rows:
-        who = f"  {meta['assignee']}" if meta.get("assignee") else ""
-        print(f"{meta['id']}  {meta['state']}{who}  {meta['title']}")
+        tags = ana_items.tag_list(meta.get("tags"))
+        if not tags:
+            untagged.append(meta)
+            continue
+        for tag in tags:
+            grouped.setdefault(tag, []).append(meta)
+    blocks = [tag + "\n" + "\n".join(_issue_line(meta) for meta in grouped[tag]) for tag in sorted(grouped)]
+    if untagged:
+        blocks.append("untagged\n" + "\n".join(_issue_line(meta) for meta in untagged))
+    print("\n\n".join(blocks))
     return 0
 
 
@@ -316,6 +348,8 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("issues", help="list this project's issues")
     p.add_argument("--state", action="append", help="only these states (repeat, or comma-separated); default is the open ones")
+    p.add_argument("--tag", action="append", help="only issues with any of these tags (repeat, or comma-separated)")
+    p.add_argument("--group", help="print a heading per tag; the only name is tag")
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
     p.set_defaults(handler=cmd_issues)
     issue = sub.add_parser("issue", help="the project's items (.ana/issues)").add_subparsers(dest="action", required=True)

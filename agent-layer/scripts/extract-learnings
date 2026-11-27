@@ -311,7 +311,22 @@ def call_gemini(conversation: str, cwd: str | None = None, first_user_message: s
         return None
 
 
-def call_claude_cli(conversation: str, cwd: str | None = None, first_user_message: str | None = None) -> str | None:
+def _claude_cli_env(parent_session_id: str | None) -> dict:
+    """Env for the throwaway `claude -p` that reads a transcript.
+
+    The child registers itself. The title and the spawning session are how the
+    registry lists it under that session instead of as an untitled row.
+    """
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+    env["AGENT_REGISTRY_TITLE"] = "Extracting learnings"
+    if parent_session_id:
+        env["AGENT_REGISTRY_PARENT_SESSION"] = parent_session_id
+    else:
+        env.pop("AGENT_REGISTRY_PARENT_SESSION", None)
+    return env
+
+
+def call_claude_cli(conversation: str, cwd: str | None = None, first_user_message: str | None = None, session_id: str | None = None) -> str | None:
     import subprocess
 
     prompt = build_prompt(conversation, cwd, first_user_message)
@@ -319,6 +334,7 @@ def call_claude_cli(conversation: str, cwd: str | None = None, first_user_messag
         result = subprocess.run(
             [
                 "claude", "-p",
+                "--name", "Extracting learnings",
                 "--model", CLAUDE_CLI_MODEL,
                 "--no-session-persistence",
                 "--allowedTools", "none",
@@ -327,7 +343,7 @@ def call_claude_cli(conversation: str, cwd: str | None = None, first_user_messag
             capture_output=True,
             text=True,
             timeout=AI_TIMEOUT,
-            env={k: v for k, v in os.environ.items() if k != "CLAUDECODE"},
+            env=_claude_cli_env(session_id),
         )
         if result.returncode == 0 and result.stdout.strip():
             return result.stdout.strip()
@@ -336,7 +352,7 @@ def call_claude_cli(conversation: str, cwd: str | None = None, first_user_messag
     return None
 
 
-def extract_learnings(conversation: str, cwd: str | None = None, first_user_message: str | None = None) -> str | None:
+def extract_learnings(conversation: str, cwd: str | None = None, first_user_message: str | None = None, session_id: str | None = None) -> str | None:
     """Call AI to extract learnings. Returns None if no learnings found."""
     if not conversation.strip():
         return None
@@ -349,7 +365,7 @@ def extract_learnings(conversation: str, cwd: str | None = None, first_user_mess
                 return None
             return result
 
-    result = call_claude_cli(conversation, cwd, first_user_message)
+    result = call_claude_cli(conversation, cwd, first_user_message, session_id)
     if result:
         if "NO_LEARNINGS" in result:
             return None
@@ -575,7 +591,7 @@ def main():
     if "[TOOL_CALL:" not in conversation:
         sys.exit(0)
 
-    learnings = extract_learnings(conversation, cwd, first_user_message)
+    learnings = extract_learnings(conversation, cwd, first_user_message, session_id or None)
     mark_processed(session_id)
     if not learnings:
         return
