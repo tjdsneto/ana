@@ -45,6 +45,7 @@ export interface Now {
 	slots: number | null
 	slotsUsed: number
 	running: RunningRun[]
+	needsLook: RunRow[]
 }
 
 export interface RunDetail {

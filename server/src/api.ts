@@ -38,7 +38,19 @@ export async function now(config: Config, db: Db): Promise<Json> {
 		slots: intensity ? presets[intensity]?.maxAgents ?? null : null,
 		slotsUsed: running.filter((r) => !r.essential).length,
 		running: running.map((r) => ({ ...r, name: r.runDir.split("/").at(-1) })),
+		needsLook: await needsLook(db),
 	}
+}
+
+// The same window as `ana runs` (`list_runs`): failed or lost, started within the last day, not marked looked.
+// No limit, so a failure behind many newer runs still counts.
+export async function needsLook(db: Db, at: Date = new Date()): Promise<unknown[]> {
+	return (await db.query(
+		`SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at
+		FROM runs WHERE outcome IN ('failed', 'lost') AND looked_at IS NULL AND started <= $1 AND started > $1::timestamptz - interval '1 day'
+		ORDER BY started DESC, name DESC`,
+		[at],
+	)).rows
 }
 
 export async function runs(db: Db, url: URL): Promise<Json> {
