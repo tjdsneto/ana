@@ -673,6 +673,51 @@ def test_window_failure_tries_the_next_model() -> None:
         check(len(state.get("running", [])) == 0, f"a second run was dispatched: {state.get('running')}")
 
 
+def test_exhausted_mark() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        _, registry, config = make_world(tmp, {"worker": {
+            "triggerState": "ready", "model": "claude-opus-5-5",
+            "fallbacks": "claude/claude-sonnet-5-5",
+        }})
+        script = tmp / "budget"
+        script.write_text("#!" + sys.executable + "\nprint('available')\n")
+        script.chmod(0o755)
+        config["budget"] = [str(script)]
+        agent = core.find_agent(registry, "proj", "worker")
+        state = core.empty_state()
+        later = at(0, "22:00")
+        state["exhausted"] = {"proj/worker": {"claude/claude-opus-5-5": {
+            "at": at(0, "21:00").isoformat(), "until": at(0, "23:00").isoformat(), "sawUnavailable": False,
+        }}}
+        choice, reason = core.choose_launch(config, state, agent, {}, later)
+        check(choice == ("claude", "claude-sonnet-5-5") and "out until" in reason,
+              f"a live mark did not skip the primary: {choice} {reason}")
+
+        state["exhausted"]["proj/worker"]["claude/claude-opus-5-5"]["until"] = at(0, "21:30").isoformat()
+        choice, _ = core.choose_launch(config, state, agent, {}, later)
+        check(choice == ("claude", "claude-opus-5-5"), f"an expired mark still skipped: {choice}")
+
+        state["exhausted"] = {"proj/worker": {"claude/claude-opus-5-5": {
+            "at": at(0, "21:00").isoformat(), "until": at(0, "23:00").isoformat(), "sawUnavailable": False,
+        }}}
+        script.write_text(
+            "#!" + sys.executable + "\n"
+            "import sys\n"
+            "a = sys.argv\n"
+            "key = a[a.index('--model')+1]\n"
+            "print('unavailable' if 'opus' in key else 'available')\n"
+        )
+        script.chmod(0o755)
+        core.choose_launch(config, state, agent, {}, later)  # records sawUnavailable
+        script.write_text("#!" + sys.executable + "\nprint('available')\n")
+        script.chmod(0o755)
+        choice, _ = core.choose_launch(config, state, agent, {}, later)
+        check(choice == ("claude", "claude-opus-5-5"), f"unavailable-then-available did not clear the mark: {choice}")
+        check("claude/claude-opus-5-5" not in state.get("exhausted", {}).get("proj/worker", {}),
+              f"mark left behind: {state.get('exhausted')}")
+
+
 def test_dispatch_and_reap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -1739,6 +1784,7 @@ def main() -> None:
     test_choose_launch()
     test_dispatch_uses_fallback()
     test_window_failure_tries_the_next_model()
+    test_exhausted_mark()
     test_dispatch_and_reap()
     test_codex_engine()
     test_edit_claude_folders_opt_in()
