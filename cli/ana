@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """ana: the command line for an ana project and for the daemon that runs them.
 
+  ana issues [--state ready,in-progress]                    this project's issues; open ones unless a state is named
   ana issue new <slug> "<title>" [--state S] [--severity X]   create the next item file, print its path
   ana issue index                                             regenerate .ana/issues/index.md
   ana issue new … --parent <id> [--assignee worker]           file a part; the parent becomes `split`
@@ -18,7 +19,7 @@
 
 The login service still starts `autopilot/autopilot daemon`. Run this anywhere inside an ana project:
 it finds the nearest `.ana` above the current folder (`--dir` names the issues folder, or the project
-root for `agent add`). `./agent-layer/install` links it into ~/.local/bin.
+root for `issues` and `agent add`). `./agent-layer/install` links it into ~/.local/bin.
 """
 from __future__ import annotations
 
@@ -52,6 +53,40 @@ def project_root(given: Path | None = None) -> Path:
 
 def issues_dir(given: Path | None) -> Path:
     return given if given else project_root() / ".ana" / "issues"
+
+
+def cmd_issues(args) -> int:
+    """List this project's issues. With no --state, the open ones (not done, not deferred)."""
+    states: list[str] = []
+    for value in args.state or []:
+        states += [part.strip() for part in value.split(",") if part.strip()]
+    unknown = [state for state in states if state not in ana_items.STATES]
+    if unknown:
+        raise ana_items.ItemError(f"state {unknown[0]!r} is not one of {', '.join(ana_items.STATES)}")
+    folder = project_root(args.dir) / ".ana" / "issues"
+    wanted = set(states) or None
+    rows = []
+    if folder.is_dir():
+        for _path, meta in ana_items.items(folder):
+            state = meta["state"]
+            if wanted is None and state in ("done", "deferred"):
+                continue
+            if wanted is not None and state not in wanted:
+                continue
+            rows.append(meta)
+    order = ("ready", "in-progress", "review", "blocked", "split", "backlog", "proposed")
+    rows.sort(key=lambda meta: (
+        order.index(meta["state"]) if meta["state"] in order else len(order),
+        int(meta["priority"]) if str(meta.get("priority") or "").isdigit() else 99,
+        meta["id"],
+    ))
+    if not rows:
+        print("none")
+        return 0
+    for meta in rows:
+        who = f"  {meta['assignee']}" if meta.get("assignee") else ""
+        print(f"{meta['id']}  {meta['state']}{who}  {meta['title']}")
+    return 0
 
 
 def cmd_new(args) -> int:
@@ -250,6 +285,10 @@ def cmd_runs(args) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(prog="ana", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("issues", help="list this project's issues")
+    p.add_argument("--state", action="append", help="only these states (repeat, or comma-separated); default is the open ones")
+    p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
+    p.set_defaults(handler=cmd_issues)
     issue = sub.add_parser("issue", help="the project's items (.ana/issues)").add_subparsers(dest="action", required=True)
     p = issue.add_parser("new", help="create the next item file under a lock and print its path")
     p.add_argument("slug", help="short-kebab name for the file")

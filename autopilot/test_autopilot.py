@@ -1257,6 +1257,40 @@ def test_take_records_the_issue() -> None:
         check("issue 0008, 0003" in text.stdout or "issues 0008, 0003" in text.stdout, f"the list did not name the issues: {text.stdout}")
 
 
+def test_issues_command() -> None:
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, _, _ = make_world(tmp, {"worker": {}})
+        issues = root / ".ana" / "issues"
+
+        def item(item_id: str, slug: str, **meta: str) -> None:
+            (issues / f"{item_id}-{slug}.md").write_text(core.ana_items.dump({"id": item_id, "title": slug, **meta}, "\n"))
+
+        item("0001", "later", state="backlog")
+        item("0002", "go", state="ready", assignee="worker", priority="1")
+        item("0003", "doing", state="in-progress", assignee="worker")
+        item("0004", "old", state="done")
+
+        def run(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(cli), *args], cwd=root, capture_output=True, text=True, timeout=20)
+
+        out = run("issues")
+        check(out.returncode == 0, f"ana issues failed: {out.stdout}{out.stderr}")
+        lines = [line for line in out.stdout.splitlines() if line.strip()]
+        check([line.split()[0] for line in lines] == ["0002", "0003", "0001"], f"open issues in the wrong order: {lines}")
+        check("0004" not in out.stdout, f"a done item was listed: {out.stdout}")
+        check(any(line.startswith("0003  in-progress  worker  ") for line in lines), f"in-progress omitted the agent: {lines}")
+        ready = run("issues", "--state", "ready")
+        check(ready.returncode == 0 and [line.split()[0] for line in ready.stdout.splitlines() if line.strip()] == ["0002"],
+              f"ready filter wrong: {ready.stdout}{ready.stderr}")
+        several = run("issues", "--state", "backlog,in-progress")
+        check([line.split()[0] for line in several.stdout.splitlines() if line.strip()] == ["0003", "0001"],
+              f"several states wrong: {several.stdout}")
+        bad = run("issues", "--state", "nope")
+        check(bad.returncode != 0 and "nope" in bad.stderr, f"a bad state was accepted: {bad.stdout}{bad.stderr}")
+
+
 def test_ana_command_path() -> None:
     check(core.ANA_BIN == HERE.parent / "cli", f"ana command is not cli/: {core.ANA_BIN}")
     allow = " ".join(core.ANA_TOOLS)
@@ -1372,6 +1406,7 @@ def main() -> None:
     test_run_list()
     test_dispatch_log_names_items()
     test_take_records_the_issue()
+    test_issues_command()
     test_ana_command_path()
     test_ana_runs_command()
     test_ana_daemon_verbs()
