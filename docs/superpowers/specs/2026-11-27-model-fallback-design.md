@@ -126,7 +126,7 @@ In `autopilot/test_autopilot.py`, with a fake budget command and a fake engine:
 
 ## Follow-up this plan includes
 
-The Codex agents that were on `gpt-6-astra` run `gpt-6.2-sol`, with `fallbacks: cursor/claude-opus-5-5-medium`. Am-videos keeps Claude Opus as the primary and falls back through `codex/gpt-6.2-sol`, then that same Cursor Opus. `claude-opus-5-5-medium` is the Cursor id for plain Opus 5.5, not Fable. The Cursor command is `agent` (`agent -p`), added to `config.json` on 2026-11-27. A project whose `engines` list omits `cursor` skips the fallback.
+Projects other than am-videos run Codex `gpt-6.2-sol`, then Cursor `claude-opus-5-5-medium`, then Claude Code `claude-opus-5-5`. Am-videos keeps Claude Opus as the primary, then Codex Sol, then that same Cursor Opus. `claude-opus-5-5-medium` is the Cursor id for plain Opus 5.5, not Fable. The Cursor command is `agent` (`agent -p`), added to `config.json` on 2026-11-27. A project whose `engines` list omits an engine skips that step.
 
 ## Out of scope
 
