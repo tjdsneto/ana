@@ -21,7 +21,7 @@ Recurring mistakes are in `.ana/mistakes.json` and the project's learnings in `.
 
 ## When you need Tiago
 
-You are unattended: there is no chat to ask in. Ask through the inbox, following the "Unattended agents" section of the `agent-inbox` skill. In short: `agt inbox ask --script autopilot`, never with `--engine` or `--session-id`, so the inbox never wakes you; `--wait` only when your task cannot go on without the answer. Whenever you end with a question open, write its entry id in your report.
+You are unattended: there is no chat to ask in. Ask through the inbox, following the "Unattended agents" section of the `agent-inbox` skill. In short: `agt inbox ask --script autopilot`, never with `--engine` or `--session-id`, so the inbox never wakes you; `--wait` only when your task cannot go on without the answer. Whenever you end with a question open, write its entry id in your report. When the answer's value is `other`, the decision is the comment: a later run reads it with `agt inbox get`, and a `--wait` prints it in the answer.
 
 ## Taking and handing over items
 
@@ -31,7 +31,7 @@ Items are the `.ana/issues/` files. A `ready` item waits for its `assignee` (an 
 - **Finishing it:** set the state your role says (for example `review`), as before.
 - **When another agent has to act first** (you cannot go on until it does): write what you did, what you found and exactly what you need under `## Hand-over to <agent> (YYYY-MM-DD)` in the item, then `ana issue hand-over <id> --to <agent>`. It becomes `ready` for them. Then go on to other work.
 - **When an item was handed to you** (`handedBy` names another agent): read the last hand-over section, do what it asks, write what you did under `## Hand-back (YYYY-MM-DD)`, then `ana issue hand-over <id> --to back`, unless your role says how such an item moves on (a worker sends an item the reviewer failed back to review, for instance).
-- **When only Tiago can decide:** ask (above), write the question in the item, then `ana issue hand-over <id> --to human --inbox <entry id>`. When he answers, the item comes back to you as `ready` with the entry id in `answered`: read the answer with `agt inbox get <id>`, write the decision into the item, and carry on.
+- **When only Tiago can decide:** ask (above), write the question in the item, then `ana issue hand-over <id> --to human --inbox <entry id>`. When he answers, the item comes back to you as `ready` with the entry id in `answered`: read the answer with `agt inbox get <id>`, write the decision into the item, and carry on. When the value is `other`, write the comment.
 - An item handed over three times goes to Tiago instead, with a question; his answer sends it back.
 
 ## The item log

@@ -403,6 +403,7 @@ def test_preamble() -> None:
         check("regenerate the index" not in text and ".ana/mistakes.json" in text, "mistakes pasted instead of pointed to")
         check("$" not in text.replace("$(", ""), f"an unfilled placeholder: {text}")
         check(str(tmp / "run" / "report.md") in text and "--script autopilot" in text, "report path or ask rule missing")
+        check("the decision is the comment" in text and "write the comment" in text, "an Other answer is not read as the comment")
         check("- Never push." in core.run_context(core.find_agent(registry, "proj", "other"), tmp / "run"), "boundaries not pasted for an engine that cannot import")
         cmd = core.build_command(config, worker, "sid", tmp / "run")
         tools = cmd[cmd.index("--allowedTools") + 1:cmd.index("--disallowedTools")]
