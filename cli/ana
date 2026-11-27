@@ -15,6 +15,9 @@
   ana issue defer <id> --minutes <n>|--after <ISO> --reason <text>  arm a later re-dispatch (soft stop)
   ana issue report-post <id> --commit <sha> [--attach …]      publish the latest ## Work as an inbox info post
   ana project set <key> <value>                               write one value in .ana/settings.json (dotted key)
+  ana note add "<line>"                                       append a bullet to today's note
+  ana memory                                                  print .ana/memory/MEMORY.md
+  ana mistake add --slug <slug> --text "<sentence>"           count a mistake and append its learning
   ana runs [--poll] [--json]                                  needs a look, running, then the newest finished runs
   ana runs look [project/name | path] [--all]                 mark runs looked at, so they leave needs a look
   ana status | tick | run | ask | intensity | scan | service  the daemon's verbs
@@ -453,6 +456,83 @@ def cmd_index(args) -> int:
     return 1 if dupes else 0
 
 
+def _today() -> str:
+    """The day from `date +%Y-%m-%d`, the clock every ana file is dated by."""
+    import subprocess
+
+    return subprocess.run(["date", "+%Y-%m-%d"], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    scratch = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    scratch.write_text(text)
+    os.replace(scratch, path)
+
+
+def cmd_note_add(args) -> int:
+    """Append a bullet at the end of today's note, creating the file and its date heading."""
+    line = args.line.strip()
+    if line.startswith("- "):
+        line = line[2:].strip()
+    if not line:
+        raise ana_items.ItemError("the note is empty")
+    day = _today()
+    path = project_root(args.dir) / ".ana" / "notes" / f"{day}.md"
+    text = path.read_text() if path.is_file() else ""
+    if not text.strip():
+        text = f"# {day}\n\n"
+    elif not text.endswith("\n"):
+        text += "\n"
+    _write_atomic(path, text + f"- {line}\n")
+    print(path)
+    return 0
+
+
+def cmd_memory(args) -> int:
+    path = project_root(args.dir) / ".ana" / "memory" / "MEMORY.md"
+    if not path.is_file():
+        raise ana_items.ItemError(f"no memory index at {path}")
+    sys.stdout.write(path.read_text())
+    return 0
+
+
+def cmd_mistake_add(args) -> int:
+    """Count a mistake in .ana/mistakes.json and append its story to .ana/learnings.md: one event, both files."""
+    slug, text = args.slug.strip(), " ".join(args.text.split())
+    if not slug or not text:
+        raise ana_items.ItemError("a mistake needs a --slug and a --text")
+    root = project_root(args.dir)
+    day = _today()
+    store_path = root / ".ana" / "mistakes.json"
+    store = {"version": 1, "scope": "project", "project": root.name, "mistakes": []}
+    if store_path.is_file():
+        try:
+            store = json.loads(store_path.read_text())
+        except json.JSONDecodeError as err:
+            raise ana_items.ItemError(f"{store_path} is not valid JSON ({err}); fix it before adding to it")
+        if not isinstance(store, dict) or not isinstance(store.get("mistakes"), list):
+            raise ana_items.ItemError(f"{store_path} has no mistakes list; fix it before adding to it")
+    entry = next((m for m in store["mistakes"] if isinstance(m, dict) and m.get("slug") == slug), None)
+    if entry:
+        entry["count"] = int(entry.get("count") or 1) + 1
+        entry["text"] = text
+        entry["last_seen"] = day
+    else:
+        entry = {"slug": slug, "text": text, "count": 1, "first_seen": day, "last_seen": day, "projects": []}
+        store["mistakes"].append(entry)
+    learnings = root / ".ana" / "learnings.md"
+    story = learnings.read_text() if learnings.is_file() else ""
+    if story and not story.endswith("\n"):
+        story += "\n"
+    task = f"**Task:** {args.task.strip()}\n" if args.task and args.task.strip() else ""
+    section = f"## {day} — {(args.title or slug).strip()}\n**Project:** `{root}`\n{task}\n**[{slug}]**: {text}\n"
+    _write_atomic(store_path, json.dumps(store, indent=2) + "\n")
+    _write_atomic(learnings, story + ("\n" if story else "") + section)
+    print(f"{slug}: count {entry['count']} in {store_path}; learning appended to {learnings}")
+    return 0
+
+
 def load_daemon():
     import types
     path = ROOT / "autopilot" / "autopilot"
@@ -678,6 +758,22 @@ def main() -> int:
             p.add_argument("new")
         add_daemon_paths(p)
         p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_agent")
+    note = sub.add_parser("note", help="the day's note (.ana/notes/YYYY-MM-DD.md)").add_subparsers(dest="action", required=True)
+    p = note.add_parser("add", help="append a bullet at the end of today's note")
+    p.add_argument("line")
+    p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
+    p.set_defaults(handler=cmd_note_add)
+    p = sub.add_parser("memory", help="print the memory index (.ana/memory/MEMORY.md)")
+    p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
+    p.set_defaults(handler=cmd_memory)
+    mistake = sub.add_parser("mistake", help="the counted mistakes (.ana/mistakes.json) and their learnings").add_subparsers(dest="action", required=True)
+    p = mistake.add_parser("add", help="count a mistake by slug and append its learning")
+    p.add_argument("--slug", required=True)
+    p.add_argument("--text", required=True, help="one sentence: the wrong approach and why it failed, then the right one")
+    p.add_argument("--title", help="the learning's heading (default: the slug)")
+    p.add_argument("--task", help="the learning's Task line: what was being done")
+    p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
+    p.set_defaults(handler=cmd_mistake_add)
     p = sub.add_parser("runs", help="needs a look, what is running, then the newest finished runs")
     p.add_argument("--poll", action="store_true", help="keep printing a snapshot whenever the list changes")
     p.add_argument("--interval", type=float, default=2, help="seconds between polls (default 2)")
