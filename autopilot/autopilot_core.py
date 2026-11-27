@@ -918,7 +918,7 @@ def boundaries_section(root: Path, paste: bool) -> str:
     return f"{head} They are already in your instructions, from the project's `{RULES}`; obey them before anything here."
 
 
-def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None) -> str:
+def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, engine: str | None = None) -> str:
     """The preamble every ana agent runs under (`preamble.md`), filled in for this run.
 
     The daemon owns what holds for all agents (boundaries, where the report goes, how to ask Tiago), so an
@@ -953,7 +953,8 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None) -> 
                   f"6. `ana release <dir>`. It refuses while the checkout is not back where you claimed it.\n\n"
                   "Never merge, push or commit there. If you cannot restore it, say so first in your report; when the run "
                   "ends with the checkout elsewhere, Tiago gets an urgent inbox entry.\n")
-    paste = agent.meta.get("engine", "claude") != "claude"
+    # The file's engine is the primary. A fallback launch passes the engine it is actually starting.
+    paste = (engine or agent.meta.get("engine", "claude")) != "claude"
     return Template(PREAMBLE.read_text()).safe_substitute(
         agent=agent.name, project=agent.project, root=agent.root, agent_file=agent.path, run_dir=run_dir,
         report=run_dir / "report.md", documents=agent.root / ".ana" / "agents" / agent.name,
@@ -1308,8 +1309,9 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
 
 def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path, items: list[str] | None = None,
                   choice: tuple[str, str | None] | None = None) -> list[str]:
-    return launch_command(config, agent, session_id, run_dir, resume=False, context=run_context(agent, run_dir, items),
-                          choice=choice)
+    which = choice[0] if choice is not None else agent.meta.get("engine", "claude")
+    return launch_command(config, agent, session_id, run_dir, resume=False,
+                          context=run_context(agent, run_dir, items, engine=which), choice=choice)
 
 
 def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: str, dry_run: bool,
@@ -1336,7 +1338,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     role = agent.prompt if agent.prompt.endswith("\n") else agent.prompt + "\n"
     # Codex reads one prompt on stdin. The preamble goes in front of the role; Claude gets it as a system prompt.
     if engine == "codex":
-        role = f"{run_context(agent, run_dir, items)}\n\n# Your role\n\n{role}"
+        role = f"{run_context(agent, run_dir, items, engine=engine)}\n\n# Your role\n\n{role}"
     (run_dir / "prompt.md").write_text(role)
     meta = {**run, "engine": engine, "model": model, "command": cmd}
     save_json(run_dir / "meta.json", meta)
@@ -1370,31 +1372,38 @@ ASK_CONTEXT = (
 )
 
 
-def latest_run(agent: Agent) -> tuple[Path, dict] | None:
-    """The newest run record of this agent that has a session id, by run folder name (a timestamp)."""
+def latest_run(agent: Agent, engine: str | None = None) -> tuple[Path, dict] | None:
+    """The newest run record of this agent that has a session id, by run folder name (a timestamp).
+
+    With `engine`, only a run of that engine. An ask stays on the agent's own engine, so a Codex
+    fallback's thread is not handed to Claude.
+    """
     runs = agent.root / ".ana" / "runs"
     for run_dir in sorted(runs.glob("*"), reverse=True) if runs.is_dir() else []:
         meta = load_json(run_dir / "meta.json", {})
-        if meta.get("agent") == agent.name and meta.get("sessionId"):
-            return run_dir, meta
+        if meta.get("agent") != agent.name or not meta.get("sessionId"):
+            continue
+        if engine is not None and meta.get("engine", "claude") != engine:
+            continue
+        return run_dir, meta
     return None
 
 
 def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, str, Path]:
-    """Resume the agent's latest session with Tiago's question, under the agent's own model and tools.
+    """Resume the latest session of the agent's own engine, under its own model and tools.
 
     Runs in the foreground and is recorded like any run. Returns (exit code, answer, run folder).
     """
     import subprocess
 
-    found = latest_run(agent)
+    engine = agent.meta.get("engine", "claude")
+    found = latest_run(agent, engine=engine)
     if found is None:
         raise AutopilotError(f"{agent.key} has no run to ask about yet")
     previous_dir, previous = found
     if not (previous_dir / "exit_code").is_file() and previous.get("pid") and pid_alive(previous["pid"]):
         raise AutopilotError(f"{agent.key} is still running ({previous_dir.name}); ask when it finishes")
-    session_id = codex_thread_id(previous_dir) or previous["sessionId"]
-    engine = agent.meta.get("engine", "claude")
+    session_id = (codex_thread_id(previous_dir) if engine == "codex" else None) or previous["sessionId"]
     run_dir = agent.root / ".ana" / "runs" / f"{now:%Y%m%d-%H%M%S}-{agent.name}"
     # Refuse a missing engine before creating the folder. The last-message path does not need the folder yet.
     cmd = launch_command(config, agent, session_id, run_dir, resume=True, context=ASK_CONTEXT)

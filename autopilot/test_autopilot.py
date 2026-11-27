@@ -598,6 +598,34 @@ def test_dispatch_uses_fallback() -> None:
         check("model: claude-opus-5-5" in text, "the agent file was rewritten")
 
 
+def test_codex_fallback_pastes_boundaries() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {
+            "engine": "claude", "model": "claude-opus-5-5",
+            "fallbacks": "codex/gpt-6-astra",
+        }})
+        (root / ".ana" / "boundaries.md").write_text("# Boundaries\n\n- Never push.\n")
+        config["engines"]["codex"] = [config["engines"]["claude"][0], "exec"]
+        agent = core.find_agent(registry, "proj", "worker")
+        state = core.empty_state()
+        core.dispatch(config, state, agent, at(0, "21:00"), "manual", dry_run=False, choice=("codex", "gpt-6-astra"))
+        prompt = (Path(state["running"][0]["runDir"]) / "prompt.md").read_text()
+        check("- Never push." in prompt, "a Codex fallback was not given the boundaries")
+        check("already in your instructions" not in prompt, "a Codex fallback was told Claude had loaded the boundaries")
+
+        earlier = root / ".ana" / "runs" / "20261123-200000-worker"
+        earlier.mkdir()
+        (earlier / "meta.json").write_text(json.dumps({
+            "agent": "worker", "sessionId": "claude-session", "engine": "claude", "model": "claude-opus-5-5",
+        }))
+        (earlier / "exit_code").write_text("0\n")
+        code, answer, _ = core.ask(config, agent, "why this order?", datetime.now())
+        out = json.loads(answer)
+        check(code == 0 and "--resume claude-session" in out["args"] and "--append-system-prompt" in out["args"],
+              f"ask resumed the Codex thread: {out.get('args')}")
+
+
 def test_window_failure_tries_the_next_model() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -1793,6 +1821,7 @@ def main() -> None:
     test_budget_answer()
     test_choose_launch()
     test_dispatch_uses_fallback()
+    test_codex_fallback_pastes_boundaries()
     test_window_failure_tries_the_next_model()
     test_exhausted_mark()
     test_dispatch_and_reap()
