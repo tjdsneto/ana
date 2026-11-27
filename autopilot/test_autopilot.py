@@ -512,6 +512,55 @@ def test_budget_answer() -> None:
         check(core.budget_answer({"budget": [str(tmp / "missing")]}, "claude", "opus") == ("unknown", None), "a missing command was not unknown")
 
 
+def test_choose_launch() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {
+            "engine": "claude", "model": "claude-opus-5-5",
+            "fallbacks": "claude/claude-sonnet-5-5, codex/gpt-6-astra",
+        }})
+        asked: list[str] = []
+        script = tmp / "budget"
+        script.write_text(
+            "#!" + sys.executable + "\n"
+            "import sys\n"
+            "a = sys.argv\n"
+            "key = a[a.index('--engine')+1] + '/' + a[a.index('--model')+1]\n"
+            "open(" + repr(str(tmp / "asked")) + ", 'a').write(key + '\\n')\n"
+            "print({'claude/claude-opus-5-5': 'unavailable', 'claude/claude-sonnet-5-5': 'available'}.get(key, 'unknown'))\n"
+        )
+        script.chmod(0o755)
+        config["budget"] = [str(script)]
+        config["engines"]["codex"] = config["engines"]["claude"]
+        agent = core.find_agent(registry, "proj", "worker")
+        state = core.empty_state()
+        now = at(0, "21:00")
+        choice, reason = core.choose_launch(config, state, agent, {}, now)
+        check(choice == ("claude", "claude-sonnet-5-5"), f"did not take the first available: {choice} {reason}")
+        check("claude/claude-opus-5-5" in reason and "unavailable" in reason, f"reason hides the skip: {reason}")
+        asked_text = (tmp / "asked").read_text()
+        check(asked_text.splitlines() == ["claude/claude-opus-5-5", "claude/claude-sonnet-5-5"],
+              f"asked the wrong models: {asked_text}")
+
+        # unknown launches the primary and does not ask further
+        script.write_text("#!" + sys.executable + "\nprint('unknown')\n")
+        script.chmod(0o755)
+        choice, _ = core.choose_launch(config, state, agent, {}, now)
+        check(choice == ("claude", "claude-opus-5-5"), f"unknown did not launch the primary: {choice}")
+
+        # every candidate unavailable, and a missing engine, is a wait with no failure
+        script.write_text("#!" + sys.executable + "\nprint('unavailable')\n")
+        script.chmod(0o755)
+        del config["engines"]["codex"]
+        choice, reason = core.choose_launch(config, state, agent, {}, now)
+        check(choice is None and "not configured" in reason and state.get("failures", {}) == {},
+              f"exhausted walk wrong: {choice} {reason} {state.get('failures')}")
+
+        # a project allow-list skips a forbidden engine without asking past it as a launch
+        choice, reason = core.choose_launch(config, state, agent, {"engines": ["codex"]}, now)
+        check(choice is None and "not allowed" in reason, f"project engines did not skip claude: {choice} {reason}")
+
+
 def test_dispatch_and_reap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -1575,6 +1624,7 @@ def main() -> None:
     test_child_repo_links()
     test_fallback_list()
     test_budget_answer()
+    test_choose_launch()
     test_dispatch_and_reap()
     test_codex_engine()
     test_edit_claude_folders_opt_in()

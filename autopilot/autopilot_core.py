@@ -233,6 +233,43 @@ def budget_answer(config: dict, engine: str, model: str | None) -> tuple[str, st
     return lines[0], reset
 
 
+def _pair_key(engine: str, model: str | None) -> str:
+    return f"{engine}/{model or ''}"
+
+
+def choose_launch(config: dict, state: dict, agent: Agent, settings: dict, now: datetime
+                  ) -> tuple[tuple[str, str | None] | None, str]:
+    """The first candidate the budget tool allows, and a reason naming every skip."""
+    allowed = settings.get("engines")
+    notes: list[str] = []
+    for engine, model in agent_candidates(agent):
+        key = _pair_key(engine, model)
+        if engine not in config.get("engines", {}):
+            notes.append(f"{key} engine not configured")
+            continue
+        if allowed and engine not in allowed:
+            notes.append(f"{key} engine not allowed")
+            continue
+        answer, _reset = budget_answer(config, engine, model)
+        mark = state.get("exhausted", {}).get(agent.key, {}).get(key)
+        if mark:
+            if answer == "unavailable":
+                mark["sawUnavailable"] = True
+            until = datetime.fromisoformat(mark["until"])
+            cleared = now >= until or (mark.get("sawUnavailable") and answer == "available")
+            if cleared:
+                state["exhausted"][agent.key].pop(key, None)
+            else:
+                notes.append(f"{key} out until {mark['until']}")
+                continue
+        if answer == "unavailable":
+            notes.append(f"{key} unavailable")
+            continue
+        why = ", ".join(notes)
+        return (engine, model), (f"{key} ({why})" if why else key)
+    return None, "; ".join(notes) if notes else "no model"
+
+
 def item_matches(meta: dict, state: str, missing: str | None = None, present: str | None = None,
                  agent: str | None = None, assigned_only: bool = False) -> bool:
     """`missing`: fields that must be empty. `present`: fields that must be set, or `field=value` to equal.
