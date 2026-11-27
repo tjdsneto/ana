@@ -81,7 +81,7 @@ def test_intensity() -> None:
 
 FAKE_ENGINE = f"""#!{sys.executable}
 import json, os, sys
-env = {{k: v for k, v in os.environ.items() if k.startswith("ANA_")}}
+env = {{k: v for k, v in os.environ.items() if k.startswith("ANA_") or k.startswith("AGENT_REGISTRY_")}}
 print(json.dumps({{"args": " ".join(sys.argv[1:]), "prompt": sys.stdin.read().strip(), "cwd": os.getcwd(), "env": env}}))
 """
 
@@ -468,6 +468,284 @@ def test_child_repo_links() -> None:
         check(not link.is_symlink() and not (backend / ".codex" / "agents" / "worker.toml").is_symlink(), "a deleted agent's links were left")
 
 
+def test_fallback_list() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, _ = make_world(tmp, {"worker": {
+            "engine": "claude", "model": "claude-opus-5-5",
+            "fallbacks": "claude/claude-opus-5-5, claude/claude-sonnet-5-5, codex/gpt-6-astra",
+        }})
+        agent = core.find_agent(registry, "proj", "worker")
+        check(agent.problems == [], f"a valid list was rejected: {agent.problems}")
+        check(core.agent_candidates(agent) == [
+            ("claude", "claude-opus-5-5"),
+            ("claude", "claude-sonnet-5-5"),
+            ("codex", "gpt-6-astra"),
+        ], f"candidates wrong: {core.agent_candidates(agent)}")
+    with tempfile.TemporaryDirectory() as t:
+        root, registry, _ = make_world(Path(t), {"worker": {"fallbacks": "claude"}})
+        agent = next(a for a in core.load_agents("proj", root) if a.name == "worker")
+        check(any("engine/model" in p for p in agent.problems), f"a bare entry was accepted: {agent.problems}")
+
+
+def test_budget_answer() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        script = tmp / "budget"
+        script.write_text(
+            "#!" + sys.executable + "\n"
+            "import sys\n"
+            "a = sys.argv\n"
+            "key = a[a.index('--engine')+1] + '/' + a[a.index('--model')+1]\n"
+            "if key == 'claude/opus':\n"
+            "    print('unavailable'); print('reset=1700000000')\n"
+            "elif key == 'codex/gpt-6-astra':\n"
+            "    print('available')\n"
+            "else:\n"
+            "    print('nope')\n"
+        )
+        script.chmod(0o755)
+        config = {"budget": [str(script)]}
+        check(core.budget_answer(config, "claude", "opus") == ("unavailable", "1700000000"), "unavailable reset dropped")
+        check(core.budget_answer(config, "codex", "gpt-6-astra") == ("available", None), "available not read")
+        check(core.budget_answer(config, "claude", "missing") == ("unknown", None), "a surprise word was not unknown")
+        check(core.budget_answer({"budget": [str(tmp / "missing")]}, "claude", "opus") == ("unknown", None), "a missing command was not unknown")
+
+
+def test_choose_launch() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {
+            "engine": "claude", "model": "claude-opus-5-5",
+            "fallbacks": "claude/claude-sonnet-5-5, codex/gpt-6-astra",
+        }})
+        asked: list[str] = []
+        script = tmp / "budget"
+        script.write_text(
+            "#!" + sys.executable + "\n"
+            "import sys\n"
+            "a = sys.argv\n"
+            "key = a[a.index('--engine')+1] + '/' + a[a.index('--model')+1]\n"
+            "open(" + repr(str(tmp / "asked")) + ", 'a').write(key + '\\n')\n"
+            "print({'claude/claude-opus-5-5': 'unavailable', 'claude/claude-sonnet-5-5': 'available'}.get(key, 'unknown'))\n"
+        )
+        script.chmod(0o755)
+        config["budget"] = [str(script)]
+        config["engines"]["codex"] = config["engines"]["claude"]
+        agent = core.find_agent(registry, "proj", "worker")
+        state = core.empty_state()
+        now = at(0, "21:00")
+        choice, reason = core.choose_launch(config, state, agent, {}, now)
+        check(choice == ("claude", "claude-sonnet-5-5"), f"did not take the first available: {choice} {reason}")
+        check("claude/claude-opus-5-5" in reason and "unavailable" in reason, f"reason hides the skip: {reason}")
+        asked_text = (tmp / "asked").read_text()
+        check(asked_text.splitlines() == ["claude/claude-opus-5-5", "claude/claude-sonnet-5-5"],
+              f"asked the wrong models: {asked_text}")
+
+        # unknown launches the primary and does not ask further
+        script.write_text("#!" + sys.executable + "\nprint('unknown')\n")
+        script.chmod(0o755)
+        choice, _ = core.choose_launch(config, state, agent, {}, now)
+        check(choice == ("claude", "claude-opus-5-5"), f"unknown did not launch the primary: {choice}")
+
+        # every candidate unavailable, and a missing engine, is a wait with no failure
+        script.write_text("#!" + sys.executable + "\nprint('unavailable')\n")
+        script.chmod(0o755)
+        del config["engines"]["codex"]
+        choice, reason = core.choose_launch(config, state, agent, {}, now)
+        check(choice is None and "not configured" in reason and state.get("failures", {}) == {},
+              f"exhausted walk wrong: {choice} {reason} {state.get('failures')}")
+
+        # a project allow-list skips a forbidden engine without asking past it as a launch
+        choice, reason = core.choose_launch(config, state, agent, {"engines": ["codex"]}, now)
+        check(choice is None and "not allowed" in reason, f"project engines did not skip claude: {choice} {reason}")
+
+
+def test_dispatch_uses_fallback() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {
+            "triggerState": "ready", "engine": "claude", "model": "claude-opus-5-5",
+            "fallbacks": "codex/gpt-6-astra",
+        }})
+        (root / ".ana" / "issues" / "0001-one.md").write_text(
+            "---\nid: \"0001\"\ntitle: One\nstate: ready\npriority: \"1\"\n---\n\n# 0001 \u2014 One\n")
+        script = tmp / "budget"
+        script.write_text(
+            "#!" + sys.executable + "\n"
+            "import sys\n"
+            "a = sys.argv\n"
+            "key = a[a.index('--engine')+1] + '/' + a[a.index('--model')+1]\n"
+            "print('unavailable' if key.startswith('claude/') else 'available')\n"
+        )
+        script.chmod(0o755)
+        config["budget"] = [str(script)]
+        config["engines"]["codex"] = [config["engines"]["claude"][0], "exec"]
+        state = core.empty_state()
+        got = core.tick(config, state, registry, at(0, "21:00"), dry_run=False)
+        fires = [d for d in got if d.agent == "proj/worker" and d.action == "fire"]
+        check(len(fires) == 1 and "codex/gpt-6-astra" in fires[0].reason, f"did not fire the fallback: {got}")
+        run_dir = Path(state["running"][0]["runDir"])
+        for _ in range(50):
+            if (run_dir / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+        meta = json.loads((run_dir / "meta.json").read_text())
+        out = json.loads((run_dir / "output.json").read_text())
+        check(meta["engine"] == "codex" and meta["model"] == "gpt-6-astra", f"meta kept the primary: {meta}")
+        check("--model gpt-6-astra" in out["args"] and out["args"].rstrip().endswith("-"), f"argv wrong: {out['args']}")
+        text = (root / ".ana" / "agents" / "worker" / "agent.md").read_text()
+        check("model: claude-opus-5-5" in text, "the agent file was rewritten")
+
+
+def test_codex_fallback_pastes_boundaries() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {
+            "engine": "claude", "model": "claude-opus-5-5",
+            "fallbacks": "codex/gpt-6-astra",
+        }})
+        (root / ".ana" / "boundaries.md").write_text("# Boundaries\n\n- Never push.\n")
+        config["engines"]["codex"] = [config["engines"]["claude"][0], "exec"]
+        agent = core.find_agent(registry, "proj", "worker")
+        state = core.empty_state()
+        core.dispatch(config, state, agent, at(0, "21:00"), "manual", dry_run=False, choice=("codex", "gpt-6-astra"))
+        prompt = (Path(state["running"][0]["runDir"]) / "prompt.md").read_text()
+        check("- Never push." in prompt, "a Codex fallback was not given the boundaries")
+        check("already in your instructions" not in prompt, "a Codex fallback was told Claude had loaded the boundaries")
+
+        earlier = root / ".ana" / "runs" / "20261123-200000-worker"
+        earlier.mkdir()
+        (earlier / "meta.json").write_text(json.dumps({
+            "agent": "worker", "sessionId": "claude-session", "engine": "claude", "model": "claude-opus-5-5",
+        }))
+        (earlier / "exit_code").write_text("0\n")
+        code, answer, _ = core.ask(config, agent, "why this order?", datetime.now())
+        out = json.loads(answer)
+        check(code == 0 and "--resume claude-session" in out["args"] and "--append-system-prompt" in out["args"],
+              f"ask resumed the Codex thread: {out.get('args')}")
+
+
+def test_window_failure_tries_the_next_model() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {
+            "triggerState": "ready", "model": "claude-opus-5-5",
+            "fallbacks": "claude/claude-sonnet-5-5",
+        }})
+        (root / ".ana" / "issues" / "0001-one.md").write_text(
+            "---\nid: \"0001\"\ntitle: One\nstate: ready\npriority: \"1\"\n---\n\n# 0001 \u2014 One\n")
+        script = tmp / "budget"
+        script.write_text("#!" + sys.executable + "\nprint('available')\n")
+        script.chmod(0o755)
+        config["budget"] = [str(script)]
+        engine = Path(config["engines"]["claude"][0])
+        engine.write_text(
+            "#!" + sys.executable + "\n"
+            "import sys\n"
+            "sys.stdin.read()\n"
+            "sys.stderr.write('rate limit reached\n')\n"
+            "raise SystemExit(1)\n"
+        )
+        engine.chmod(0o755)
+        state = core.empty_state()
+        core.tick(config, state, registry, at(0, "21:00"), dry_run=False)
+        run_dir = Path(state["running"][0]["runDir"])
+        for _ in range(50):
+            if (run_dir / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+        engine.write_text(FAKE_ENGINE)
+        engine.chmod(0o755)
+        got = core.tick(config, state, registry, at(0, "21:05"), dry_run=False)
+        fires = [d for d in got if d.action == "fire"]
+        check(len(fires) == 1 and "claude-sonnet-5-5" in fires[0].reason, f"next model not launched: {got}")
+        check(state.get("failures", {}).get("proj/worker") is None, f"a window failure counted as a retry: {state.get('failures')}")
+        mark = state["exhausted"]["proj/worker"]["claude/claude-opus-5-5"]
+        check(mark["until"] > at(0, "21:05").isoformat(), f"mark missing a hold: {mark}")
+        meta = json.loads((run_dir / "meta.json").read_text())
+        check(meta.get("limit") == "window", f"run record did not say window: {meta}")
+
+    # A prompt that is too long is an ordinary retry of the same model, not a switch.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {
+            "triggerState": "ready", "model": "claude-opus-5-5",
+            "fallbacks": "claude/claude-sonnet-5-5",
+        }})
+        (root / ".ana" / "issues" / "0001-one.md").write_text(
+            "---\nid: \"0001\"\ntitle: One\nstate: ready\npriority: \"1\"\n---\n\n# 0001 \u2014 One\n")
+        script = tmp / "budget"
+        script.write_text("#!" + sys.executable + "\nprint('available')\n")
+        script.chmod(0o755)
+        config["budget"] = [str(script)]
+        engine = Path(config["engines"]["claude"][0])
+        engine.write_text(
+            "#!" + sys.executable + "\n"
+            "import sys\n"
+            "sys.stdin.read()\n"
+            "sys.stderr.write('prompt is too long\n')\n"
+            "raise SystemExit(1)\n"
+        )
+        engine.chmod(0o755)
+        state = core.empty_state()
+        core.tick(config, state, registry, at(0, "21:00"), dry_run=False)
+        run_dir = Path(state["running"][0]["runDir"])
+        for _ in range(50):
+            if (run_dir / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+        got = core.tick(config, state, registry, at(0, "21:05"), dry_run=False)
+        check(state.get("failures", {}).get("proj/worker", {}).get("count") == 1, f"too-long was not one failure: {state.get('failures')}")
+        check(not any(d.action == "fire" for d in got), f"too-long switched models: {got}")
+        check(len(state.get("running", [])) == 0, f"a second run was dispatched: {state.get('running')}")
+
+
+def test_exhausted_mark() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        _, registry, config = make_world(tmp, {"worker": {
+            "triggerState": "ready", "model": "claude-opus-5-5",
+            "fallbacks": "claude/claude-sonnet-5-5",
+        }})
+        script = tmp / "budget"
+        script.write_text("#!" + sys.executable + "\nprint('available')\n")
+        script.chmod(0o755)
+        config["budget"] = [str(script)]
+        agent = core.find_agent(registry, "proj", "worker")
+        state = core.empty_state()
+        later = at(0, "22:00")
+        state["exhausted"] = {"proj/worker": {"claude/claude-opus-5-5": {
+            "at": at(0, "21:00").isoformat(), "until": at(0, "23:00").isoformat(), "sawUnavailable": False,
+        }}}
+        choice, reason = core.choose_launch(config, state, agent, {}, later)
+        check(choice == ("claude", "claude-sonnet-5-5") and "out until" in reason,
+              f"a live mark did not skip the primary: {choice} {reason}")
+
+        state["exhausted"]["proj/worker"]["claude/claude-opus-5-5"]["until"] = at(0, "21:30").isoformat()
+        choice, _ = core.choose_launch(config, state, agent, {}, later)
+        check(choice == ("claude", "claude-opus-5-5"), f"an expired mark still skipped: {choice}")
+
+        state["exhausted"] = {"proj/worker": {"claude/claude-opus-5-5": {
+            "at": at(0, "21:00").isoformat(), "until": at(0, "23:00").isoformat(), "sawUnavailable": False,
+        }}}
+        script.write_text(
+            "#!" + sys.executable + "\n"
+            "import sys\n"
+            "a = sys.argv\n"
+            "key = a[a.index('--model')+1]\n"
+            "print('unavailable' if 'opus' in key else 'available')\n"
+        )
+        script.chmod(0o755)
+        core.choose_launch(config, state, agent, {}, later)  # records sawUnavailable
+        script.write_text("#!" + sys.executable + "\nprint('available')\n")
+        script.chmod(0o755)
+        choice, _ = core.choose_launch(config, state, agent, {}, later)
+        check(choice == ("claude", "claude-opus-5-5"), f"unavailable-then-available did not clear the mark: {choice}")
+        check("claude/claude-opus-5-5" not in state.get("exhausted", {}).get("proj/worker", {}),
+              f"mark left behind: {state.get('exhausted')}")
+
+
 def test_dispatch_and_reap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -495,9 +773,15 @@ def test_dispatch_and_reap() -> None:
         check(Path(out["cwd"]).resolve() == root.resolve(), f"engine did not start in the project root: {out['cwd']}")
         # No agent may change an agent's definition: deny rules on every definition, and the guard's env.
         rooted = f"//{str(root.resolve()).lstrip('/')}"
-        check(f"--disallowedTools Edit({rooted}/.ana/agents/*/agent.md) Edit({rooted}/.ana/boundaries.md) Edit({rooted}/.claude/rules/ana.md) "
-              f"Edit({rooted}/.claude/agents/project-manager.md) "
-              f"Edit({rooted}/.codex/agents/project-manager.toml)" in out["args"], f"definition deny rules missing: {out['args']}")
+        for rule in (f"Edit({rooted}/.ana/agents/**/agent.md)", f"Edit({rooted}/.ana/agents/**/SKILL.md)",
+                     f"Edit({rooted}/.claude/agents/**)", f"Edit({rooted}/.claude/skills/**)",
+                     f"Edit({rooted}/.codex/agents/**)", f"Edit({rooted}/.cursor/agents/**)",
+                     f"Edit({rooted}/.cursor/skills/**)", f"Edit({rooted}/repo/.claude/agents/**)"):
+            check(rule in out["args"], f"protected-path deny rule missing: {rule}")
+        check(f"Write({rooted}/.ana/agents/**/agent.md)" in out["args"] and f"MultiEdit({rooted}/.claude/skills/**)" in out["args"],
+              f"write deny rules missing: {out['args']}")
+        check("boundaries.md" not in out["args"] and ".engine_env" not in out["args"] and "git merge" not in out["args"],
+              f"a dropped prohibition is still denied: {out['args']}")
         check(out["env"].get("ANA_AGENT") == "project-manager" and out["env"].get("ANA_PROJECT") == "proj", f"guard env missing: {out['env']}")
         check("ANA_EDIT_CLAUDE_FOLDERS" not in out["env"], f"claude folders opened without the agent opting in: {out['env']}")
         finished = core.reap(state)
@@ -505,6 +789,66 @@ def test_dispatch_and_reap() -> None:
         meta = json.loads((run_dir / "meta.json").read_text())
         check(meta["exitCode"] == "0" and meta["ended"] and meta["sessionId"] == run["sessionId"], f"meta not stamped: {meta}")
         check("inboxPost" not in meta, "posted to the inbox without an inbox command configured")
+
+
+def test_codex_engine() -> None:
+    """A Codex agent is launched with `codex exec`, the OpenAI model, and the preamble on stdin.
+
+    Claude's allow-list and session id are not passed. Codex prints the session id it assigned; reap keeps that.
+    """
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"project-manager": {
+            "engine": "codex", "model": "gpt-6-astra", "allowedTools": "Read", "_prompt": "assess the backlog"}})
+        config["engines"]["codex"] = [str(tmp / "fake-engine"), "exec"]
+        agent = core.find_agent(registry, "proj", "project-manager")
+        cmd = core.build_command(config, agent, "sid-we-chose", tmp / "run")
+        check(cmd[:2] == [str(tmp / "fake-engine"), "exec"], f"codex base wrong: {cmd}")
+        check("--allowedTools" not in cmd and "--session-id" not in cmd and "--disallowedTools" not in cmd
+              and "sid-we-chose" not in cmd, f"claude flags passed to codex: {cmd}")
+        check(cmd[cmd.index("--model") + 1] == "gpt-6-astra", f"model not passed: {cmd}")
+        check(cmd[-1] == "-" and cmd[cmd.index("--output-last-message") + 1] == str(tmp / "run" / "last_message.md"),
+              f"stdin or last-message path wrong: {cmd}")
+
+        state = core.empty_state()
+        run = core.dispatch(config, state, agent, datetime.now(), "manual", dry_run=False)
+        run_dir = Path(run["runDir"])
+        for _ in range(50):
+            if (run_dir / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+        out = json.loads((run_dir / "output.json").read_text())
+        check("assess the backlog" in out["prompt"] and str(run_dir) in out["prompt"], f"preamble or role missing: {out['prompt'][:400]}")
+        check("--model gpt-6-astra" in out["args"] and out["args"].rstrip().endswith("-"), f"launch args wrong: {out['args']}")
+        (run_dir / "output.json").write_text("\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "thread-1"}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 3, "cached_input_tokens": 1, "cache_write_input_tokens": 4, "output_tokens": 2}}),
+        ]) + "\n")
+        (run_dir / "last_message.md").write_text("the plan\n")
+        check(core.engine_result(run_dir) == "the plan", "last message not preferred")
+        check(core.run_usage(run_dir) == {
+            "inputTokens": 3, "cacheCreationTokens": 4, "cacheReadTokens": 1, "outputTokens": 2,
+            "costUsd": None, "turns": 1, "durationMs": None,
+        }, f"codex usage wrong: {core.run_usage(run_dir)}")
+        core.reap(state)
+        meta = json.loads((run_dir / "meta.json").read_text())
+        check(meta["sessionId"] == "thread-1", f"codex thread id not kept: {meta.get('sessionId')}")
+
+        code, answer, asked = core.ask(config, agent, "why this order?", datetime.now() + timedelta(seconds=1))
+        asked_out = json.loads((asked / "output.json").read_text())
+        check(code == 0 and "why this order?" in asked_out["prompt"] and "Tiago is asking" in asked_out["prompt"],
+              f"ask prompt wrong: {asked_out['prompt'][:300]}")
+        check("resume thread-1" in asked_out["args"] and "--model gpt-6-astra" in asked_out["args"] and "--color" not in asked_out["args"],
+              f"ask did not resume the codex thread: {asked_out['args']}")
+        check(answer, "ask returned no answer")
+
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subagents.sync("proj", root)
+        claude = (root / ".claude" / "agents" / "project-manager.md").read_text().split("---", 2)[1]
+        check("model:" not in claude, f"an OpenAI model was written onto the Claude subagent: {claude}")
+        codex = (root / ".codex" / "agents" / "project-manager.toml").read_text()
+        check('model = "gpt-6-astra"' in codex and codex.index("model = ") < codex.index("developer_instructions"),
+              f"codex subagent model missing or after the instructions: {codex[:240]}")
 
 
 def test_slash_prefix_rules() -> None:
@@ -596,6 +940,8 @@ def test_dev_env_claims() -> None:
             time.sleep(0.1)
         env = json.loads((run_dir / "output.json").read_text())["env"]
         check(env.get("ANA_SESSION_ID") == run["sessionId"] and env.get("ANA_RUN_DIR") == str(run_dir), f"run env incomplete: {env}")
+        check(env.get("AGENT_REGISTRY_TITLE") == "shipper", f"run has no board title: {env.get('AGENT_REGISTRY_TITLE')}")
+        check(core.guard_env(worker, "sid", items=["0210"]).get("AGENT_REGISTRY_TITLE") == "worker · 0210", "item not in the board title")
         check(env.get("ANA_RUN_PID") == str(run["pid"]), f"run pid is not the run's process: {env} vs {run['pid']}")
 
         try:
@@ -638,7 +984,7 @@ def test_dev_env_claims() -> None:
 
 def test_live_check_guards() -> None:
     """A claimed checkout must be back where it was claimed: release refuses otherwise, and a run that ends with
-    it elsewhere is released anyway and reported urgently. Only an agent with `mayMerge: true` merges or pushes."""
+    it elsewhere is released anyway and reported urgently. Merge is not a tool deny."""
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"shipper": {"devEnv": "true", "mayMerge": "true"}, "reviewer": {"devEnv": "true"}})
@@ -692,14 +1038,15 @@ def test_live_check_guards() -> None:
         # Merge and push: denied to every agent but one with mayMerge.
         shipper = core.find_agent(registry, "proj", "shipper")
         reviewer = core.find_agent(registry, "proj", "reviewer")
-        check(core.guard_env(reviewer).get("ANA_NO_MERGE") == "1" and "ANA_NO_MERGE" not in core.guard_env(shipper), "ANA_NO_MERGE wrong")
+        check("ANA_NO_MERGE" not in core.guard_env(reviewer) and "ANA_NO_MERGE" not in core.guard_env(shipper),
+              "ANA_NO_MERGE is still set")
         os.environ["ANA_NO_MERGE"] = "1"
         try:
-            check("ANA_NO_MERGE" not in core.guard_env(shipper), "a shipper inherited ANA_NO_MERGE")
+            check("ANA_NO_MERGE" not in core.guard_env(shipper), "a run inherited ANA_NO_MERGE")
         finally:
             del os.environ["ANA_NO_MERGE"]
-        check("Bash(git merge:*)" in core.engine_options(reviewer) and "Bash(git push:*)" in core.engine_options(reviewer), "reviewer not denied merge/push")
-        check("Bash(git merge:*)" not in core.engine_options(shipper), "shipper denied merge")
+        check("Bash(git merge:*)" not in core.engine_options(reviewer) and "Bash(git push:*)" not in core.engine_options(shipper),
+              "merge is still a tool deny")
         check("Testing a branch on a claimed dir" in core.run_context(reviewer, tmp), "devEnv agent not told the live-check protocol")
 
 
@@ -721,11 +1068,21 @@ def test_ask_resumes_latest_session() -> None:
             if (Path(run["runDir"]) / "exit_code").is_file():
                 break
             time.sleep(0.1)
+        bomb = tmp / "budget-bomb"
+        called = tmp / "budget-called"
+        bomb.write_text(
+            "#!" + sys.executable + "\n"
+            "open(" + repr(str(called)) + ", 'w').write('called\n')\n"
+            "raise SystemExit('ask must not call budget')\n"
+        )
+        bomb.chmod(0o755)
+        config["budget"] = [str(bomb)]
         code, answer, run_dir = core.ask(config, agent, "Why is 0062 above 0071?", datetime.now())
         out = json.loads(answer)
         check(code == 0 and out["prompt"] == "Why is 0062 above 0071?", f"question did not reach the engine: {out}")
         check(f"--resume {run['sessionId']}" in out["args"], f"latest session not resumed: {out['args']}")
         check("--model opus" in out["args"] and "--allowedTools Read Edit(.ana/**)" in out["args"], f"agent's model and tools not kept: {out['args']}")
+        check(not called.is_file(), "ask called the budget tool")
         check("--dangerously-skip-permissions" not in out["args"], "ask turned permission checks off")
         check("--disallowedTools" in out["args"] and out["env"].get("ANA_AGENT") == "project-manager", f"ask lost the definition guard: {out}")
         check(out["env"].get("ANA_SESSION_ID") == run["sessionId"] and out["env"].get("ANA_RUN_PID") == str(os.getpid()), f"ask run env incomplete: {out['env']}")
@@ -1317,7 +1674,9 @@ def test_engine_found_off_path() -> None:
         try:
             root = home / "proj"
             agent = core.Agent("proj", root, "worker", root / "agent.md", {}, "work\n")
-            cmd = core.build_command({"engines": {"claude": ["claude", "-p"]}}, agent, "sid", home / "run")
+            cmd = core.launch_command(
+                {"engines": {"claude": ["claude", "-p"]}}, agent, "sid", home / "run", resume=False, context="ctx",
+            )
         finally:
             if saved is None:
                 os.environ.pop("PATH", None)
@@ -1458,7 +1817,15 @@ def main() -> None:
     test_busy_claim_retries()
     test_preamble()
     test_child_repo_links()
+    test_fallback_list()
+    test_budget_answer()
+    test_choose_launch()
+    test_dispatch_uses_fallback()
+    test_codex_fallback_pastes_boundaries()
+    test_window_failure_tries_the_next_model()
+    test_exhausted_mark()
     test_dispatch_and_reap()
+    test_codex_engine()
     test_edit_claude_folders_opt_in()
     test_rules_anchored_at_root()
     test_slash_prefix_rules()

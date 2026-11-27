@@ -138,7 +138,7 @@ def registry_projects(registry: Path) -> list[tuple[str, Path]]:
 # Every key an agent file may carry. A key outside this set is reported rather than ignored: an agent
 # written for a newer daemon (say, a gate this one does not know) must not run with the gate dropped.
 AGENT_KEYS = {
-    "name", "description", "enabled", "essential", "engine", "model", "allowedTools", "editClaudeFolders",
+    "name", "description", "enabled", "essential", "engine", "model", "fallbacks", "allowedTools", "editClaudeFolders",
     "devEnv", "mayMerge", "triggerSchedule", "triggerState", "triggerAssigned", "requiresState", "requiresMissing",
     "requiresFields", "retries",
 }
@@ -178,6 +178,10 @@ def load_agents(project: str, root: Path) -> list[Agent]:
                 agent.cron = Cron(meta["triggerSchedule"])
             except CronError as err:
                 agent.problems.append(f"triggerSchedule: {err.message}")
+        for entry in _fields(meta.get("fallbacks")):
+            engine, slash, model = entry.partition("/")
+            if not slash or not engine or not model:
+                agent.problems.append(f"fallbacks entry {entry!r} is not engine/model")
         if not agent.prompt:
             agent.problems.append("empty prompt")
         agents.append(agent)
@@ -186,6 +190,84 @@ def load_agents(project: str, root: Path) -> list[Agent]:
 
 def _fields(spec: str | None) -> list[str]:
     return [f.strip() for f in (spec or "").split(",") if f.strip()]
+
+
+def agent_candidates(agent: Agent) -> list[tuple[str, str | None]]:
+    """Primary (engine, model), then each fallback. A repeated pair is dropped. Model may be None."""
+    engine = agent.meta.get("engine") or "claude"
+    primary = (engine, agent.meta.get("model") or None)
+    seen = {primary}
+    out = [primary]
+    for entry in _fields(agent.meta.get("fallbacks")):
+        eng, slash, model = entry.partition("/")
+        if not slash or not eng or not model:
+            continue
+        pair = (eng, model)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        out.append(pair)
+    return out
+
+
+def budget_answer(config: dict, engine: str, model: str | None) -> tuple[str, str | None]:
+    """(`available` | `unavailable` | `unknown`, reset epoch or None).
+
+    Anything other than those three words, a non-zero exit, a timeout, or a missing command is `unknown`.
+    The daemon does not interpret percents and does not read /usage.
+    """
+    import subprocess
+    cmd = [*config.get("budget", ["agt", "budget"]), "available", "--engine", engine, "--model", model or ""]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown", None
+    if out.returncode != 0:
+        return "unknown", None
+    lines = [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
+    if not lines or lines[0] not in ("available", "unavailable", "unknown"):
+        return "unknown", None
+    reset = None
+    if len(lines) > 1 and lines[1].startswith("reset="):
+        reset = lines[1].split("=", 1)[1] or None
+    return lines[0], reset
+
+
+def _pair_key(engine: str, model: str | None) -> str:
+    return f"{engine}/{model or ''}"
+
+
+def choose_launch(config: dict, state: dict, agent: Agent, settings: dict, now: datetime
+                  ) -> tuple[tuple[str, str | None] | None, str]:
+    """The first candidate the budget tool allows, and a reason naming every skip."""
+    allowed = settings.get("engines")
+    notes: list[str] = []
+    for engine, model in agent_candidates(agent):
+        key = _pair_key(engine, model)
+        if engine not in config.get("engines", {}):
+            notes.append(f"{key} engine not configured")
+            continue
+        if allowed and engine not in allowed:
+            notes.append(f"{key} engine not allowed")
+            continue
+        answer, _reset = budget_answer(config, engine, model)
+        mark = state.get("exhausted", {}).get(agent.key, {}).get(key)
+        if mark:
+            if answer == "unavailable":
+                mark["sawUnavailable"] = True
+            until = datetime.fromisoformat(mark["until"])
+            cleared = now >= until or (mark.get("sawUnavailable") and answer == "available")
+            if cleared:
+                state["exhausted"][agent.key].pop(key, None)
+            else:
+                notes.append(f"{key} out until {mark['until']}")
+                continue
+        if answer == "unavailable":
+            notes.append(f"{key} unavailable")
+            continue
+        why = ", ".join(notes)
+        return (engine, model), (f"{key} ({why})" if why else key)
+    return None, "; ".join(notes) if notes else "no model"
 
 
 def item_matches(meta: dict, state: str, missing: str | None = None, present: str | None = None,
@@ -267,13 +349,7 @@ def run_post(run: dict, meta: dict) -> dict:
     code = meta.get("exitCode")
     ok = code == "0" and report.strip() != ""
     # The engine's final message is written as a summary for Tiago; the report's first block may be a list.
-    result = ""
-    output = run_dir / "output.json"
-    if output.is_file():
-        try:
-            result = str(json.loads(output.read_text()).get("result") or "").strip()
-        except (json.JSONDecodeError, AttributeError):
-            result = ""
+    result = engine_result(run_dir)
     if ok and result:
         summary = result if len(result) <= 1500 else result[:1500].rstrip() + "…"
     elif report.strip():
@@ -517,8 +593,8 @@ def mark_looked(run_dir: Path, now: datetime | None = None) -> str:
 def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None = None) -> dict:
     """Running runs, the ones that need a look, then the newest finished ones.
 
-    Needs a look: failed or lost, started within the last day, and not yet marked looked. A run the daemon still
-    lists is not repeated. A folder with no exit and no end stays out until it ends.
+    Needs a look: failed or lost, started within the last day, and not yet marked looked.
+    A run the daemon still lists is not repeated. A folder with no exit and no end stays out until it ends.
     """
     moment = now or datetime.now()
     running = []
@@ -588,24 +664,78 @@ def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sle
         sleep(interval)
 
 
-def run_usage(run_dir: Path) -> dict | None:
-    """Tokens, cost, turns and duration from the engine's JSON result, when it wrote one."""
-    try:
-        out = json.loads((run_dir / "output.json").read_text())
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(out, dict) or "usage" not in out:
-        return None
-    usage = out.get("usage") or {}
+def _usage_dict(usage: dict, out: dict, turns, duration) -> dict:
     return {
         "inputTokens": usage.get("input_tokens", 0),
-        "cacheCreationTokens": usage.get("cache_creation_input_tokens", 0),
-        "cacheReadTokens": usage.get("cache_read_input_tokens", 0),
+        "cacheCreationTokens": usage.get("cache_creation_input_tokens", usage.get("cache_write_input_tokens", 0)),
+        "cacheReadTokens": usage.get("cache_read_input_tokens", usage.get("cached_input_tokens", 0)),
         "outputTokens": usage.get("output_tokens", 0),
-        "costUsd": out.get("total_cost_usd"),
-        "turns": out.get("num_turns"),
-        "durationMs": out.get("duration_ms"),
+        "costUsd": out.get("total_cost_usd", usage.get("cost_usd")),
+        "turns": out.get("num_turns") if turns is None else turns,
+        "durationMs": out.get("duration_ms") if duration is None else duration,
     }
+
+
+def run_usage(run_dir: Path) -> dict | None:
+    """Tokens, cost, turns and duration from the engine's JSON result, when it wrote one.
+
+    Claude writes one JSON object. Codex writes one JSON object per line; the last completed turn carries the usage.
+    """
+    try:
+        text = (run_dir / "output.json").read_text()
+    except OSError:
+        return None
+    try:
+        out = json.loads(text)
+    except json.JSONDecodeError:
+        out = None
+    if isinstance(out, dict) and isinstance(out.get("usage"), dict):
+        return _usage_dict(out["usage"], out, None, None)
+    last, turns = None, 0
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("type") == "turn.completed" and isinstance(row.get("usage"), dict):
+            last, turns = row, turns + 1
+    if last is None:
+        return None
+    return _usage_dict(last["usage"], last, turns, None)
+
+
+def codex_thread_id(run_dir: Path) -> str | None:
+    """The session id Codex assigned, from its `thread.started` event. Claude's result has none."""
+    try:
+        lines = (run_dir / "output.json").read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("type") == "thread.started" and row.get("thread_id"):
+            return str(row["thread_id"])
+    return None
+
+
+def engine_result(run_dir: Path) -> str:
+    """The engine's final message: Codex's last-message file, or the `result` field of Claude's JSON."""
+    last = run_dir / "last_message.md"
+    try:
+        text = last.read_text().strip()
+    except OSError:
+        text = ""
+    if text:
+        return text
+    try:
+        parsed = json.loads((run_dir / "output.json").read_text())
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return ""
+    if isinstance(parsed, dict):
+        return str(parsed.get("result") or "").strip()
+    return ""
 
 
 def log_event(config: dict | None, event: dict) -> None:
@@ -618,6 +748,63 @@ def log_event(config: dict | None, event: dict) -> None:
     line = {"ts": datetime.now().isoformat(timespec="seconds"), **event}
     with path.open("a") as fh:
         fh.write(json.dumps(line) + "\n")
+
+
+_WINDOW_ERRORS = frozenset({"rate_limit", "rate_limit_error"})
+_TOO_LONG = ("prompt_too_long", "prompt is too long", "context_length", "maximum context", "token limit", "too many tokens")
+_RESET = re.compile(r"resets ([A-Za-z]+ \d+ at \d+(?::\d+)?[ap]m)", re.IGNORECASE)
+
+
+def _json_errors(text: str) -> list[str]:
+    found: list[str] = []
+    def take(obj: object) -> None:
+        if isinstance(obj, dict) and isinstance(obj.get("error"), str):
+            found.append(obj["error"])
+    try:
+        take(json.loads(text))
+        return found
+    except json.JSONDecodeError:
+        pass
+    for line in text.splitlines():
+        try:
+            take(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return found
+
+
+def reset_from(text: str, now: datetime) -> datetime | None:
+    match = _RESET.search(text)
+    if not match:
+        return None
+    raw = re.sub(r" at ", " ", match.group(1))
+    raw = re.sub(r"(\d)([ap]m)", r"\1 \2", raw, flags=re.IGNORECASE)
+    for fmt in ("%b %d %I:%M %p", "%b %d %I %p"):
+        try:
+            parsed = datetime.strptime(raw.title().replace(" Am", " AM").replace(" Pm", " PM"), fmt)
+        except ValueError:
+            continue
+        parsed = parsed.replace(year=now.year)
+        if parsed < now - timedelta(days=1):
+            parsed = parsed.replace(year=now.year + 1)
+        return parsed
+    return None
+
+
+def window_failure(run_dir: Path, now: datetime) -> tuple[bool, datetime | None]:
+    """True when the run's output says the account window is used up. Too-long prompts are False."""
+    chunks = []
+    for name in ("output.json", "stderr.log"):
+        path = run_dir / name
+        if path.is_file():
+            chunks.append(path.read_text(errors="replace"))
+    text = "\n".join(chunks)
+    low = text.lower()
+    window = any(err.lower() in _WINDOW_ERRORS for err in _json_errors(text))
+    window = window or ("hit your" in low and "limit" in low) or ("rate limit" in low) or ("usage limit" in low)
+    if not window:
+        return False, None
+    return True, reset_from(text, now)
 
 
 def reap(state: dict, config: dict | None = None) -> list[dict]:
@@ -636,6 +823,10 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
             code = exit_file.read_text().strip() if exit_file.is_file() else None
             meta.setdefault("ended", datetime.now().isoformat(timespec="seconds"))
             meta["exitCode"] = code
+            thread_id = codex_thread_id(run_dir)
+            if thread_id:
+                meta["sessionId"] = thread_id
+                run["sessionId"] = thread_id
             usage = run_usage(run_dir)
             if usage:
                 meta["usage"] = usage
@@ -647,10 +838,21 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
             outcome = "lost" if code is None else ("finished" if code == "0" and (run_dir / "report.md").is_file() else "failed")
             key = f"{run['project']}/{run['agent']}"
             failures = state.setdefault("failures", {})
+            limited = False
+            reset_at = None
+            if outcome == "failed":
+                limited, reset_at = window_failure(run_dir, datetime.fromisoformat(meta["ended"]))
             if outcome == "finished":
                 failures.pop(key, None)
+            elif limited:
+                meta["limit"] = "window"
+                model_key = f"{meta.get('engine', 'claude')}/{meta.get('model') or ''}"
+                until = reset_at or (datetime.fromisoformat(meta["ended"]) + timedelta(hours=5))
+                state.setdefault("exhausted", {}).setdefault(key, {})[model_key] = {
+                    "at": meta["ended"], "until": until.isoformat(timespec="seconds"), "sawUnavailable": False,
+                }
+                state.get("lastItems", {}).pop(key, None)
             elif not meta.get("failureCounted"):
-                # Consecutive failures, so an item-triggered agent knows when to retry and when to give up.
                 failures[key] = {"count": failures.get(key, {}).get("count", 0) + 1, "at": meta["ended"]}
                 meta["failureCounted"] = True
             # A run that found the checkout it needed busy is retried later (item_trigger), not counted as failed.
@@ -668,6 +870,7 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
                     "usage": usage, "inboxPost": meta.get("inboxPost"),
                     **({"items": run["items"]} if run.get("items") else {}),
                     **({"taken": meta["taken"]} if meta.get("taken") else {}),
+                    **({"limit": meta["limit"]} if meta.get("limit") else {}),
                 })
                 meta["endLogged"] = True
             save_json(meta_path, meta)
@@ -715,7 +918,7 @@ def boundaries_section(root: Path, paste: bool) -> str:
     return f"{head} They are already in your instructions, from the project's `{RULES}`; obey them before anything here."
 
 
-def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None) -> str:
+def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, engine: str | None = None) -> str:
     """The preamble every ana agent runs under (`preamble.md`), filled in for this run.
 
     The daemon owns what holds for all agents (boundaries, where the report goes, how to ask Tiago), so an
@@ -729,8 +932,9 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None) -> 
         extra += (f"\n## This run\n\nYou were started for {'item' if len(items) == 1 else 'items'} {', '.join(items)}, "
                   "waiting for you now. Your prompt says how to choose among them.\n")
     if agent.flag("editClaudeFolders"):
-        extra = ("\nYou may edit files under the project's `.claude/skills`, `.claude/commands` and `.claude/agents` "
-                 "folders, with the Edit or Write tool only: Bash writes there are refused.\n")
+        extra = ("\nYou may edit a nested `.claude/skills`, `.claude/commands` or `.claude/agents` folder inside the "
+                 "repo (a craft skill), with the Edit or Write tool only. The project's own Claude, Codex and Cursor "
+                 "agents and skills stay closed, and Bash writes there are refused.\n")
     if agent.flag("devEnv"):
         extra += (f"\n## Claiming a runnable dir\n\nClaim a runnable dir (a main checkout) with `ana claim <dir> --task \"<what>\"` "
                   f"(add `--branch <branch>` when you test one), and free it with `ana release <dir>` as soon as you are done, "
@@ -749,10 +953,8 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None) -> 
                   f"6. `ana release <dir>`. It refuses while the checkout is not back where you claimed it.\n\n"
                   "Never merge, push or commit there. If you cannot restore it, say so first in your report; when the run "
                   "ends with the checkout elsewhere, Tiago gets an urgent inbox entry.\n")
-    if not agent.flag("mayMerge"):
-        extra += ("\nYou may not merge or push (`git merge`, `git push`, `gh pr merge`); only the project's shipper does. "
-                  "A hook refuses them.\n")
-    paste = agent.meta.get("engine", "claude") != "claude"
+    # The file's engine is the primary. A fallback launch passes the engine it is actually starting.
+    paste = (engine or agent.meta.get("engine", "claude")) != "claude"
     return Template(PREAMBLE.read_text()).safe_substitute(
         agent=agent.name, project=agent.project, root=agent.root, agent_file=agent.path, run_dir=run_dir,
         report=run_dir / "report.md", documents=agent.root / ".ana" / "agents" / agent.name,
@@ -762,31 +964,41 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None) -> 
 
 
 def guard_rules(agent: Agent) -> list[str]:
-    """Deny rules for every agent definition in the project: an ana agent never changes its own or a fellow
-    agent's definition (its agent.md, and the subagents generated from it), nor the boundaries. They hold in every permission
-    mode. The ana plugin's agent-guard hook enforces the same rule for sessions the autopilot did not
-    start, and covers Bash as well."""
+    """Deny rules for the only paths an autopilot agent may not change: ana agents, ana skills, and this
+    project's Claude, Codex and Cursor agents and skills. Edit, Write and MultiEdit. They hold in every
+    permission mode. The agent-guard hook covers Bash and the same paths. Further denies are added when a
+    run shows they are needed."""
     root = f"//{str(agent.root.resolve()).lstrip('/')}"
-    rules = [f"Edit({root}/.ana/agents/*/agent.md)", f"Edit({root}/.ana/boundaries.md)", f"Edit({root}/{RULES})"]
-    for other in load_agents(agent.project, agent.root):
-        rules += [f"Edit({root}/.claude/agents/{other.name}.md)", f"Edit({root}/.codex/agents/{other.name}.toml)"]
+    # The project root, its main checkout, and a worktree. A nested package's own .claude is not listed.
+    bases = ["", "/repo", "/repo-wt/*"]
+    tails = [
+        ".ana/agents/**/agent.md", ".ana/agents/**/SKILL.md",
+        ".claude/agents/**", ".claude/skills/**",
+        ".codex/agents/**", ".codex/skills/**",
+        ".cursor/agents/**", ".cursor/skills/**",
+        ".agents/skills/**",
+        "agent-layer/skills/**", "agent-layer/plugins/**/skills/**",
+    ]
+    edits = [f"Edit({root}{base}/{tail})" for base in bases for tail in tails]
+    rules = list(edits)
+    for tool in ("Write", "MultiEdit"):
+        rules += [rule.replace("Edit(", f"{tool}(", 1) for rule in edits]
     return rules
 
 
 RUN_ENV = ("ANA_SESSION_ID", "ANA_RUN_DIR", "ANA_RUN_PID")
 
 
-def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None = None) -> dict:
+def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None = None, items: list[str] | None = None) -> dict:
     """The environment of an autopilot run: names the agent for the ana plugin's agent-guard hook, passes
     the agent's opt-in to edit the project's .claude/skills|commands|agents folders, and names the run's
-    session and folder for `autopilot claim`. ANA_RUN_PID is set by whoever owns the run's process."""
+    session and folder for `autopilot claim`. ANA_RUN_PID is set by whoever owns the run's process.
+    AGENT_REGISTRY_TITLE is the board name, since a headless run has no session title of its own."""
     env = {**os.environ, "ANA_AGENT": agent.name, "ANA_PROJECT": agent.project, "ANA_ROOT": str(agent.root)}
     for key in ("ANA_EDIT_CLAUDE_FOLDERS", "ANA_NO_MERGE", *RUN_ENV):
         env.pop(key, None)  # never inherited from whoever started the daemon
     if agent.flag("editClaudeFolders"):
         env["ANA_EDIT_CLAUDE_FOLDERS"] = "1"
-    if not agent.flag("mayMerge"):
-        env["ANA_NO_MERGE"] = "1"  # the agent-guard refuses git merge, git push and gh pr merge
     # `autopilot claim` / `release` by their bare name, as an agent's prompt may write them.
     # `ana issue take` / `hand-over` by their bare name too.
     path = [p for p in env.get("PATH", "").split(os.pathsep) if p and p not in (str(HERE), str(ANA_BIN))]
@@ -795,17 +1007,16 @@ def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None 
         env["ANA_SESSION_ID"] = session_id
     if run_dir:
         env["ANA_RUN_DIR"] = str(run_dir)
+    title = agent.name
+    if items:
+        title = f"{agent.name} · {', '.join(items)}"
+    env["AGENT_REGISTRY_TITLE"] = title[:80]
     return env
 
 
 # ---------- claiming a runnable dir (Watts's dev-env) ----------
 
 CLI = HERE / "autopilot"
-
-
-# Denied to every agent without `mayMerge: true`. Prefix rules catch the plain forms; the agent-guard hook
-# (ANA_NO_MERGE) parses the rest, such as `git -C repo merge`.
-NO_MERGE_RULES = ["Bash(git merge:*)", "Bash(git push:*)", "Bash(gh pr merge:*)"]
 
 
 def dev_env_tools() -> list[str]:
@@ -1014,7 +1225,10 @@ def root_anchored(tools: list[str], root: Path) -> list[str]:
 
 
 def engine_options(agent: Agent) -> list[str]:
-    """Model, allowed tools and, for Claude, the definition deny rules; shared by a run and an ask."""
+    """Model, allowed tools and, for Claude, the definition deny rules; shared by a run and an ask.
+
+    Codex has no allow-list flag. Its model is passed by `launch_command`; its sandbox and approvals are its own config.
+    """
     opts: list[str] = []
     if agent.meta.get("model"):
         opts += ["--model", agent.meta["model"]]
@@ -1026,8 +1240,7 @@ def engine_options(agent: Agent) -> list[str]:
     ana_tools = ANA_TOOLS + (dev_env_tools() if agent.flag("devEnv") else [])
     opts += ["--allowedTools", *tools, *(t for t in ana_tools if t not in tools)]
     if agent.meta.get("engine", "claude") == "claude":
-        no_merge = [] if agent.flag("mayMerge") else NO_MERGE_RULES
-        opts += ["--disallowedTools", *guard_rules(agent), *no_merge]
+        opts += ["--disallowedTools", *guard_rules(agent)]
     return opts
 
 
@@ -1056,25 +1269,60 @@ def resolve_tool(name: str, home: Path | None = None) -> str:
     return name
 
 
-def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path, items: list[str] | None = None) -> list[str]:
-    engine = agent.meta.get("engine", "claude")
+def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *, resume: bool, context: str,
+                   choice: tuple[str, str | None] | None = None) -> list[str]:
+    """The engine argv for a new run or an ask.
+
+    Claude takes a session id we choose, the allow-list, and the preamble as a system prompt. Codex (`codex exec`)
+    assigns the session id itself, takes the model only, and reads the prompt on stdin (the preamble is part of that
+    prompt, because Codex has no separate system-prompt flag that keeps its own instructions).
+    """
+    if choice is None:
+        engine, model = agent.meta.get("engine", "claude"), agent.meta.get("model")
+    else:
+        engine, model = choice
     base = [str(part) for part in config.get("engines", {}).get(engine) or []]
     if not base:
         raise AutopilotError(f"{agent.key}: engine {engine!r} is not configured")
     base[0] = resolve_tool(base[0])
-    cmd = [*base, "--session-id", session_id, *engine_options(agent)]
-    cmd += ["--append-system-prompt", run_context(agent, run_dir, items)]
+    if engine == "codex":
+        cmd = [*base]
+        if resume:
+            # `exec resume` has no `--color`. The other flags match `exec`.
+            cmd += ["resume", session_id, "--json", "--skip-git-repo-check"]
+        else:
+            cmd += ["--json", "--color", "never", "--skip-git-repo-check"]
+        if model:
+            cmd += ["--model", model]
+        cmd += ["--output-last-message", str(Path(run_dir) / "last_message.md"), "-"]
+        return cmd
+    cmd = [*base, "--resume" if resume else "--session-id", session_id]
+    if model:
+        cmd += ["--model", model]
+    opts = engine_options(agent)
+    if opts[:1] == ["--model"]:
+        opts = opts[2:]
+    cmd += opts
+    cmd += ["--append-system-prompt", context]
     return cmd
 
 
+def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path, items: list[str] | None = None,
+                  choice: tuple[str, str | None] | None = None) -> list[str]:
+    which = choice[0] if choice is not None else agent.meta.get("engine", "claude")
+    return launch_command(config, agent, session_id, run_dir, resume=False,
+                          context=run_context(agent, run_dir, items, engine=which), choice=choice)
+
+
 def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: str, dry_run: bool,
-             items: list[str] | None = None) -> dict:
-    if agent.meta.get("engine", "claude") == "claude" and not boundaries_in_instructions(agent.root):
+             items: list[str] | None = None, choice: tuple[str, str | None] | None = None) -> dict:
+    engine, model = choice if choice is not None else (agent.meta.get("engine", "claude"), agent.meta.get("model"))
+    if engine == "claude" and not boundaries_in_instructions(agent.root):
         raise AutopilotError(f"{agent.key}: {RULES} does not carry .ana/boundaries.md and could not be updated")
     stamp = now.strftime("%Y%m%d-%H%M%S")
     run_dir = agent.root / ".ana" / "runs" / f"{stamp}-{agent.name}"
     session_id = str(uuid.uuid4())
-    cmd = build_command(config, agent, session_id, run_dir, items)
+    cmd = build_command(config, agent, session_id, run_dir, items, choice=choice)
     run = {
         "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
         "sessionId": session_id, "started": now.isoformat(timespec="seconds"),
@@ -1087,8 +1335,12 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     import subprocess
 
     run_dir.mkdir(parents=True, exist_ok=False)
-    (run_dir / "prompt.md").write_text(agent.prompt + "\n")
-    meta = {**run, "engine": agent.meta.get("engine", "claude"), "model": agent.meta.get("model"), "command": cmd}
+    role = agent.prompt if agent.prompt.endswith("\n") else agent.prompt + "\n"
+    # Codex reads one prompt on stdin. The preamble goes in front of the role; Claude gets it as a system prompt.
+    if engine == "codex":
+        role = f"{run_context(agent, run_dir, items, engine=engine)}\n\n# Your role\n\n{role}"
+    (run_dir / "prompt.md").write_text(role)
+    meta = {**run, "engine": engine, "model": model, "command": cmd}
     save_json(run_dir / "meta.json", meta)
     # The engine starts in the project root, like `ask`: Claude Code resolves relative permission rules
     # (Edit(.ana/**), Bash(git -C repo …)) against its cwd, so starting in the run folder denied every write.
@@ -1097,7 +1349,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     shell = 'ANA_RUN_PID=$$; export ANA_RUN_PID; "$@" < "$0/prompt.md" > "$0/output.json" 2> "$0/stderr.log"; echo $? > "$0/exit_code"'
     proc = subprocess.Popen(
         ["/bin/sh", "-c", shell, str(run_dir), *cmd],
-        cwd=agent.root, env=guard_env(agent, session_id, run_dir), start_new_session=True,
+        cwd=agent.root, env=guard_env(agent, session_id, run_dir, items), start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     run["pid"] = proc.pid
@@ -1106,7 +1358,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     state.setdefault("running", []).append(run)
     log_event(config, {
         "event": "run.start", "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
-        "sessionId": session_id, "trigger": trigger, "pid": proc.pid, "model": agent.meta.get("model"),
+        "sessionId": session_id, "trigger": trigger, "pid": proc.pid, "engine": engine, "model": model,
         **({"items": items} if items else {}),
     })
     return run
@@ -1120,39 +1372,41 @@ ASK_CONTEXT = (
 )
 
 
-def latest_run(agent: Agent) -> tuple[Path, dict] | None:
-    """The newest run record of this agent that has a session id, by run folder name (a timestamp)."""
+def latest_run(agent: Agent, engine: str | None = None) -> tuple[Path, dict] | None:
+    """The newest run record of this agent that has a session id, by run folder name (a timestamp).
+
+    With `engine`, only a run of that engine. An ask stays on the agent's own engine, so a Codex
+    fallback's thread is not handed to Claude.
+    """
     runs = agent.root / ".ana" / "runs"
     for run_dir in sorted(runs.glob("*"), reverse=True) if runs.is_dir() else []:
         meta = load_json(run_dir / "meta.json", {})
-        if meta.get("agent") == agent.name and meta.get("sessionId"):
-            return run_dir, meta
+        if meta.get("agent") != agent.name or not meta.get("sessionId"):
+            continue
+        if engine is not None and meta.get("engine", "claude") != engine:
+            continue
+        return run_dir, meta
     return None
 
 
 def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, str, Path]:
-    """Resume the agent's latest session with Tiago's question, under the agent's own model and tools.
+    """Resume the latest session of the agent's own engine, under its own model and tools.
 
     Runs in the foreground and is recorded like any run. Returns (exit code, answer, run folder).
     """
     import subprocess
 
-    found = latest_run(agent)
+    engine = agent.meta.get("engine", "claude")
+    found = latest_run(agent, engine=engine)
     if found is None:
         raise AutopilotError(f"{agent.key} has no run to ask about yet")
     previous_dir, previous = found
     if not (previous_dir / "exit_code").is_file() and previous.get("pid") and pid_alive(previous["pid"]):
         raise AutopilotError(f"{agent.key} is still running ({previous_dir.name}); ask when it finishes")
-    session_id = previous["sessionId"]
-    engine = agent.meta.get("engine", "claude")
-    base = [str(part) for part in config.get("engines", {}).get(engine) or []]
-    if not base:
-        raise AutopilotError(f"{agent.key}: engine {engine!r} is not configured")
-    base[0] = resolve_tool(base[0])
-    cmd = [*base, "--resume", session_id, *engine_options(agent)]
-    cmd += ["--append-system-prompt", ASK_CONTEXT]
-
+    session_id = (codex_thread_id(previous_dir) if engine == "codex" else None) or previous["sessionId"]
     run_dir = agent.root / ".ana" / "runs" / f"{now:%Y%m%d-%H%M%S}-{agent.name}"
+    # Refuse a missing engine before creating the folder. The last-message path does not need the folder yet.
+    cmd = launch_command(config, agent, session_id, run_dir, resume=True, context=ASK_CONTEXT)
     run_dir.mkdir(parents=True, exist_ok=False)
     (run_dir / "prompt.md").write_text(question.strip() + "\n")
     meta = {
@@ -1169,10 +1423,16 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
     })
     # Asked in the foreground: this process lives as long as the asked session, so it is the run's pid.
     env = {**guard_env(agent, session_id, run_dir), "ANA_RUN_PID": str(os.getpid())}
-    proc = subprocess.run(cmd, cwd=agent.root, env=env, input=question, capture_output=True, text=True)
+    # Codex has no system-prompt flag, so the ask context rides in front of the question. Claude gets it as a flag.
+    prompt = f"{ASK_CONTEXT}\n\n{question}" if engine == "codex" else question
+    proc = subprocess.run(cmd, cwd=agent.root, env=env, input=prompt, capture_output=True, text=True)
     (run_dir / "output.json").write_text(proc.stdout)
     (run_dir / "stderr.log").write_text(proc.stderr)
     (run_dir / "exit_code").write_text(f"{proc.returncode}\n")
+    thread_id = codex_thread_id(run_dir)
+    if thread_id:
+        session_id = thread_id
+        meta["sessionId"] = thread_id
     usage = run_usage(run_dir)
     # A resumed session reports its running total cost; this run cost the difference.
     previous_usage = run_usage(previous_dir)
@@ -1188,10 +1448,7 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
         "sessionId": session_id, "exitCode": str(proc.returncode),
         "outcome": "finished" if proc.returncode == 0 else "failed", "usage": usage,
     })
-    try:
-        answer = str(json.loads(proc.stdout).get("result") or "").strip() or proc.stdout.strip()
-    except (json.JSONDecodeError, AttributeError):
-        answer = proc.stdout.strip()
+    answer = engine_result(run_dir) or proc.stdout.strip()
     return proc.returncode, answer or proc.stderr.strip(), run_dir
 
 
@@ -1218,7 +1475,6 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
         if not settings.get("enabled"):
             continue
         project_cap = int(settings.get("maxAgents", 1))
-        engines = settings.get("engines")
         if not dry_run:
             route_items(config, project, root)
         for agent in load_agents(project, root):
@@ -1261,9 +1517,6 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
                 continue
             essential = agent.flag("essential")
             in_project = sum(1 for r in state.get("running", []) if r["project"] == project and not r.get("essential"))
-            if engines and agent.meta.get("engine", "claude") not in engines:
-                decisions.append(Decision(agent.key, "skip", "engine not allowed by project settings"))
-                continue
             wanted = agent.meta.get("requiresState")
             if wanted and not has_waiting_item(root, wanted, agent.meta.get("requiresMissing"), agent.meta.get("requiresFields"), agent.name):
                 last_fired[agent.key] = now.isoformat(timespec="seconds")
@@ -1275,12 +1528,17 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
             if not essential and in_project >= project_cap:
                 decisions.append(Decision(agent.key, "wait", f"project at its cap of {project_cap}"))
                 continue
-            dispatch(config, state, agent, now, f"schedule {agent.cron.expr} due {due:%Y-%m-%d %H:%M}", dry_run)
+            choice, picked = choose_launch(config, state, agent, settings, now)
+            if choice is None:
+                decisions.append(Decision(agent.key, "wait", picked))
+                continue
+            trigger = f"schedule {agent.cron.expr} due {due:%Y-%m-%d %H:%M}; {picked}"
+            dispatch(config, state, agent, now, trigger, dry_run, choice=choice)
             if not dry_run:
                 last_fired[agent.key] = now.isoformat(timespec="seconds")
             if not essential:
                 capacity -= 1
-            decisions.append(Decision(agent.key, "fire", f"due {due:%Y-%m-%d %H:%M}"))
+            decisions.append(Decision(agent.key, "fire", f"due {due:%Y-%m-%d %H:%M}; {picked}"))
     if not dry_run:
         log_tick(config, state, intensity, decisions)
     return decisions
@@ -1354,9 +1612,6 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
             return Decision(agent.key, "wait", f"gave up after {failed['count']} failed runs; waiting for one of the {count} to change")
         else:
             return Decision(agent.key, "wait", f"{count} unchanged since its last run")
-    engines = settings.get("engines")
-    if engines and agent.meta.get("engine", "claude") not in engines:
-        return Decision(agent.key, "skip", "engine not allowed by project settings")
     essential = agent.flag("essential")
     in_project = sum(1 for r in state.get("running", []) if r["project"] == agent.project and not r.get("essential"))
     project_cap = int(settings.get("maxAgents", 1))
@@ -1364,7 +1619,12 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
         return Decision(agent.key, "wait", f"intensity {intensity} has no free agent slot")
     if not essential and in_project >= project_cap:
         return Decision(agent.key, "wait", f"project at its cap of {project_cap}")
-    dispatch(config, state, agent, now, reason, dry_run, items=[item_id(p) for p in sorted(waiting)])
+    choice, picked = choose_launch(config, state, agent, settings, now)
+    if choice is None:
+        return Decision(agent.key, "wait", picked)
+    fire_reason = f"{reason}; {picked}"
+    dispatch(config, state, agent, now, fire_reason, dry_run, items=[item_id(p) for p in sorted(waiting)],
+             choice=choice)
     if not dry_run:
         if not unchanged:
             # New work starts a fresh count of failures.
@@ -1372,7 +1632,7 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
         seen[agent.key] = fingerprint
         if not assigned:  # an assigned run must not push back the agent's own schedule
             last_fired[agent.key] = now.isoformat(timespec="seconds")
-    return Decision(agent.key, "fire", reason)
+    return Decision(agent.key, "fire", fire_reason)
 
 
 def log_tick(config: dict, state: dict, intensity: str, decisions: list[Decision]) -> None:

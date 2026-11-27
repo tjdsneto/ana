@@ -11,7 +11,7 @@ STATES = (
     "review", "blocked", "split", "deferred", "done",
 )
 # Frontmatter keys in the order they are written. Unknown keys are kept after these.
-KEY_ORDER = ("id", "title", "state", "severity", "priority", "permission")
+KEY_ORDER = ("id", "title", "state", "severity", "tags", "priority", "permission")
 FILE_RE = re.compile(r"^(?:(closed|deferred)-)?(\d{4})-[a-z0-9][a-z0-9-]*\.md$")
 GENERATED_START = "<!-- ana:index:start -->"
 GENERATED_END = "<!-- ana:index:end -->"
@@ -59,6 +59,19 @@ def dump(meta: dict[str, str], body: str) -> str:
     keys = [k for k in KEY_ORDER if k in meta] + [k for k in meta if k not in KEY_ORDER]
     lines = [f"{k}: {_quote(str(meta[k]))}" for k in keys]
     return "---\n" + "\n".join(lines) + "\n---\n" + body
+
+
+def tag_list(value: str | None) -> list[str]:
+    """Comma-separated tags. Trim, drop empties, keep the first of a duplicate, keep the text as written."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for piece in (value or "").split(","):
+        tag = piece.strip()
+        if not tag or tag in seen:
+            continue
+        seen.add(tag)
+        found.append(tag)
+    return found
 
 
 def effective_review_mode(project_mode: str | None, item_mode: str | None) -> str:

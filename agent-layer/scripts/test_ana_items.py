@@ -48,6 +48,23 @@ def test_round_trip() -> None:
     check('id: "0007"' in text, "digit-only id not quoted")
 
 
+def test_tag_list() -> None:
+    check(ana_items.tag_list(None) == [], "a missing key was not empty")
+    check(ana_items.tag_list("") == [], "an empty value was not empty")
+    check(ana_items.tag_list(" bug, cli, bug , ,cli ") == ["bug", "cli"], "blanks and duplicates were kept")
+    check(ana_items.tag_list("Bug, bug") == ["Bug", "bug"], "case was folded")
+    text = ana_items.dump(
+        {"id": "0001", "title": "T", "state": "backlog", "severity": "low", "priority": "1", "tags": "bug, cli"},
+        "\n",
+    )
+    check(text.index("severity:") < text.index("tags:") < text.index("priority:"), f"tags not after severity: {text}")
+    check('tags: "bug, cli"' in text, f"comma value not quoted: {text}")
+    quoted = ana_items.tag_list(ana_items.parse(text)[0]["tags"])
+    plain = "---\nid: \"0001\"\ntitle: T\nstate: backlog\nseverity: low\ntags: bug, cli\n---\n"
+    unquoted = ana_items.tag_list(ana_items.parse(plain)[0]["tags"])
+    check(quoted == ["bug", "cli"] and unquoted == ["bug", "cli"], f"quoted and unquoted differ: {quoted} {unquoted}")
+
+
 def test_invalid() -> None:
     check(ana_items.invalid_reason({"id": "7", "title": "t", "state": "ready"}) is not None, "short id accepted")
     check(ana_items.invalid_reason({"id": "0007", "title": "t", "state": "open"}) is not None, "unknown state accepted")
@@ -275,6 +292,7 @@ def test_migrate_in_place_plain_heading() -> None:
 def main() -> None:
     test_review_mode()
     test_round_trip()
+    test_tag_list()
     test_invalid()
     test_index_keeps_hand_text()
     test_new_item_and_duplicates()

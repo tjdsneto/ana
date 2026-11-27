@@ -34,8 +34,13 @@
       "-p",
       "--output-format",
       "json"
+    ],
+    "codex": [
+      "codex",
+      "exec"
     ]
   },
+  "budget": ["agt", "budget"],
   "inbox": [
     "agt",
     "inbox"
