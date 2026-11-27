@@ -9,6 +9,7 @@
   ana agent templates | ana agent add <name>                  list templates; copy one into this project, off
   ana agent drift <name> [--project P]                        read-only: template changes since the copy, and local edits
   ana agent export <name> --baseline F [--select 1,3]         read-only: list the copy's changes; print chosen ones as a template patch
+  ana agent set <name> <key> <value>                          set one frontmatter key on that agent's file
   ana issue take <id>                                         start on a ready item (in-progress, yours)
   ana issue working <id>                                      record the issue this run is on, without taking it
   ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…]   hand it on; human needs the question's id
@@ -32,6 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -441,6 +443,41 @@ def cmd_agent_export(args) -> int:
     return 0
 
 
+def set_frontmatter(text: str, key: str, value: str) -> str:
+    """Rewrite or add the one `key: value` line; every other line and the body stay byte for byte."""
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", key):
+        raise ana_items.ItemError(f"{key!r} is not a frontmatter key")
+    if "\n" in value or "\r" in value:
+        raise ana_items.ItemError("a frontmatter value is one line")
+    if not text.startswith("---\n"):
+        raise ana_items.ItemError("the file has no frontmatter")
+    ana_items.parse(text)
+    end = text.find("\n---\n", 4)
+    lines = text[4:end].split("\n")
+    line = f"{key}: {ana_items._quote(value)}"
+    for i, old in enumerate(lines):
+        if old.partition(":")[0] == key:
+            lines[i] = line
+            break
+    else:
+        lines.append(line)
+    return "---\n" + "\n".join(lines) + text[end:]
+
+
+def cmd_agent_set(args) -> int:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.name):
+        raise ana_items.ItemError(f"{args.name!r} is not an agent name")
+    path = project_root(args.dir) / ".ana" / "agents" / args.name / "agent.md"
+    if not path.is_file():
+        raise ana_items.ItemError(f"no agent {args.name!r}: {path} does not exist")
+    text = set_frontmatter(path.read_text(), args.key, args.value)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(text)
+    temp.replace(path)
+    print(f"{path}: {args.key} = {args.value}")
+    return 0
+
+
 def cmd_index(args) -> int:
     folder = issues_dir(args.dir)
     print(ana_items.write_index(folder))
@@ -664,6 +701,12 @@ def main() -> int:
     p.add_argument("--project", help="the name the copy was rendered with (default: the project folder's name)")
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
     p.set_defaults(handler=cmd_agent_export)
+    p = agent.add_parser("set", help="set one frontmatter key on an agent file, leaving the rest of it alone")
+    p.add_argument("name")
+    p.add_argument("key")
+    p.add_argument("value")
+    p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
+    p.set_defaults(handler=cmd_agent_set)
     for action, help_text in (
         ("install", "copy an agent file into a project under a name"),
         ("rename", "rename an agent, its runs and the daemon's record of it"),
