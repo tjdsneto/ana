@@ -750,6 +750,63 @@ def log_event(config: dict | None, event: dict) -> None:
         fh.write(json.dumps(line) + "\n")
 
 
+_WINDOW_ERRORS = frozenset({"rate_limit", "rate_limit_error"})
+_TOO_LONG = ("prompt_too_long", "prompt is too long", "context_length", "maximum context", "token limit", "too many tokens")
+_RESET = re.compile(r"resets ([A-Za-z]+ \d+ at \d+(?::\d+)?[ap]m)", re.IGNORECASE)
+
+
+def _json_errors(text: str) -> list[str]:
+    found: list[str] = []
+    def take(obj: object) -> None:
+        if isinstance(obj, dict) and isinstance(obj.get("error"), str):
+            found.append(obj["error"])
+    try:
+        take(json.loads(text))
+        return found
+    except json.JSONDecodeError:
+        pass
+    for line in text.splitlines():
+        try:
+            take(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return found
+
+
+def reset_from(text: str, now: datetime) -> datetime | None:
+    match = _RESET.search(text)
+    if not match:
+        return None
+    raw = re.sub(r" at ", " ", match.group(1))
+    raw = re.sub(r"(\d)([ap]m)", r"\1 \2", raw, flags=re.IGNORECASE)
+    for fmt in ("%b %d %I:%M %p", "%b %d %I %p"):
+        try:
+            parsed = datetime.strptime(raw.title().replace(" Am", " AM").replace(" Pm", " PM"), fmt)
+        except ValueError:
+            continue
+        parsed = parsed.replace(year=now.year)
+        if parsed < now - timedelta(days=1):
+            parsed = parsed.replace(year=now.year + 1)
+        return parsed
+    return None
+
+
+def window_failure(run_dir: Path, now: datetime) -> tuple[bool, datetime | None]:
+    """True when the run's output says the account window is used up. Too-long prompts are False."""
+    chunks = []
+    for name in ("output.json", "stderr.log"):
+        path = run_dir / name
+        if path.is_file():
+            chunks.append(path.read_text(errors="replace"))
+    text = "\n".join(chunks)
+    low = text.lower()
+    window = any(err.lower() in _WINDOW_ERRORS for err in _json_errors(text))
+    window = window or ("hit your" in low and "limit" in low) or ("rate limit" in low) or ("usage limit" in low)
+    if not window:
+        return False, None
+    return True, reset_from(text, now)
+
+
 def reap(state: dict, config: dict | None = None) -> list[dict]:
     """Drop finished runs from state and stamp their meta.json. Returns the finished ones.
 
@@ -781,10 +838,21 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
             outcome = "lost" if code is None else ("finished" if code == "0" and (run_dir / "report.md").is_file() else "failed")
             key = f"{run['project']}/{run['agent']}"
             failures = state.setdefault("failures", {})
+            limited = False
+            reset_at = None
+            if outcome == "failed":
+                limited, reset_at = window_failure(run_dir, datetime.fromisoformat(meta["ended"]))
             if outcome == "finished":
                 failures.pop(key, None)
+            elif limited:
+                meta["limit"] = "window"
+                model_key = f"{meta.get('engine', 'claude')}/{meta.get('model') or ''}"
+                until = reset_at or (datetime.fromisoformat(meta["ended"]) + timedelta(hours=5))
+                state.setdefault("exhausted", {}).setdefault(key, {})[model_key] = {
+                    "at": meta["ended"], "until": until.isoformat(timespec="seconds"), "sawUnavailable": False,
+                }
+                state.get("lastItems", {}).pop(key, None)
             elif not meta.get("failureCounted"):
-                # Consecutive failures, so an item-triggered agent knows when to retry and when to give up.
                 failures[key] = {"count": failures.get(key, {}).get("count", 0) + 1, "at": meta["ended"]}
                 meta["failureCounted"] = True
             # A run that found the checkout it needed busy is retried later (item_trigger), not counted as failed.
@@ -802,6 +870,7 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
                     "usage": usage, "inboxPost": meta.get("inboxPost"),
                     **({"items": run["items"]} if run.get("items") else {}),
                     **({"taken": meta["taken"]} if meta.get("taken") else {}),
+                    **({"limit": meta["limit"]} if meta.get("limit") else {}),
                 })
                 meta["endLogged"] = True
             save_json(meta_path, meta)

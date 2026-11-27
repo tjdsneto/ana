@@ -598,6 +598,81 @@ def test_dispatch_uses_fallback() -> None:
         check("model: claude-opus-5-5" in text, "the agent file was rewritten")
 
 
+def test_window_failure_tries_the_next_model() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {
+            "triggerState": "ready", "model": "claude-opus-5-5",
+            "fallbacks": "claude/claude-sonnet-5-5",
+        }})
+        (root / ".ana" / "issues" / "0001-one.md").write_text(
+            "---\nid: \"0001\"\ntitle: One\nstate: ready\npriority: \"1\"\n---\n\n# 0001 \u2014 One\n")
+        script = tmp / "budget"
+        script.write_text("#!" + sys.executable + "\nprint('available')\n")
+        script.chmod(0o755)
+        config["budget"] = [str(script)]
+        engine = Path(config["engines"]["claude"][0])
+        engine.write_text(
+            "#!" + sys.executable + "\n"
+            "import sys\n"
+            "sys.stdin.read()\n"
+            "sys.stderr.write('rate limit reached\n')\n"
+            "raise SystemExit(1)\n"
+        )
+        engine.chmod(0o755)
+        state = core.empty_state()
+        core.tick(config, state, registry, at(0, "21:00"), dry_run=False)
+        run_dir = Path(state["running"][0]["runDir"])
+        for _ in range(50):
+            if (run_dir / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+        engine.write_text(FAKE_ENGINE)
+        engine.chmod(0o755)
+        got = core.tick(config, state, registry, at(0, "21:05"), dry_run=False)
+        fires = [d for d in got if d.action == "fire"]
+        check(len(fires) == 1 and "claude-sonnet-5-5" in fires[0].reason, f"next model not launched: {got}")
+        check(state.get("failures", {}).get("proj/worker") is None, f"a window failure counted as a retry: {state.get('failures')}")
+        mark = state["exhausted"]["proj/worker"]["claude/claude-opus-5-5"]
+        check(mark["until"] > at(0, "21:05").isoformat(), f"mark missing a hold: {mark}")
+        meta = json.loads((run_dir / "meta.json").read_text())
+        check(meta.get("limit") == "window", f"run record did not say window: {meta}")
+
+    # A prompt that is too long is an ordinary retry of the same model, not a switch.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {
+            "triggerState": "ready", "model": "claude-opus-5-5",
+            "fallbacks": "claude/claude-sonnet-5-5",
+        }})
+        (root / ".ana" / "issues" / "0001-one.md").write_text(
+            "---\nid: \"0001\"\ntitle: One\nstate: ready\npriority: \"1\"\n---\n\n# 0001 \u2014 One\n")
+        script = tmp / "budget"
+        script.write_text("#!" + sys.executable + "\nprint('available')\n")
+        script.chmod(0o755)
+        config["budget"] = [str(script)]
+        engine = Path(config["engines"]["claude"][0])
+        engine.write_text(
+            "#!" + sys.executable + "\n"
+            "import sys\n"
+            "sys.stdin.read()\n"
+            "sys.stderr.write('prompt is too long\n')\n"
+            "raise SystemExit(1)\n"
+        )
+        engine.chmod(0o755)
+        state = core.empty_state()
+        core.tick(config, state, registry, at(0, "21:00"), dry_run=False)
+        run_dir = Path(state["running"][0]["runDir"])
+        for _ in range(50):
+            if (run_dir / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+        got = core.tick(config, state, registry, at(0, "21:05"), dry_run=False)
+        check(state.get("failures", {}).get("proj/worker", {}).get("count") == 1, f"too-long was not one failure: {state.get('failures')}")
+        check(not any(d.action == "fire" for d in got), f"too-long switched models: {got}")
+        check(len(state.get("running", [])) == 0, f"a second run was dispatched: {state.get('running')}")
+
+
 def test_dispatch_and_reap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -1663,6 +1738,7 @@ def main() -> None:
     test_budget_answer()
     test_choose_launch()
     test_dispatch_uses_fallback()
+    test_window_failure_tries_the_next_model()
     test_dispatch_and_reap()
     test_codex_engine()
     test_edit_claude_folders_opt_in()
