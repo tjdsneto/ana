@@ -1,5 +1,5 @@
 {
   "name": "ana-learnings",
-  "version": "1.3.5",
+  "version": "1.3.6",
   "description": "When a session stops, record the lesson in the learnings file and count it in the mistakes file. Keeps autopilot agents from changing ana agents, ana skills, or a project's Claude, Codex and Cursor agents and skills (agent-guard)."
 }
