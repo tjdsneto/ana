@@ -91,20 +91,22 @@ export async function ingestLog(db: Db, logPath: string): Promise<{ inserted: nu
 export async function upsertRun(db: Db, run: RunRecord): Promise<boolean> {
 	const m = run.meta
 	const res = await db.query(
-		`INSERT INTO runs (run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		`INSERT INTO runs (run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 		 ON CONFLICT (run_dir) DO UPDATE SET
 			project = EXCLUDED.project, agent = EXCLUDED.agent, name = EXCLUDED.name, session_id = EXCLUDED.session_id,
 			trig = EXCLUDED.trig, model = EXCLUDED.model, started = EXCLUDED.started, ended = EXCLUDED.ended,
-			exit_code = EXCLUDED.exit_code, outcome = EXCLUDED.outcome, usage = EXCLUDED.usage, inbox_post = EXCLUDED.inbox_post
+			exit_code = EXCLUDED.exit_code, outcome = EXCLUDED.outcome, usage = EXCLUDED.usage, inbox_post = EXCLUDED.inbox_post,
+			looked_at = EXCLUDED.looked_at
 		 WHERE (runs.project, runs.agent, runs.name, runs.session_id, runs.trig, runs.model, runs.started, runs.ended,
-				runs.exit_code, runs.outcome, runs.usage, runs.inbox_post)
+				runs.exit_code, runs.outcome, runs.usage, runs.inbox_post, runs.looked_at)
 			IS DISTINCT FROM (EXCLUDED.project, EXCLUDED.agent, EXCLUDED.name, EXCLUDED.session_id, EXCLUDED.trig,
 				EXCLUDED.model, EXCLUDED.started, EXCLUDED.ended, EXCLUDED.exit_code, EXCLUDED.outcome, EXCLUDED.usage,
-				EXCLUDED.inbox_post)`,
+				EXCLUDED.inbox_post, EXCLUDED.looked_at)`,
 		[
 			run.runDir, run.project, run.agent, run.name, m.sessionId ?? null, m.trigger ?? null, m.model ?? null,
 			m.started ?? null, m.ended ?? null, run.exitCode, run.outcome, m.usage ?? null, m.inboxPost ?? null,
+			run.lookedAt,
 		],
 	)
 	return (res.rowCount ?? 0) > 0

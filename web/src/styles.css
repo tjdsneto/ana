@@ -324,6 +324,18 @@ code,
 .list li + li {
 	border-top: 1px solid var(--line);
 }
+.row-with-action {
+	display: flex;
+	align-items: center;
+}
+.row-with-action .row-link {
+	flex: 1;
+	min-width: 0;
+}
+.row-with-action .button-quiet {
+	flex: none;
+	margin-right: 8px;
+}
 /* A list row that is not a link: the same layout, no hover. */
 .row-static,
 .row-link {

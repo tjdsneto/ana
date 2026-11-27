@@ -107,6 +107,7 @@ def main() -> None:
         "ana agent add",
         "ana claim",
         "ana service install",
+        "ana runs look",
     ):
         if needle not in command:
             fail(f"ana command section lost {needle}")

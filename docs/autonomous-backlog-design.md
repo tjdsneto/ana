@@ -163,7 +163,7 @@ This setup needs a web app of its own: the place to see what the daemon is doing
 | Log | The dispatch log, newest first, filterable; the answer to "why didn't X run?" |
 
 **First version (built 2026-11-24, http://localhost:8796):**
-- Read-only. A server ingests the dispatch log and each registered project's `.ana/runs/` into Postgres (database `ana`) every few seconds and NOTIFYs; a WebSocket relays that so open views refresh live. It also reads `state/state.json` for what is running now. The tables are a copy the server can rebuild; the files stay the source of truth.
+- Read-only, except marking a run looked at. The Now page and `ana runs look` write a `looked` file in the run folder; the run leaves Needs a look and stays in the history. A server ingests the dispatch log and each registered project's `.ana/runs/` into Postgres (database `ana`) every few seconds and NOTIFYs; a WebSocket relays that so open views refresh live. It also reads `state/state.json` for what is running now. The tables are a copy the server can rebuild; the files stay the source of truth.
 - A resumed run (a question to an agent) is charged only its share: the engine reports the session's running total.
 - Levers come next, and only through the command-line tool's own code paths so the app and the CLI cannot disagree: intensity override, run an agent now, stop a run, turn an agent or project on or off.
 - Private: localhost and the tailnet only, like the inbox.

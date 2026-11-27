@@ -26,6 +26,7 @@ export interface RunRow {
 	outcome: Outcome
 	usage: Usage | null
 	inbox_post: string | null
+	looked_at: string | null
 }
 
 export interface RunningRun {
@@ -134,6 +135,19 @@ export async function get<T>(path: string): Promise<T> {
 	if (!res.ok) {
 		const body = (await res.json().catch(() => ({}))) as { error?: string }
 		throw new Error(body.error ?? `${res.status} ${res.statusText}`)
+	}
+	return (await res.json()) as T
+}
+
+export async function post<T>(path: string, body: unknown): Promise<T> {
+	const res = await fetch(path, {
+		method: "POST",
+		headers: { accept: "application/json", "content-type": "application/json" },
+		body: JSON.stringify(body),
+	})
+	if (!res.ok) {
+		const payload = (await res.json().catch(() => ({}))) as { error?: string }
+		throw new Error(payload.error ?? `${res.status} ${res.statusText}`)
 	}
 	return (await res.json()) as T
 }

@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
-import { join } from "node:path"
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
+import { basename, join } from "node:path"
 
 // The only code that reads project folders. Everything it opens is built from a registered project's
 // root plus a name that matches a strict pattern, so a request can never walk outside `.ana/`.
@@ -91,6 +91,7 @@ export interface RunRecord {
 	meta: RunMeta
 	exitCode: string | null
 	outcome: Outcome
+	lookedAt: string | null
 }
 
 // Usage from the engine's JSON result, as the daemon reads it at reap (autopilot_core.run_usage). Runs
@@ -127,6 +128,7 @@ export function readRun(project: Project, name: string): RunRecord | null {
 	}
 	const exitText = readText(join(runDir, "exit_code"))
 	const exitCode = exitText === null ? null : exitText.trim()
+	const looked = readText(join(runDir, "looked"))
 	return {
 		runDir,
 		project: project.name,
@@ -135,7 +137,41 @@ export function readRun(project: Project, name: string): RunRecord | null {
 		meta,
 		exitCode,
 		outcome: runOutcome(meta, exitCode, existsSync(join(runDir, "report.md"))),
+		lookedAt: looked?.trim() || null,
 	}
+}
+
+// The mark that a run has been looked at. A sibling of meta.json, so the daemon's reap can rewrite
+// meta.json without clearing it. The same file `ana runs look` writes.
+export function markLooked(runDir: string): string {
+	const dir = realpathSync(runDir)
+	const name = basename(dir)
+	if (!RUN_NAME_RE.test(name) || !existsSync(join(dir, "meta.json"))) throw new Error(`no run at ${runDir}`)
+	const stamp = new Date().toISOString()
+	writeFileSync(join(dir, "looked"), `${stamp}\n`)
+	return stamp
+}
+
+// The run folder `runDir` names, when it is one registered project's `.ana/runs/<name>`. Anything else is refused.
+export function resolveRunDir(projects: Project[], runDir: string): string | null {
+	let dir: string
+	try {
+		dir = realpathSync(runDir)
+	} catch {
+		return null
+	}
+	const name = basename(dir)
+	if (!RUN_NAME_RE.test(name) || !existsSync(join(dir, "meta.json"))) return null
+	for (const project of projects) {
+		let runs: string
+		try {
+			runs = realpathSync(join(project.path, ".ana", "runs"))
+		} catch {
+			continue
+		}
+		if (dir === join(runs, name)) return dir
+	}
+	return null
 }
 
 export function listRunNames(project: Project): string[] {

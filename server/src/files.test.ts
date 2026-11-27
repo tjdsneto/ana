@@ -1,8 +1,8 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { hasRules, parseFrontmatter, readAgents, readProjectDetail, readProjectInfo, readRun, readRunDetail, runOutcome } from "./files.js"
+import { hasRules, markLooked, parseFrontmatter, readAgents, readProjectDetail, readProjectInfo, readRun, readRunDetail, resolveRunDir, runOutcome } from "./files.js"
 
 function project(): { name: string; path: string } {
 	const path = mkdtempSync(join(tmpdir(), "ana-files-"))
@@ -74,6 +74,13 @@ describe("readRun", () => {
 		expect(detail?.result).toBe("Plan written.")
 		expect(detail?.stderrTail?.split("\n")).toHaveLength(40)
 		for (const bad of ["../../etc", "20261124-100006-../x", "x", ""]) expect(readRun(p, bad)).toBeNull()
+		expect(readRun(p, "20261124-100006-project-manager")?.lookedAt).toBeNull()
+		const stamp = markLooked(join(p.path, ".ana", "runs", "20261124-100006-project-manager"))
+		expect(readRun(p, "20261124-100006-project-manager")?.lookedAt).toBe(stamp)
+		expect(resolveRunDir([p], join(p.path, ".ana", "runs", "20261124-100006-project-manager"))).toBe(
+			realpathSync(join(p.path, ".ana", "runs", "20261124-100006-project-manager")),
+		)
+		expect(resolveRunDir([p], join(p.path, ".ana"))).toBeNull()
 	})
 })
 

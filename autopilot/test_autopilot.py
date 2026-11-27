@@ -1162,6 +1162,10 @@ def test_run_list() -> None:
         check(got["running"][0]["outcome"] == "running" and got["running"][0]["trigger"] == "1 ready item", f"running row wrong: {got['running']}")
         check(got["running"][0]["items"] == ["0009"], f"a running run omitted its items: {got['running']}")
         check([r["name"] for r in got["needsLook"]] == ["20261126-140000-worker", "20261126-120000-worker"], f"needs a look wrong: {got['needsLook']}")
+        core.mark_looked(root / ".ana" / "runs" / "20261126-140000-worker", when)
+        looked = [r["name"] for r in core.list_runs(registry, state, limit=8, now=when)["needsLook"]]
+        check(looked == ["20261126-120000-worker"], f"a looked run stayed in needs a look: {looked}")
+        check("20261126-140000-worker" in [r["name"] for r in core.list_runs(registry, state, limit=8, now=when)["latest"]], "looking at a run removed it from the history")
         check(got["latest"][0]["items"] == ["0001"], f"a finished run omitted its items: {got['latest']}")
         (root / ".ana" / "issues" / "0004-kept.md").write_text(
             core.ana_items.dump({"id": "0004", "title": "kept", "state": "in-progress", "takenBy": "20261126-140000-worker"}, "\n"))
@@ -1255,6 +1259,32 @@ def test_take_records_the_issue() -> None:
         check(data["running"][0]["taken"] == ["0008", "0003"], f"the running line omitted the issues: {data['running']}")
         text = ana("runs", "--registry", str(registry), "--state", str(state_path), "--limit", "8")
         check("issue 0008, 0003" in text.stdout or "issues 0008, 0003" in text.stdout, f"the list did not name the issues: {text.stdout}")
+
+
+def test_runs_look() -> None:
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, _ = make_world(tmp, {"worker": {}})
+        write_run(root, "20261126-140000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T14:00:00",
+            "ended": "2026-11-26T14:02:00", "trigger": "1 ready item",
+        }, exit_code="0")
+        state_path = tmp / "state.json"
+        state_path.write_text(json.dumps({"running": []}))
+        out = subprocess.run(
+            [sys.executable, str(cli), "runs", "look", "proj/20261126-140000-worker", "--registry", str(registry), "--state", str(state_path)],
+            capture_output=True, text=True, timeout=20,
+        )
+        check(out.returncode == 0 and "looked" in out.stdout, f"ana runs look failed: {out.stdout}{out.stderr}")
+        check((root / ".ana" / "runs" / "20261126-140000-worker" / "looked").is_file(), "the looked mark was not written")
+        listed = subprocess.run(
+            [sys.executable, str(cli), "runs", "--json", "--registry", str(registry), "--state", str(state_path)],
+            capture_output=True, text=True, timeout=20,
+        )
+        data = json.loads(listed.stdout)
+        check(data["needsLook"] == [], f"a looked run still needs a look: {data['needsLook']}")
+        check(any(r["name"] == "20261126-140000-worker" for r in data["latest"]), "a looked run left the history")
 
 
 def test_issues_command() -> None:
@@ -1406,6 +1436,7 @@ def main() -> None:
     test_run_list()
     test_dispatch_log_names_items()
     test_take_records_the_issue()
+    test_runs_look()
     test_issues_command()
     test_ana_command_path()
     test_ana_runs_command()

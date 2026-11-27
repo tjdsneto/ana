@@ -23,7 +23,7 @@ Show the state of the autopilot daemon and of every agent it dispatched, so noth
 
 ## Capabilities and Constraints
 
-- Read-only in the first version. Levers (intensity override, run now, stop a run, turn agents on and off) come later through the autopilot CLI's own code paths.
+- Read-only, except marking a run looked at. That records a `looked` file in the run folder, the same mark as `ana runs look`, and the run leaves Needs a look while staying in the history. Other levers (intensity override, run now, stop a run, turn agents on and off) come later through the autopilot CLI's own code paths.
 - Views: Now, Runs, Run, Agents, Log.
 - Terminology: project, agent, run, intensity, slot, outcome (running, finished, failed, lost), decision (fire, wait, skip, baseline).
 

@@ -1,10 +1,11 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
 import type { Config } from "./config.js"
 import type { Db } from "./db.js"
-import { projectEnabled, readAgents, readJson, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRunDetail, RUN_NAME_RE } from "./files.js"
+import { notify } from "./db.js"
+import { markLooked, projectEnabled, readAgents, readJson, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRunDetail, resolveRunDir, RUN_NAME_RE } from "./files.js"
 
-// The read API. Read-only by design (docs/autonomous-backlog-design.md 10b): levers come later, through
-// the autopilot CLI's own code paths.
+// The read API, plus one write: marking a run looked at. That write records the same `looked` file as
+// `ana runs look`, under a registered project's run folder. Other levers stay on the CLI.
 
 interface DaemonState {
 	override?: { intensity: string; until: string | null } | null
@@ -50,7 +51,7 @@ export async function runs(db: Db, url: URL): Promise<Json> {
 		where.push(`${column} = $${args.length}`)
 	}
 	args.push(limitOf(url, 100, 500))
-	const sql = `SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post
+	const sql = `SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at
 		FROM runs ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY started DESC NULLS LAST, name DESC LIMIT $${args.length}`
 	return (await db.query(sql, args)).rows
 }
@@ -145,10 +146,53 @@ function send(res: ServerResponse, status: number, body: unknown): void {
 	res.end(JSON.stringify(body))
 }
 
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+	const chunks: Buffer[] = []
+	for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+	const text = Buffer.concat(chunks).toString("utf8")
+	if (!text.trim()) return {}
+	return JSON.parse(text) as unknown
+}
+
+async function look(config: Config, db: Db, req: IncomingMessage): Promise<Json> {
+	const body = await readJsonBody(req)
+	const requested = body && typeof body === "object" && Array.isArray((body as { runDirs?: unknown }).runDirs)
+		? (body as { runDirs: unknown[] }).runDirs.filter((d): d is string => typeof d === "string")
+		: []
+	if (requested.length === 0) return { error: "name the runs" }
+	const projects = readRegistry(config.registry)
+	const looked: { runDir: string; lookedAt: string }[] = []
+	const missing: string[] = []
+	for (const runDir of requested) {
+		const dir = resolveRunDir(projects, runDir)
+		if (!dir) {
+			missing.push(runDir)
+			continue
+		}
+		const lookedAt = markLooked(dir)
+		looked.push({ runDir: dir, lookedAt })
+		await db.query("UPDATE runs SET looked_at = $1 WHERE run_dir = $2 OR run_dir = $3", [lookedAt, runDir, dir])
+	}
+	if (looked.length) await notify(db, "looked")
+	return { looked, missing }
+}
+
 // Returns false when the request is not an API route, so the caller can serve the web app.
 export async function handle(config: Config, db: Db, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
 	const url = new URL(req.url ?? "/", "http://localhost")
 	if (!url.pathname.startsWith("/api/")) return false
+	if (req.method === "POST" && url.pathname === "/api/runs/look") {
+		try {
+			const result = await look(config, db, req)
+			const missing = (result as { missing?: string[] }).missing ?? []
+			const looked = (result as { looked?: unknown[] }).looked ?? []
+			if ("error" in (result as object) && looked.length === 0) send(res, 400, result)
+			else send(res, missing.length && looked.length === 0 ? 404 : 200, result)
+		} catch (err) {
+			send(res, 400, { error: (err as Error).message })
+		}
+		return true
+	}
 	if (req.method !== "GET") {
 		send(res, 405, { error: "read-only" })
 		return true

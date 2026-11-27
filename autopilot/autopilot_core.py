@@ -503,10 +503,20 @@ def run_taken(run_dir: Path) -> list[str]:
     return _taken_by(root, path.name) if root is not None else []
 
 
+def mark_looked(run_dir: Path, now: datetime | None = None) -> str:
+    """Record that this run has been looked at. The file is the mark; reap does not rewrite it."""
+    run_dir = Path(run_dir)
+    if not (run_dir / "meta.json").is_file():
+        raise AutopilotError(f"no run at {run_dir}")
+    stamp = (now or datetime.now()).isoformat(timespec="seconds")
+    (run_dir / "looked").write_text(stamp + "\n")
+    return stamp
+
+
 def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None = None) -> dict:
     """Running runs, the ones that need a look, then the newest finished ones.
 
-    Needs a look: failed or lost, started within the last day. A run the daemon still
+    Needs a look: failed or lost, started within the last day, and not yet marked looked. A run the daemon still
     lists is not repeated. A folder with no exit and no end stays out until it ends.
     """
     moment = now or datetime.now()
@@ -553,7 +563,7 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
             started = datetime.fromisoformat(row["started"])
         except ValueError:
             continue
-        if timedelta(0) <= moment - started < timedelta(days=1):
+        if timedelta(0) <= moment - started < timedelta(days=1) and not (Path(row["runDir"]) / "looked").is_file():
             needs.append(row)
     return {"needsLook": needs, "running": running, "latest": finished[:limit]}
 
