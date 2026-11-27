@@ -1040,11 +1040,21 @@ def test_ask_resumes_latest_session() -> None:
             if (Path(run["runDir"]) / "exit_code").is_file():
                 break
             time.sleep(0.1)
+        bomb = tmp / "budget-bomb"
+        called = tmp / "budget-called"
+        bomb.write_text(
+            "#!" + sys.executable + "\n"
+            "open(" + repr(str(called)) + ", 'w').write('called\n')\n"
+            "raise SystemExit('ask must not call budget')\n"
+        )
+        bomb.chmod(0o755)
+        config["budget"] = [str(bomb)]
         code, answer, run_dir = core.ask(config, agent, "Why is 0062 above 0071?", datetime.now())
         out = json.loads(answer)
         check(code == 0 and out["prompt"] == "Why is 0062 above 0071?", f"question did not reach the engine: {out}")
         check(f"--resume {run['sessionId']}" in out["args"], f"latest session not resumed: {out['args']}")
         check("--model opus" in out["args"] and "--allowedTools Read Edit(.ana/**)" in out["args"], f"agent's model and tools not kept: {out['args']}")
+        check(not called.is_file(), "ask called the budget tool")
         check("--dangerously-skip-permissions" not in out["args"], "ask turned permission checks off")
         check("--disallowedTools" in out["args"] and out["env"].get("ANA_AGENT") == "project-manager", f"ask lost the definition guard: {out}")
         check(out["env"].get("ANA_SESSION_ID") == run["sessionId"] and out["env"].get("ANA_RUN_PID") == str(os.getpid()), f"ask run env incomplete: {out['env']}")
