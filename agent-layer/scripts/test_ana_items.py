@@ -65,6 +65,25 @@ def test_tag_list() -> None:
     check(quoted == ["bug", "cli"] and unquoted == ["bug", "cli"], f"quoted and unquoted differ: {quoted} {unquoted}")
 
 
+def test_tags_column() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "0002-two.md").write_text(ana_items.dump(
+            {"id": "0002", "title": "Two", "state": "ready", "tags": "bug, a|b"}, "\n"))
+        (d / "0009-nine.md").write_text(ana_items.dump(
+            {"id": "0009", "title": "Nine", "state": "backlog"}, "\n"))
+        (d / "closed-0001-one.md").write_text(ana_items.dump(
+            {"id": "0001", "title": "One", "state": "done", "tags": "bug, bug"}, "\n"))
+        ana_items.write_index(d)
+        text = (d / "index.md").read_text()
+        check("| # | Title | State | Assignee | Severity | Tags |" in text, f"header missing: {text}")
+        check("bug, a\\|b" in text, f"tag cell not escaped: {text}")
+        check("| backlog |  |  |  |" in text, f"empty tags cell missing: {text}")
+        open_part, closed_part = text.split("## Closed")
+        check(open_part.index("[0009]") < open_part.index("[0002]"), f"open rows not by id: {open_part}")
+        check("| done |  |  | bug |" in closed_part, f"duplicate tag kept: {closed_part}")
+
+
 def test_invalid() -> None:
     check(ana_items.invalid_reason({"id": "7", "title": "t", "state": "ready"}) is not None, "short id accepted")
     check(ana_items.invalid_reason({"id": "0007", "title": "t", "state": "open"}) is not None, "unknown state accepted")
@@ -293,6 +312,7 @@ def main() -> None:
     test_review_mode()
     test_round_trip()
     test_tag_list()
+    test_tags_column()
     test_invalid()
     test_index_keeps_hand_text()
     test_new_item_and_duplicates()

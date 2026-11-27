@@ -129,12 +129,14 @@ def index_tables(entries: list[tuple[Path, dict[str, str]]]) -> str:
         rows = [(p, m) for p, m in entries if belongs(m["state"])]
         rows.sort(key=lambda pm: pm[1]["id"], reverse=True)
         out.append(f"## {heading}\n")
-        out.append("| # | Title | State | Assignee | Severity |")
-        out.append("|---|---|---|---|---|")
+        out.append("| # | Title | State | Assignee | Severity | Tags |")
+        out.append("|---|---|---|---|---|---|")
         for path, meta in rows:
+            tags = ", ".join(tag_list(meta.get("tags")))
             out.append(
                 f"| [{meta['id']}]({path.name}) | {_cell(meta['title'])} "
-                f"| {meta['state']} | {_cell(meta.get('assignee', ''))} | {_cell(meta.get('severity', ''))} |"
+                f"| {meta['state']} | {_cell(meta.get('assignee', ''))} | {_cell(meta.get('severity', ''))} "
+                f"| {_cell(tags)} |"
             )
         out.append("")
     return "\n".join(out)
