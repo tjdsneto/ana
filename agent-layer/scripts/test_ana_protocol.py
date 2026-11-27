@@ -93,6 +93,24 @@ def main() -> None:
     if "todo.md" in start or "done.md" in start or "notes/" in start:
         fail("session-start section lists a todo, done, or notes file")
 
+    command = section(skill, "## The ana command")
+    for needle in (
+        "ana issues",
+        "--state ready,in-progress",
+        "ana issue working",
+        "ana issue take",
+        "ana issue hand-over",
+        "ana runs",
+        "--poll",
+        "ana status",
+        "ana intensity",
+        "ana agent add",
+        "ana claim",
+        "ana service install",
+    ):
+        if needle not in command:
+            fail(f"ana command section lost {needle}")
+
     for plugin in ("claude", "codex", "cursor"):
         link = ROOT / "plugins" / plugin / "skills" / "ana-project" / "SKILL.md"
         if link.resolve() != SKILL.resolve():

@@ -1,6 +1,6 @@
 ---
 name: ana-project
-description: Use when a project has a .ana directory, or when Tiago says "make this an ana project", "introduce ana here", or "add the ana protocol". The .ana directory marks an ana project. Its settings, learnings, and mistakes tell every agent how to treat that project.
+description: Use when a project has a .ana directory, when using the ana command, or when Tiago says "make this an ana project", "introduce ana here", or "add the ana protocol". The .ana directory marks an ana project. Its settings, learnings, and mistakes tell every agent how to treat that project. The ana command is documented here.
 ---
 
 # ana-project
@@ -152,6 +152,41 @@ python3 "$HOME/projects/ana/agent-layer/scripts/update-ana-projects" --apply
 ```
 
 The first command prints what an update would change. `--apply` performs those changes. They are the same additions `apply-ana-project` makes. Learnings, mistakes, memory, and an existing `CLAUDE.md` stay as they are. `settings.json` gains no keys.
+
+## The ana command
+
+`ana` is the command for an ana project and for the daemon that runs them. `./agent-layer/install` links `~/.local/bin/ana` to `cli/ana`. Run it inside a project and it uses the nearest `.ana` above the current folder. On `ana issue`, `--dir` is the issues folder. On `ana issues` and `ana agent add`, `--dir` is the project root. Flags for the daemon (`--config`, `--state`, `--registry`) come after the verb.
+
+A run the daemon started already has `ANA_AGENT` and `ANA_RUN_DIR`. `take`, `hand-over`, and `working` read those, so a run passes no `--as` and no `--run`.
+
+### Issues
+
+`ana issues` lists the open issues, leaving out `done` and `deferred`. The order is ready, in-progress, review, blocked, split, backlog, proposed, and within a state the lowest `priority` number, then the lowest id. A line is `id  state  assignee  title`. The assignee is who a ready item waits for, and the agent handling an in-progress one. `--state` keeps only the named states: repeat the flag, or comma-separate them (`--state ready,in-progress`). Any state is valid, including `done` and `deferred`.
+
+| Command | What it does |
+|---|---|
+| `ana issue new <slug> "<title>"` | Creates the next id under the lock. `--state` defaults to backlog, `--severity` is optional, `--parent <id>` files a part and turns the parent into `split`, `--assignee` names who a ready item waits for. Fill the body after. |
+| `ana issue index` | Rewrites the generated tables in `index.md`. Fails, naming the files, when two files share an id. |
+| `ana issue close <id>` | Sets `done` and renames the file to `closed-`. The last open part closes its parent too. Inside a run, records the id on that run. |
+| `ana issue take <id>` | A ready item becomes `in-progress`, assigned to this agent, `takenBy` this run. Refuses an item that is not ready, or one assigned to someone else. Records the id on the run. |
+| `ana issue working <id>` | Records the id on this run and leaves the item as it is. A review or a ship calls it once the item is chosen. |
+| `ana issue hand-over <id> --to <agent\|back\|human>` | Hands the item on. `back` returns it to `handedBy`. `--to human` needs `--inbox <entry>`, the question that asks Tiago. |
+
+### Runs
+
+`ana runs` prints three sections: needs a look (failed or lost, started in the last day), what is running, and the newest finished runs (`--limit`, default 8). A line names the issue the run took, after `take`, `working`, or `close` recorded it. `--poll` prints again only when the list changes, every `--interval` seconds (default 2). `--json` prints one object, or one object per line while polling. Ctrl-C stops a poll.
+
+`ana status` prints the intensity, the running runs, and which projects and agents are on. `ana run <project> <agent>` starts that agent now, ignoring the schedule and the intensity; `--dry-run` decides without starting. `ana ask <project> <agent> "<question>"` resumes that agent's latest session; with no question it reads stdin. `ana tick` is one dispatch pass, and `--dry-run` only decides. The login service starts `autopilot/autopilot daemon`. `ana daemon` is that same loop. `ana service install` restarts the service after a change to the daemon or the item, registry, or rules code; `uninstall` and `print` are the other actions.
+
+`ana intensity <off|low|medium|high|auto>` sets the manual lever. `--for 30m`, `--for 2h`, or `--for 1d` returns to the schedule when it ends. `auto` returns now.
+
+### Agents, claim, and the registry
+
+`ana agent templates` lists the templates. `ana agent add <name>` copies one into this project, turned off, and records the origin in `template.json`. `ana agent install <project> <file>` copies an agent file into a registered project (`--name` overrides the name). `ana agent rename <project> <old> <new>` renames an agent, its runs, and the daemon's record of it. A run the daemon started cannot install or rename an agent.
+
+`ana skills sync [project]` installs each of that project's agents as a subagent. With no project, it syncs every registered project. `ana index <project>` regenerates one project's issue index, by its registry name. `ana scan` finds `.ana` projects under `~/projects` and records them; `--base` names another directory.
+
+Inside a run whose agent has `devEnv`, `ana claim <dir> --task "<what>"` claims a runnable directory (`--branch` optional) and `ana release <dir>` gives it back.
 
 ## Scripts
 
