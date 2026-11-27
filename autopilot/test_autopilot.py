@@ -1719,6 +1719,106 @@ def test_issues_command() -> None:
         check(bad.returncode != 0 and "nope" in bad.stderr, f"a bad state was accepted: {bad.stdout}{bad.stderr}")
 
 
+def test_issue_tags() -> None:
+    cli = HERE.parent / "cli" / "ana"
+
+    def world(tmp: Path):
+        root, _, _ = make_world(tmp, {"worker": {}})
+        issues = root / ".ana" / "issues"
+
+        def item(item_id: str, title: str, **meta: str) -> None:
+            (issues / f"{item_id}-{title.split()[0].lower()}.md").write_text(
+                core.ana_items.dump({"id": item_id, "title": title, **meta}, "\n"))
+
+        def run(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(cli), *args], cwd=root, capture_output=True, text=True, timeout=20)
+
+        return item, run
+
+    with tempfile.TemporaryDirectory() as t:
+        item, run = world(Path(t))
+        item("0002", "Fix the filter", state="ready", assignee="worker", tags="bug, cli")
+        item("0004", "Index column", state="backlog", tags="bug")
+        item("0003", "Other work", state="in-progress", assignee="worker")
+        item("0007", "shipped", state="done", tags="bug")
+
+        listed = run("issues", "--tag", "bug,cli")
+        check(listed.returncode == 0 and listed.stdout == (
+            "0002  ready  worker  Fix the filter\n"
+            "0004  backlog  Index column\n"
+        ), f"comma filter wrong: {listed.stdout}{listed.stderr}")
+        repeated = run("issues", "--tag", "bug", "--tag", "cli")
+        check(repeated.stdout == listed.stdout, f"repeated flag differed: {repeated.stdout}")
+        check("0007" not in listed.stdout, f"a done item matched a tag: {listed.stdout}")
+        done = run("issues", "--state", "done", "--tag", "bug")
+        check(done.returncode == 0 and done.stdout == "0007  done  shipped\n", f"state plus tag wrong: {done.stdout}{done.stderr}")
+
+        grouped = run("issues", "--group", "tag")
+        check(grouped.returncode == 0 and grouped.stdout == (
+            "bug\n"
+            "0002  ready  worker  Fix the filter\n"
+            "0004  backlog  Index column\n"
+            "\n"
+            "cli\n"
+            "0002  ready  worker  Fix the filter\n"
+            "\n"
+            "untagged\n"
+            "0003  in-progress  worker  Other work\n"
+        ), f"grouping wrong: {grouped.stdout!r} {grouped.stderr}")
+        filtered = run("issues", "--tag", "bug", "--group", "tag")
+        check(filtered.returncode == 0 and filtered.stdout == (
+            "bug\n"
+            "0002  ready  worker  Fix the filter\n"
+            "0004  backlog  Index column\n"
+            "\n"
+            "cli\n"
+            "0002  ready  worker  Fix the filter\n"
+        ), f"filter then group dropped a tag or kept untagged: {filtered.stdout!r}")
+
+        empty = run("issues", "--group", "tag", "--tag", "missing")
+        check(empty.returncode == 0 and empty.stdout == "none\n", f"empty group was not none: {empty.stdout!r}{empty.stderr}")
+        blank = run("issues", "--tag", "bug,")
+        check(blank.returncode != 0 and "tag is empty" in blank.stderr, f"empty tag accepted: {blank.stdout}{blank.stderr}")
+        bad = run("issues", "--group", "nope")
+        check(bad.returncode != 0 and "group 'nope' is not one of tag" in bad.stderr, f"bad group accepted: {bad.stdout}{bad.stderr}")
+        missing_cmd = run("issue", "tag")
+        check(missing_cmd.returncode != 0, f"a tag-writing command exists: {missing_cmd.stdout}{missing_cmd.stderr}")
+        help_out = run("--help")
+        check("[--tag bug,cli]" in help_out.stdout and "[--group tag]" in help_out.stdout, f"help line missing flags: {help_out.stdout}")
+
+    with tempfile.TemporaryDirectory() as t:
+        item, run = world(Path(t))
+        item("0010", "upper", state="backlog", tags="Bug")
+        item("0011", "lower", state="backlog", tags="bug")
+        out = run("issues", "--group", "tag")
+        check(out.stdout == "Bug\n0010  backlog  upper\n\nbug\n0011  backlog  lower\n", f"uppercase did not sort first: {out.stdout!r}")
+
+    with tempfile.TemporaryDirectory() as t:
+        item, run = world(Path(t))
+        item("0005", "named", state="backlog", tags="untagged")
+        item("0008", "late", state="backlog", tags="zzz")
+        item("0006", "bare", state="ready")
+        out = run("issues", "--group", "tag")
+        check(out.stdout == (
+            "untagged\n"
+            "0005  backlog  named\n"
+            "\n"
+            "zzz\n"
+            "0008  backlog  late\n"
+            "\n"
+            "untagged\n"
+            "0006  ready  bare\n"
+        ), f"catch-all merged with the tag or did not stay last: {out.stdout!r}")
+
+    with tempfile.TemporaryDirectory() as t:
+        item, run = world(Path(t))
+        item("0012", "odd", state="backlog", tags="Not A Slug")
+        plain = run("issues")
+        check(plain.returncode == 0 and "0012  backlog  odd" in plain.stdout, f"an odd tag hid the issue: {plain.stdout}{plain.stderr}")
+        matched = run("issues", "--tag", "Not A Slug")
+        check(matched.returncode == 0 and matched.stdout == "0012  backlog  odd\n", f"a non-slug tag did not match: {matched.stdout}{matched.stderr}")
+
+
 def test_ana_command_path() -> None:
     check(core.ANA_BIN == HERE.parent / "cli", f"ana command is not cli/: {core.ANA_BIN}")
     allow = " ".join(core.ANA_TOOLS)
@@ -1845,6 +1945,7 @@ def main() -> None:
     test_runs_look()
     test_engine_found_off_path()
     test_issues_command()
+    test_issue_tags()
     test_ana_command_path()
     test_ana_runs_command()
     test_ana_daemon_verbs()
