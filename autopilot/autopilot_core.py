@@ -267,13 +267,7 @@ def run_post(run: dict, meta: dict) -> dict:
     code = meta.get("exitCode")
     ok = code == "0" and report.strip() != ""
     # The engine's final message is written as a summary for Tiago; the report's first block may be a list.
-    result = ""
-    output = run_dir / "output.json"
-    if output.is_file():
-        try:
-            result = str(json.loads(output.read_text()).get("result") or "").strip()
-        except (json.JSONDecodeError, AttributeError):
-            result = ""
+    result = engine_result(run_dir)
     if ok and result:
         summary = result if len(result) <= 1500 else result[:1500].rstrip() + "…"
     elif report.strip():
@@ -517,8 +511,8 @@ def mark_looked(run_dir: Path, now: datetime | None = None) -> str:
 def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None = None) -> dict:
     """Running runs, the ones that need a look, then the newest finished ones.
 
-    Needs a look: failed or lost, started within the last day, and not yet marked looked. A run the daemon still
-    lists is not repeated. A folder with no exit and no end stays out until it ends.
+    Needs a look: failed or lost, started within the last day, and not yet marked looked.
+    A run the daemon still lists is not repeated. A folder with no exit and no end stays out until it ends.
     """
     moment = now or datetime.now()
     running = []
@@ -588,24 +582,78 @@ def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sle
         sleep(interval)
 
 
-def run_usage(run_dir: Path) -> dict | None:
-    """Tokens, cost, turns and duration from the engine's JSON result, when it wrote one."""
-    try:
-        out = json.loads((run_dir / "output.json").read_text())
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(out, dict) or "usage" not in out:
-        return None
-    usage = out.get("usage") or {}
+def _usage_dict(usage: dict, out: dict, turns, duration) -> dict:
     return {
         "inputTokens": usage.get("input_tokens", 0),
-        "cacheCreationTokens": usage.get("cache_creation_input_tokens", 0),
-        "cacheReadTokens": usage.get("cache_read_input_tokens", 0),
+        "cacheCreationTokens": usage.get("cache_creation_input_tokens", usage.get("cache_write_input_tokens", 0)),
+        "cacheReadTokens": usage.get("cache_read_input_tokens", usage.get("cached_input_tokens", 0)),
         "outputTokens": usage.get("output_tokens", 0),
-        "costUsd": out.get("total_cost_usd"),
-        "turns": out.get("num_turns"),
-        "durationMs": out.get("duration_ms"),
+        "costUsd": out.get("total_cost_usd", usage.get("cost_usd")),
+        "turns": out.get("num_turns") if turns is None else turns,
+        "durationMs": out.get("duration_ms") if duration is None else duration,
     }
+
+
+def run_usage(run_dir: Path) -> dict | None:
+    """Tokens, cost, turns and duration from the engine's JSON result, when it wrote one.
+
+    Claude writes one JSON object. Codex writes one JSON object per line; the last completed turn carries the usage.
+    """
+    try:
+        text = (run_dir / "output.json").read_text()
+    except OSError:
+        return None
+    try:
+        out = json.loads(text)
+    except json.JSONDecodeError:
+        out = None
+    if isinstance(out, dict) and isinstance(out.get("usage"), dict):
+        return _usage_dict(out["usage"], out, None, None)
+    last, turns = None, 0
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("type") == "turn.completed" and isinstance(row.get("usage"), dict):
+            last, turns = row, turns + 1
+    if last is None:
+        return None
+    return _usage_dict(last["usage"], last, turns, None)
+
+
+def codex_thread_id(run_dir: Path) -> str | None:
+    """The session id Codex assigned, from its `thread.started` event. Claude's result has none."""
+    try:
+        lines = (run_dir / "output.json").read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("type") == "thread.started" and row.get("thread_id"):
+            return str(row["thread_id"])
+    return None
+
+
+def engine_result(run_dir: Path) -> str:
+    """The engine's final message: Codex's last-message file, or the `result` field of Claude's JSON."""
+    last = run_dir / "last_message.md"
+    try:
+        text = last.read_text().strip()
+    except OSError:
+        text = ""
+    if text:
+        return text
+    try:
+        parsed = json.loads((run_dir / "output.json").read_text())
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return ""
+    if isinstance(parsed, dict):
+        return str(parsed.get("result") or "").strip()
+    return ""
 
 
 def log_event(config: dict | None, event: dict) -> None:
@@ -636,6 +684,10 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
             code = exit_file.read_text().strip() if exit_file.is_file() else None
             meta.setdefault("ended", datetime.now().isoformat(timespec="seconds"))
             meta["exitCode"] = code
+            thread_id = codex_thread_id(run_dir)
+            if thread_id:
+                meta["sessionId"] = thread_id
+                run["sessionId"] = thread_id
             usage = run_usage(run_dir)
             if usage:
                 meta["usage"] = usage
@@ -729,8 +781,9 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None) -> 
         extra += (f"\n## This run\n\nYou were started for {'item' if len(items) == 1 else 'items'} {', '.join(items)}, "
                   "waiting for you now. Your prompt says how to choose among them.\n")
     if agent.flag("editClaudeFolders"):
-        extra = ("\nYou may edit files under the project's `.claude/skills`, `.claude/commands` and `.claude/agents` "
-                 "folders, with the Edit or Write tool only: Bash writes there are refused.\n")
+        extra = ("\nYou may edit a nested `.claude/skills`, `.claude/commands` or `.claude/agents` folder inside the "
+                 "repo (a craft skill), with the Edit or Write tool only. The project's own Claude, Codex and Cursor "
+                 "agents and skills stay closed, and Bash writes there are refused.\n")
     if agent.flag("devEnv"):
         extra += (f"\n## Claiming a runnable dir\n\nClaim a runnable dir (a main checkout) with `ana claim <dir> --task \"<what>\"` "
                   f"(add `--branch <branch>` when you test one), and free it with `ana release <dir>` as soon as you are done, "
@@ -749,9 +802,6 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None) -> 
                   f"6. `ana release <dir>`. It refuses while the checkout is not back where you claimed it.\n\n"
                   "Never merge, push or commit there. If you cannot restore it, say so first in your report; when the run "
                   "ends with the checkout elsewhere, Tiago gets an urgent inbox entry.\n")
-    if not agent.flag("mayMerge"):
-        extra += ("\nYou may not merge or push (`git merge`, `git push`, `gh pr merge`); only the project's shipper does. "
-                  "A hook refuses them.\n")
     paste = agent.meta.get("engine", "claude") != "claude"
     return Template(PREAMBLE.read_text()).safe_substitute(
         agent=agent.name, project=agent.project, root=agent.root, agent_file=agent.path, run_dir=run_dir,
@@ -762,31 +812,41 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None) -> 
 
 
 def guard_rules(agent: Agent) -> list[str]:
-    """Deny rules for every agent definition in the project: an ana agent never changes its own or a fellow
-    agent's definition (its agent.md, and the subagents generated from it), nor the boundaries. They hold in every permission
-    mode. The ana plugin's agent-guard hook enforces the same rule for sessions the autopilot did not
-    start, and covers Bash as well."""
+    """Deny rules for the only paths an autopilot agent may not change: ana agents, ana skills, and this
+    project's Claude, Codex and Cursor agents and skills. Edit, Write and MultiEdit. They hold in every
+    permission mode. The agent-guard hook covers Bash and the same paths. Further denies are added when a
+    run shows they are needed."""
     root = f"//{str(agent.root.resolve()).lstrip('/')}"
-    rules = [f"Edit({root}/.ana/agents/*/agent.md)", f"Edit({root}/.ana/boundaries.md)", f"Edit({root}/{RULES})"]
-    for other in load_agents(agent.project, agent.root):
-        rules += [f"Edit({root}/.claude/agents/{other.name}.md)", f"Edit({root}/.codex/agents/{other.name}.toml)"]
+    # The project root, its main checkout, and a worktree. A nested package's own .claude is not listed.
+    bases = ["", "/repo", "/repo-wt/*"]
+    tails = [
+        ".ana/agents/**/agent.md", ".ana/agents/**/SKILL.md",
+        ".claude/agents/**", ".claude/skills/**",
+        ".codex/agents/**", ".codex/skills/**",
+        ".cursor/agents/**", ".cursor/skills/**",
+        ".agents/skills/**",
+        "agent-layer/skills/**", "agent-layer/plugins/**/skills/**",
+    ]
+    edits = [f"Edit({root}{base}/{tail})" for base in bases for tail in tails]
+    rules = list(edits)
+    for tool in ("Write", "MultiEdit"):
+        rules += [rule.replace("Edit(", f"{tool}(", 1) for rule in edits]
     return rules
 
 
 RUN_ENV = ("ANA_SESSION_ID", "ANA_RUN_DIR", "ANA_RUN_PID")
 
 
-def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None = None) -> dict:
+def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None = None, items: list[str] | None = None) -> dict:
     """The environment of an autopilot run: names the agent for the ana plugin's agent-guard hook, passes
     the agent's opt-in to edit the project's .claude/skills|commands|agents folders, and names the run's
-    session and folder for `autopilot claim`. ANA_RUN_PID is set by whoever owns the run's process."""
+    session and folder for `autopilot claim`. ANA_RUN_PID is set by whoever owns the run's process.
+    AGENT_REGISTRY_TITLE is the board name, since a headless run has no session title of its own."""
     env = {**os.environ, "ANA_AGENT": agent.name, "ANA_PROJECT": agent.project, "ANA_ROOT": str(agent.root)}
     for key in ("ANA_EDIT_CLAUDE_FOLDERS", "ANA_NO_MERGE", *RUN_ENV):
         env.pop(key, None)  # never inherited from whoever started the daemon
     if agent.flag("editClaudeFolders"):
         env["ANA_EDIT_CLAUDE_FOLDERS"] = "1"
-    if not agent.flag("mayMerge"):
-        env["ANA_NO_MERGE"] = "1"  # the agent-guard refuses git merge, git push and gh pr merge
     # `autopilot claim` / `release` by their bare name, as an agent's prompt may write them.
     # `ana issue take` / `hand-over` by their bare name too.
     path = [p for p in env.get("PATH", "").split(os.pathsep) if p and p not in (str(HERE), str(ANA_BIN))]
@@ -795,17 +855,16 @@ def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None 
         env["ANA_SESSION_ID"] = session_id
     if run_dir:
         env["ANA_RUN_DIR"] = str(run_dir)
+    title = agent.name
+    if items:
+        title = f"{agent.name} · {', '.join(items)}"
+    env["AGENT_REGISTRY_TITLE"] = title[:80]
     return env
 
 
 # ---------- claiming a runnable dir (Watts's dev-env) ----------
 
 CLI = HERE / "autopilot"
-
-
-# Denied to every agent without `mayMerge: true`. Prefix rules catch the plain forms; the agent-guard hook
-# (ANA_NO_MERGE) parses the rest, such as `git -C repo merge`.
-NO_MERGE_RULES = ["Bash(git merge:*)", "Bash(git push:*)", "Bash(gh pr merge:*)"]
 
 
 def dev_env_tools() -> list[str]:
@@ -1014,7 +1073,10 @@ def root_anchored(tools: list[str], root: Path) -> list[str]:
 
 
 def engine_options(agent: Agent) -> list[str]:
-    """Model, allowed tools and, for Claude, the definition deny rules; shared by a run and an ask."""
+    """Model, allowed tools and, for Claude, the definition deny rules; shared by a run and an ask.
+
+    Codex has no allow-list flag. Its model is passed by `launch_command`; its sandbox and approvals are its own config.
+    """
     opts: list[str] = []
     if agent.meta.get("model"):
         opts += ["--model", agent.meta["model"]]
@@ -1026,8 +1088,7 @@ def engine_options(agent: Agent) -> list[str]:
     ana_tools = ANA_TOOLS + (dev_env_tools() if agent.flag("devEnv") else [])
     opts += ["--allowedTools", *tools, *(t for t in ana_tools if t not in tools)]
     if agent.meta.get("engine", "claude") == "claude":
-        no_merge = [] if agent.flag("mayMerge") else NO_MERGE_RULES
-        opts += ["--disallowedTools", *guard_rules(agent), *no_merge]
+        opts += ["--disallowedTools", *guard_rules(agent)]
     return opts
 
 
@@ -1056,15 +1117,36 @@ def resolve_tool(name: str, home: Path | None = None) -> str:
     return name
 
 
-def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path, items: list[str] | None = None) -> list[str]:
+def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *, resume: bool, context: str) -> list[str]:
+    """The engine argv for a new run or an ask.
+
+    Claude takes a session id we choose, the allow-list, and the preamble as a system prompt. Codex (`codex exec`)
+    assigns the session id itself, takes the model only, and reads the prompt on stdin (the preamble is part of that
+    prompt, because Codex has no separate system-prompt flag that keeps its own instructions).
+    """
     engine = agent.meta.get("engine", "claude")
     base = [str(part) for part in config.get("engines", {}).get(engine) or []]
     if not base:
         raise AutopilotError(f"{agent.key}: engine {engine!r} is not configured")
     base[0] = resolve_tool(base[0])
-    cmd = [*base, "--session-id", session_id, *engine_options(agent)]
-    cmd += ["--append-system-prompt", run_context(agent, run_dir, items)]
+    if engine == "codex":
+        cmd = [*base]
+        if resume:
+            # `exec resume` has no `--color`. The other flags match `exec`.
+            cmd += ["resume", session_id, "--json", "--skip-git-repo-check"]
+        else:
+            cmd += ["--json", "--color", "never", "--skip-git-repo-check"]
+        if agent.meta.get("model"):
+            cmd += ["--model", agent.meta["model"]]
+        cmd += ["--output-last-message", str(Path(run_dir) / "last_message.md"), "-"]
+        return cmd
+    cmd = [*base, "--resume" if resume else "--session-id", session_id, *engine_options(agent)]
+    cmd += ["--append-system-prompt", context]
     return cmd
+
+
+def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path, items: list[str] | None = None) -> list[str]:
+    return launch_command(config, agent, session_id, run_dir, resume=False, context=run_context(agent, run_dir, items))
 
 
 def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: str, dry_run: bool,
@@ -1087,7 +1169,11 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     import subprocess
 
     run_dir.mkdir(parents=True, exist_ok=False)
-    (run_dir / "prompt.md").write_text(agent.prompt + "\n")
+    role = agent.prompt if agent.prompt.endswith("\n") else agent.prompt + "\n"
+    # Codex reads one prompt on stdin. The preamble goes in front of the role; Claude gets it as a system prompt.
+    if agent.meta.get("engine", "claude") == "codex":
+        role = f"{run_context(agent, run_dir, items)}\n\n# Your role\n\n{role}"
+    (run_dir / "prompt.md").write_text(role)
     meta = {**run, "engine": agent.meta.get("engine", "claude"), "model": agent.meta.get("model"), "command": cmd}
     save_json(run_dir / "meta.json", meta)
     # The engine starts in the project root, like `ask`: Claude Code resolves relative permission rules
@@ -1097,7 +1183,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     shell = 'ANA_RUN_PID=$$; export ANA_RUN_PID; "$@" < "$0/prompt.md" > "$0/output.json" 2> "$0/stderr.log"; echo $? > "$0/exit_code"'
     proc = subprocess.Popen(
         ["/bin/sh", "-c", shell, str(run_dir), *cmd],
-        cwd=agent.root, env=guard_env(agent, session_id, run_dir), start_new_session=True,
+        cwd=agent.root, env=guard_env(agent, session_id, run_dir, items), start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     run["pid"] = proc.pid
@@ -1143,16 +1229,11 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
     previous_dir, previous = found
     if not (previous_dir / "exit_code").is_file() and previous.get("pid") and pid_alive(previous["pid"]):
         raise AutopilotError(f"{agent.key} is still running ({previous_dir.name}); ask when it finishes")
-    session_id = previous["sessionId"]
+    session_id = codex_thread_id(previous_dir) or previous["sessionId"]
     engine = agent.meta.get("engine", "claude")
-    base = [str(part) for part in config.get("engines", {}).get(engine) or []]
-    if not base:
-        raise AutopilotError(f"{agent.key}: engine {engine!r} is not configured")
-    base[0] = resolve_tool(base[0])
-    cmd = [*base, "--resume", session_id, *engine_options(agent)]
-    cmd += ["--append-system-prompt", ASK_CONTEXT]
-
     run_dir = agent.root / ".ana" / "runs" / f"{now:%Y%m%d-%H%M%S}-{agent.name}"
+    # Refuse a missing engine before creating the folder. The last-message path does not need the folder yet.
+    cmd = launch_command(config, agent, session_id, run_dir, resume=True, context=ASK_CONTEXT)
     run_dir.mkdir(parents=True, exist_ok=False)
     (run_dir / "prompt.md").write_text(question.strip() + "\n")
     meta = {
@@ -1169,10 +1250,16 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
     })
     # Asked in the foreground: this process lives as long as the asked session, so it is the run's pid.
     env = {**guard_env(agent, session_id, run_dir), "ANA_RUN_PID": str(os.getpid())}
-    proc = subprocess.run(cmd, cwd=agent.root, env=env, input=question, capture_output=True, text=True)
+    # Codex has no system-prompt flag, so the ask context rides in front of the question. Claude gets it as a flag.
+    prompt = f"{ASK_CONTEXT}\n\n{question}" if engine == "codex" else question
+    proc = subprocess.run(cmd, cwd=agent.root, env=env, input=prompt, capture_output=True, text=True)
     (run_dir / "output.json").write_text(proc.stdout)
     (run_dir / "stderr.log").write_text(proc.stderr)
     (run_dir / "exit_code").write_text(f"{proc.returncode}\n")
+    thread_id = codex_thread_id(run_dir)
+    if thread_id:
+        session_id = thread_id
+        meta["sessionId"] = thread_id
     usage = run_usage(run_dir)
     # A resumed session reports its running total cost; this run cost the difference.
     previous_usage = run_usage(previous_dir)
@@ -1188,10 +1275,7 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
         "sessionId": session_id, "exitCode": str(proc.returncode),
         "outcome": "finished" if proc.returncode == 0 else "failed", "usage": usage,
     })
-    try:
-        answer = str(json.loads(proc.stdout).get("result") or "").strip() or proc.stdout.strip()
-    except (json.JSONDecodeError, AttributeError):
-        answer = proc.stdout.strip()
+    answer = engine_result(run_dir) or proc.stdout.strip()
     return proc.returncode, answer or proc.stderr.strip(), run_dir
 
 

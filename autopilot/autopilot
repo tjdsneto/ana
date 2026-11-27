@@ -103,7 +103,11 @@ def cmd_run(args, config, state) -> int:
     if args.dry_run:
         print("DRY RUN would launch:")
         cmd = core.build_command(config, agent, run["sessionId"], Path(run["runDir"]))
-        print("  " + shlex.join(cmd[:-1]) + " '<run context>'")
+        if agent.meta.get("engine", "claude") == "codex":
+            print("  " + shlex.join(cmd))
+            print("  prompt on stdin: the run preamble, then the role")
+        else:
+            print("  " + shlex.join(cmd[:-1]) + " '<run context>'")
     else:
         core.save_json(args.state, state)
         print(f"launched {agent.key} pid {run['pid']} session {run['sessionId']}")

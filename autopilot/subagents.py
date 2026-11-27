@@ -71,19 +71,25 @@ def render_claude(agent: core.Agent) -> str:
     lines = ["---", f"name: {agent.name}", f"description: {description(agent)}"]
     if tool_names(agent):
         lines.append(f"tools: {', '.join(tool_names(agent))}")
-    if agent.meta.get("model"):
+    # An OpenAI model is for Codex. Claude Code would refuse it, so a Claude subagent keeps a model only when
+    # the agent itself runs on Claude.
+    if agent.meta.get("model") and agent.meta.get("engine", "claude") == "claude":
         lines.append(f"model: {agent.meta['model']}")
     lines += ["---", "", f"<!-- {MARKER.format(name=agent.name)} -->", "", instructions(agent, paste_boundaries=False)]
     return "\n".join(lines)
 
 
 def render_codex(agent: core.Agent) -> str:
-    # A JSON string is a valid TOML basic string (same escapes). The model is left to Codex: the agent's
-    # model is a Claude model.
+    # A JSON string is a valid TOML basic string (same escapes). The model is set only when this agent runs on
+    # Codex; a Claude model is left for Claude to choose from.
+    model = ""
+    if agent.meta.get("engine") == "codex" and agent.meta.get("model"):
+        model = f"model = {json.dumps(agent.meta['model'])}\n"
     return (
         f"# {MARKER.format(name=agent.name)}\n"
         f"name = {json.dumps(agent.name)}\n"
         f"description = {json.dumps(description(agent), ensure_ascii=False)}\n"
+        f"{model}"
         f"developer_instructions = {json.dumps(instructions(agent, paste_boundaries=True), ensure_ascii=False)}\n"
     )
 

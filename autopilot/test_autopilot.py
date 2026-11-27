@@ -81,7 +81,7 @@ def test_intensity() -> None:
 
 FAKE_ENGINE = f"""#!{sys.executable}
 import json, os, sys
-env = {{k: v for k, v in os.environ.items() if k.startswith("ANA_")}}
+env = {{k: v for k, v in os.environ.items() if k.startswith("ANA_") or k.startswith("AGENT_REGISTRY_")}}
 print(json.dumps({{"args": " ".join(sys.argv[1:]), "prompt": sys.stdin.read().strip(), "cwd": os.getcwd(), "env": env}}))
 """
 
@@ -495,9 +495,15 @@ def test_dispatch_and_reap() -> None:
         check(Path(out["cwd"]).resolve() == root.resolve(), f"engine did not start in the project root: {out['cwd']}")
         # No agent may change an agent's definition: deny rules on every definition, and the guard's env.
         rooted = f"//{str(root.resolve()).lstrip('/')}"
-        check(f"--disallowedTools Edit({rooted}/.ana/agents/*/agent.md) Edit({rooted}/.ana/boundaries.md) Edit({rooted}/.claude/rules/ana.md) "
-              f"Edit({rooted}/.claude/agents/project-manager.md) "
-              f"Edit({rooted}/.codex/agents/project-manager.toml)" in out["args"], f"definition deny rules missing: {out['args']}")
+        for rule in (f"Edit({rooted}/.ana/agents/**/agent.md)", f"Edit({rooted}/.ana/agents/**/SKILL.md)",
+                     f"Edit({rooted}/.claude/agents/**)", f"Edit({rooted}/.claude/skills/**)",
+                     f"Edit({rooted}/.codex/agents/**)", f"Edit({rooted}/.cursor/agents/**)",
+                     f"Edit({rooted}/.cursor/skills/**)", f"Edit({rooted}/repo/.claude/agents/**)"):
+            check(rule in out["args"], f"protected-path deny rule missing: {rule}")
+        check(f"Write({rooted}/.ana/agents/**/agent.md)" in out["args"] and f"MultiEdit({rooted}/.claude/skills/**)" in out["args"],
+              f"write deny rules missing: {out['args']}")
+        check("boundaries.md" not in out["args"] and ".engine_env" not in out["args"] and "git merge" not in out["args"],
+              f"a dropped prohibition is still denied: {out['args']}")
         check(out["env"].get("ANA_AGENT") == "project-manager" and out["env"].get("ANA_PROJECT") == "proj", f"guard env missing: {out['env']}")
         check("ANA_EDIT_CLAUDE_FOLDERS" not in out["env"], f"claude folders opened without the agent opting in: {out['env']}")
         finished = core.reap(state)
@@ -505,6 +511,66 @@ def test_dispatch_and_reap() -> None:
         meta = json.loads((run_dir / "meta.json").read_text())
         check(meta["exitCode"] == "0" and meta["ended"] and meta["sessionId"] == run["sessionId"], f"meta not stamped: {meta}")
         check("inboxPost" not in meta, "posted to the inbox without an inbox command configured")
+
+
+def test_codex_engine() -> None:
+    """A Codex agent is launched with `codex exec`, the OpenAI model, and the preamble on stdin.
+
+    Claude's allow-list and session id are not passed. Codex prints the session id it assigned; reap keeps that.
+    """
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"project-manager": {
+            "engine": "codex", "model": "gpt-6-astra", "allowedTools": "Read", "_prompt": "assess the backlog"}})
+        config["engines"]["codex"] = [str(tmp / "fake-engine"), "exec"]
+        agent = core.find_agent(registry, "proj", "project-manager")
+        cmd = core.build_command(config, agent, "sid-we-chose", tmp / "run")
+        check(cmd[:2] == [str(tmp / "fake-engine"), "exec"], f"codex base wrong: {cmd}")
+        check("--allowedTools" not in cmd and "--session-id" not in cmd and "--disallowedTools" not in cmd
+              and "sid-we-chose" not in cmd, f"claude flags passed to codex: {cmd}")
+        check(cmd[cmd.index("--model") + 1] == "gpt-6-astra", f"model not passed: {cmd}")
+        check(cmd[-1] == "-" and cmd[cmd.index("--output-last-message") + 1] == str(tmp / "run" / "last_message.md"),
+              f"stdin or last-message path wrong: {cmd}")
+
+        state = core.empty_state()
+        run = core.dispatch(config, state, agent, datetime.now(), "manual", dry_run=False)
+        run_dir = Path(run["runDir"])
+        for _ in range(50):
+            if (run_dir / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+        out = json.loads((run_dir / "output.json").read_text())
+        check("assess the backlog" in out["prompt"] and str(run_dir) in out["prompt"], f"preamble or role missing: {out['prompt'][:400]}")
+        check("--model gpt-6-astra" in out["args"] and out["args"].rstrip().endswith("-"), f"launch args wrong: {out['args']}")
+        (run_dir / "output.json").write_text("\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "thread-1"}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 3, "cached_input_tokens": 1, "cache_write_input_tokens": 4, "output_tokens": 2}}),
+        ]) + "\n")
+        (run_dir / "last_message.md").write_text("the plan\n")
+        check(core.engine_result(run_dir) == "the plan", "last message not preferred")
+        check(core.run_usage(run_dir) == {
+            "inputTokens": 3, "cacheCreationTokens": 4, "cacheReadTokens": 1, "outputTokens": 2,
+            "costUsd": None, "turns": 1, "durationMs": None,
+        }, f"codex usage wrong: {core.run_usage(run_dir)}")
+        core.reap(state)
+        meta = json.loads((run_dir / "meta.json").read_text())
+        check(meta["sessionId"] == "thread-1", f"codex thread id not kept: {meta.get('sessionId')}")
+
+        code, answer, asked = core.ask(config, agent, "why this order?", datetime.now() + timedelta(seconds=1))
+        asked_out = json.loads((asked / "output.json").read_text())
+        check(code == 0 and "why this order?" in asked_out["prompt"] and "Tiago is asking" in asked_out["prompt"],
+              f"ask prompt wrong: {asked_out['prompt'][:300]}")
+        check("resume thread-1" in asked_out["args"] and "--model gpt-6-astra" in asked_out["args"] and "--color" not in asked_out["args"],
+              f"ask did not resume the codex thread: {asked_out['args']}")
+        check(answer, "ask returned no answer")
+
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subagents.sync("proj", root)
+        claude = (root / ".claude" / "agents" / "project-manager.md").read_text().split("---", 2)[1]
+        check("model:" not in claude, f"an OpenAI model was written onto the Claude subagent: {claude}")
+        codex = (root / ".codex" / "agents" / "project-manager.toml").read_text()
+        check('model = "gpt-6-astra"' in codex and codex.index("model = ") < codex.index("developer_instructions"),
+              f"codex subagent model missing or after the instructions: {codex[:240]}")
 
 
 def test_slash_prefix_rules() -> None:
@@ -596,6 +662,8 @@ def test_dev_env_claims() -> None:
             time.sleep(0.1)
         env = json.loads((run_dir / "output.json").read_text())["env"]
         check(env.get("ANA_SESSION_ID") == run["sessionId"] and env.get("ANA_RUN_DIR") == str(run_dir), f"run env incomplete: {env}")
+        check(env.get("AGENT_REGISTRY_TITLE") == "shipper", f"run has no board title: {env.get('AGENT_REGISTRY_TITLE')}")
+        check(core.guard_env(worker, "sid", items=["0210"]).get("AGENT_REGISTRY_TITLE") == "worker · 0210", "item not in the board title")
         check(env.get("ANA_RUN_PID") == str(run["pid"]), f"run pid is not the run's process: {env} vs {run['pid']}")
 
         try:
@@ -638,7 +706,7 @@ def test_dev_env_claims() -> None:
 
 def test_live_check_guards() -> None:
     """A claimed checkout must be back where it was claimed: release refuses otherwise, and a run that ends with
-    it elsewhere is released anyway and reported urgently. Only an agent with `mayMerge: true` merges or pushes."""
+    it elsewhere is released anyway and reported urgently. Merge is not a tool deny."""
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"shipper": {"devEnv": "true", "mayMerge": "true"}, "reviewer": {"devEnv": "true"}})
@@ -692,14 +760,15 @@ def test_live_check_guards() -> None:
         # Merge and push: denied to every agent but one with mayMerge.
         shipper = core.find_agent(registry, "proj", "shipper")
         reviewer = core.find_agent(registry, "proj", "reviewer")
-        check(core.guard_env(reviewer).get("ANA_NO_MERGE") == "1" and "ANA_NO_MERGE" not in core.guard_env(shipper), "ANA_NO_MERGE wrong")
+        check("ANA_NO_MERGE" not in core.guard_env(reviewer) and "ANA_NO_MERGE" not in core.guard_env(shipper),
+              "ANA_NO_MERGE is still set")
         os.environ["ANA_NO_MERGE"] = "1"
         try:
-            check("ANA_NO_MERGE" not in core.guard_env(shipper), "a shipper inherited ANA_NO_MERGE")
+            check("ANA_NO_MERGE" not in core.guard_env(shipper), "a run inherited ANA_NO_MERGE")
         finally:
             del os.environ["ANA_NO_MERGE"]
-        check("Bash(git merge:*)" in core.engine_options(reviewer) and "Bash(git push:*)" in core.engine_options(reviewer), "reviewer not denied merge/push")
-        check("Bash(git merge:*)" not in core.engine_options(shipper), "shipper denied merge")
+        check("Bash(git merge:*)" not in core.engine_options(reviewer) and "Bash(git push:*)" not in core.engine_options(shipper),
+              "merge is still a tool deny")
         check("Testing a branch on a claimed dir" in core.run_context(reviewer, tmp), "devEnv agent not told the live-check protocol")
 
 
@@ -1317,7 +1386,9 @@ def test_engine_found_off_path() -> None:
         try:
             root = home / "proj"
             agent = core.Agent("proj", root, "worker", root / "agent.md", {}, "work\n")
-            cmd = core.build_command({"engines": {"claude": ["claude", "-p"]}}, agent, "sid", home / "run")
+            cmd = core.launch_command(
+                {"engines": {"claude": ["claude", "-p"]}}, agent, "sid", home / "run", resume=False, context="ctx",
+            )
         finally:
             if saved is None:
                 os.environ.pop("PATH", None)
@@ -1459,6 +1530,7 @@ def main() -> None:
     test_preamble()
     test_child_repo_links()
     test_dispatch_and_reap()
+    test_codex_engine()
     test_edit_claude_folders_opt_in()
     test_rules_anchored_at_root()
     test_slash_prefix_rules()
