@@ -488,6 +488,30 @@ def test_fallback_list() -> None:
         check(any("engine/model" in p for p in agent.problems), f"a bare entry was accepted: {agent.problems}")
 
 
+def test_budget_answer() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        script = tmp / "budget"
+        script.write_text(
+            "#!" + sys.executable + "\n"
+            "import sys\n"
+            "a = sys.argv\n"
+            "key = a[a.index('--engine')+1] + '/' + a[a.index('--model')+1]\n"
+            "if key == 'claude/opus':\n"
+            "    print('unavailable'); print('reset=1700000000')\n"
+            "elif key == 'codex/gpt-6-astra':\n"
+            "    print('available')\n"
+            "else:\n"
+            "    print('nope')\n"
+        )
+        script.chmod(0o755)
+        config = {"budget": [str(script)]}
+        check(core.budget_answer(config, "claude", "opus") == ("unavailable", "1700000000"), "unavailable reset dropped")
+        check(core.budget_answer(config, "codex", "gpt-6-astra") == ("available", None), "available not read")
+        check(core.budget_answer(config, "claude", "missing") == ("unknown", None), "a surprise word was not unknown")
+        check(core.budget_answer({"budget": [str(tmp / "missing")]}, "claude", "opus") == ("unknown", None), "a missing command was not unknown")
+
+
 def test_dispatch_and_reap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -1550,6 +1574,7 @@ def main() -> None:
     test_preamble()
     test_child_repo_links()
     test_fallback_list()
+    test_budget_answer()
     test_dispatch_and_reap()
     test_codex_engine()
     test_edit_claude_folders_opt_in()

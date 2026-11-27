@@ -210,6 +210,29 @@ def agent_candidates(agent: Agent) -> list[tuple[str, str | None]]:
     return out
 
 
+def budget_answer(config: dict, engine: str, model: str | None) -> tuple[str, str | None]:
+    """(`available` | `unavailable` | `unknown`, reset epoch or None).
+
+    Anything other than those three words, a non-zero exit, a timeout, or a missing command is `unknown`.
+    The daemon does not interpret percents and does not read /usage.
+    """
+    import subprocess
+    cmd = [*config.get("budget", ["agt", "budget"]), "available", "--engine", engine, "--model", model or ""]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown", None
+    if out.returncode != 0:
+        return "unknown", None
+    lines = [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
+    if not lines or lines[0] not in ("available", "unavailable", "unknown"):
+        return "unknown", None
+    reset = None
+    if len(lines) > 1 and lines[1].startswith("reset="):
+        reset = lines[1].split("=", 1)[1] or None
+    return lines[0], reset
+
+
 def item_matches(meta: dict, state: str, missing: str | None = None, present: str | None = None,
                  agent: str | None = None, assigned_only: bool = False) -> bool:
     """`missing`: fields that must be empty. `present`: fields that must be set, or `field=value` to equal.
