@@ -1460,7 +1460,7 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
                 last_fired[agent.key] = now.isoformat(timespec="seconds")
             if not essential:
                 capacity -= 1
-            decisions.append(Decision(agent.key, "fire", f"due {due:%Y-%m-%d %H:%M}"))
+            decisions.append(Decision(agent.key, "fire", f"due {due:%Y-%m-%d %H:%M}; {picked}"))
     if not dry_run:
         log_tick(config, state, intensity, decisions)
     return decisions
