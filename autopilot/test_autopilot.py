@@ -468,6 +468,26 @@ def test_child_repo_links() -> None:
         check(not link.is_symlink() and not (backend / ".codex" / "agents" / "worker.toml").is_symlink(), "a deleted agent's links were left")
 
 
+def test_fallback_list() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, _ = make_world(tmp, {"worker": {
+            "engine": "claude", "model": "claude-opus-5-5",
+            "fallbacks": "claude/claude-opus-5-5, claude/claude-sonnet-5-5, codex/gpt-6-astra",
+        }})
+        agent = core.find_agent(registry, "proj", "worker")
+        check(agent.problems == [], f"a valid list was rejected: {agent.problems}")
+        check(core.agent_candidates(agent) == [
+            ("claude", "claude-opus-5-5"),
+            ("claude", "claude-sonnet-5-5"),
+            ("codex", "gpt-6-astra"),
+        ], f"candidates wrong: {core.agent_candidates(agent)}")
+    with tempfile.TemporaryDirectory() as t:
+        root, registry, _ = make_world(Path(t), {"worker": {"fallbacks": "claude"}})
+        agent = next(a for a in core.load_agents("proj", root) if a.name == "worker")
+        check(any("engine/model" in p for p in agent.problems), f"a bare entry was accepted: {agent.problems}")
+
+
 def test_dispatch_and_reap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -1529,6 +1549,7 @@ def main() -> None:
     test_busy_claim_retries()
     test_preamble()
     test_child_repo_links()
+    test_fallback_list()
     test_dispatch_and_reap()
     test_codex_engine()
     test_edit_claude_folders_opt_in()

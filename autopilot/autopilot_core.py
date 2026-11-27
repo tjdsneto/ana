@@ -138,7 +138,7 @@ def registry_projects(registry: Path) -> list[tuple[str, Path]]:
 # Every key an agent file may carry. A key outside this set is reported rather than ignored: an agent
 # written for a newer daemon (say, a gate this one does not know) must not run with the gate dropped.
 AGENT_KEYS = {
-    "name", "description", "enabled", "essential", "engine", "model", "allowedTools", "editClaudeFolders",
+    "name", "description", "enabled", "essential", "engine", "model", "fallbacks", "allowedTools", "editClaudeFolders",
     "devEnv", "mayMerge", "triggerSchedule", "triggerState", "triggerAssigned", "requiresState", "requiresMissing",
     "requiresFields", "retries",
 }
@@ -178,6 +178,10 @@ def load_agents(project: str, root: Path) -> list[Agent]:
                 agent.cron = Cron(meta["triggerSchedule"])
             except CronError as err:
                 agent.problems.append(f"triggerSchedule: {err.message}")
+        for entry in _fields(meta.get("fallbacks")):
+            engine, slash, model = entry.partition("/")
+            if not slash or not engine or not model:
+                agent.problems.append(f"fallbacks entry {entry!r} is not engine/model")
         if not agent.prompt:
             agent.problems.append("empty prompt")
         agents.append(agent)
@@ -186,6 +190,24 @@ def load_agents(project: str, root: Path) -> list[Agent]:
 
 def _fields(spec: str | None) -> list[str]:
     return [f.strip() for f in (spec or "").split(",") if f.strip()]
+
+
+def agent_candidates(agent: Agent) -> list[tuple[str, str | None]]:
+    """Primary (engine, model), then each fallback. A repeated pair is dropped. Model may be None."""
+    engine = agent.meta.get("engine") or "claude"
+    primary = (engine, agent.meta.get("model") or None)
+    seen = {primary}
+    out = [primary]
+    for entry in _fields(agent.meta.get("fallbacks")):
+        eng, slash, model = entry.partition("/")
+        if not slash or not eng or not model:
+            continue
+        pair = (eng, model)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        out.append(pair)
+    return out
 
 
 def item_matches(meta: dict, state: str, missing: str | None = None, present: str | None = None,
