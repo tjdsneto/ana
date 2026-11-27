@@ -1680,6 +1680,43 @@ def test_take_records_the_issue() -> None:
         check("issue 0008, 0003" in text.stdout or "issues 0008, 0003" in text.stdout, f"the list did not name the issues: {text.stdout}")
 
 
+def test_nearest_ana_dir() -> None:
+    """An issue command finds the nearest .ana above the current folder; --dir names a project from elsewhere."""
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t).resolve()
+        outer = tmp / "outer"
+        (outer / ".ana" / "issues").mkdir(parents=True)
+        (outer / ".ana" / "issues" / "0001-outer.md").write_text(core.ana_items.dump(
+            {"id": "0001", "title": "the outer issue", "state": "ready"}, "\n"))
+        inner = outer / "inner"
+        (inner / ".ana" / "issues").mkdir(parents=True)
+        (inner / ".ana" / "issues" / "0001-inner.md").write_text(core.ana_items.dump(
+            {"id": "0001", "title": "the inner issue", "state": "ready"}, "\n"))
+        nested = inner / "src" / "deep"
+        nested.mkdir(parents=True)
+        index = inner / ".ana" / "issues" / "index.md"
+
+        def ana(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(cli), *args], cwd=cwd, capture_output=True, text=True, timeout=20)
+
+        out = ana(nested, "issue", "index")
+        check(out.returncode == 0, f"issue index from a nested folder failed: {out.stdout}{out.stderr}")
+        check(index.is_file() and "the inner issue" in index.read_text(), f"the nearest project's index was not written: {out.stdout}")
+        check(not (outer / ".ana" / "issues" / "index.md").exists(), "the higher .ana was chosen over the nearest one")
+
+        elsewhere = tmp / "elsewhere"
+        elsewhere.mkdir()
+        out = ana(elsewhere, "issue", "index")
+        check(out.returncode != 0 and str(elsewhere) in out.stderr, f"outside a project did not fail naming its folder: {out.returncode} {out.stderr}")
+
+        index.unlink()
+        out = ana(elsewhere, "issue", "index", "--dir", str(inner))
+        check(out.returncode == 0 and index.is_file() and "the inner issue" in index.read_text(),
+              f"--dir <project> from elsewhere did not select it: {out.stdout}{out.stderr}")
+        check(not (inner / "index.md").exists(), "--dir <project> was taken as the issues folder")
+
+
 def test_runs_look() -> None:
     cli = HERE.parent / "cli" / "ana"
     with tempfile.TemporaryDirectory() as t:
@@ -2006,6 +2043,7 @@ def main() -> None:
     test_run_list()
     test_dispatch_log_names_items()
     test_take_records_the_issue()
+    test_nearest_ana_dir()
     test_runs_look()
     test_engine_found_off_path()
     test_issues_command()
