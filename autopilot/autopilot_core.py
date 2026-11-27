@@ -453,24 +453,36 @@ def _resolved(path: str) -> str:
         return path
 
 
-def list_runs(registry: Path, state: dict, limit: int = 8) -> dict:
-    """Running runs from the daemon's state, then the newest finished ones on disk.
+def _items(value) -> list:
+    return [str(item) for item in value] if isinstance(value, list) else []
 
-    A run the daemon still lists is not repeated in latest. A folder with no exit and no end
-    is still in progress, so it stays out of latest until the daemon is running it or it ends.
+
+def _run_row(project, agent, name, run_dir, started, ended, trigger, outcome, items) -> dict:
+    return {
+        "project": project, "agent": agent, "name": name, "runDir": run_dir,
+        "started": started, "ended": ended, "trigger": trigger, "outcome": outcome,
+        "items": _items(items),
+    }
+
+
+def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None = None) -> dict:
+    """Running runs, the ones that need a look, then the newest finished ones.
+
+    Needs a look: failed or lost, started within the last day. A run the daemon still
+    lists is not repeated. A folder with no exit and no end stays out until it ends.
     """
+    moment = now or datetime.now()
     running = []
     running_dirs = set()
     for run in state.get("running") or []:
         run_dir = str(run.get("runDir") or "")
         if run_dir:
             running_dirs.add(_resolved(run_dir))
-        running.append({
-            "project": run.get("project"), "agent": run.get("agent"), "name": Path(run_dir).name,
-            "runDir": run_dir, "started": run.get("started"), "ended": None,
-            "trigger": run.get("trigger"), "outcome": "running",
-        })
-    latest = []
+        running.append(_run_row(
+            run.get("project"), run.get("agent"), Path(run_dir).name, run_dir,
+            run.get("started"), None, run.get("trigger"), "running", run.get("items"),
+        ))
+    finished = []
     for _project, root in registry_projects(registry):
         runs = root / ".ana" / "runs"
         if not runs.is_dir():
@@ -488,13 +500,22 @@ def list_runs(registry: Path, state: dict, limit: int = 8) -> dict:
             outcome = run_outcome(meta, exit_code, (run_dir / "report.md").is_file())
             if outcome == "running":
                 continue
-            latest.append({
-                "project": meta.get("project"), "agent": meta.get("agent"), "name": run_dir.name,
-                "runDir": str(run_dir), "started": meta.get("started"), "ended": meta.get("ended"),
-                "trigger": meta.get("trigger"), "outcome": outcome,
-            })
-    latest.sort(key=lambda row: (row.get("started") or "", row.get("name") or ""), reverse=True)
-    return {"running": running, "latest": latest[:limit]}
+            finished.append(_run_row(
+                meta.get("project"), meta.get("agent"), run_dir.name, str(run_dir),
+                meta.get("started"), meta.get("ended"), meta.get("trigger"), outcome, meta.get("items"),
+            ))
+    finished.sort(key=lambda row: (row.get("started") or "", row.get("name") or ""), reverse=True)
+    needs = []
+    for row in finished:
+        if row["outcome"] not in ("failed", "lost") or not row.get("started"):
+            continue
+        try:
+            started = datetime.fromisoformat(row["started"])
+        except ValueError:
+            continue
+        if timedelta(0) <= moment - started < timedelta(days=1):
+            needs.append(row)
+    return {"needsLook": needs, "running": running, "latest": finished[:limit]}
 
 
 def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sleep, emit, rounds: int | None = None) -> None:
@@ -594,6 +615,7 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
                     "event": "run.end", "project": run["project"], "agent": run["agent"], "runDir": str(run_dir),
                     "sessionId": run.get("sessionId"), "exitCode": code, "outcome": outcome,
                     "usage": usage, "inboxPost": meta.get("inboxPost"),
+                    **({"items": run["items"]} if run.get("items") else {}),
                 })
                 meta["endLogged"] = True
             save_json(meta_path, meta)
@@ -1007,6 +1029,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     log_event(config, {
         "event": "run.start", "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
         "sessionId": session_id, "trigger": trigger, "pid": proc.pid, "model": agent.meta.get("model"),
+        **({"items": items} if items else {}),
     })
     return run
 

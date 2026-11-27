@@ -8,7 +8,7 @@
   ana agent templates | ana agent add <name>                  list templates; copy one into this project, off
   ana issue take <id>                                         start on a ready item (in-progress, yours)
   ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…]   hand it on; human needs the question's id
-  ana runs [--poll] [--json]                                  what is running, then the newest finished runs
+  ana runs [--poll] [--json]                                  needs a look, running, then the newest finished runs
   ana status | tick | run | ask | intensity | scan | service  the daemon's verbs
   ana claim | release                                         a runnable dir, inside a run
   ana agent install | rename                                  copy or rename an agent in a project
@@ -165,19 +165,32 @@ def cmd_daemon_verb(args) -> int:
     return getattr(daemon(), args.daemon_fn)(args, config, state)
 
 
+def _items_suffix(run: dict) -> str:
+    items = run.get("items") or []
+    return f"  items {', '.join(items)}" if items else ""
+
+
 def format_runs(snapshot: dict) -> str:
-    lines = ["running"]
+    lines = ["needs a look"]
+    if not snapshot.get("needsLook"):
+        lines.append("  none")
+    for run in snapshot.get("needsLook") or []:
+        lines.append(
+            f"  {run['agent']}  {run['project']}  {run['outcome']}  {run.get('trigger') or 'run'}"
+            f"  {run.get('started') or ''}–{run.get('ended') or ''}{_items_suffix(run)}"
+        )
+    lines.append("running")
     if not snapshot["running"]:
         lines.append("  none")
     for run in snapshot["running"]:
-        lines.append(f"  {run['agent']}  {run['project']}  {run.get('trigger') or 'run'}  since {run.get('started') or ''}")
+        lines.append(f"  {run['agent']}  {run['project']}  {run.get('trigger') or 'run'}  since {run.get('started') or ''}{_items_suffix(run)}")
     lines.append("latest")
     if not snapshot["latest"]:
         lines.append("  none")
     for run in snapshot["latest"]:
         lines.append(
             f"  {run['agent']}  {run['project']}  {run['outcome']}  {run.get('trigger') or 'run'}"
-            f"  {run.get('started') or ''}–{run.get('ended') or ''}"
+            f"  {run.get('started') or ''}–{run.get('ended') or ''}{_items_suffix(run)}"
         )
     return "\n".join(lines)
 
@@ -265,7 +278,7 @@ def main() -> int:
             p.add_argument("new")
         add_daemon_paths(p)
         p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_agent")
-    p = sub.add_parser("runs", help="what is running, then the newest finished runs")
+    p = sub.add_parser("runs", help="needs a look, what is running, then the newest finished runs")
     p.add_argument("--poll", action="store_true", help="keep printing a snapshot whenever the list changes")
     p.add_argument("--interval", type=float, default=2, help="seconds between polls (default 2)")
     p.add_argument("--limit", type=int, default=8, help="how many finished runs to include (default 8)")
