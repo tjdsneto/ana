@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# Enable the learnings plugins and refresh the ana-project skill in the
-# Claude, Codex, and Cursor copies. The skill text lives once, in skills/ana-project.
-# Each plugin points at that directory. Cursor's install copy materializes it,
+# Enable the learnings plugins and refresh every skill in the Claude, Codex,
+# and Cursor copies. The skill text lives once, under skills/. Each plugin
+# points at those directories. Cursor's install copy materializes them,
 # because Cursor will not follow a symlink out of ~/.cursor/plugins/local.
 #
 #   ./agent-layer/install
@@ -12,6 +12,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 CANON="$ROOT/skills/ana-project/SKILL.md"
+REVIEW="$ROOT/skills/needs-a-look/SKILL.md"
 
 DRY_RUN=false
 for arg in "$@"; do
@@ -23,6 +24,10 @@ done
 
 if [ ! -f "$CANON" ]; then
     echo "missing skill: $CANON" >&2
+    exit 1
+fi
+if [ ! -f "$REVIEW" ]; then
+    echo "missing skill: $REVIEW" >&2
     exit 1
 fi
 

@@ -6,7 +6,7 @@ Claude loads its plugin from this repo through the local "ana" marketplace, and 
 keeps a copy per version under its plugin cache. Codex copies the plugin into
 a cache and drops the skill symlink. Cursor does not follow a symlink out of
 ~/.cursor/plugins/local, so that plugin is copied there. Each install refreshes
-the ana-project skill in every copy those three already have.
+each skill in skills/ in every copy those three already have.
 
 The extract-learnings command is removed from each engine's global hook file
 so the plugin is the only copy that runs.
@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "extract-learnings"
-SKILL_SRC = ROOT / "skills" / "ana-project"
+SKILLS = ROOT / "skills"
 SCRIPT_NAME = "extract-learnings"
 MARKETPLACE = "ana"
 CLAUDE_PLUGIN = "ana-learnings@ana"
@@ -115,18 +115,19 @@ def strip_cursor(data: dict, event: str) -> bool:
 
 
 def refresh_skill_copy(plugin_dir: Path, dry: bool) -> None:
-    """Replace one installed plugin's ana-project skill with the canon copy."""
-    log(f"refresh skill in {plugin_dir}", dry)
+    """Replace one installed plugin's skills with the canon copies."""
+    log(f"refresh skills in {plugin_dir}", dry)
     if dry:
         return
-    skill_dest = plugin_dir / "skills" / "ana-project"
-    if skill_dest.is_symlink() or skill_dest.exists():
-        if skill_dest.is_dir() and not skill_dest.is_symlink():
-            shutil.rmtree(skill_dest)
-        else:
-            skill_dest.unlink()
-    skill_dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(SKILL_SRC, skill_dest)
+    for src in sorted(path for path in SKILLS.iterdir() if path.is_dir()):
+        skill_dest = plugin_dir / "skills" / src.name
+        if skill_dest.is_symlink() or skill_dest.exists():
+            if skill_dest.is_dir() and not skill_dest.is_symlink():
+                shutil.rmtree(skill_dest)
+            else:
+                skill_dest.unlink()
+        skill_dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src, skill_dest)
 
 
 def installed_plugin_dirs(home: Path) -> list[Path]:

@@ -108,14 +108,26 @@ def main() -> None:
         "ana claim",
         "ana service install",
         "ana runs look",
+        "needs-a-look",
     ):
         if needle not in command:
             fail(f"ana command section lost {needle}")
+
+    review = ROOT / "skills" / "needs-a-look" / "SKILL.md"
+    if not review.is_file():
+        fail("needs-a-look skill is missing")
+    review_text = review.read_text()
+    for needle in ("ana runs --json", "needsLook", "ana runs look", "report.md", "before marking"):
+        if needle not in review_text:
+            fail(f"needs-a-look skill lost {needle}")
 
     for plugin in ("claude", "codex", "cursor"):
         link = ROOT / "plugins" / plugin / "skills" / "ana-project" / "SKILL.md"
         if link.resolve() != SKILL.resolve():
             fail(f"{plugin} skill path does not resolve to the one skill file")
+        review_link = ROOT / "plugins" / plugin / "skills" / "needs-a-look" / "SKILL.md"
+        if review_link.resolve() != review.resolve():
+            fail(f"{plugin} needs-a-look skill does not resolve to the canon")
 
     with tempfile.TemporaryDirectory(prefix="ana-protocol-") as tmp:
         proc = subprocess.run(

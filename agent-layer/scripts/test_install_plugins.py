@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CANON = ROOT / "skills" / "ana-project" / "SKILL.md"
+REVIEW = ROOT / "skills" / "needs-a-look" / "SKILL.md"
 SCRIPT = ROOT / "scripts" / "install-plugins"
 
 
@@ -52,6 +53,9 @@ def main() -> None:
         for path in paths:
             if path.read_text() != canon:
                 fail(f"installed skill was not refreshed: {path}")
+            review = path.parents[1] / "needs-a-look" / "SKILL.md"
+            if not REVIEW.is_file() or review.read_text() != REVIEW.read_text():
+                fail(f"installed copy is missing needs-a-look: {review}")
         absent = home / ".claude/plugins/cache/ana/ana-learnings/9.9.9/skills/ana-project/SKILL.md"
         if absent.exists():
             fail("refresh created a plugin version that was not installed")

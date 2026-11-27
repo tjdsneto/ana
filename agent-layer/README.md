@@ -12,7 +12,8 @@ The video engine in this repo does not read `.ana`.
 | `plugins/claude/` | Claude plugin. Stop hook, plus a link to the skill |
 | `plugins/codex/` | Codex plugin. Stop hook, plus a link to the skill |
 | `plugins/cursor/` | Cursor plugin. Stop hook, plus a link to the skill |
-| `skills/ana-project/SKILL.md` | the one skill text. Each plugin's `skills/ana-project` points here |
+| `skills/ana-project/SKILL.md` | how to treat an ana project, and the `ana` command. Each plugin's `skills/ana-project` points here |
+| `skills/needs-a-look/SKILL.md` | review the failed or lost runs, summarize them, and mark the covered ones looked |
 | `scripts/apply-ana-project` | create `.ana/` in a project and point Claude at it |
 | `registry.json` | ana projects this protocol has been applied to, and the current protocol version |
 | `scripts/update-ana-projects` | preview updates on those projects; `--apply` performs the additions |
