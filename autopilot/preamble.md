@@ -14,10 +14,16 @@ Recurring mistakes are in `.ana/mistakes.json` and the project's learnings in `.
 
 ## Where things go
 
-- Write your report for Tiago to `$report`: what you did, what you checked, and where you are unsure. Your prompt may say what else it covers. A run without a report counts as failed.
+- Write your report for Tiago to `$report`: what you did, what you checked, and where you are unsure. Your prompt may say what else it covers. A run without a report counts as failed. That report is for him. It is not how work reaches the reviewer.
 - Documents you keep for later runs or for others go in `$documents/`; scratch goes in `$scratch/`. Write nothing else loose in `.ana/`.
 - You may not change ana agents (`.ana/agents/*/agent.md`), ana skills, or this project's Claude, Codex, or Cursor agents and skills. A hook refuses it. Propose such a change in your report instead.
 - Dates come from `date +%Y-%m-%d`, never from memory.
+
+## Handing work to the reviewer
+
+The inbox is for Tiago: he reads it and answers questions. It is not the handoff to the reviewer.
+
+When this project hands work in as a pull request, that pull request is the handoff. The reviewer reviews the pull request. Otherwise the handoff is the report in the item, `## Work`, and the reviewer reviews that. Either way the verdict is written back into the item.
 
 ## When you need Tiago
 
