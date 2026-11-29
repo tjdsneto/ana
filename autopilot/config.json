@@ -39,6 +39,12 @@
       "codex",
       "exec"
     ],
+    "deepseek": [
+      "claude-deepseek",
+      "-p",
+      "--output-format",
+      "json"
+    ],
     "cursor": [
       "agent"
     ]

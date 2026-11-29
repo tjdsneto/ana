@@ -210,6 +210,11 @@ def _fields(spec: str | None) -> list[str]:
     return [f.strip() for f in (spec or "").split(",") if f.strip()]
 
 
+# Engines that run Claude Code: a session id we choose, the allow-list, the preamble as a system prompt, and
+# the boundaries from the project's rules file. `deepseek` is `claude-deepseek`, Claude Code on DeepSeek's API.
+CLAUDE_FAMILY = frozenset({"claude", "deepseek"})
+
+
 def agent_candidates(agent: Agent) -> list[tuple[str, str | None]]:
     """Primary (engine, model), then each fallback. A repeated pair is dropped. Model may be None."""
     engine = agent.meta.get("engine") or "claude"
@@ -991,7 +996,7 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, eng
                   "Never merge, push or commit there. If you cannot restore it, say so first in your report; when the run "
                   "ends with the checkout elsewhere, Tiago gets an urgent inbox entry.\n")
     # The file's engine is the primary. A fallback launch passes the engine it is actually starting.
-    paste = (engine or agent.meta.get("engine", "claude")) != "claude"
+    paste = (engine or agent.meta.get("engine", "claude")) not in CLAUDE_FAMILY
     return Template(PREAMBLE.read_text()).safe_substitute(
         agent=agent.name, project=agent.project, root=agent.root, agent_file=agent.path, run_dir=run_dir,
         report=run_dir / "report.md", documents=agent.root / ".ana" / "agents" / agent.name,
@@ -1261,22 +1266,24 @@ def root_anchored(tools: list[str], root: Path) -> list[str]:
     return [t for t in dict.fromkeys(twins) if t not in tools]
 
 
-def engine_options(agent: Agent) -> list[str]:
+def engine_options(agent: Agent, engine: str | None = None) -> list[str]:
     """Model, allowed tools and, for Claude, the definition deny rules; shared by a run and an ask.
 
-    Codex has no allow-list flag. Its model is passed by `launch_command`; its sandbox and approvals are its own config.
+    `engine` is the one being launched (a fallback's), else the file's. Codex has no allow-list flag. Its model is
+    passed by `launch_command`; its sandbox and approvals are its own config.
     """
+    claude = (engine or agent.meta.get("engine", "claude")) in CLAUDE_FAMILY
     opts: list[str] = []
     if agent.meta.get("model"):
         opts += ["--model", agent.meta["model"]]
     # `:*` matches only with a space or the end after its prefix, so `Bash(mv .ana/issues/:*)` never matches a
     # path that goes on after the slash; such a rule is passed as the glob `Bash(mv .ana/issues/*)`.
     tools = [re.sub(r"/:\*\)$", "/*)", t.strip()) for t in agent.meta.get("allowedTools", "").split(",") if t.strip()]
-    if agent.meta.get("engine", "claude") == "claude":
+    if claude:
         tools += root_anchored(tools, agent.root)
     ana_tools = ANA_TOOLS + (dev_env_tools() if agent.flag("devEnv") else [])
     opts += ["--allowedTools", *tools, *(t for t in ana_tools if t not in tools)]
-    if agent.meta.get("engine", "claude") == "claude":
+    if claude:
         opts += ["--disallowedTools", *guard_rules(agent)]
     return opts
 
@@ -1344,7 +1351,7 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
     cmd = [*base, "--resume" if resume else "--session-id", session_id]
     if model:
         cmd += ["--model", model]
-    opts = engine_options(agent)
+    opts = engine_options(agent, engine)
     if opts[:1] == ["--model"]:
         opts = opts[2:]
     cmd += opts
@@ -1362,7 +1369,7 @@ def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path, it
 def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: str, dry_run: bool,
              items: list[str] | None = None, choice: tuple[str, str | None] | None = None) -> dict:
     engine, model = choice if choice is not None else (agent.meta.get("engine", "claude"), agent.meta.get("model"))
-    if engine == "claude" and not boundaries_in_instructions(agent.root):
+    if engine in CLAUDE_FAMILY and not boundaries_in_instructions(agent.root):
         raise AutopilotError(f"{agent.key}: {RULES} does not carry .ana/boundaries.md and could not be updated")
     stamp = now.strftime("%Y%m%d-%H%M%S")
     run_dir = agent.root / ".ana" / "runs" / f"{stamp}-{agent.name}"
@@ -1528,7 +1535,7 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
                 continue
             if agent.meta.get("enabled", "true").lower() == "false":
                 continue
-            if agent.meta.get("engine", "claude") == "claude" and not boundaries_in_instructions(root):
+            if agent.meta.get("engine", "claude") in CLAUDE_FAMILY and not boundaries_in_instructions(root):
                 decisions.append(Decision(agent.key, "skip", f"{RULES} does not carry .ana/boundaries.md and could not be updated"))
                 continue
             if agent.meta.get("triggerState"):
