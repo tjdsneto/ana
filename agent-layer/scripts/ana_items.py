@@ -13,6 +13,8 @@ STATES = (
 # Frontmatter keys in the order they are written. Unknown keys are kept after these.
 KEY_ORDER = ("id", "title", "state", "severity", "tags", "priority", "permission")
 FILE_RE = re.compile(r"^(?:(closed|deferred)-)?(\d{4})-[a-z0-9][a-z0-9-]*\.md$")
+# Closed items live in this subfolder of the issues folder, under their open name.
+CLOSED_DIR = "closed"
 GENERATED_START = "<!-- ana:index:start -->"
 GENERATED_END = "<!-- ana:index:end -->"
 
@@ -175,12 +177,20 @@ def read(path: Path) -> dict[str, str]:
     return meta
 
 
+def item_paths(issues_dir: Path) -> list[Path]:
+    """Every item file: open and deferred ones in the folder, closed ones in `closed/`, and any older
+    `closed-` file still in the folder."""
+    paths = [*issues_dir.glob("*.md"), *(issues_dir / CLOSED_DIR).glob("*.md")]
+    return sorted(p for p in paths if FILE_RE.match(p.name))
+
+
 def items(issues_dir: Path) -> list[tuple[Path, dict[str, str]]]:
-    found = []
-    for path in sorted(issues_dir.glob("*.md")):
-        if FILE_RE.match(path.name):
-            found.append((path, read(path)))
-    return found
+    return [(path, read(path)) for path in item_paths(issues_dir)]
+
+
+def _link(path: Path) -> str:
+    """The item's path as index.md links it."""
+    return f"{CLOSED_DIR}/{path.name}" if path.parent.name == CLOSED_DIR else path.name
 
 
 def _cell(value: str) -> str:
@@ -203,7 +213,7 @@ def index_tables(entries: list[tuple[Path, dict[str, str]]]) -> str:
         for path, meta in rows:
             tags = ", ".join(tag_list(meta.get("tags")))
             out.append(
-                f"| [{meta['id']}]({path.name}) | {_cell(meta['title'])} "
+                f"| [{meta['id']}]({_link(path)}) | {_cell(meta['title'])} "
                 f"| {meta['state']} | {_cell(meta.get('assignee', ''))} | {_cell(meta.get('severity', ''))} "
                 f"| {_cell(tags)} |"
             )
@@ -232,10 +242,8 @@ def write_index(issues_dir: Path) -> Path:
 def duplicate_ids(issues_dir: Path) -> dict[str, list[str]]:
     """Ids two or more item files share (closed and deferred files included)."""
     by_id: dict[str, list[str]] = {}
-    for path in sorted(issues_dir.glob("*.md")):
-        match = FILE_RE.match(path.name)
-        if match:
-            by_id.setdefault(match.group(2), []).append(path.name)
+    for path in item_paths(issues_dir):
+        by_id.setdefault(FILE_RE.match(path.name).group(2), []).append(_link(path))
     return {i: names for i, names in by_id.items() if len(names) > 1}
 
 
@@ -278,7 +286,7 @@ def new_item(issues_dir: Path, slug: str, title: str, state: str = "backlog", se
             if parent_meta.get("state") in ("done", "deferred"):
                 raise ItemError(f"item {parent_meta.get('id')} is {parent_meta.get('state')}; a part needs an open parent")
             meta["parent"] = parent_meta["id"]
-        taken = [int(m.group(2)) for p in issues_dir.glob("*.md") if (m := FILE_RE.match(p.name))]
+        taken = [int(FILE_RE.match(p.name).group(2)) for p in item_paths(issues_dir)]
         meta["id"] = f"{max(taken, default=0) + 1:04d}"
         path = issues_dir / f"{meta['id']}-{slug}.md"
         path.write_text(dump(meta, f"\n# {meta['id']} — {title}\n\n**Summary:** \n"))
@@ -291,17 +299,51 @@ def new_item(issues_dir: Path, slug: str, title: str, state: str = "backlog", se
 
 
 def close_item(issues_dir: Path, item_id: str) -> Path:
-    """Close an item: `state: done` and the `closed-` rename. Returns the new path."""
+    """Close an item: `state: done` and the move into `closed/`. Returns the new path."""
     with _locked(issues_dir):
         path = find(issues_dir, item_id)
         meta, body = parse(path.read_text())
         meta["state"] = "done"
         for key in ("assignee", "takenBy"):
             meta.pop(key, None)
-        closed = path.with_name(f"closed-{path.name}")
+        closed = issues_dir / CLOSED_DIR / path.name
+        if closed.exists():
+            raise ItemError(f"{_link(closed)} already exists")
+        closed.parent.mkdir(exist_ok=True)
         closed.write_text(dump(meta, body))
         path.unlink()
     return closed
+
+
+def move_closed(issues_dir: Path, dry: bool = False) -> list[str]:
+    """Move each `closed-NNNN-….md` left in the issues folder to `closed/NNNN-….md`, then regenerate an
+    existing index so its links follow. Returns what it did, or with `dry` what it would do. A file whose
+    destination is taken stays, with a WARNING."""
+    old = sorted(p for p in issues_dir.glob("closed-*.md") if FILE_RE.match(p.name)) if issues_dir.is_dir() else []
+    if not old:
+        return []
+    actions = []
+    moves = []
+    for path in old:
+        target = issues_dir / CLOSED_DIR / path.name[len("closed-"):]
+        if target.exists():
+            actions.append(f"WARNING: {path} not moved; {target} exists")
+        else:
+            actions.append(f"move {path} -> {target}")
+            moves.append((path, target))
+    if dry or not moves:
+        return actions
+    with _locked(issues_dir):
+        (issues_dir / CLOSED_DIR).mkdir(exist_ok=True)
+        for path, target in moves:
+            if path.exists() and not target.exists():
+                path.rename(target)
+    if (issues_dir / "index.md").is_file():
+        try:
+            write_index(issues_dir)
+        except ItemError as err:
+            actions.append(f"WARNING: {issues_dir / 'index.md'} not regenerated: {err.message}")
+    return actions
 
 
 def parts(entries: list[tuple[Path, dict[str, str]]], item_id: str) -> list[dict[str, str]]:

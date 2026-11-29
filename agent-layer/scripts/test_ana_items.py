@@ -301,8 +301,8 @@ def test_split_and_close() -> None:
         check(ana_items.finished_splits(d) == [], "split finished with a part still open")
         out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "close", "3", "--dir", str(d)], capture_output=True, text=True)
         check(out.returncode == 0, f"cli close failed: {out.stderr}")
-        check((d / "closed-0003-part-b.md").is_file() and (d / "closed-0001-big.md").is_file(), "the last part did not close its split")
-        check(ana_items.read(d / "closed-0001-big.md")["state"] == "done", "the closed split is not done")
+        check((d / "closed" / "0003-part-b.md").is_file() and (d / "closed" / "0001-big.md").is_file(), "the last part did not close its split")
+        check(ana_items.read(d / "closed" / "0001-big.md")["state"] == "done", "the closed split is not done")
         try:
             ana_items.new_item(d, "late", "Late part", parent="0001")
             fail("a part was filed under a closed parent")
@@ -318,6 +318,70 @@ def test_split_and_close() -> None:
               f"index problems wrong: {problems}")
         out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "index", "--dir", str(d)], capture_output=True, text=True)
         check(out.returncode == 0 and "split 0012" in out.stderr, f"index did not flag the finished split: {out}")
+
+
+def test_close_moves_into_closed_dir() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "0004-thing.md").write_text(ana_items.dump({"id": "0004", "title": "Thing", "state": "review",
+                                                          "assignee": "reviewer", "branch": "b"}, "\nbody kept\n"))
+        path = ana_items.close_item(d, "4")
+        check(path == d / "closed" / "0004-thing.md", f"closed to the wrong path: {path}")
+        check(not (d / "0004-thing.md").exists() and not list(d.glob("closed-*")), "the open file or a closed- file is left")
+        meta, body = ana_items.parse(path.read_text())
+        check(meta == {"id": "0004", "title": "Thing", "state": "done", "branch": "b"} and body == "\nbody kept\n", f"closed file wrong: {meta}")
+        check(ana_items.new_item(d, "next", "Next").name == "0005-next.md", "a closed/ file's number not counted")
+        (d / "closed" / "0005-next.md").write_text(ana_items.dump({"id": "0005", "title": "Same", "state": "done"}, "\n"))
+        check(ana_items.duplicate_ids(d) == {"0005": ["0005-next.md", "closed/0005-next.md"]}, f"duplicate in closed/ missed: {ana_items.duplicate_ids(d)}")
+        (d / "closed" / "0005-next.md").unlink()
+        ana_items.write_index(d)
+        closed_part = (d / "index.md").read_text().split("## Closed")[1]
+        check("[0004](closed/0004-thing.md)" in closed_part, f"index does not link into closed/: {closed_part}")
+        try:
+            ana_items.find(d, "0004")
+            fail("find returned a closed item")
+        except ana_items.ItemError:
+            pass
+
+
+def test_move_closed() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp).resolve()
+        (d / "0003-open.md").write_text(ana_items.dump({"id": "0003", "title": "Open", "state": "ready"}, "\n"))
+        (d / "closed-0001-old.md").write_text(ana_items.dump({"id": "0001", "title": "Old", "state": "done"}, "\nold body\n"))
+        (d / "closed-0002-clash.md").write_text(ana_items.dump({"id": "0002", "title": "Clash", "state": "done"}, "\n"))
+        (d / "deferred-0004-later.md").write_text(ana_items.dump({"id": "0004", "title": "Later", "state": "deferred"}, "\n"))
+        (d / "closed").mkdir()
+        clash = ana_items.dump({"id": "0002", "title": "Already closed", "state": "done"}, "\nsomeone else's\n")
+        (d / "closed" / "0002-clash.md").write_text(clash)
+        (d / "index.md").write_text("# Issues\n\nHand notes.\n")
+
+        preview = ana_items.move_closed(d, dry=True)
+        check(preview == [f"move {d / 'closed-0001-old.md'} -> {d / 'closed' / '0001-old.md'}",
+                          f"WARNING: {d / 'closed-0002-clash.md'} not moved; {d / 'closed' / '0002-clash.md'} exists"],
+              f"preview wrong: {preview}")
+        check((d / "closed-0001-old.md").is_file() and not (d / "closed" / "0001-old.md").exists(), "the preview moved a file")
+
+        check(ana_items.move_closed(d) == preview, "apply did not report what the preview did")
+        check(not (d / "closed-0001-old.md").exists(), "the old closed- file is left")
+        check(ana_items.parse((d / "closed" / "0001-old.md").read_text())[1] == "\nold body\n", "the moved file changed")
+        check((d / "closed-0002-clash.md").is_file() and (d / "closed" / "0002-clash.md").read_text() == clash,
+              "a taken destination was overwritten")
+        check((d / "deferred-0004-later.md").is_file(), "a deferred file moved")
+        index = (d / "index.md").read_text()
+        check("Hand notes." in index and "[0001](closed/0001-old.md)" in index, f"index not regenerated: {index}")
+        check(ana_items.move_closed(d)[0].startswith("WARNING:") and len(ana_items.move_closed(d)) == 1, "a second run did more")
+
+        # The project update previews it for each project, and applies it.
+        root = d / "project"
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        (issues / "closed-0007-done.md").write_text(ana_items.dump({"id": "0007", "title": "Done", "state": "done"}, "\n"))
+        out = subprocess.run([sys.executable, str(SCRIPTS / "apply-ana-project"), "--root", str(root), "--layout", "wrapper", "--dry-run"],
+                             capture_output=True, text=True)
+        check(out.returncode == 0 and f"WOULD move {issues / 'closed-0007-done.md'} -> {issues / 'closed' / '0007-done.md'}" in out.stdout,
+              f"apply-ana-project does not preview the move: {out.stdout}{out.stderr}")
+        check((issues / "closed-0007-done.md").is_file(), "the apply preview moved a file")
 
 
 def write_issue(d: Path, name: str, number: str, status: str | None, severity: str = "medium — why") -> str:
@@ -415,6 +479,8 @@ def main() -> None:
     test_new_item_and_duplicates()
     test_take_and_hand_over()
     test_split_and_close()
+    test_close_moves_into_closed_dir()
+    test_move_closed()
     test_migrate_apply()
     test_migrate_in_place_plain_heading()
     print("ok: ana items")
