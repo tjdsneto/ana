@@ -87,6 +87,29 @@ def effective_review_mode(project_mode: str | None, item_mode: str | None) -> st
     return "ship"
 
 
+HANDOFF_MODES = ("issue", "pull-request")
+
+
+def effective_handoff_mode(project_mode: object) -> str:
+    """How the worker hands work to the reviewer: `pull-request` only when the project says exactly that.
+
+    A missing key, an unknown value, or a value of the wrong type is `issue`, so a project is never moved
+    to pull requests by accident, and a GitHub remote alone never means one.
+    """
+    if isinstance(project_mode, str) and project_mode.strip() == "pull-request":
+        return "pull-request"
+    return "issue"
+
+
+def handoff_mode_problem(project_mode: object) -> str | None:
+    """Why a project's `handoffMode` is not one of the accepted values; None when it is, or is missing."""
+    if project_mode is None:
+        return None
+    if isinstance(project_mode, str) and project_mode.strip() in HANDOFF_MODES:
+        return None
+    return f"handoffMode {project_mode!r} is not one of {', '.join(HANDOFF_MODES)}; treated as issue"
+
+
 def invalid_reason(meta: dict[str, str]) -> str | None:
     for key in ("id", "title", "state"):
         if not meta.get(key):

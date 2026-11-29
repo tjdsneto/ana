@@ -38,6 +38,17 @@ def test_review_mode() -> None:
     check(ana_items.effective_review_mode("ship", " human ") == "human", "a padded human override was ignored")
 
 
+def test_handoff_mode() -> None:
+    mode, problem = ana_items.effective_handoff_mode, ana_items.handoff_mode_problem
+    check(mode(None) == "issue" and problem(None) is None, "a missing handoffMode was not a quiet issue")
+    check(mode("issue") == "issue" and problem("issue") is None, "issue was not accepted")
+    check(mode("pull-request") == "pull-request" and problem("pull-request") is None, "pull-request was not accepted")
+    check(mode(" pull-request ") == "pull-request", "a padded pull-request was not accepted")
+    for bad in ("Pull-Request", "pr", "pull_request", "github", "", True, 1, ["pull-request"]):
+        check(mode(bad) == "issue", f"{bad!r} moved the project to pull requests")
+        check(problem(bad) is not None and "treated as issue" in problem(bad), f"{bad!r} was not reported")
+
+
 def test_round_trip() -> None:
     meta = {"id": "0007", "title": 'Quote "this": and # that', "state": "ready", "extra": "kept"}
     text = ana_items.dump(meta, "\n# 0007 — body\n")
@@ -310,6 +321,7 @@ def test_migrate_in_place_plain_heading() -> None:
 
 def main() -> None:
     test_review_mode()
+    test_handoff_mode()
     test_round_trip()
     test_tag_list()
     test_tags_column()
