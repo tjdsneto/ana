@@ -30,6 +30,10 @@ Nothing runs for a project without `"enabled": true`.
 
 A project may also set `reviewMode` to `ship`. Absent, or any other value, the mode is `human`: the reviewer records a pass and Tiago sets `approved` and `approvedBy: human` before the shipper runs. `ship` lets the reviewer set that date and `approvedBy: agent` on a pass, and only when the project's boundaries say the reviewer may. An item with `reviewMode: human` still waits for Tiago. An item cannot set `ship` to skip him while the project is `human`. The shipper does not run unless `approvedBy` is `agent` or `human`.
 
+`handoffMode` says how work reaches the reviewer: `issue` (the `## Work` report in the item) or `pull-request` (a pull request the worker opens and names in the item). Absent means `issue`. Any other value is also `issue`, and the run is told the setting is wrong. The daemon writes the project's mode into every agent's preamble, so agents never infer it from a GitHub remote or from who owns the project. It is separate from `reviewMode`, which is about who approves the ship.
+
+Rolling it out: an existing project needs no change to stay on `issue`, and `update-ana-projects` never adds the key. Write `"handoffMode": "issue"` to make a no-pull-request project explicit (personal projects, and am-videos, which is a work project with no pull requests). Only a project that really reviews through pull requests gets `"handoffMode": "pull-request"`, set by hand; check that its own worker, reviewer and shipper files agree with it.
+
 ## Agent files
 
 Each agent has its own folder, `.ana/agents/<name>/`. The definition is `agent.md` in it: flat frontmatter, then the prompt. The same folder holds the agent's generated skill (`SKILL.md`) and whatever it keeps for later (the project-manager's `plans/`). A file left in an older layout (`.ana/agents/<name>.md`, or `<name>/<name>.md`) is reported as broken rather than ignored. The folder name is the agent's name; a `name` field that disagrees is reported too.
