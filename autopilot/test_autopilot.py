@@ -1420,9 +1420,15 @@ def test_agent_templates() -> None:
                 check("`reviewMode`" in agent.prompt and "`issue`, or missing" in agent.prompt and "`pull-request`" in agent.prompt,
                       f"template {agent.name} does not read reviewMode")
                 check("handoffMode" not in agent.prompt, f"template {agent.name} still names handoffMode")
+            if agent.name == "worker":
+                for needle in ("Completed-work report", "Intended outcome", "Before / after", "ana issue report-post",
+                               "--attach", "worker finished", "not shipped"):
+                    check(needle in agent.prompt, f"template worker missing completed-work {needle!r}")
             if agent.name == "reviewer":
                 check("`shipMode`" in agent.prompt and "reviewMode: human" not in agent.prompt,
                       f"template reviewer still uses reviewMode for approval")
+                check("completed-work" in agent.prompt and "inbox artifacts" in agent.prompt,
+                      "template reviewer does not consume completed-work evidence")
         check(core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True) == [], "a template agent decided while off")
 
 
