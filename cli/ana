@@ -362,7 +362,7 @@ def main() -> int:
     p.add_argument("--assignee", help="who it waits for when ready (normally worker)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_new)
-    p = issue.add_parser("close", help="close an item (done, closed- rename); a split whose parts are all done closes too")
+    p = issue.add_parser("close", help="close an item (done, moved into closed/); a split whose parts are all done closes too")
     p.add_argument("id")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_close)
