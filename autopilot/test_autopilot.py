@@ -1415,6 +1415,9 @@ def test_agent_templates() -> None:
             check("$project" not in agent.prompt and "for demo" in agent.prompt, f"{agent.name}: project name not filled in")
             origin = json.loads((agent.path.parent / "template.json").read_text())
             check(origin["template"] == agent.name and len(origin["sha256"]) == 64, f"origin not recorded: {origin}")
+            if agent.name in ("worker", "reviewer"):
+                check("`handoffMode`" in agent.prompt and "`issue`, or missing" in agent.prompt and "`pull-request`" in agent.prompt,
+                      f"template {agent.name} does not read handoffMode")
         check(core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True) == [], "a template agent decided while off")
 
 
