@@ -10,6 +10,7 @@
   ana issue take <id>                                         start on a ready item (in-progress, yours)
   ana issue working <id>                                      record the issue this run is on, without taking it
   ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…]   hand it on; human needs the question's id
+  ana issue report-post <id> --commit <sha> [--attach …]      publish the latest ## Work as an inbox info post
   ana runs [--poll] [--json]                                  needs a look, running, then the newest finished runs
   ana runs look [project/name | path] [--all]                 mark runs looked at, so they leave needs a look
   ana status | tick | run | ask | intensity | scan | service  the daemon's verbs
@@ -35,6 +36,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "agent-layer" / "scripts"))
 sys.path.insert(0, str(ROOT / "autopilot"))
 import ana_items  # noqa: E402
+import ana_report  # noqa: E402
 import autopilot_core  # noqa: E402
 
 
@@ -176,6 +178,32 @@ def cmd_working(args) -> int:
 def cmd_hand_over(args) -> int:
     meta = ana_items.hand_over(issues_dir(args.dir), args.id, _as(args), args.to, args.inbox)
     print(f"{meta['id']} handed to {meta['assignee']} by {meta['handedBy']}; state {meta['state']}, hand-over {meta['handoffs']}")
+    return 0
+
+
+def cmd_report_post(args) -> int:
+    """Publish the item's latest ## Work as a readable inbox info post for the tested commit."""
+    folder = issues_dir(args.dir)
+    root = folder.parent.parent if folder.name == "issues" else project_root(args.dir)
+    inbox = args.inbox or autopilot_core.load_json(ROOT / "autopilot" / "config.json", {}).get("inbox") or ["agt", "inbox"]
+    if isinstance(inbox, str):
+        inbox = inbox.split()
+    result = ana_report.publish_completion(
+        folder,
+        args.id,
+        commit=args.commit,
+        inbox=list(inbox),
+        project=args.project or root.name,
+        pr_url=args.pr_url,
+        attach=args.attach,
+        embed=args.embed,
+        html_file=args.html_file,
+        force=args.force,
+    )
+    if result.get("skipped"):
+        print(f"{result['entry']} already posted for commit {result['commit']} (skipped)")
+    else:
+        print(f"{result['entry']} posted for commit {result['commit']}")
     return 0
 
 
@@ -386,6 +414,18 @@ def main() -> int:
     p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_hand_over)
+    p = issue.add_parser("report-post", help="publish the latest ## Work as an inbox info post for a tested commit")
+    p.add_argument("id")
+    p.add_argument("--commit", required=True, help="the tested revision (git sha)")
+    p.add_argument("--pr-url", help="when reviewMode is pull-request: the PR URL for source")
+    p.add_argument("--attach", action="append", default=[], help="inbox artifact file ([NAME=]PATH); repeat")
+    p.add_argument("--embed", action="append", default=[], help="inbox embed (NAME=URL); repeat")
+    p.add_argument("--html-file", type=Path, help="optional HTML that references artifact:NAME")
+    p.add_argument("--force", action="store_true", help="post again even when this commit was already published")
+    p.add_argument("--project", help="project name in the post title (default: the folder name)")
+    p.add_argument("--inbox", nargs="+", help="inbox command words (default: autopilot config, else agt inbox)")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_report_post)
     agent = sub.add_parser("agent", help="the project's standing agents (.ana/agents)").add_subparsers(dest="action", required=True)
     p = agent.add_parser("templates", help="list the agent templates")
     p.set_defaults(handler=cmd_agent_templates)
