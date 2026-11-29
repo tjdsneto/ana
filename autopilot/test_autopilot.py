@@ -1495,6 +1495,70 @@ def test_agent_drift() -> None:
         check(snapshot() == before, "drift wrote a project or template file")
 
 
+def test_agent_export() -> None:
+    """`ana agent export` lists a pre-template copy's changes against a supplied baseline, prints only the chosen
+    one as a template patch with the project name turned back into $project, refuses unusable baselines, and
+    writes nothing."""
+    ana = HERE.parent / "agent-layer" / "bin" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        template = tmp / "templates" / "worker" / "agent.md"
+        template.parent.mkdir(parents=True)
+        baseline = "---\nenabled: false\n---\n\nYou are the worker for $project.\n\nTake one item.\nTest it.\nHand it to review.\n"
+        template.write_text(baseline)
+        unrelated = tmp / "unrelated.md"
+        unrelated.write_text("# Something else\n\nNothing in common.\n")
+
+        root = tmp / "demo"
+        (root / ".ana" / "agents" / "worker").mkdir(parents=True)
+        local = (baseline.replace("$project", "demo").replace("enabled: false", "enabled: true")
+                 .replace("Take one item.", "Take one item from the ana-wt worktree.")
+                 .replace("Test it.\n", "Test it.\nSay in the demo report which tests you ran.\n"))
+        copy = root / ".ana" / "agents" / "worker" / "agent.md"
+        copy.write_text(local)
+
+        def snapshot() -> dict:
+            return {str(p): p.read_bytes() for p in tmp.rglob("*") if p.is_file()}
+
+        before = snapshot()
+
+        def export(*extra: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(ana), "agent", "export", "worker", "--dir", str(root), *extra],
+                                  capture_output=True, text=True, timeout=20)
+
+        out = export("--baseline", str(template))
+        check(out.returncode == 0, f"listing failed: {out.stderr}")
+        check("3 changes" in out.stdout and "== 3 " in out.stdout and "+Say in the demo report" in out.stdout,
+              f"changes not listed: {out.stdout}")
+
+        out = export("--baseline", str(template), "--select", "3")
+        check(out.returncode == 0, f"export failed: {out.stderr}")
+        patch = out.stdout
+        changed = [l for l in patch.splitlines() if l and l[0] in "+-" and l[:3] not in ("+++", "---")]
+        check(changed == ["+Say in the $project report which tests you ran."], f"patch has more than the chosen change: {changed}")
+        check("a/agent-layer/templates/agents/worker/agent.md" in patch, f"patch is not for the template: {patch}")
+        check("demo" not in patch and "ana-wt" not in patch and "enabled: true" not in patch,
+              f"project content leaked into the patch: {patch}")
+        with tempfile.TemporaryDirectory() as s:
+            target = Path(s) / "agent-layer" / "templates" / "agents" / "worker" / "agent.md"
+            target.parent.mkdir(parents=True)
+            target.write_text(baseline)
+            applied = subprocess.run(["git", "apply", "-"], cwd=s, input=patch, capture_output=True, text=True)
+            check(applied.returncode == 0, f"patch does not apply to the baseline: {applied.stderr}")
+            check(target.read_text() == baseline.replace("Test it.\n", "Test it.\nSay in the $project report which tests you ran.\n"),
+                  f"applied patch is wrong: {target.read_text()}")
+
+        for extra, words in (
+            (("--baseline", str(tmp / "missing.md")), ("does not exist", "--baseline")),
+            (("--baseline", str(unrelated)), ("is not where worker started", "--baseline the template version")),
+            (("--baseline", str(template), "--select", "4"), ("changes 1 to 3",)),
+        ):
+            out = export(*extra)
+            check(out.returncode == 1 and not out.stdout and all(w in out.stderr for w in words),
+                  f"{extra} not refused with an actionable error: {out}")
+        check(snapshot() == before, "export wrote a project or template file")
+
+
 def test_subagents() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -2089,6 +2153,7 @@ def main() -> None:
     test_assignment_and_hand_over()
     test_agent_templates()
     test_agent_drift()
+    test_agent_export()
     test_ask_resumes_latest_session()
     test_dispatch_log()
     test_subagents()

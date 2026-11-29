@@ -8,6 +8,7 @@
   ana issue close <id>                                        close it; a split whose parts are all done closes too
   ana agent templates | ana agent add <name>                  list templates; copy one into this project, off
   ana agent drift <name> [--project P]                        read-only: template changes since the copy, and local edits
+  ana agent export <name> --baseline F [--select 1,3]         read-only: list the copy's changes; print chosen ones as a template patch
   ana issue take <id>                                         start on a ready item (in-progress, yours)
   ana issue working <id>                                      record the issue this run is on, without taking it
   ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…]   hand it on; human needs the question's id
@@ -318,6 +319,65 @@ def cmd_agent_drift(args) -> int:
     return 0
 
 
+def cmd_agent_export(args) -> int:
+    """Read-only: offer chosen changes in a project's copy back to its template, as a patch against a baseline."""
+    import difflib
+    import re
+    from string import Template
+
+    root = project_root(args.dir)
+    copy = root / ".ana" / "agents" / args.name / "agent.md"
+    if not copy.is_file():
+        raise ana_items.ItemError(f"{copy} does not exist")
+    if not args.baseline.is_file():
+        raise ana_items.ItemError(
+            f"baseline {args.baseline} does not exist; pass --baseline the template text the copy started from "
+            "(for a copy that predates the templates, the template it is closest to)")
+    raw = args.baseline.read_text()
+    project = args.project or root.name
+    rendered = Template(raw).safe_substitute(project=project)
+    raw_lines, base_lines = raw.splitlines(keepends=True), rendered.splitlines(keepends=True)
+    if len(raw_lines) != len(base_lines):
+        raise ana_items.ItemError(f"the project name {project!r} spans lines; pass --project a one-line name")
+    ours = copy.read_text().splitlines(keepends=True)
+    matcher = difflib.SequenceMatcher(None, base_lines, ours, autojunk=False)
+    shared = sum(block.size for block in matcher.get_matching_blocks())
+    if not raw.strip() or shared * 2 < len(base_lines):
+        raise ana_items.ItemError(
+            f"baseline {args.baseline} is not where {args.name} started: only {shared} of its {len(base_lines)} lines "
+            f"are in the copy (rendered for {project}); pass --baseline the template version it was copied from, "
+            "and --project the name it was rendered with")
+    changes = [op for op in matcher.get_opcodes() if op[0] != "equal"]
+    if not changes:
+        raise ana_items.ItemError(f"{args.name} has no changes against {args.baseline}; nothing to export")
+
+    if args.select is None:
+        print(f"{args.name}: {len(changes)} changes against {args.baseline} (rendered for {project}); "
+              "export some with --select 1,3")
+        for number, (_, i1, i2, j1, j2) in enumerate(changes, 1):
+            print(f"\n== {number} (baseline line {i1 + 1})")
+            print("".join(f"-{line}" for line in base_lines[i1:i2]) + "".join(f"+{line}" for line in ours[j1:j2]), end="")
+        return 0
+
+    try:
+        chosen = {int(part) for part in args.select.split(",") if part.strip()}
+    except ValueError:
+        raise ana_items.ItemError(f"--select takes change numbers like 1,3, not {args.select!r}")
+    if not chosen or not chosen <= set(range(1, len(changes) + 1)):
+        raise ana_items.ItemError(f"--select {args.select}: {args.name} has changes 1 to {len(changes)}; "
+                                  "run without --select to list them")
+    name_pattern = re.compile(rf"(?<![\w-]){re.escape(project)}(?![\w-])")
+    result, at = [], 0
+    for number, (_, i1, i2, j1, j2) in enumerate(changes, 1):
+        result += raw_lines[at:i1]
+        result += [name_pattern.sub("$project", line) for line in ours[j1:j2]] if number in chosen else raw_lines[i1:i2]
+        at = i2
+    result += raw_lines[at:]
+    path = f"agent-layer/templates/agents/{args.template or args.name}/agent.md"
+    print(_diff(raw, "".join(result), f"a/{path}", f"b/{path}"), end="")
+    return 0
+
+
 def cmd_index(args) -> int:
     folder = issues_dir(args.dir)
     print(ana_items.write_index(folder))
@@ -519,6 +579,14 @@ def main() -> int:
     p.add_argument("--templates", type=Path, help="the templates folder (default: this repo's)")
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
     p.set_defaults(handler=cmd_agent_drift)
+    p = agent.add_parser("export", help="read-only: list the copy's changes, or print chosen ones as a patch for its template")
+    p.add_argument("name")
+    p.add_argument("--baseline", type=Path, required=True, help="the template text the copy started from")
+    p.add_argument("--select", help="the change numbers to export, like 1,3 (default: list the changes)")
+    p.add_argument("--template", help="the template the patch is for (default: the agent's name)")
+    p.add_argument("--project", help="the name the copy was rendered with (default: the project folder's name)")
+    p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
+    p.set_defaults(handler=cmd_agent_export)
     for action, help_text in (
         ("install", "copy an agent file into a project under a name"),
         ("rename", "rename an agent, its runs and the daemon's record of it"),
