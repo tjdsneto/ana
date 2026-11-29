@@ -7,6 +7,7 @@
   ana issue new … --parent <id> [--assignee worker]           file a part; the parent becomes `split`
   ana issue close <id>                                        close it; a split whose parts are all done closes too
   ana agent templates | ana agent add <name>                  list templates; copy one into this project, off
+  ana agent drift <name> [--project P]                        read-only: template changes since the copy, and local edits
   ana issue take <id>                                         start on a ready item (in-progress, yours)
   ana issue working <id>                                      record the issue this run is on, without taking it
   ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…]   hand it on; human needs the question's id
@@ -239,6 +240,84 @@ def cmd_agent_add(args) -> int:
     return 0
 
 
+def _template_versions(source: Path):
+    """(label, text) for the template file now, then every committed revision, newest first."""
+    import subprocess
+
+    if source.is_file():
+        yield "the current template", source.read_text()
+    git = ["git", "-C", str(source.parent)]
+    top = subprocess.run([*git, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if top.returncode != 0:
+        return
+    log = subprocess.run([*git, "log", "--follow", "--format=%x00%H %cs", "--name-only", "--", source.name],
+                         capture_output=True, text=True)
+    for entry in log.stdout.split("\0")[1:]:
+        lines = [line for line in entry.splitlines() if line.strip()]
+        if len(lines) < 2:
+            continue
+        sha, day = lines[0].split(" ", 1)
+        shown = subprocess.run([*git, "show", f"{sha}:{lines[-1]}"], capture_output=True, text=True)
+        if shown.returncode == 0:
+            yield f"commit {sha[:10]} ({day})", shown.stdout
+
+
+def _diff(before: str, after: str, before_name: str, after_name: str) -> str:
+    import difflib
+
+    lines = difflib.unified_diff(before.splitlines(keepends=True), after.splitlines(keepends=True), before_name, after_name)
+    text = "".join(line if line.endswith("\n") else line + "\n" for line in lines)
+    return text or "none\n"
+
+
+def cmd_agent_drift(args) -> int:
+    """Read-only: what changed in an agent's template since the project copied it, next to the project's own edits."""
+    import hashlib
+    from string import Template
+
+    root = project_root(args.dir)
+    folder = root / ".ana" / "agents" / args.name
+    copy = folder / "agent.md"
+    if not copy.is_file():
+        raise ana_items.ItemError(f"{copy} does not exist")
+    origin_file = folder / "template.json"
+    if not origin_file.is_file():
+        raise ana_items.ItemError(
+            f"{args.name} has no template.json, so where its copy started is not recorded (it may predate the templates); "
+            "no baseline is guessed, so no drift is shown")
+    try:
+        origin = json.loads(origin_file.read_text())
+        name, digest = origin["template"], origin["sha256"]
+    except (ValueError, KeyError, TypeError):
+        raise ana_items.ItemError(f"{origin_file} does not name a template and its sha256; no baseline is guessed")
+    templates = args.templates or TEMPLATES
+    source = templates / name / "agent.md"
+    original = None
+    for label, text in _template_versions(source):
+        if hashlib.sha256(text.encode()).hexdigest() == digest:
+            original = (label, text)
+            break
+    if original is None:
+        raise ana_items.ItemError(
+            f"no version of template {name!r} ({source}, now or in its git history) has the sha256 {digest} that "
+            f"{origin_file} recorded; the original is unknown, so no baseline is guessed and no drift is shown")
+    if not source.is_file():
+        raise ana_items.ItemError(f"template {name!r} no longer exists at {source}")
+    project = args.project or root.name
+
+    def render(text: str) -> str:
+        return Template(text).safe_substitute(project=project)
+
+    base = render(original[1])
+    print(f"{args.name}: template {name}, copied {origin.get('copied', 'on an unrecorded date')}; "
+          f"original is {original[0]}, rendered for {project}")
+    print("\n== Template changes since the copy (original template -> current template)")
+    print(_diff(base, render(source.read_text()), f"template {name} (original)", f"template {name} (current)"), end="")
+    print("\n== Project edits (original template -> project copy)")
+    print(_diff(base, copy.read_text(), f"template {name} (original)", f"{args.name} (project copy)"), end="")
+    return 0
+
+
 def cmd_index(args) -> int:
     folder = issues_dir(args.dir)
     print(ana_items.write_index(folder))
@@ -434,6 +513,12 @@ def main() -> int:
     p.add_argument("--project", help="the name the prompt uses (default: the project folder's name)")
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
     p.set_defaults(handler=cmd_agent_add)
+    p = agent.add_parser("drift", help="read-only: template changes since the copy, next to the project's edits")
+    p.add_argument("name")
+    p.add_argument("--project", help="the name the copy was rendered with (default: the project folder's name)")
+    p.add_argument("--templates", type=Path, help="the templates folder (default: this repo's)")
+    p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
+    p.set_defaults(handler=cmd_agent_drift)
     for action, help_text in (
         ("install", "copy an agent file into a project under a name"),
         ("rename", "rename an agent, its runs and the daemon's record of it"),
