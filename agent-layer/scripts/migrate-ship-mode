@@ -3,10 +3,12 @@
 
 Preview by default; `--apply` writes. Migrates each project's `.ana/settings.json` and
 every issue frontmatter whose `reviewMode` is `ship` or `human`. Does not invent
-`reviewMode: pull-request` (or `issue`). Also rewrites agent templates and
-`.ana/boundaries.md` that still name the old approval key or `handoffMode`, so live
-agents and boundaries match the new settings, then refreshes the rules copy of
-boundaries when it is stale.
+`reviewMode: pull-request` (or `issue`).
+
+Agent definitions (`.ana/agents/*/agent.md`) and `.ana/boundaries.md` are Tiago's: agents
+may not edit them. Their approval wording is rewritten only with `--agents` and
+`--boundaries`, which need his ok before an `--apply`. When `--boundaries` rewrites
+a file, the rules copy of boundaries is refreshed too.
 """
 from __future__ import annotations
 
@@ -114,7 +116,7 @@ def migrate_boundaries(path: Path, apply: bool) -> str | None:
     return migrate_text_file(path, apply, "boundaries text")
 
 
-def migrate_project(root: Path, apply: bool) -> list[str]:
+def migrate_project(root: Path, apply: bool, agents: bool = False, boundaries: bool = False) -> list[str]:
     notes: list[str] = []
     settings = root / ".ana" / "settings.json"
     if settings.is_file():
@@ -129,21 +131,23 @@ def migrate_project(root: Path, apply: bool) -> list[str]:
             note = migrate_issue(path, apply)
             if note:
                 notes.append(note)
-    agents = root / ".ana" / "agents"
-    if agents.is_dir():
-        for path in sorted(agents.glob("*/agent.md")):
+    agents_dir = root / ".ana" / "agents"
+    if agents and agents_dir.is_dir():
+        for path in sorted(agents_dir.glob("*/agent.md")):
             note = migrate_agent(path, apply)
             if note:
                 notes.append(note)
-    boundaries = root / ".ana" / "boundaries.md"
+    boundaries_file = root / ".ana" / "boundaries.md"
     boundaries_touched = False
-    if boundaries.is_file():
-        note = migrate_boundaries(boundaries, apply)
+    if boundaries and boundaries_file.is_file():
+        note = migrate_boundaries(boundaries_file, apply)
         if note:
             notes.append(note)
             boundaries_touched = True
     # Rules copy boundaries; refresh when we rewrote them or the copy is already stale.
-    if apply and boundaries.is_file() and (boundaries_touched or not ana_rules.current(root)):
+    if apply and boundaries and boundaries_file.is_file() and (
+        boundaries_touched or not ana_rules.current(root)
+    ):
         for action in ana_rules.ensure(root):
             notes.append(action)
     return notes
@@ -152,6 +156,10 @@ def migrate_project(root: Path, apply: bool) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="write changes (default is preview)")
+    parser.add_argument("--agents", action="store_true",
+                        help="also rewrite .ana/agents/*/agent.md (needs Tiago's ok)")
+    parser.add_argument("--boundaries", action="store_true",
+                        help="also rewrite .ana/boundaries.md (needs Tiago's ok)")
     parser.add_argument("--registry", type=Path, default=None)
     args = parser.parse_args()
     registry = args.registry or ana_registry.default_registry_path()
@@ -163,7 +171,7 @@ def main() -> int:
         if not (root / ".ana").is_dir():
             print(f"{name}: missing .ana/", file=sys.stderr)
             continue
-        notes = migrate_project(root, args.apply)
+        notes = migrate_project(root, args.apply, agents=args.agents, boundaries=args.boundaries)
         if not notes:
             print(f"{name}: nothing to do")
             continue
