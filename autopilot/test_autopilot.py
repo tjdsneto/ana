@@ -406,17 +406,18 @@ def test_preamble() -> None:
         check("the decision is the comment" in text and "write the comment" in text, "an Other answer is not read as the comment")
         check("- Never push." in core.run_context(core.find_agent(registry, "proj", "other"), tmp / "run"), "boundaries not pasted for an engine that cannot import")
         check("hands work in through the item" in text and "No pull request is opened" in text and "wrong" not in text,
-              "a project without handoffMode was not handed in through the item")
+              "a project without reviewMode was not handed in through the item")
         check("hands work in through the item" in subagents.instructions(worker, False), "the chat preamble lacks the handoff")
+        check("`reviewMode`" in text and "handoffMode" not in text, "preamble still named handoffMode")
         settings = root / ".ana" / "settings.json"
         base = json.loads(settings.read_text())
-        settings.write_text(json.dumps({**base, "handoffMode": "pull-request"}))
+        settings.write_text(json.dumps({**base, "reviewMode": "pull-request"}))
         pr = core.run_context(worker, tmp / "run")
-        check("hands work in as a pull request" in pr and "through the item" not in pr, "handoffMode pull-request was not read")
-        check("hands work in as a pull request" in subagents.instructions(worker, False), "the chat preamble ignored handoffMode")
-        settings.write_text(json.dumps({**base, "handoffMode": "PR"}))
+        check("hands work in as a pull request" in pr and "through the item" not in pr, "reviewMode pull-request was not read")
+        check("hands work in as a pull request" in subagents.instructions(worker, False), "the chat preamble ignored reviewMode")
+        settings.write_text(json.dumps({**base, "reviewMode": "PR"}))
         odd = core.run_context(worker, tmp / "run")
-        check("through the item" in odd and "'PR' is not one of issue, pull-request" in odd, "an unknown handoffMode was not issue and reported")
+        check("through the item" in odd and "'PR' is not one of issue, pull-request" in odd, "an unknown reviewMode was not issue and reported")
         settings.write_text(json.dumps(base))
         cmd = core.build_command(config, worker, "sid", tmp / "run")
         tools = cmd[cmd.index("--allowedTools") + 1:cmd.index("--disallowedTools")]
@@ -1416,8 +1417,12 @@ def test_agent_templates() -> None:
             origin = json.loads((agent.path.parent / "template.json").read_text())
             check(origin["template"] == agent.name and len(origin["sha256"]) == 64, f"origin not recorded: {origin}")
             if agent.name in ("worker", "reviewer"):
-                check("`handoffMode`" in agent.prompt and "`issue`, or missing" in agent.prompt and "`pull-request`" in agent.prompt,
-                      f"template {agent.name} does not read handoffMode")
+                check("`reviewMode`" in agent.prompt and "`issue`, or missing" in agent.prompt and "`pull-request`" in agent.prompt,
+                      f"template {agent.name} does not read reviewMode")
+                check("handoffMode" not in agent.prompt, f"template {agent.name} still names handoffMode")
+            if agent.name == "reviewer":
+                check("`shipMode`" in agent.prompt and "reviewMode: human" not in agent.prompt,
+                      f"template reviewer still uses reviewMode for approval")
         check(core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True) == [], "a template agent decided while off")
 
 

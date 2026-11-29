@@ -131,18 +131,18 @@ def project_settings(root: Path) -> dict:
 
 
 def handoff_section(root: Path) -> str:
-    """How work reaches the reviewer in this project, from `handoffMode` in its `.ana/settings.json`."""
-    value = load_json(root / ".ana" / "settings.json", {}).get("handoffMode")
-    if ana_items.effective_handoff_mode(value) == "pull-request":
-        text = ("This project hands work in as a pull request (`handoffMode` is `pull-request` in `.ana/settings.json`). "
+    """How work reaches the reviewer in this project, from `reviewMode` in its `.ana/settings.json`."""
+    value = load_json(root / ".ana" / "settings.json", {}).get("reviewMode")
+    if ana_items.effective_review_mode(value) == "pull-request":
+        text = ("This project hands work in as a pull request (`reviewMode` is `pull-request` in `.ana/settings.json`). "
                 "The worker opens it and names it in the item, and that pull request is the handoff: the reviewer "
                 "reviews it.")
     else:
-        text = ("This project hands work in through the item (`handoffMode` in `.ana/settings.json` is `issue`, or "
+        text = ("This project hands work in through the item (`reviewMode` in `.ana/settings.json` is `issue`, or "
                 "missing, which means `issue`). The handoff is the report in the item, `## Work`, with its branch, and "
                 "the reviewer reviews that. No pull request is opened for it, even when the repository has a GitHub "
                 "remote.")
-    problem = ana_items.handoff_mode_problem(value)
+    problem = ana_items.review_mode_problem(value)
     if problem:
         text += f" The setting is wrong ({problem}): say so in your report."
     return text + " Either way the verdict is written back into the item."
