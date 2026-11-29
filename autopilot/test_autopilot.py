@@ -405,6 +405,19 @@ def test_preamble() -> None:
         check(str(tmp / "run" / "report.md") in text and "--script autopilot" in text, "report path or ask rule missing")
         check("the decision is the comment" in text and "write the comment" in text, "an Other answer is not read as the comment")
         check("- Never push." in core.run_context(core.find_agent(registry, "proj", "other"), tmp / "run"), "boundaries not pasted for an engine that cannot import")
+        check("hands work in through the item" in text and "No pull request is opened" in text and "wrong" not in text,
+              "a project without handoffMode was not handed in through the item")
+        check("hands work in through the item" in subagents.instructions(worker, False), "the chat preamble lacks the handoff")
+        settings = root / ".ana" / "settings.json"
+        base = json.loads(settings.read_text())
+        settings.write_text(json.dumps({**base, "handoffMode": "pull-request"}))
+        pr = core.run_context(worker, tmp / "run")
+        check("hands work in as a pull request" in pr and "through the item" not in pr, "handoffMode pull-request was not read")
+        check("hands work in as a pull request" in subagents.instructions(worker, False), "the chat preamble ignored handoffMode")
+        settings.write_text(json.dumps({**base, "handoffMode": "PR"}))
+        odd = core.run_context(worker, tmp / "run")
+        check("through the item" in odd and "'PR' is not one of issue, pull-request" in odd, "an unknown handoffMode was not issue and reported")
+        settings.write_text(json.dumps(base))
         cmd = core.build_command(config, worker, "sid", tmp / "run")
         tools = cmd[cmd.index("--allowedTools") + 1:cmd.index("--disallowedTools")]
         check(tools.count("Bash(agt inbox get:*)") == 1 and "Bash(agt inbox ask:*)" in tools, f"ana tools not added once: {tools}")

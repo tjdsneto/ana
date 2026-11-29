@@ -51,7 +51,7 @@ def instructions(agent: core.Agent, paste_boundaries: bool) -> str:
     preamble = Template(CHAT_PREAMBLE.read_text()).safe_substitute(
         agent=agent.name, project=agent.project,
         documents=agent.root / ".ana" / "agents" / agent.name, scratch=agent.root / ".ana" / "tmp" / agent.name,
-        boundaries=core.boundaries_section(agent.root, paste_boundaries),
+        boundaries=core.boundaries_section(agent.root, paste_boundaries), handoff=core.handoff_section(agent.root),
     ).strip()
     return f"{preamble}\n\n{agent.prompt.strip()}\n"
 

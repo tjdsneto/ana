@@ -130,6 +130,24 @@ def project_settings(root: Path) -> dict:
     return auto if isinstance(auto, dict) else {}
 
 
+def handoff_section(root: Path) -> str:
+    """How work reaches the reviewer in this project, from `handoffMode` in its `.ana/settings.json`."""
+    value = load_json(root / ".ana" / "settings.json", {}).get("handoffMode")
+    if ana_items.effective_handoff_mode(value) == "pull-request":
+        text = ("This project hands work in as a pull request (`handoffMode` is `pull-request` in `.ana/settings.json`). "
+                "The worker opens it and names it in the item, and that pull request is the handoff: the reviewer "
+                "reviews it.")
+    else:
+        text = ("This project hands work in through the item (`handoffMode` in `.ana/settings.json` is `issue`, or "
+                "missing, which means `issue`). The handoff is the report in the item, `## Work`, with its branch, and "
+                "the reviewer reviews that. No pull request is opened for it, even when the repository has a GitHub "
+                "remote.")
+    problem = ana_items.handoff_mode_problem(value)
+    if problem:
+        text += f" The setting is wrong ({problem}): say so in your report."
+    return text + " Either way the verdict is written back into the item."
+
+
 def registry_projects(registry: Path) -> list[tuple[str, Path]]:
     data = ana_registry.load(registry)
     return [(entry["name"], Path(entry["path"])) for entry in data["projects"]]
@@ -976,7 +994,7 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, eng
         agent=agent.name, project=agent.project, root=agent.root, agent_file=agent.path, run_dir=run_dir,
         report=run_dir / "report.md", documents=agent.root / ".ana" / "agents" / agent.name,
         scratch=agent.root / ".ana" / "tmp" / agent.name,
-        boundaries=boundaries_section(agent.root, paste), extra=extra,
+        boundaries=boundaries_section(agent.root, paste), handoff=handoff_section(agent.root), extra=extra,
     ).strip()
 
 
