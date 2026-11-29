@@ -822,6 +822,111 @@ def test_cursor_engine() -> None:
         check("ship the item" in prompt and "Boundaries" in prompt, f"preamble missing from the cursor prompt: {prompt[:300]}")
 
 
+def test_deepseek_engine() -> None:
+    """DeepSeek is Claude Code on another API: the Claude argv, allow-list, deny rules and boundaries."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {
+            "worker": {"engine": "deepseek", "model": "deepseek-v4-pro[1m]", "allowedTools": "Read",
+                       "fallbacks": "codex/gpt-6.2-sol, claude/claude-opus-5-5", "_prompt": "do the item"},
+            "plain": {"engine": "claude", "model": "claude-opus-5-5",
+                      "fallbacks": "codex/gpt-6.2-sol, deepseek/deepseek-v4-pro[1m]"},
+            "after": {"engine": "codex", "model": "gpt-6.2-sol", "fallbacks": "deepseek/deepseek-v4-pro[1m]"},
+        })
+        (root / ".ana" / "boundaries.md").write_text("# Boundaries\n\n- Never push.\n")
+        deepseek = tmp / "fake-deepseek"
+        deepseek.write_text(FAKE_ENGINE)
+        deepseek.chmod(0o755)
+        config["engines"]["deepseek"] = [str(deepseek), "-p", "--output-format", "json"]
+        config["engines"]["codex"] = [str(tmp / "fake-engine"), "exec"]
+        asked = tmp / "asked"
+        budget = tmp / "budget"
+        budget.write_text(
+            "#!" + sys.executable + "\n"
+            "import sys\n"
+            "a = sys.argv\n"
+            "open(" + repr(str(asked)) + ", 'a').write(a[a.index('--engine')+1] + '\\n')\n"
+            "print('unknown')\n"
+        )
+        budget.chmod(0o755)
+        config["budget"] = [str(budget)]
+        worker = core.find_agent(registry, "proj", "worker")
+        plain = core.find_agent(registry, "proj", "plain")
+        state = core.empty_state()
+        now = at(0, "21:00")
+
+        # A configured DeepSeek whose budget is unknown is launched, and asked about as `deepseek`.
+        choice, reason = core.choose_launch(config, state, worker, {}, now)
+        check(choice == ("deepseek", "deepseek-v4-pro[1m]"), f"unknown budget skipped deepseek: {choice} {reason}")
+        check(asked.read_text().splitlines() == ["deepseek"], f"budget not asked for deepseek: {asked.read_text()}")
+
+        # Not configured, or not allowed by the project: the walk goes on and never picks it.
+        unconfigured = {**config, "engines": {k: v for k, v in config["engines"].items() if k != "deepseek"}}
+        choice, reason = core.choose_launch(unconfigured, state, worker, {}, now)
+        check(choice == ("codex", "gpt-6.2-sol") and "deepseek/deepseek-v4-pro[1m] engine not configured" in reason,
+              f"an unconfigured deepseek was not skipped: {choice} {reason}")
+        allowed = {"engines": ["codex", "cursor", "claude"]}
+        choice, reason = core.choose_launch(config, state, worker, allowed, now)
+        check(choice == ("codex", "gpt-6.2-sol") and "not allowed" in reason, f"a disallowed deepseek was chosen: {choice} {reason}")
+        # An agent that does not name it keeps Claude, and a fallback deepseek is only reached past the others.
+        check(core.choose_launch(config, state, plain, allowed, now)[0] == ("claude", "claude-opus-5-5"),
+              "an agent without deepseek left claude")
+        check(core.choose_launch(config, state, plain, {}, now)[0] == ("claude", "claude-opus-5-5"),
+              "a fallback deepseek jumped ahead of the primary")
+        claude_cmd = core.build_command(config, plain, "sid", tmp / "run")
+        check(claude_cmd[0] == str(tmp / "fake-engine") and str(deepseek) not in claude_cmd,
+              f"the claude agent launched the deepseek binary: {claude_cmd}")
+
+        # The launch is the Claude argv on the deepseek binary, with the rules file's boundaries.
+        run = core.dispatch(config, state, worker, datetime.now(), "manual", dry_run=False)
+        run_dir = Path(run["runDir"])
+        for _ in range(50):
+            if (run_dir / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+        meta = json.loads((run_dir / "meta.json").read_text())
+        out = json.loads((run_dir / "output.json").read_text())
+        args = out["args"]
+        check(meta["command"][0] == str(deepseek) and meta["command"][1:4] == ["-p", "--output-format", "json"],
+              f"deepseek binary or its base flags wrong: {meta['command']}")
+        check(meta["engine"] == "deepseek" and meta["model"] == "deepseek-v4-pro[1m]", f"deepseek run not recorded: {meta}")
+        check(f"--session-id {run['sessionId']}" in args, f"session id not passed: {args}")
+        cmd = meta["command"]
+        check(cmd.count("--model") == 1 and cmd[cmd.index("--model") + 1] == "deepseek-v4-pro[1m]", f"model wrong: {cmd}")
+        check("--allowedTools" in cmd and "Read" in cmd and "--disallowedTools" in cmd, f"claude permissions missing: {cmd}")
+        rooted = f"//{str(root.resolve()).lstrip('/')}"
+        check(f"Edit({rooted}/.ana/agents/**/agent.md)" in cmd, f"definition deny rules missing for deepseek: {cmd}")
+        context = cmd[cmd.index("--append-system-prompt") + 1]
+        check(str(run_dir) in context and "already in your instructions" in context and "- Never push." not in context,
+              f"deepseek was not pointed at the rules file's boundaries: {context[:400]}")
+        check("- Never push." in (root / core.RULES).read_text(), "the rules file does not carry the boundaries")
+        check(out["prompt"] == "do the item", f"the role did not reach deepseek on stdin: {out['prompt'][:200]}")
+
+        # A deepseek fallback from a Codex primary still gets the Claude permissions.
+        after = core.find_agent(registry, "proj", "after")
+        fallback = core.build_command(config, after, "sid", tmp / "run", choice=("deepseek", "deepseek-v4-pro[1m]"))
+        check("--disallowedTools" in fallback and "--append-system-prompt" in fallback and "--session-id" in fallback,
+              f"a deepseek fallback lost the claude flags: {fallback}")
+        check("--model" in fallback and fallback[fallback.index("--model") + 1] == "deepseek-v4-pro[1m]",
+              f"a deepseek fallback took the primary's model: {fallback}")
+
+        # No DeepSeek run starts while the rules file cannot carry the boundaries.
+        (root / core.RULES).unlink()
+        (root / core.RULES).mkdir()
+        try:
+            core.dispatch(config, state, worker, datetime.now(), "manual", dry_run=False, choice=("deepseek", "deepseek-v4-pro[1m]"))
+        except core.AutopilotError as err:
+            check(core.RULES in err.message, f"wrong refusal: {err.message}")
+        else:
+            fail("a deepseek run started without the boundaries")
+        worker.meta["triggerSchedule"] = "0 * * * *"
+        core.agent_file(root, "worker").write_text(core.ana_items.dump(worker.meta, "\ndo the item\n"))
+        state["lastFired"] = {"proj/worker": at(-1, "20:00").isoformat()}
+        got = [d for d in core.tick(config, state, registry, at(-1, "21:00"), dry_run=True) if d.agent == "proj/worker"]
+        check(got and got[0].action == "skip" and core.RULES in got[0].reason, f"tick dispatched deepseek without the boundaries: {got}")
+        (root / core.RULES).rmdir()
+
+
 def test_dispatch_and_reap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -2078,6 +2183,7 @@ def main() -> None:
     test_exhausted_mark()
     test_try_again_reset()
     test_cursor_engine()
+    test_deepseek_engine()
     test_dispatch_and_reap()
     test_codex_engine()
     test_edit_claude_folders_opt_in()
