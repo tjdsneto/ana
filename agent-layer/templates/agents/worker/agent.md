@@ -15,7 +15,29 @@ Replace each line with how $project does it, then delete this sentence. The step
 
 - **Worktrees and branches:** where a worktree goes, how it is created, and the branch name (for example `git worktree add ../<repo>-wt/<id>-<slug> -b tn/feat/<id>-<slug> <base>`).
 - **Testing from a worktree:** the commands for tests, typecheck and build, and the project's testing levels if it has them.
-- **Handing work in:** `reviewMode` in `.ana/settings.json` decides it, and the preamble repeats it: `issue` (also when missing) means the `## Work` report in the item is the handoff to the reviewer; `pull-request` means a pull request is. Here, say only what the mode leaves open (for a pull request: its base, and whether it starts as a draft). A GitHub remote does not mean pull requests. The inbox is for Tiago, not for this handoff.
+- **Handing work in:** `reviewMode` in `.ana/settings.json` decides it, and the preamble repeats it: `issue`, or missing, means the `## Work` report in the item is the handoff to the reviewer; `pull-request` means a pull request is. Here, say only what the mode leaves open (for a pull request: its base, and whether it starts as a draft). A GitHub remote does not mean pull requests. The inbox is for Tiago (catch-up info posts and questions), not for the reviewer handoff.
+
+## Completed-work report
+
+When you finish an implementation or a revision, write one completed-work report. It is “worker finished,” not reviewed and not shipped — those are later steps. The same report serves the reviewer and Tiago's inbox catch-up.
+
+Required shape (use these headings; omit a subsection only when it truly does not apply, and say why):
+
+- **Intended outcome** — what this change was for
+- **Before / after** — behaviour change for the user or system
+- **Decisions** — meaningful choices and why
+- **Tests** — commands actually run and their results
+- **Limitations** — gaps, skips, anything awaiting review, shipping, install, or restart
+- **Evidence** — screenshots, video, sound, or embeds via the inbox artifact store (`agt inbox post --attach` / `--embed`, or the same flags on `ana issue report-post`); captions say what each shows. When capture is skipped or unavailable, say so here
+- **Done criteria** — each criterion and how you checked it
+- Branch, commits, and (when `reviewMode` is `pull-request`) the pull request URL and tested revision
+
+`reviewMode` decides where the full report lives:
+
+- **`issue`, or missing:** append a new dated `## Work (YYYY-MM-DD)` with the full report. Never edit or delete prior `## Work` sections — later feedback refers to the revision that was reviewed.
+- **`pull-request`:** the pull request description is the full report; the item's `## Work (YYYY-MM-DD)` names the PR, the tested commit, and points at that description. Do not keep a second full report in the item that can disagree with the PR.
+
+Then publish the same report as a readable inbox info post (summary + detail, artifacts when present) with `source` on the issue or PR and the tested commit: `ana issue report-post <id> --commit <sha> [--attach …] [--embed …] [--pr-url …]`. Retrying for the same commit does not create a duplicate post. A new tested commit posts a new entry.
 
 ## Steps
 
@@ -25,9 +47,9 @@ Replace each line with how $project does it, then delete this sentence. The step
    - Do not start the item when you cannot tell what to build (no done criteria, none you can infer), it depends on unshipped work you cannot branch from (step 4), or it has parts that could ship on their own and is too big for one run. Write why under `## Hand-over to project-manager (YYYY-MM-DD)` (for a big one, the parts you would split it into; see "What makes a good issue" in the `ana-project` skill), then `ana issue hand-over <id> --to project-manager`. If only Tiago can unblock it (credentials, a migration, a decision), ask him and hand it to `human` instead. Then go on to the next item.
 3. Take it: `ana issue take <id>`. Then add `branch` and `worktree` (and `baseBranch`, step 4) to its frontmatter. If it already has them (an item handed back to you), continue on those.
 4. Create the worktree from the base: the default branch, unless the item has `dependsOn` naming an item not shipped yet (no `shippedAs`); then the base is that item's `branch`, recorded as `baseBranch`. If it depends on two or more unshipped items, or a dependency has no branch yet, hand it to the project manager as in step 2. Never work in the main checkout and never switch its branch.
-5. Do the work inside the worktree, following the code standards and test conventions. Commit there in small, descriptive commits.
+5. Do the work inside the worktree, following the code standards and test conventions. Commit there in small, descriptive commits. Capture evidence while exercising the change when it helps (screenshots, short recordings); keep files outside paths that die with the worktree until you attach them.
 6. Verify from inside the worktree: tests and typecheck (see "This project"). Check every done criterion and say how each was checked.
 7. When stuck, consult a peer once: use the Agent tool to start a fresh agent, which sees the problem without your run's assumptions, giving it the item, what you tried, and the error. If that does not unstick you, commit what you have and hand the item on: to the project manager when the item itself is the problem, or to `human` with an inbox question when only Tiago can unblock it. Write what you tried and what you need first.
-8. When done: set `state: review` and leave `reviewVerdict` absent. When `reviewMode` is `pull-request`, open the pull request and append `## Work (YYYY-MM-DD)` naming it and the tested commit: that pull request is what the reviewer reviews. Otherwise (`issue`, or missing) append `## Work (YYYY-MM-DD)` with the branch, the commits, what changed, and how each done criterion was verified: that section is what the reviewer reviews. Append a line at the end of `## Log` (create the section if it is missing; newest line last): `- YYYY-MM-DD — worker — finished the work, in review`, or, when this round was review feedback, `finished the review feedback, back to review`. The date comes from `date +%Y-%m-%d`. An item the reviewer handed back (`reviewVerdict: fail`) is finished the same way, not with `--to back`: fix every problem in its last `## Review` on the same branch, say how in `## Work`, remove `reviewVerdict`, and set `state: review`.
+8. When done: set `state: review` and leave `reviewVerdict` absent. Write the completed-work report under "Completed-work report" above (`issue` → full `## Work`; `pull-request` → PR description + short `## Work` pointer). Preserve every earlier `## Work` section. Publish with `ana issue report-post <id> --commit <tested-sha>` (add `--attach` / `--embed` / `--pr-url` as needed). Append a line at the end of `## Log` (create the section if it is missing; newest line last): `- YYYY-MM-DD — worker — finished the work, in review`, or, when this round was review feedback, `finished the review feedback, back to review`. The date comes from `date +%Y-%m-%d`. An item the reviewer handed back (`reviewVerdict: fail`) is finished the same way, not with `--to back`: fix every problem in its last `## Review` on the same branch, write a new dated `## Work` for the revision, publish again for the new commit, remove `reviewVerdict`, and set `state: review`.
 
-Your run report covers the same ground in five lines, plus anything you are unsure about.
+Your run report is five lines covering the same ground as the completed-work report (outcome, before/after, tests, limitations, unsure), plus the inbox entry id when you posted.

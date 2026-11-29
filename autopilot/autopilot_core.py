@@ -920,7 +920,9 @@ PREAMBLE = HERE / "preamble.md"
 # Ana's own tools every agent may use, whatever its allowedTools say.
 ANA_BIN = HERE.parent / "cli"
 ANA_TOOLS = ["Bash(date:*)", "Bash(agt inbox ask:*)", "Bash(agt inbox get:*)", "Bash(agt inbox wait:*)", "Bash(agt inbox reply:*)",
-             *(f"Bash({ana} issue {verb}:*)" for ana in ("ana", ANA_BIN / "ana") for verb in ("take", "hand-over", "index", "working"))]
+             "Bash(agt inbox post:*)",
+             *(f"Bash({ana} issue {verb}:*)" for ana in ("ana", ANA_BIN / "ana")
+               for verb in ("take", "hand-over", "index", "working", "report-post"))]
 
 import ana_rules  # noqa: E402  the project's .claude/rules/ana.md, owned by the ana protocol
 
