@@ -1422,7 +1422,7 @@ def test_agent_templates() -> None:
                 check("handoffMode" not in agent.prompt, f"template {agent.name} still names handoffMode")
             if agent.name == "worker":
                 for needle in ("Completed-work report", "Intended outcome", "Before / after", "ana issue report-post",
-                               "--attach", "worker finished", "not shipped"):
+                               "--attach", "worker finished", "not shipped", "corrective-issue.md", "deferred"):
                     check(needle in agent.prompt, f"template worker missing completed-work {needle!r}")
             if agent.name == "reviewer":
                 check("`shipMode`" in agent.prompt and "reviewMode: human" not in agent.prompt,

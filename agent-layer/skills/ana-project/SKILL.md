@@ -77,6 +77,8 @@ The frontmatter is the record the autopilot reads; the body is for people. `id` 
 
 Close with `ana issue close <id>`: it sets `state: done` and renames the file to `closed-NNNN-….md`. Defer by renaming to `deferred-NNNN-….md`, setting `state: deferred`, and writing the reason and what would un-defer it in the body. Reopen the same work by renaming the file back, setting the state, and adding a todo line. After any change to an issue file, regenerate the index: `ana issue index` (or `python3 ~/projects/ana/agent-layer/scripts/ana_items.py index .ana/issues` where `ana` is not installed). It rewrites only the tables between the `ana:index` markers in `index.md`; hand-written text around them stays. Never edit those tables by hand. Personal notes stay in `.ana/`.
 
+When a completed-work report missed intent, file a linked corrective issue using the citation shape in `agent-layer/templates/corrective-issue.md` (inbox entry id / `reportInbox`, original issue or PR, tested commit / `reportCommit`, what missed the intent); leave the original report and inbox post unchanged. V1 is chat or `ana issue new`; an inbox “file correction” action is deferred to agent-tools.
+
 ### What makes a good issue
 
 Whoever files an issue applies these rules while writing it; the project manager checks open items against them when it assesses.

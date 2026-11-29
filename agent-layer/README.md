@@ -13,6 +13,8 @@ The video engine in this repo does not read `.ana`.
 | `plugins/codex/` | Codex plugin. Stop hook, plus a link to the skill |
 | `plugins/cursor/` | Cursor plugin. Stop hook, plus a link to the skill |
 | `skills/ana-project/SKILL.md` | how to treat an ana project, and the `ana` command. Each plugin's `skills/ana-project` points here |
+| `templates/corrective-issue.md` | citation shape for a linked corrective issue when a completed-work report missed intent (v1: chat / `ana issue new`) |
+| `fixtures/corrective-linked-report/` | example original + corrective issue pair (report stays historical) |
 | `skills/needs-a-look/SKILL.md` | review the failed or lost runs, summarize them, and mark the covered ones looked |
 | `scripts/apply-ana-project` | create `.ana/` in a project and point Claude at it |
 | `registry.json` | ana projects this protocol has been applied to, and the current protocol version |
