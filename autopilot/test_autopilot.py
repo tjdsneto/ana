@@ -1433,6 +1433,68 @@ def test_agent_templates() -> None:
         check(core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True) == [], "a template agent decided while off")
 
 
+def test_agent_drift() -> None:
+    """`ana agent drift` finds the original by its hash in git history, separates template changes from
+    project edits, guesses no baseline, and writes nothing."""
+    import hashlib
+
+    ana = HERE.parent / "agent-layer" / "bin" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        templates = tmp / "templates"
+        (templates / "worker").mkdir(parents=True)
+        git = ["git", "-C", str(templates), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        original = "---\nenabled: false\n---\n\nYou are the worker for $project.\n\nTake one item.\nTest it.\n"
+        (templates / "worker" / "agent.md").write_text(original)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "v1"], check=True)
+        current = original.replace("Test it.\n", "Test it.\nHand it to review.\n")
+        (templates / "worker" / "agent.md").write_text(current)
+        subprocess.run([*git, "commit", "-q", "-am", "v2"], check=True)
+
+        root = tmp / "demo-project"
+        agents_dir = root / ".ana" / "agents"
+        for name in ("worker", "bare", "lost"):
+            (agents_dir / name).mkdir(parents=True)
+        local = original.replace("$project", "demo").replace("enabled: false", "enabled: true").replace(
+            "Take one item.", "Take one item from the ana-wt worktree.")
+        (agents_dir / "worker" / "agent.md").write_text(local)
+        (agents_dir / "worker" / "template.json").write_text(json.dumps(
+            {"template": "worker", "sha256": hashlib.sha256(original.encode()).hexdigest(), "copied": "2026-11-27"}))
+        (agents_dir / "bare" / "agent.md").write_text(local)
+        (agents_dir / "lost" / "agent.md").write_text(local)
+        (agents_dir / "lost" / "template.json").write_text(json.dumps({"template": "worker", "sha256": "0" * 64}))
+
+        def snapshot() -> dict:
+            return {str(p): p.read_bytes() for p in tmp.rglob("*") if p.is_file()}
+
+        before = snapshot()
+
+        def drift(name: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(ana), "agent", "drift", name, "--dir", str(root),
+                                   "--project", "demo", "--templates", str(templates)],
+                                  capture_output=True, text=True, timeout=20)
+
+        out = drift("worker")
+        check(out.returncode == 0, f"drift failed: {out.stderr}")
+        head, _, rest = out.stdout.partition("== Template changes")
+        theirs, _, ours = rest.partition("== Project edits")
+        check("commit " in head and "rendered for demo" in head, f"original not found in history: {head}")
+        changed = lambda text: [l for l in text.splitlines() if l and l[0] in "+-" and l[:3] not in ("+++", "---")]
+        check(changed(theirs) == ["+Hand it to review."], f"template changes wrong: {changed(theirs)}")
+        check(sorted(changed(ours)) == sorted(["-enabled: false", "+enabled: true", "-Take one item.",
+                                               "+Take one item from the ana-wt worktree."]),
+              f"project edits wrong (the rendered name must not count): {changed(ours)}")
+        out = drift("bare")
+        check(out.returncode == 1 and "no template.json" in out.stderr and "no baseline is guessed" in out.stderr
+              and not out.stdout, f"missing provenance not explained: {out}")
+        out = drift("lost")
+        check(out.returncode == 1 and "0" * 64 in out.stderr and "no baseline is guessed" in out.stderr
+              and not out.stdout, f"unmatched hash not explained: {out}")
+        check(snapshot() == before, "drift wrote a project or template file")
+
+
 def test_subagents() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -2026,6 +2088,7 @@ def main() -> None:
     test_reap_posts_to_inbox()
     test_assignment_and_hand_over()
     test_agent_templates()
+    test_agent_drift()
     test_ask_resumes_latest_session()
     test_dispatch_log()
     test_subagents()
