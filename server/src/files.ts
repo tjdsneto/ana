@@ -304,6 +304,15 @@ export interface ProjectInfo {
 
 const ITEM_FILE_RE = /^(?:closed-|deferred-)?\d{4}-.*\.md$/
 
+// Item file names in an issues folder, or in its closed/ subfolder; none when the folder is missing.
+function itemFiles(dir: string): string[] {
+	try {
+		return readdirSync(dir).filter((f) => ITEM_FILE_RE.test(f))
+	} catch {
+		return []
+	}
+}
+
 // What a project's own folder says about it: whether .ana/ is there, its autopilot switch, its agents, and its
 // items by state. Item files are read only for their frontmatter.
 export function readProjectInfo(project: Project): ProjectInfo {
@@ -311,14 +320,13 @@ export function readProjectInfo(project: Project): ProjectInfo {
 	const settings = readJson<{ autopilot?: { enabled?: boolean; maxAgents?: number } }>(join(ana, "settings.json"), {})
 	const agents = readAgents(project)
 	const items: Record<string, number> = {}
-	let files: string[] = []
-	try {
-		files = readdirSync(join(ana, "issues")).filter((f) => ITEM_FILE_RE.test(f))
-	} catch {
-		files = []
-	}
+	const issues = join(ana, "issues")
+	const files = [
+		...itemFiles(issues).map((f) => join(issues, f)),
+		...itemFiles(join(issues, "closed")).map((f) => join(issues, "closed", f)),
+	]
 	for (const file of files) {
-		const state = parseFrontmatter(readText(join(ana, "issues", file)) ?? "").meta.state ?? "unknown"
+		const state = parseFrontmatter(readText(file) ?? "").meta.state ?? "unknown"
 		items[state] = (items[state] ?? 0) + 1
 	}
 	return {
@@ -374,13 +382,7 @@ export function readProjectDetail(project: Project): ProjectDetail {
 	const mistakes = (store.mistakes ?? [])
 		.map((m) => ({ slug: m.slug ?? "", text: m.text ?? "", count: m.count ?? 1, firstSeen: m.first_seen ?? null, lastSeen: m.last_seen ?? null }))
 		.sort((a, b) => b.count - a.count || (b.lastSeen ?? "").localeCompare(a.lastSeen ?? ""))
-	let files: string[] = []
-	try {
-		files = readdirSync(join(ana, "issues")).filter((f) => ITEM_FILE_RE.test(f))
-	} catch {
-		files = []
-	}
-	const openItems = files
+	const openItems = itemFiles(join(ana, "issues"))
 		.map((file) => {
 			const { meta } = parseFrontmatter(readText(join(ana, "issues", file)) ?? "")
 			return { id: meta.id ?? file.slice(0, 4), title: meta.title ?? file, state: meta.state ?? "unknown", priority: meta.priority ?? null, file }
