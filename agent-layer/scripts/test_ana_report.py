@@ -199,6 +199,11 @@ def test_worker_template_names_report_shape() -> None:
         "`reviewMode`",
         "pull-request",
         "Preserve every earlier",
+        "corrective-issue.md",
+        "reportInbox",
+        "What missed the intent",
+        "file correction",
+        "deferred",
         "handoffMode",
     ):
         if needle == "handoffMode":
@@ -209,12 +214,56 @@ def test_worker_template_names_report_shape() -> None:
     check("shipMode" not in text or "reviewMode: human" not in text, "worker template confuses approval naming")
 
 
+def test_corrective_issue_docs_and_fixture() -> None:
+    root = Path(__file__).resolve().parents[1]
+    repo = root.parent
+    template = (root / "templates" / "corrective-issue.md").read_text()
+    for needle in (
+        "reportInbox",
+        "reportCommit",
+        "What missed the intent",
+        "ana issue new",
+        "file correction",
+        "deferred",
+        "Do not edit the original",
+        "historical account",
+    ):
+        check(needle in template, f"corrective-issue template missing {needle!r}")
+
+    design = (repo / "docs" / "autonomous-backlog-design.md").read_text()
+    for needle in (
+        "Corrective linked issues",
+        "reportInbox",
+        "reportCommit",
+        "what missed the intent",
+        "corrective-issue.md",
+        "ana issue new",
+        "file correction",
+        "deferred",
+    ):
+        check(needle in design, f"design doc missing corrective {needle!r}")
+
+    original = (root / "fixtures" / "corrective-linked-report" / "0099-sample-feature.md").read_text()
+    correction = (root / "fixtures" / "corrective-linked-report" / "0100-fix-sample-label.md").read_text()
+    check("reportInbox: ib-fixture-corr" in original, "fixture original missing reportInbox")
+    check("reportCommit: deadbeefcafebabe000000000000000000000001" in original, "fixture original missing reportCommit")
+    check("## Work (2026-11-29)" in original and 'labelled “Save”' in original, "fixture original Work missing")
+    check("ib-fixture-corr" in correction and "deadbeefcafebabe000000000000000000000001" in correction,
+          "fixture correction missing inbox/commit citation")
+    check("0099" in correction and "What missed the intent" in correction, "fixture correction missing original/intent")
+    check("left unchanged" in correction or "historical account" in correction,
+          "fixture correction does not keep original historical")
+    # Original report body must not be rewritten by the correction file's existence.
+    check("After: a primary button labelled “Save”." in original, "fixture original report rewritten")
+
+
 def main() -> int:
     test_work_sections_preserve_revisions()
     test_build_post_issue_and_pr()
     test_publish_idempotent_with_fake_inbox()
     test_cli_report_post_dry_walkthrough()
     test_worker_template_names_report_shape()
+    test_corrective_issue_docs_and_fixture()
     if FAILURES:
         for f in FAILURES:
             print(f"FAIL: {f}", file=sys.stderr)

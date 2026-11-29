@@ -5,3 +5,5 @@ Starting points for a project's standing agents: `worker`, `reviewer`, `shipper`
 From then on the copy is the project's own. Fill in its "This project" section, adjust its tools, and turn it on (`enabled: true`, or remove the line) when it fits. A later change to a template never reaches a copy by itself; bringing it over deliberately is ana issue 0002.
 
 The templates hold what is the same in every project: the item lifecycle, taking and handing over items, the review and ship gates. What differs (paths, test commands, how shipping works, testing levels) is left to each project's "This project" section and its `CLAUDE.md` and `.ana/boundaries.md`, which the agents read.
+
+When a completed-work report missed intent, file a linked corrective issue — do not rewrite the original report. The citation shape and v1 path (`ana issue new` / chat; inbox UI action deferred) are in `../corrective-issue.md`. A read-only example pair lives in `../../fixtures/corrective-linked-report/`.
