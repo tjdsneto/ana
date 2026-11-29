@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""One-shot: rewrite approval `reviewMode` to `shipMode` on registered ana projects.
+
+Preview by default; `--apply` writes. Migrates each project's `.ana/settings.json` and
+every issue frontmatter whose `reviewMode` is `ship` or `human`. Does not invent
+`reviewMode: pull-request` (or `issue`). Also rewrites agent templates that still name
+the old approval key or `handoffMode`, so live agents match the new settings.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ana_items
+import ana_registry
+
+AGENT_REPLACEMENTS = (
+    ("`handoffMode`", "`reviewMode`"),
+    ("handoffMode", "reviewMode"),
+    (
+        "The effective review mode. Read `reviewMode` in `.ana/settings.json`. "
+        "It is `ship` only when that value is exactly `ship`; missing or anything else is `human`. "
+        "The item's own `reviewMode: human` keeps it human even when the project says `ship`. "
+        "An item value of `ship` does not apply when the project is human: leave the key, and treat the item as human.",
+        "The effective ship mode. Read `shipMode` in `.ana/settings.json`. "
+        "It is `ship` only when that value is exactly `ship`; missing or anything else is `human`. "
+        "The item's own `shipMode: human` keeps it human even when the project says `ship`. "
+        "An item value of `ship` does not apply when the project is human: leave the key, and treat the item as human.",
+    ),
+    ("Read `reviewMode` in `.ana/settings.json`. It is `ship`", "Read `shipMode` in `.ana/settings.json`. It is `ship`"),
+    ("item's own `reviewMode: human`", "item's own `shipMode: human`"),
+    ("item's own `reviewMode` is `human`", "item's own `shipMode` is `human`"),
+    ("this item's `reviewMode` is `human`", "this item's `shipMode` is `human`"),
+    ("`.ana/settings.json` `reviewMode` is exactly `ship`", "`.ana/settings.json` `shipMode` is exactly `ship`"),
+)
+
+
+def migrate_settings(path: Path, apply: bool) -> str | None:
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        return f"{path}: settings is not an object"
+    new = ana_items.migrate_approval_review_mode_settings(data)
+    if new == data:
+        return None
+    if apply:
+        path.write_text(json.dumps(new, indent=2) + "\n")
+    return f"{'wrote' if apply else 'would write'} {path}: reviewMode → shipMode"
+
+
+def migrate_issue(path: Path, apply: bool) -> str | None:
+    text = path.read_text()
+    try:
+        meta, body = ana_items.parse(text)
+    except ana_items.ItemError as err:
+        return f"{path}: {err.message}"
+    if not meta:
+        return None
+    new_meta = ana_items.migrate_item_ship_mode(meta)
+    if new_meta == meta:
+        return None
+    if apply:
+        path.write_text(ana_items.dump(new_meta, body))
+    return f"{'wrote' if apply else 'would write'} {path}: item reviewMode → shipMode"
+
+
+def migrate_agent(path: Path, apply: bool) -> str | None:
+    text = path.read_text()
+    new = text
+    for old, repl in AGENT_REPLACEMENTS:
+        new = new.replace(old, repl)
+    if new == text:
+        return None
+    # Guard: do not leave approval language on reviewMode.
+    if re.search(r"shipMode.*reviewMode: human|Read `reviewMode`.*exactly `ship`", new):
+        return f"{path}: rewrite left approval language on reviewMode; skipped"
+    if apply:
+        path.write_text(new)
+    return f"{'wrote' if apply else 'would write'} {path}: agent text"
+
+
+def migrate_project(root: Path, apply: bool) -> list[str]:
+    notes: list[str] = []
+    settings = root / ".ana" / "settings.json"
+    if settings.is_file():
+        note = migrate_settings(settings, apply)
+        if note:
+            notes.append(note)
+    issues = root / ".ana" / "issues"
+    if issues.is_dir():
+        for path in sorted(issues.glob("*.md")):
+            if not ana_items.FILE_RE.match(path.name):
+                continue
+            note = migrate_issue(path, apply)
+            if note:
+                notes.append(note)
+    agents = root / ".ana" / "agents"
+    if agents.is_dir():
+        for path in sorted(agents.glob("*/agent.md")):
+            note = migrate_agent(path, apply)
+            if note:
+                notes.append(note)
+    return notes
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--apply", action="store_true", help="write changes (default is preview)")
+    parser.add_argument("--registry", type=Path, default=None)
+    args = parser.parse_args()
+    registry = args.registry or ana_registry.default_registry_path()
+    data = ana_registry.load(registry)
+    total = 0
+    for entry in data["projects"]:
+        root = Path(entry["path"])
+        name = entry["name"]
+        if not (root / ".ana").is_dir():
+            print(f"{name}: missing .ana/", file=sys.stderr)
+            continue
+        notes = migrate_project(root, args.apply)
+        if not notes:
+            print(f"{name}: nothing to do")
+            continue
+        print(f"{name}:")
+        for note in notes:
+            print(f"  {note}")
+        total += len(notes)
+    print(f"{'applied' if args.apply else 'would apply'} {total} change(s)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

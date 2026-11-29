@@ -26,27 +26,48 @@ def check(cond: bool, msg: str) -> None:
         fail(msg)
 
 
+def test_ship_mode() -> None:
+    check(ana_items.effective_ship_mode(None, None) == "human", "a missing mode was not human")
+    check(ana_items.effective_ship_mode("", "ship") == "human", "an item saying ship skipped a human project")
+    check(ana_items.effective_ship_mode("human", "ship") == "human", "an item saying ship skipped human")
+    check(ana_items.effective_ship_mode("SHIP", None) == "human", "a capitalised ship was accepted")
+    check(ana_items.effective_ship_mode("ship", None) == "ship", "a ship project with no item override was human")
+    check(ana_items.effective_ship_mode("ship", "ship") == "ship", "a ship item under a ship project was human")
+    check(ana_items.effective_ship_mode(" ship ", "other") == "ship", "a padded ship, or an unknown item value, was human")
+    check(ana_items.effective_ship_mode("ship", "human") == "human", "an item could not require Tiago under a ship project")
+    check(ana_items.effective_ship_mode("ship", " human ") == "human", "a padded human override was ignored")
+
+
 def test_review_mode() -> None:
-    check(ana_items.effective_review_mode(None, None) == "human", "a missing mode was not human")
-    check(ana_items.effective_review_mode("", "ship") == "human", "an item saying ship skipped a human project")
-    check(ana_items.effective_review_mode("human", "ship") == "human", "an item saying ship skipped human")
-    check(ana_items.effective_review_mode("SHIP", None) == "human", "a capitalised ship was accepted")
-    check(ana_items.effective_review_mode("ship", None) == "ship", "a ship project with no item override was human")
-    check(ana_items.effective_review_mode("ship", "ship") == "ship", "a ship item under a ship project was human")
-    check(ana_items.effective_review_mode(" ship ", "other") == "ship", "a padded ship, or an unknown item value, was human")
-    check(ana_items.effective_review_mode("ship", "human") == "human", "an item could not require Tiago under a ship project")
-    check(ana_items.effective_review_mode("ship", " human ") == "human", "a padded human override was ignored")
-
-
-def test_handoff_mode() -> None:
-    mode, problem = ana_items.effective_handoff_mode, ana_items.handoff_mode_problem
-    check(mode(None) == "issue" and problem(None) is None, "a missing handoffMode was not a quiet issue")
+    mode, problem = ana_items.effective_review_mode, ana_items.review_mode_problem
+    check(mode(None) == "issue" and problem(None) is None, "a missing reviewMode was not a quiet issue")
     check(mode("issue") == "issue" and problem("issue") is None, "issue was not accepted")
     check(mode("pull-request") == "pull-request" and problem("pull-request") is None, "pull-request was not accepted")
     check(mode(" pull-request ") == "pull-request", "a padded pull-request was not accepted")
-    for bad in ("Pull-Request", "pr", "pull_request", "github", "", True, 1, ["pull-request"]):
+    for bad in ("Pull-Request", "pr", "pull_request", "github", "ship", "human", "", True, 1, ["pull-request"]):
         check(mode(bad) == "issue", f"{bad!r} moved the project to pull requests")
         check(problem(bad) is not None and "treated as issue" in problem(bad), f"{bad!r} was not reported")
+
+
+def test_migrate_approval_review_mode() -> None:
+    mig = ana_items.migrate_approval_review_mode_settings
+    check(mig({"version": 1}) == {"version": 1}, "a settings without reviewMode gained a key")
+    check(mig({"reviewMode": "ship"}) == {"shipMode": "ship"}, "ship was not moved to shipMode")
+    check(mig({"reviewMode": "human", "version": 1}) == {"version": 1, "shipMode": "human"}, "human was not moved")
+    check(mig({"reviewMode": "pull-request"}) == {"reviewMode": "pull-request"}, "a handoff reviewMode was rewritten")
+    check(mig({"reviewMode": "issue"}) == {"reviewMode": "issue"}, "an explicit issue reviewMode was rewritten")
+    check(mig({"shipMode": "ship", "reviewMode": "human"}) == {"shipMode": "ship"},
+          "an old approval key was kept beside shipMode")
+    check(mig({"shipMode": "ship", "reviewMode": "pull-request"}) == {"shipMode": "ship", "reviewMode": "pull-request"},
+          "shipMode plus handoff reviewMode was damaged")
+    item = ana_items.migrate_item_ship_mode
+    check(item({"id": "1", "reviewMode": "human"}) == {"id": "1", "shipMode": "human"}, "item human was not moved")
+    check(item({"id": "1", "reviewMode": "ship"}) == {"id": "1", "shipMode": "ship"}, "item ship was not moved")
+    check(item({"id": "1", "reviewMode": "pull-request"}) == {"id": "1", "reviewMode": "pull-request"},
+          "item handoff reviewMode was rewritten")
+    check(item({"id": "1", "shipMode": "human", "reviewMode": "ship"}) == {"id": "1", "shipMode": "human"},
+          "item kept both approval keys")
+    check(item({"id": "1"}) == {"id": "1"}, "item without reviewMode gained a key")
 
 
 def test_round_trip() -> None:
@@ -320,8 +341,9 @@ def test_migrate_in_place_plain_heading() -> None:
 
 
 def main() -> None:
+    test_ship_mode()
     test_review_mode()
-    test_handoff_mode()
+    test_migrate_approval_review_mode()
     test_round_trip()
     test_tag_list()
     test_tags_column()

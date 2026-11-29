@@ -74,11 +74,12 @@ def tag_list(value: str | None) -> list[str]:
     return found
 
 
-def effective_review_mode(project_mode: str | None, item_mode: str | None) -> str:
+def effective_ship_mode(project_mode: str | None, item_mode: str | None) -> str:
     """`ship` only when the project says ship and the item does not require a human.
 
-    A missing mode, an unknown value, or an item that says `ship` under a human project is `human`:
-    an item can pull Tiago in, and cannot skip him when the project requires him.
+    Reads `shipMode` (project settings and optional per-item override). A missing mode, an unknown
+    value, or an item that says `ship` under a human project is `human`: an item can pull Tiago in,
+    and cannot skip him when the project requires him.
     """
     if (project_mode or "").strip() != "ship":
         return "human"
@@ -87,27 +88,72 @@ def effective_review_mode(project_mode: str | None, item_mode: str | None) -> st
     return "ship"
 
 
-HANDOFF_MODES = ("issue", "pull-request")
+REVIEW_MODES = ("issue", "pull-request")
 
 
-def effective_handoff_mode(project_mode: object) -> str:
+def effective_review_mode(project_mode: object) -> str:
     """How the worker hands work to the reviewer: `pull-request` only when the project says exactly that.
 
-    A missing key, an unknown value, or a value of the wrong type is `issue`, so a project is never moved
-    to pull requests by accident, and a GitHub remote alone never means one.
+    Reads `reviewMode` in `.ana/settings.json`. A missing key, an unknown value, or a value of the
+    wrong type is `issue`, so a project is never moved to pull requests by accident, and a GitHub
+    remote alone never means one.
     """
     if isinstance(project_mode, str) and project_mode.strip() == "pull-request":
         return "pull-request"
     return "issue"
 
 
-def handoff_mode_problem(project_mode: object) -> str | None:
-    """Why a project's `handoffMode` is not one of the accepted values; None when it is, or is missing."""
+def review_mode_problem(project_mode: object) -> str | None:
+    """Why a project's `reviewMode` is not one of the accepted values; None when it is, or is missing."""
     if project_mode is None:
         return None
-    if isinstance(project_mode, str) and project_mode.strip() in HANDOFF_MODES:
+    if isinstance(project_mode, str) and project_mode.strip() in REVIEW_MODES:
         return None
-    return f"handoffMode {project_mode!r} is not one of {', '.join(HANDOFF_MODES)}; treated as issue"
+    return f"reviewMode {project_mode!r} is not one of {', '.join(REVIEW_MODES)}; treated as issue"
+
+
+APPROVAL_VALUES = frozenset({"ship", "human"})
+
+
+def migrate_approval_review_mode_settings(settings: dict) -> dict:
+    """Rewrite approval `reviewMode` to `shipMode` in a settings dict; leave handoff `reviewMode` alone.
+
+    When `reviewMode` holds `ship` or `human` (the old approval key), move it to `shipMode` and drop
+    `reviewMode` so the project does not silently gain issue/PR semantics. When `reviewMode` is
+    already `issue` or `pull-request`, or `shipMode` is already set, leave both keys as they are
+    (except: if both approval-shaped `reviewMode` and `shipMode` exist, drop the old key).
+    Does not invent either key. Returns a new dict; the input is not mutated.
+    """
+    out = dict(settings)
+    old = out.get("reviewMode")
+    if "shipMode" in out:
+        if isinstance(old, str) and old.strip() in APPROVAL_VALUES:
+            del out["reviewMode"]
+        return out
+    if isinstance(old, str) and old.strip() in APPROVAL_VALUES:
+        out["shipMode"] = old.strip()
+        del out["reviewMode"]
+    return out
+
+
+def migrate_item_ship_mode(meta: dict[str, str]) -> dict[str, str]:
+    """Rewrite a per-item approval `reviewMode` override to `shipMode`.
+
+    Only when the value is `ship` or `human` (with surrounding space ignored). Leaves
+    `issue` / `pull-request` alone so a future item-level reviewMode is not stolen. Returns a
+    new dict; the input is not mutated.
+    """
+    out = dict(meta)
+    if "shipMode" in out:
+        old = out.get("reviewMode")
+        if old is not None and old.strip() in APPROVAL_VALUES:
+            del out["reviewMode"]
+        return out
+    old = out.get("reviewMode")
+    if old is not None and old.strip() in APPROVAL_VALUES:
+        out["shipMode"] = old.strip()
+        del out["reviewMode"]
+    return out
 
 
 def invalid_reason(meta: dict[str, str]) -> str | None:
