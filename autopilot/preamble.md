@@ -23,7 +23,7 @@ Recurring mistakes are in `.ana/mistakes.json` and the project's learnings in `.
 
 The inbox is for Tiago: he reads it and answers questions. It is not the handoff to the reviewer.
 
-When this project hands work in as a pull request, that pull request is the handoff. The reviewer reviews the pull request. Otherwise the handoff is the report in the item, `## Work`, and the reviewer reviews that. Either way the verdict is written back into the item.
+$handoff
 
 ## When you need Tiago
 

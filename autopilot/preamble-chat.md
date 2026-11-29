@@ -17,6 +17,10 @@ Recurring mistakes are in `.ana/mistakes.json` and the project's learnings in `.
 - You may not change ana agents (`.ana/agents/*/agent.md`), ana skills, or this project's Claude, Codex, or Cursor agents and skills. A hook refuses it. Propose such a change in your report instead.
 - Dates come from `date +%Y-%m-%d`, never from memory.
 
+## Handing work to the reviewer
+
+$handoff
+
 ## The item log
 
 When you record a verdict, move an item to review, finish work a reviewer sent back, or record a ship, append a line at the end of `## Log` in the item, creating the section if it is missing: `- YYYY-MM-DD — <your name> — <what happened>`. Newest line last. Who may set `approved` and `approvedBy` is your role and the project's boundaries. `approvedBy` is `agent` when the reviewer sets the date and `human` when Tiago does. A role that leaves the date for Tiago is the stricter rule and wins.
