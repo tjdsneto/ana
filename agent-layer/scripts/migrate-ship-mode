@@ -3,8 +3,10 @@
 
 Preview by default; `--apply` writes. Migrates each project's `.ana/settings.json` and
 every issue frontmatter whose `reviewMode` is `ship` or `human`. Does not invent
-`reviewMode: pull-request` (or `issue`). Also rewrites agent templates that still name
-the old approval key or `handoffMode`, so live agents match the new settings.
+`reviewMode: pull-request` (or `issue`). Also rewrites agent templates and
+`.ana/boundaries.md` that still name the old approval key or `handoffMode`, so live
+agents and boundaries match the new settings, then refreshes the rules copy of
+boundaries when it is stale.
 """
 from __future__ import annotations
 
@@ -17,8 +19,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ana_items
 import ana_registry
+import ana_rules
 
-AGENT_REPLACEMENTS = (
+# Agent.md stock wording ("exactly ship" / "reviewMode: human") and live boundaries.md
+# phrasing ("is ship" / "is not human") both appear across registered projects.
+TEXT_REPLACEMENTS = (
     ("`handoffMode`", "`reviewMode`"),
     ("handoffMode", "reviewMode"),
     (
@@ -33,10 +38,32 @@ AGENT_REPLACEMENTS = (
     ),
     ("Read `reviewMode` in `.ana/settings.json`. It is `ship`", "Read `shipMode` in `.ana/settings.json`. It is `ship`"),
     ("item's own `reviewMode: human`", "item's own `shipMode: human`"),
+    ("item's own `reviewMode` is not `human`", "item's own `shipMode` is not `human`"),
     ("item's own `reviewMode` is `human`", "item's own `shipMode` is `human`"),
     ("this item's `reviewMode` is `human`", "this item's `shipMode` is `human`"),
     ("`.ana/settings.json` `reviewMode` is exactly `ship`", "`.ana/settings.json` `shipMode` is exactly `ship`"),
+    ("`.ana/settings.json` `reviewMode` is `ship`", "`.ana/settings.json` `shipMode` is `ship`"),
 )
+
+
+def rewrite_approval_text(text: str) -> str:
+    """Apply approval-key renames; leave handoff `reviewMode` (issue|pull-request) alone."""
+    new = text
+    for old, repl in TEXT_REPLACEMENTS:
+        new = new.replace(old, repl)
+    return new
+
+
+def _left_approval_on_review_mode(text: str) -> bool:
+    return bool(
+        re.search(
+            r"`reviewMode` is(?: exactly)? `ship`|"
+            r"item's own `reviewMode` is(?: not)? `human`|"
+            r"item's own `reviewMode: human`|"
+            r"Read `reviewMode`.*(?:exactly )?`ship`",
+            text,
+        )
+    )
 
 
 def migrate_settings(path: Path, apply: bool) -> str | None:
@@ -67,19 +94,24 @@ def migrate_issue(path: Path, apply: bool) -> str | None:
     return f"{'wrote' if apply else 'would write'} {path}: item reviewMode → shipMode"
 
 
-def migrate_agent(path: Path, apply: bool) -> str | None:
+def migrate_text_file(path: Path, apply: bool, label: str) -> str | None:
     text = path.read_text()
-    new = text
-    for old, repl in AGENT_REPLACEMENTS:
-        new = new.replace(old, repl)
+    new = rewrite_approval_text(text)
     if new == text:
         return None
-    # Guard: do not leave approval language on reviewMode.
-    if re.search(r"shipMode.*reviewMode: human|Read `reviewMode`.*exactly `ship`", new):
+    if _left_approval_on_review_mode(new):
         return f"{path}: rewrite left approval language on reviewMode; skipped"
     if apply:
         path.write_text(new)
-    return f"{'wrote' if apply else 'would write'} {path}: agent text"
+    return f"{'wrote' if apply else 'would write'} {path}: {label}"
+
+
+def migrate_agent(path: Path, apply: bool) -> str | None:
+    return migrate_text_file(path, apply, "agent text")
+
+
+def migrate_boundaries(path: Path, apply: bool) -> str | None:
+    return migrate_text_file(path, apply, "boundaries text")
 
 
 def migrate_project(root: Path, apply: bool) -> list[str]:
@@ -103,6 +135,17 @@ def migrate_project(root: Path, apply: bool) -> list[str]:
             note = migrate_agent(path, apply)
             if note:
                 notes.append(note)
+    boundaries = root / ".ana" / "boundaries.md"
+    boundaries_touched = False
+    if boundaries.is_file():
+        note = migrate_boundaries(boundaries, apply)
+        if note:
+            notes.append(note)
+            boundaries_touched = True
+    # Rules copy boundaries; refresh when we rewrote them or the copy is already stale.
+    if apply and boundaries.is_file() and (boundaries_touched or not ana_rules.current(root)):
+        for action in ana_rules.ensure(root):
+            notes.append(action)
     return notes
 
 
