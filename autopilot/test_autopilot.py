@@ -2115,6 +2115,45 @@ def test_project_set() -> None:
               f"a missing settings.json was not created with version 1 and the key: {settings.read_text()}")
 
 
+def test_agent_set() -> None:
+    """`ana agent set` rewrites one frontmatter line of an agent file and leaves the rest byte for byte."""
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t).resolve() / "proj"
+        agent = root / ".ana" / "agents" / "worker" / "agent.md"
+        agent.parent.mkdir(parents=True)
+        head = "---\nname: worker\nengine: codex\n"
+        tail = ("fallbacks: cursor/claude-opus-5-5-medium, claude/claude-opus-5-5\n"
+                'allowedTools: "Read, Grep"\n---\n')
+        body = "You are the worker.\n\n## Steps\n\n1. model: not frontmatter\n"
+        agent.write_text(head + "model: gpt-5.5\n" + tail + body)
+        nested = root / "src" / "deep"
+        nested.mkdir(parents=True)
+
+        def ana(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(cli), "agent", "set", *args], cwd=cwd, capture_output=True, text=True, timeout=20)
+
+        out = ana(root, "worker", "model", "gpt-6.2-sol")
+        check(out.returncode == 0, f"agent set failed: {out.stdout}{out.stderr}")
+        after = agent.read_text()
+        check(after == head + "model: gpt-6.2-sol\n" + tail + body, f"agent set changed more than the model line:\n{after}")
+        meta, rest = core.ana_items.parse(after)
+        check(meta["model"] == "gpt-6.2-sol" and rest == body, f"agent set did not read back: {meta} {rest!r}")
+
+        out = ana(nested, "worker", "model", "claude-opus-5-5")
+        check(out.returncode == 0 and core.ana_items.parse(agent.read_text())[0]["model"] == "claude-opus-5-5",
+              f"agent set from a nested folder did not edit the project: {out.stdout}{out.stderr}")
+
+        out = ana(nested, "worker", "triggerSchedule", "0 9 * * *")
+        meta, rest = core.ana_items.parse(agent.read_text())
+        check(out.returncode == 0 and meta["triggerSchedule"] == "0 9 * * *" and rest == body,
+              f"agent set did not add a new key before the closing ---: {out.stdout}{out.stderr}")
+
+        out = ana(root, "ghost", "model", "gpt-6.2-sol")
+        check(out.returncode != 0 and "ghost" in out.stderr, f"agent set on a missing agent did not fail: {out.returncode} {out.stderr}")
+        check(not (root / ".ana" / "agents" / "ghost").exists(), "agent set created a missing agent's folder")
+
+
 def test_runs_look() -> None:
     cli = HERE.parent / "cli" / "ana"
     with tempfile.TemporaryDirectory() as t:
@@ -2449,6 +2488,7 @@ def main() -> None:
     test_take_records_the_issue()
     test_nearest_ana_dir()
     test_project_set()
+    test_agent_set()
     test_runs_look()
     test_engine_found_off_path()
     test_issues_command()
