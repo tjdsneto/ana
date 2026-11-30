@@ -6,7 +6,7 @@
       "name": "am-videos",
       "layout": "wrapper",
       "appliedVersion": 1,
-      "appliedAt": "2026-11-25"
+      "appliedAt": "2026-11-29"
     },
     {
       "path": "/Users/tjdsneto/projects/cockpit",
@@ -69,14 +69,14 @@
       "name": "ana",
       "layout": "local",
       "appliedVersion": 1,
-      "appliedAt": "2026-11-25"
+      "appliedAt": "2026-11-29"
     },
     {
       "path": "/Users/tjdsneto/projects/agent-tools",
       "name": "agent-tools",
       "layout": "local",
       "appliedVersion": 1,
-      "appliedAt": "2026-11-25"
+      "appliedAt": "2026-11-29"
     }
   ]
 }
