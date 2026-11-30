@@ -440,11 +440,19 @@ def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | Non
             raise ItemError(f"item {meta.get('id')}: {by} cannot hand an item to itself")
         if target == HUMAN and not inbox:
             raise ItemError("a hand-over to human needs --inbox <entry id>, the question that asks him")
-        meta.update(
-            assignee=target, handedBy=by, handoffs=str(handoffs(meta) + 1),
-            state="blocked" if target == HUMAN else "ready", takenBy=None, answered=None,
-            inbox=inbox if target == HUMAN else None,
-        )
+        if target == HUMAN:
+            resume = meta.get("state")
+            meta.update(
+                assignee=target, handedBy=by, handoffs=str(handoffs(meta) + 1),
+                state="blocked", takenBy=None, answered=None,
+                inbox=inbox, resumeState=resume,
+            )
+            meta.pop("dispatchAfter", None)
+        else:
+            meta.update(
+                assignee=target, handedBy=by, handoffs=str(handoffs(meta) + 1),
+                state="ready", takenBy=None, answered=None, inbox=None,
+            )
     return update(issues_dir, item_id, change)
 
 

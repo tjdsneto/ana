@@ -271,6 +271,7 @@ def test_take_and_hand_over() -> None:
         meta = ana_items.hand_over(d, "0001", "worker", "human", inbox="ib-abcd")
         check((meta["state"], meta["assignee"], meta["inbox"], meta["handoffs"]) == ("blocked", "human", "ib-abcd", "3"),
               f"hand to human wrong: {meta}")
+        check(meta.get("resumeState") == "ready", f"resumeState not set from prior state: {meta}")
 
         # Through the command line, as an agent in a run calls it.
         (d / "0002-y.md").write_text(ana_items.dump({"id": "0002", "title": "Y", "state": "ready"}, "\n"))

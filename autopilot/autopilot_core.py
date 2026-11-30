@@ -514,7 +514,7 @@ def settle_items(config: dict, run: dict, meta: dict) -> None:
         })
 
 
-def route_items(config: dict, project: str, root: Path) -> None:
+def route_items(config: dict, project: str, root: Path, state: dict | None = None) -> None:
     """Between runs: an item handed over `handoffLimit` times (default 3) goes to Tiago with a question, an
     item waiting on his answer goes back to whoever asked him once he has answered, and a split item whose
     parts are all done is closed."""
@@ -542,11 +542,32 @@ def route_items(config: dict, project: str, root: Path) -> None:
             if inbox_answer(config, item["inbox"]) is None:
                 continue
 
+            restored = "ready"
+
             def back(m: dict) -> None:
+                nonlocal restored
+                resume = m.get("resumeState")
+                if resume not in ana_items.STATES or resume in ("done", "deferred", "blocked", "split"):
+                    resume = "ready"
+                restored = resume
                 # handedBy is cleared: the item is the asker's own again, not one handed to it to hand back.
-                m.update(state="ready", assignee=m.get("handedBy"), handedBy=None, handoffs="0", answered=m["inbox"], inbox=None)
-            _item_change(config, root, item["id"], back, {**event, "event": "item.answered", "inbox": item["inbox"],
-                                                         "assignee": item.get("handedBy")})
+                m.update(
+                    state=resume,
+                    assignee=m.get("handedBy"),
+                    handedBy=None,
+                    handoffs="0",
+                    answered=m["inbox"],
+                    inbox=None,
+                )
+                for key in ("resumeState", "dispatchAfter", "dispatchDeferReason", "dispatchAttempts"):
+                    m.pop(key, None)
+
+            if _item_change(
+                config, root, item["id"], back,
+                {**event, "event": "item.answered", "inbox": item["inbox"], "assignee": item.get("handedBy")},
+            ):
+                if state is not None and restored == "review":
+                    state.setdefault("lastItems", {}).pop(f"{project}/shipper", None)
     # A split item is finished when all its parts are; a closed split can finish its own parent in turn.
     issues = root / ".ana" / "issues"
     for _ in range(10):
@@ -1552,7 +1573,7 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
             continue
         project_cap = int(settings.get("maxAgents", 1))
         if not dry_run:
-            route_items(config, project, root)
+            route_items(config, project, root, state)
         for agent in load_agents(project, root):
             if agent.problems:
                 decisions.append(Decision(agent.key, "skip", "; ".join(agent.problems)))

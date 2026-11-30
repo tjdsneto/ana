@@ -1560,6 +1560,50 @@ else:
               f"finished splits not closed: {sorted(p.name for p in issues.rglob('*.md'))}")
 
 
+def test_resume_state_review_on_answer() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"shipper": {"triggerState": "review"}})
+        issues = root / ".ana" / "issues"
+        answer = tmp / "answer.json"
+        inbox = tmp / "fake-inbox"
+        inbox.write_text(f"""#!{sys.executable}
+import json, sys
+verb = sys.argv[1]
+if verb == "get":
+    print(open({str(answer)!r}).read() if __import__("os").path.exists({str(answer)!r}) else json.dumps({{"id": sys.argv[2], "answer": None}}))
+else:
+    print(json.dumps({{"entry": "ib-9"}}))
+""")
+        inbox.chmod(0o755)
+        config["inbox"] = [str(inbox)]
+        config["engines"] = {}
+        (issues / "0012-x.md").write_text(core.ana_items.dump({
+            "id": "0012", "title": "x", "state": "review",
+            "reviewVerdict": "pass", "approved": "2026-11-30", "approvedBy": "human",
+            "dispatchAttempts": "3", "dispatchDeferReason": "dirty master",
+            "dispatchAfter": "2099-01-01T00:00:00",
+        }, "\n"))
+        core.ana_items.hand_over(issues, "0012", "shipper", "human", inbox="ib-9")
+        meta = core.ana_items.read(issues / "0012-x.md")
+        check(
+            meta["state"] == "blocked" and meta.get("resumeState") == "review" and "dispatchAfter" not in meta,
+            f"hand-over to human: {meta}",
+        )
+        check(meta.get("dispatchAttempts") == "3" and meta.get("dispatchDeferReason") == "dirty master",
+              f"defer record not kept on hand-over: {meta}")
+        answer.write_text(json.dumps({"id": "ib-9", "answer": {"value": "committed", "via": "web"}}))
+        state = core.empty_state()
+        state["lastItems"] = {"proj/shipper": "stale-fingerprint"}
+        core.route_items(config, "proj", root, state=state)
+        meta = core.ana_items.read(issues / "0012-x.md")
+        check(meta["state"] == "review", f"answer restored ready instead of review: {meta}")
+        check(meta.get("assignee") == "shipper", f"assignee: {meta}")
+        check("dispatchAfter" not in meta and "dispatchAttempts" not in meta, f"defer not cleared: {meta}")
+        check("resumeState" not in meta, f"resumeState left: {meta}")
+        check("proj/shipper" not in state.get("lastItems", {}), f"lastItems not cleared: {state.get('lastItems')}")
+
+
 def test_agent_templates() -> None:
     """Every template loads as a valid agent once copied, starts off, and is never overwritten."""
     ana = HERE.parent / "agent-layer" / "bin" / "ana"
@@ -2254,6 +2298,7 @@ def main() -> None:
     test_live_check_guards()
     test_reap_posts_to_inbox()
     test_assignment_and_hand_over()
+    test_resume_state_review_on_answer()
     test_agent_templates()
     test_agent_drift()
     test_ask_resumes_latest_session()
