@@ -2221,6 +2221,62 @@ def test_engine_found_off_path() -> None:
         check(cmd[0] == str(on_path) and cmd[1] == "-p", f"a run still launches the bare name: {cmd[:3]}")
 
 
+def test_memory_notes_mistakes() -> None:
+    """ana note add, ana memory and ana mistake add read and append a project's personal files, dated by `date`."""
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t).resolve()
+        root = tmp / "proj"
+        (root / ".ana").mkdir(parents=True)
+        nested = root / "src"
+        nested.mkdir()
+        clock = tmp / "clock"
+        clock.mkdir()
+        fake_date = clock / "date"
+
+        def set_day(value: str) -> None:
+            fake_date.write_text(f"#!/bin/sh\necho {value}\n")
+            fake_date.chmod(0o755)
+
+        set_day("2031-04-05")
+        env = {**os.environ, "PATH": f"{clock}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+        def ana(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(cli), *args], cwd=nested, env=env, capture_output=True, text=True, timeout=20)
+
+        note = root / ".ana" / "notes" / "2031-04-05.md"
+        out = ana("note", "add", "first line")
+        check(out.returncode == 0, f"note add failed: {out.stdout}{out.stderr}")
+        check(note.is_file() and note.read_text() == "# 2031-04-05\n\n- first line\n", f"note not created with its heading: {note.read_text() if note.is_file() else 'missing'!r}")
+        out = ana("note", "add", "second line")
+        check(note.read_text() == "# 2031-04-05\n\n- first line\n- second line\n", f"note bullet not appended at the end: {note.read_text()!r}")
+
+        memory = root / ".ana" / "memory" / "MEMORY.md"
+        out = ana("memory")
+        check(out.returncode != 0 and str(memory) in out.stderr, f"missing memory did not fail naming its path: {out.returncode} {out.stderr}")
+        check(not memory.parent.exists(), "ana memory created the memory folder")
+        memory.parent.mkdir()
+        memory.write_text("# Memory\n\n- a topic\n")
+        out = ana("memory")
+        check(out.returncode == 0 and out.stdout == "# Memory\n\n- a topic\n", f"memory not printed: {out.stdout}{out.stderr}")
+
+        store = root / ".ana" / "mistakes.json"
+        learnings = root / ".ana" / "learnings.md"
+        out = ana("mistake", "add", "--slug", "wrong-flag", "--text", "Used --foo, which is ignored; use --bar.")
+        check(out.returncode == 0, f"mistake add failed: {out.stdout}{out.stderr}")
+        entry = json.loads(store.read_text())["mistakes"][0]
+        check((entry["count"], entry["first_seen"], entry["last_seen"]) == (1, "2031-04-05", "2031-04-05"), f"new mistake entry wrong: {entry}")
+        check(learnings.read_text().count("**[wrong-flag]**") == 1, f"learning not appended: {learnings.read_text()}")
+        set_day("2031-04-06")
+        out = ana("mistake", "add", "--slug", "wrong-flag", "--text", "Used --foo again; use --bar.")
+        mistakes = json.loads(store.read_text())["mistakes"]
+        check(out.returncode == 0 and len(mistakes) == 1, f"the same slug did not stay one entry: {mistakes} {out.stderr}")
+        check((mistakes[0]["count"], mistakes[0]["first_seen"], mistakes[0]["last_seen"], mistakes[0]["text"])
+              == (2, "2031-04-05", "2031-04-06", "Used --foo again; use --bar."), f"repeat did not increment: {mistakes[0]}")
+        story = learnings.read_text()
+        check(story.count("**[wrong-flag]**") == 2 and "## 2031-04-06 — wrong-flag" in story, f"repeat did not add one learning section: {story}")
+
+
 def test_issues_command() -> None:
     cli = HERE.parent / "cli" / "ana"
     with tempfile.TemporaryDirectory() as t:
@@ -2491,6 +2547,7 @@ def main() -> None:
     test_agent_set()
     test_runs_look()
     test_engine_found_off_path()
+    test_memory_notes_mistakes()
     test_issues_command()
     test_issue_tags()
     test_ana_command_path()
