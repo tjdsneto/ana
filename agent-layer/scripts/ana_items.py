@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 
 STATES = (
@@ -443,6 +444,51 @@ def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | Non
             state="blocked" if target == HUMAN else "ready", takenBy=None, answered=None,
             inbox=inbox if target == HUMAN else None,
         )
+    return update(issues_dir, item_id, change)
+
+
+def defer(
+    issues_dir: Path,
+    item_id: str,
+    *,
+    reason: str,
+    minutes: int | None = None,
+    after: str | None = None,
+    attempts: int | None = None,
+    allowed_states: tuple[str, ...] = ("review",),
+) -> dict[str, str]:
+    """Arm a later re-dispatch: set dispatchAfter, bump dispatchAttempts, set dispatchDeferReason.
+
+    Exactly one of `minutes` or `after` (ISO datetime string) is required. `attempts` overrides the bump
+    (for tests). Only `allowed_states` (default review) may be deferred.
+    """
+    if (minutes is None) == (after is None):
+        raise ItemError("defer needs exactly one of minutes= or after=")
+    if not reason or not str(reason).strip():
+        raise ItemError("defer needs a reason")
+
+    def change(meta: dict) -> None:
+        if meta.get("state") not in allowed_states:
+            raise ItemError(
+                f"item {meta.get('id')} is {meta.get('state')}, not {'/'.join(allowed_states)}"
+            )
+        if after is not None:
+            when = after.strip()
+        else:
+            when = (datetime.now() + timedelta(minutes=int(minutes))).isoformat(timespec="seconds")
+        if attempts is not None:
+            n = int(attempts)
+        else:
+            try:
+                n = int(meta.get("dispatchAttempts") or "0") + 1
+            except ValueError:
+                n = 1
+        meta.update(
+            dispatchAfter=when,
+            dispatchAttempts=str(n),
+            dispatchDeferReason=str(reason).strip(),
+        )
+
     return update(issues_dir, item_id, change)
 
 

@@ -284,6 +284,37 @@ def test_take_and_hand_over() -> None:
         check(out.returncode == 1 and "--as" in out.stderr, f"no actor not refused: {out}")
 
 
+def test_defer() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "0001-x.md").write_text(ana_items.dump({
+            "id": "0001", "title": "X", "state": "review",
+            "reviewVerdict": "pass", "approved": "2026-11-30", "approvedBy": "human",
+        }, "\nbody\n"))
+
+        def refused(fn, *args, **kwargs) -> str:
+            try:
+                fn(d, *args, **kwargs)
+            except ana_items.ItemError as err:
+                return err.message
+            fail(f"{fn.__name__} was not refused")
+
+        check("not ready" in refused(ana_items.defer, "0001", minutes=15, reason="dirty",
+                                      allowed_states=("ready",)), "wrong state accepted")
+        meta = ana_items.defer(d, "0001", minutes=15, reason="dirty master")
+        check(meta["dispatchAttempts"] == "1", f"attempts: {meta}")
+        check(meta["dispatchDeferReason"] == "dirty master", f"reason: {meta}")
+        check(meta.get("dispatchAfter"), "dispatchAfter missing")
+        check(meta["state"] == "review", "state changed on defer")
+        check("body" in (d / "0001-x.md").read_text(), "body lost")
+
+        meta = ana_items.defer(d, "0001", minutes=30, reason="dirty master")
+        check(meta["dispatchAttempts"] == "2", f"second defer attempts: {meta}")
+
+        meta = ana_items.defer(d, "0001", minutes=15, reason="x", attempts=5)
+        check(meta["dispatchAttempts"] == "5", f"--attempts override: {meta}")
+
+
 def test_split_and_close() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
@@ -478,6 +509,7 @@ def main() -> None:
     test_index_keeps_hand_text()
     test_new_item_and_duplicates()
     test_take_and_hand_over()
+    test_defer()
     test_split_and_close()
     test_close_moves_into_closed_dir()
     test_move_closed()
