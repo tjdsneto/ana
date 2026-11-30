@@ -22,8 +22,8 @@
   ana skills sync [PROJECT]                                   install each agent as a subagent
 
 The login service still starts `autopilot/autopilot daemon`. Run this anywhere inside an ana project:
-it finds the nearest `.ana` above the current folder (`--dir` names the issues folder, or the project
-root for `issues` and `agent add`). `./agent-layer/install` links it into ~/.local/bin.
+it finds the nearest `.ana` above the current folder. `--dir` names the project root instead (on `issue`,
+its issues folder works too). `./agent-layer/install` links it into ~/.local/bin.
 """
 from __future__ import annotations
 
@@ -50,13 +50,17 @@ DEFAULT_STATE = ROOT / "autopilot" / "state" / "state.json"
 def project_root(given: Path | None = None) -> Path:
     if given:
         return given
-    for folder in [Path.cwd(), *Path.cwd().parents]:
+    start = Path.cwd()
+    for folder in [start, *start.parents]:
         if (folder / ".ana").is_dir():
             return folder
-    raise ana_items.ItemError("not inside an ana project (no .ana folder here or above); pass --dir")
+    raise ana_items.ItemError(f"not inside an ana project (no .ana folder in {start} or above); pass --dir")
 
 
 def issues_dir(given: Path | None) -> Path:
+    """--dir is a project root, or that project's issues folder."""
+    if given and (given / ".ana").is_dir():
+        return given / ".ana" / "issues"
     return given if given else project_root() / ".ana" / "issues"
 
 
