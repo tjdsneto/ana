@@ -314,6 +314,26 @@ def test_defer() -> None:
         meta = ana_items.defer(d, "0001", minutes=15, reason="x", attempts=5)
         check(meta["dispatchAttempts"] == "5", f"--attempts override: {meta}")
 
+        meta["resumeState"] = "review"
+        (d / "0001-x.md").write_text(ana_items.dump(meta, "\nbody\n"))
+        path = ana_items.close_item(d, "0001")
+        closed_meta = ana_items.read(path)
+        for key in ("dispatchAfter", "dispatchAttempts", "dispatchDeferReason", "resumeState"):
+            check(key not in closed_meta, f"close left {key}: {closed_meta}")
+
+        env = {**os.environ, "ANA_AGENT": "shipper", "ANA_RUN_DIR": "/x/runs/20261130-1200-shipper"}
+        (d / "0002-y.md").write_text(ana_items.dump({
+            "id": "0002", "title": "Y", "state": "review",
+        }, "\n"))
+        out = subprocess.run(
+            [sys.executable, str(BIN / "ana"), "issue", "defer", "2",
+             "--minutes", "15", "--reason", "dirty master", "--dir", str(d)],
+            env=env, capture_output=True, text=True,
+        )
+        check(out.returncode == 0, f"cli defer failed: {out.stderr}")
+        meta = ana_items.read(d / "0002-y.md")
+        check(meta["dispatchAttempts"] == "1" and meta.get("dispatchAfter"), f"cli defer meta: {meta}")
+
 
 def test_split_and_close() -> None:
     with tempfile.TemporaryDirectory() as tmp:

@@ -305,7 +305,8 @@ def close_item(issues_dir: Path, item_id: str) -> Path:
         path = find(issues_dir, item_id)
         meta, body = parse(path.read_text())
         meta["state"] = "done"
-        for key in ("assignee", "takenBy"):
+        for key in ("assignee", "takenBy", "dispatchAfter", "dispatchAttempts",
+                    "dispatchDeferReason", "resumeState"):
             meta.pop(key, None)
         closed = issues_dir / CLOSED_DIR / path.name
         if closed.exists():

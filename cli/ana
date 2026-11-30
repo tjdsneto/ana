@@ -11,6 +11,7 @@
   ana issue take <id>                                         start on a ready item (in-progress, yours)
   ana issue working <id>                                      record the issue this run is on, without taking it
   ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…]   hand it on; human needs the question's id
+  ana issue defer <id> --minutes <n>|--after <ISO> --reason <text>  arm a later re-dispatch (soft stop)
   ana issue report-post <id> --commit <sha> [--attach …]      publish the latest ## Work as an inbox info post
   ana runs [--poll] [--json]                                  needs a look, running, then the newest finished runs
   ana runs look [project/name | path] [--all]                 mark runs looked at, so they leave needs a look
@@ -179,6 +180,25 @@ def cmd_working(args) -> int:
 def cmd_hand_over(args) -> int:
     meta = ana_items.hand_over(issues_dir(args.dir), args.id, _as(args), args.to, args.inbox)
     print(f"{meta['id']} handed to {meta['assignee']} by {meta['handedBy']}; state {meta['state']}, hand-over {meta['handoffs']}")
+    return 0
+
+
+def cmd_defer(args) -> int:
+    if (args.minutes is None) == (args.after is None):
+        print("ana: defer needs exactly one of --minutes or --after", file=sys.stderr)
+        return 1
+    meta = ana_items.defer(
+        issues_dir(args.dir),
+        args.id,
+        reason=args.reason,
+        minutes=args.minutes,
+        after=args.after,
+        attempts=args.attempts,
+    )
+    print(
+        f"{meta['id']} deferred until {meta['dispatchAfter']} "
+        f"(attempt {meta['dispatchAttempts']}: {meta['dispatchDeferReason']})"
+    )
     return 0
 
 
@@ -493,6 +513,14 @@ def main() -> int:
     p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_hand_over)
+    p = issue.add_parser("defer", help="arm a later re-dispatch: dispatchAfter + attempt count (soft stop)")
+    p.add_argument("id")
+    p.add_argument("--minutes", type=int, help="defer this many minutes from now")
+    p.add_argument("--after", help="defer until this ISO timestamp")
+    p.add_argument("--reason", required=True, help="why the next dispatch waits")
+    p.add_argument("--attempts", type=int, help="set dispatchAttempts explicitly (tests)")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_defer)
     p = issue.add_parser("report-post", help="publish the latest ## Work as an inbox info post for a tested commit")
     p.add_argument("id")
     p.add_argument("--commit", required=True, help="the tested revision (git sha)")
