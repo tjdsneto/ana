@@ -31,4 +31,7 @@ Replace each line with how $project does it, then delete this sentence.
 6. **Clean up** the worktree and branch. Never force either; if one refuses, leave it and say why.
 7. **Record it:** set `shippedAs: <merge sha or pull request>` and `state: done`, append `## Shipped (YYYY-MM-DD)` with what was shipped, reloaded and removed, then `ana issue close <id>` (it also closes the item's parent when this was its last open part).
 
+- **Soft stop (not yet):** dirty or wrong-branch main checkout, missing worktree you will not recreate, or an unshipped `dependsOn`. Append a Log line. Read `dispatchAttempts` (default 0). Cap is this agent's `retries` or 3. If under cap: `ana issue defer <id> --minutes <n> --reason "<short>"` with minutes `15`, `30`, then `60` by attempt; if a human must act (dirty tree), also `agt inbox ask --script autopilot` but leave state `review`. If at cap: ask inbox, then `ana issue hand-over <id> --to human --inbox <entry>` (sets `blocked` + `resumeState`). Do not set `shipBlocked` on soft stops.
+- **Hard stop:** merge conflict or re-test failure — undo merge, set `shipBlocked`, as today.
+
 One item per run; you are started again while approved items remain. Your run report says, in five lines or fewer, what shipped, what was reloaded, and anything that stopped you.
