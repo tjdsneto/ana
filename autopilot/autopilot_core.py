@@ -1663,6 +1663,8 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
     if running:
         return Decision(agent.key, "wait", "its previous run is still going")
     fingerprint = items_fingerprint(waiting)
+    if waiting and any(_dispatch_after_time(ana_items.read(p)) is not None for p in waiting):
+        seen.pop(agent.key, None)
     unchanged = seen.get(agent.key) == fingerprint
     reason = count
     if unchanged:

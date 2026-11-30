@@ -294,6 +294,33 @@ def test_dispatch_after_waiting() -> None:
         check(ids == ["0002"], f"future defer should be skipped: {ids}")
 
 
+def test_dispatch_after_clears_unchanged() -> None:
+    """After dispatchAfter passes, shipper fires even if lastItems still holds the pre-due fingerprint."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"shipper": {
+            "triggerState": "review",
+            "requiresFields": "reviewVerdict=pass, approved, approvedBy",
+            "requiresMissing": "shippedAs, shipBlocked",
+            "engine": "claude", "model": "claude-sonnet-5-5",
+        }})
+        config["engines"]["claude"] = [str(tmp / "fake-engine")]
+        issues = root / ".ana" / "issues"
+        when = at(6, "10:00")  # Saturday → high intensity (capacity available)
+        due = (when - timedelta(seconds=5)).isoformat(timespec="seconds")
+        path = issues / "0001-a.md"
+        path.write_text(core.ana_items.dump({
+            "id": "0001", "title": "a", "state": "review",
+            "reviewVerdict": "pass", "approved": "2026-11-30", "approvedBy": "human",
+            "dispatchAfter": due, "dispatchAttempts": "1", "dispatchDeferReason": "dirty",
+        }, "\n"))
+        state = core.empty_state()
+        # Fingerprint as if a prior run saw this same waiting set and stopped without shipping.
+        state["lastItems"] = {"proj/shipper": core.items_fingerprint([path])}
+        got = {d.agent: d for d in core.tick(config, state, registry, when)}
+        check(got["proj/shipper"].action == "fire", f"due defer still held: {got['proj/shipper']}")
+
+
 def test_item_project_cap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -2202,6 +2229,7 @@ def main() -> None:
     test_item_trigger()
     test_item_field_checks()
     test_dispatch_after_waiting()
+    test_dispatch_after_clears_unchanged()
     test_item_project_cap()
     test_item_retries()
     test_busy_claim_retries()
