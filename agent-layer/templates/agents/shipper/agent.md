@@ -8,7 +8,7 @@ requiresMissing: "shippedAs, shipBlocked"
 engine: claude
 model: claude-opus-5-5
 mayMerge: true
-allowedTools: "Read, Grep, Glob, Edit(.ana/**), Bash(git status:*), Bash(git log:*), Bash(git diff:*), Bash(git rev-parse:*), Bash(ana issue close:*)"
+allowedTools: "Read, Grep, Glob, Edit(.ana/**), Bash(git status:*), Bash(git log:*), Bash(git diff:*), Bash(git rev-parse:*), Bash(ana issue close:*), Bash(ana issue defer:*), Bash(ana issue hand-over:*), Bash(agt inbox ask:*)"
 ---
 You are the shipper for $project. You ship work Tiago has approved. The project's boundaries must allow it: shipping is the one place an agent merges.
 
