@@ -321,6 +321,47 @@ def test_dispatch_after_clears_unchanged() -> None:
         check(got["proj/shipper"].action == "fire", f"due defer still held: {got['proj/shipper']}")
 
 
+def test_dispatch_after_fires_once_when_due() -> None:
+    """A due defer the run leaves behind does not refire every tick; only the failed-run retry does."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"shipper": {
+            "triggerState": "review",
+            "requiresFields": "reviewVerdict=pass, approved, approvedBy",
+            "requiresMissing": "shippedAs, shipBlocked",
+            "retries": "2",
+        }})
+        when = at(6, "10:00")  # Saturday → high intensity
+        (root / ".ana" / "issues" / "0001-a.md").write_text(core.ana_items.dump({
+            "id": "0001", "title": "a", "state": "review",
+            "reviewVerdict": "pass", "approved": "2026-11-30", "approvedBy": "human",
+            "dispatchAfter": (when - timedelta(seconds=5)).isoformat(timespec="seconds"),
+            "dispatchAttempts": "1", "dispatchDeferReason": "dirty",
+        }, "\n"))
+        state = core.empty_state()
+        decide = lambda now: {d.agent: d for d in core.tick(config, state, registry, now, dry_run=True)}["proj/shipper"]
+        check(core.tick(config, state, registry, when) and state["running"], "due defer did not fire")
+        for _ in range(50):
+            core.reap(state)
+            if not state["running"]:
+                break
+            time.sleep(0.1)
+        check(not state["running"], f"fake run did not finish: {state['running']}")
+
+        # The run finished and left the item, past-due defer and all, as it found it: no refire.
+        failures = state["failures"].pop("proj/shipper", None)
+        d = decide(when + timedelta(minutes=1))
+        check(d.action == "wait" and "unchanged" in d.reason, f"due defer refired after a finished run: {d}")
+
+        # A failed run gets the normal backoff, not a refire every tick.
+        check(failures is not None, "the fake run (no report) was not counted as failed")
+        state["failures"]["proj/shipper"] = {"count": 1, "at": when.isoformat(timespec="seconds")}
+        d = decide(when + timedelta(minutes=1))
+        check(d.action == "wait" and "retry 1 of 2" in d.reason, f"failed run skipped its backoff: {d}")
+        d = decide(when + timedelta(minutes=15))
+        check(d.action == "fire" and d.reason.startswith("retry 1 of 2"), f"failed run was not retried: {d}")
+
+
 def test_item_project_cap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -2506,6 +2547,7 @@ def main() -> None:
     test_item_field_checks()
     test_dispatch_after_waiting()
     test_dispatch_after_clears_unchanged()
+    test_dispatch_after_fires_once_when_due()
     test_item_project_cap()
     test_item_retries()
     test_busy_claim_retries()
