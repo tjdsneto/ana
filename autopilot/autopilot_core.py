@@ -298,6 +298,24 @@ def choose_launch(config: dict, state: dict, agent: Agent, settings: dict, now: 
     return None, "; ".join(notes) if notes else "no model"
 
 
+def _dispatch_after_time(meta: dict) -> datetime | None:
+    raw = meta.get("dispatchAfter")
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(str(raw).strip())
+    except ValueError:
+        return None
+
+
+def dispatch_deferred(meta: dict, now: datetime | None = None) -> bool:
+    """True when dispatchAfter is a future time — item must not wait yet."""
+    when = _dispatch_after_time(meta)
+    if when is None:
+        return False
+    return when > (now or datetime.now())
+
+
 def item_matches(meta: dict, state: str, missing: str | None = None, present: str | None = None,
                  agent: str | None = None, assigned_only: bool = False) -> bool:
     """`missing`: fields that must be empty. `present`: fields that must be set, or `field=value` to equal.
@@ -316,20 +334,25 @@ def item_matches(meta: dict, state: str, missing: str | None = None, present: st
 
 
 def waiting_items(root: Path, state: str, missing: str | None = None, present: str | None = None,
-                  agent: str | None = None, assigned_only: bool = False) -> list[Path]:
+                  agent: str | None = None, assigned_only: bool = False,
+                  now: datetime | None = None) -> list[Path]:
     """The items in `state` that pass the `missing` and `present` field checks, and wait for `agent`."""
     issues = root / ".ana" / "issues"
     if not issues.is_dir():
         return []
     try:
-        return [path for path, meta in ana_items.items(issues) if item_matches(meta, state, missing, present, agent, assigned_only)]
+        return [
+            path for path, meta in ana_items.items(issues)
+            if item_matches(meta, state, missing, present, agent, assigned_only)
+            and not dispatch_deferred(meta, now)
+        ]
     except ana_items.ItemError:
         return []
 
 
 def has_waiting_item(root: Path, state: str, missing: str | None = None, present: str | None = None,
-                     agent: str | None = None) -> bool:
-    return bool(waiting_items(root, state, missing, present, agent))
+                     agent: str | None = None, now: datetime | None = None) -> bool:
+    return bool(waiting_items(root, state, missing, present, agent, now=now))
 
 
 def item_id(path: Path) -> str:
@@ -1571,7 +1594,7 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
             essential = agent.flag("essential")
             in_project = sum(1 for r in state.get("running", []) if r["project"] == project and not r.get("essential"))
             wanted = agent.meta.get("requiresState")
-            if wanted and not has_waiting_item(root, wanted, agent.meta.get("requiresMissing"), agent.meta.get("requiresFields"), agent.name):
+            if wanted and not has_waiting_item(root, wanted, agent.meta.get("requiresMissing"), agent.meta.get("requiresFields"), agent.name, now):
                 last_fired[agent.key] = now.isoformat(timespec="seconds")
                 decisions.append(Decision(agent.key, "skip", f"no item in state {wanted}"))
                 continue
@@ -1612,10 +1635,10 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
     """
     if assigned:
         wanted = "ready"
-        waiting = waiting_items(agent.root, wanted, agent=agent.name, assigned_only=True)
+        waiting = waiting_items(agent.root, wanted, agent=agent.name, assigned_only=True, now=now)
     else:
         wanted = agent.meta["triggerState"]
-        waiting = waiting_items(agent.root, wanted, agent.meta.get("requiresMissing"), agent.meta.get("requiresFields"), agent.name)
+        waiting = waiting_items(agent.root, wanted, agent.meta.get("requiresMissing"), agent.meta.get("requiresFields"), agent.name, now=now)
     last_fired = state.setdefault("lastFired", {})
     retry_due = None
     if agent.cron is not None and not assigned:

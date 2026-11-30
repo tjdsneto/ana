@@ -262,6 +262,38 @@ def test_item_field_checks() -> None:
     check(not core.item_matches(m, "ready", present="approved"), "the state was ignored")
 
 
+def test_dispatch_after_waiting() -> None:
+    """A future dispatchAfter hides the item; a past one does not."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"shipper": {
+            "triggerState": "review",
+            "requiresFields": "reviewVerdict=pass, approved, approvedBy",
+            "requiresMissing": "shippedAs, shipBlocked",
+        }})
+        issues = root / ".ana" / "issues"
+        future = (datetime.now() + timedelta(hours=1)).isoformat(timespec="seconds")
+        past = (datetime.now() - timedelta(minutes=1)).isoformat(timespec="seconds")
+        (issues / "0001-a.md").write_text(core.ana_items.dump({
+            "id": "0001", "title": "a", "state": "review",
+            "reviewVerdict": "pass", "approved": "2026-11-30", "approvedBy": "human",
+            "dispatchAfter": future, "dispatchAttempts": "1", "dispatchDeferReason": "dirty",
+        }, "\n"))
+        (issues / "0002-b.md").write_text(core.ana_items.dump({
+            "id": "0002", "title": "b", "state": "review",
+            "reviewVerdict": "pass", "approved": "2026-11-30", "approvedBy": "human",
+            "dispatchAfter": past, "dispatchAttempts": "1", "dispatchDeferReason": "dirty",
+        }, "\n"))
+        waiting = core.waiting_items(
+            root, "review",
+            missing="shippedAs, shipBlocked",
+            present="reviewVerdict=pass, approved, approvedBy",
+            agent="shipper",
+        )
+        ids = sorted(core.item_id(p) for p in waiting)
+        check(ids == ["0002"], f"future defer should be skipped: {ids}")
+
+
 def test_item_project_cap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -2169,6 +2201,7 @@ def main() -> None:
     test_requires_ready_and_broken_agent()
     test_item_trigger()
     test_item_field_checks()
+    test_dispatch_after_waiting()
     test_item_project_cap()
     test_item_retries()
     test_busy_claim_retries()
