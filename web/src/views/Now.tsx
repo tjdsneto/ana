@@ -14,9 +14,9 @@ export function Now() {
 	if (!now.data || !runs.data) return <Skeleton rows={6} />
 
 	const recent = runs.data.filter((r) => r.started && Date.now() - new Date(r.started).getTime() < DAY_MS)
-	const bad = recent.filter((r) => (r.outcome === "failed" || r.outcome === "lost") && !r.looked_at && !hidden.includes(r.run_dir))
 	const spent = recent.reduce((sum, r) => sum + (r.usage?.costUsd ?? 0), 0)
-	const { intensity, override, slots, slotsUsed, running } = now.data
+	const { intensity, override, slots, slotsUsed, running, needsLook } = now.data
+	const bad = needsLook.filter((r) => !hidden.includes(r.run_dir))
 
 	async function look(dirs: string[]): Promise<void> {
 		setLookError(null)
