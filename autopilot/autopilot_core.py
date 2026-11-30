@@ -1684,7 +1684,11 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
     if running:
         return Decision(agent.key, "wait", "its previous run is still going")
     fingerprint = items_fingerprint(waiting)
-    if waiting and any(_dispatch_after_time(ana_items.read(p)) is not None for p in waiting):
+    # A defer that came due since the agent last fired lifts the hold once; a run that leaves it behind
+    # falls back to the normal unchanged and failed-run rules.
+    seen_at = state.setdefault("lastItemsAt", {}).get(agent.key)
+    due = [when for p in waiting if (when := _dispatch_after_time(ana_items.read(p))) is not None]
+    if due and (seen_at is None or max(due) > datetime.fromisoformat(seen_at)):
         seen.pop(agent.key, None)
     unchanged = seen.get(agent.key) == fingerprint
     reason = count
@@ -1729,6 +1733,7 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
             # New work starts a fresh count of failures.
             state.setdefault("failures", {}).pop(agent.key, None)
         seen[agent.key] = fingerprint
+        state["lastItemsAt"][agent.key] = now.isoformat(timespec="seconds")
         if not assigned:  # an assigned run must not push back the agent's own schedule
             last_fired[agent.key] = now.isoformat(timespec="seconds")
     return Decision(agent.key, "fire", fire_reason)
