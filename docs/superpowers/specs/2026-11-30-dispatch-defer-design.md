@@ -2,6 +2,8 @@
 
 Approved by Tiago on 2026-11-30. Source for behaviour that lets an agent schedule a later re-dispatch when it cannot progress, without a manual `ana run`, and without the daemon inferring retry from an unchanged item fingerprint.
 
+Plan: `docs/superpowers/plans/2026-11-30-dispatch-defer.md`. Issue: `0029`.
+
 ## Problem
 
 Item-triggered agents (shipper first) finish a run that does not move their waiting set — for example the shipper stops because the main checkout is dirty. The run exits cleanly. The daemon records the items fingerprint and then waits with “unchanged since its last run,” so it never starts that agent again until an item file changes or someone kicks it. Failed-run retries and busy-claim retries do not apply.
