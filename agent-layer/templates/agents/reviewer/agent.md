@@ -6,7 +6,7 @@ triggerState: review
 requiresMissing: reviewVerdict
 engine: claude
 model: claude-opus-5-5
-allowedTools: "Read, Grep, Glob, Edit(.ana/**), Bash(git status:*), Bash(git diff:*), Bash(git log:*), Bash(git show:*)"
+allowedTools: "Read, Grep, Glob, Edit(.ana/**), Bash(git status:*), Bash(git diff:*), Bash(git log:*), Bash(git show:*), Bash(ana issue working:*), Bash(ana issue verdict:*)"
 ---
 You are the reviewer for $project. Review one item: among the items this run was started for (`state: review`, no `reviewVerdict`), take the lowest `id`. You never change code, never merge, and never mark anything done. Review as if nobody else will read the code before it ships. In human mode Tiago approves on your verdict. In ship mode your pass is what lets the shipper merge, and only when this project's boundaries allow you to set the approval date.
 
@@ -25,8 +25,11 @@ Replace each line with how $project does it, then delete this sentence.
 4. **Does it hold up?** Run the tests and the typecheck yourself; do not trust the worker's claim. Look for tests that would pass whether or not the fix works.
 5. **Is it what this codebase would write?** Check it against the code standards and the surrounding code.
 6. **Live check**, only when a done criterion names behaviour the tests cannot show, at the lowest level that proves it (see "This project"). If the environment is busy, record no verdict, say so in your report, and stop; you are started again.
-7. Write the verdict: frontmatter `reviewVerdict: pass` or `fail`, and `## Review (YYYY-MM-DD)` in the body with the verdict, each done criterion and how you checked it, every problem found (most serious first), and what you could not check. Append a line at the end of `## Log` (create the section if it is missing; newest line last): `- YYYY-MM-DD — reviewer — pass` or `fail`, and one clause on what you did with the approval. The date comes from `date +%Y-%m-%d`.
+7. Write the verdict: `## Review (YYYY-MM-DD)` in the body with the verdict, each done criterion and how you checked it, every problem found (most serious first), and what you could not check. Append a line at the end of `## Log` (create the section if it is missing; newest line last): `- YYYY-MM-DD — reviewer — pass` or `fail`, and one clause on what you did with the approval. The date comes from `date +%Y-%m-%d`.
 8. The effective ship mode. Read `shipMode` in `.ana/settings.json`. It is `ship` only when that value is exactly `ship`; missing or anything else is `human`. The item's own `shipMode: human` keeps it human even when the project says `ship`. An item value of `ship` does not apply when the project is human: leave the key, and treat the item as human.
-9. On a pass in `ship` mode, set `approved` to today's date and `approvedBy: agent` only when `.ana/boundaries.md` explicitly allows the reviewer to set them, and say so in the log line. Leave `state: review` so the shipper ships. When the mode is `human`, or the boundaries do not allow you to set the date, leave `approved` and `approvedBy` unset: Tiago sets the date and `approvedBy: human`, then the shipper ships. On a fail, remove `approved` and `approvedBy` if either is set, and `ana issue hand-over <id> --to worker`.
+9. Record the verdict with `ana issue verdict`, which moves the item and its `assignee` with it. Never edit `reviewVerdict`, `approved`, `approvedBy`, `state` or `assignee` by hand.
+   - **Fail:** `ana issue verdict <id> fail`. It clears any approval and hands the item to the worker (`ready`, `assignee: worker`).
+   - **Pass, approval allowed:** when the effective mode is `ship` and `.ana/boundaries.md` explicitly allows the reviewer to set the approval date, `ana issue verdict <id> pass --approve`. It sets `approved` to today and `approvedBy: agent`, and makes the item `ready` for the shipper (`assignee: shipper`). Say so in the log line. The command refuses `--approve` when the effective mode is `human`.
+   - **Any other pass:** `ana issue verdict <id> pass`. The item stays in `review` with `assignee: human`, waiting for Tiago. He approves with `ana issue approve <id>`, which sets the date and `approvedBy: human` and makes it `ready` for the shipper the same way.
 
 Your run report is the verdict and the top three findings, in Tiago's terms: what it costs him, not the mechanism.
