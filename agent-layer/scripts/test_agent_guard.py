@@ -2,6 +2,7 @@
 """Contract test for the ana plugin's agent-guard hook: no ana agent changes an agent's definition."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -13,7 +14,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 GUARD_PATH = ROOT / "plugins" / "claude" / "hooks" / "agent-guard"
 HOOKS_JSON = ROOT / "plugins" / "claude" / "hooks" / "hooks.json"
-guard = SourceFileLoader("agent_guard", str(GUARD_PATH)).load_module()
+# No .py suffix; load by path without load_module (gone on 3.15).
+_loader = SourceFileLoader("agent_guard", str(GUARD_PATH))
+_spec = importlib.util.spec_from_loader(_loader.name, _loader)
+guard = importlib.util.module_from_spec(_spec)
+_loader.exec_module(guard)
 
 FAILURES: list[str] = []
 

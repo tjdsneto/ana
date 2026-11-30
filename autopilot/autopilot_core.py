@@ -819,12 +819,13 @@ def reset_from(text: str, now: datetime) -> datetime | None:
         return None
     raw = re.sub(r" at ", " ", match.group(1))
     raw = re.sub(r"(\d)([ap]m)", r"\1 \2", raw, flags=re.IGNORECASE)
+    stamped = raw.title().replace(" Am", " AM").replace(" Pm", " PM")
+    # Python 3.15+ refuses %d without a year (cpython#70647); pin now.year then roll forward.
     for fmt in ("%b %d %I:%M %p", "%b %d %I %p"):
         try:
-            parsed = datetime.strptime(raw.title().replace(" Am", " AM").replace(" Pm", " PM"), fmt)
+            parsed = datetime.strptime(f"{stamped} {now.year}", f"{fmt} %Y")
         except ValueError:
             continue
-        parsed = parsed.replace(year=now.year)
         if parsed < now - timedelta(days=1):
             parsed = parsed.replace(year=now.year + 1)
         return parsed
