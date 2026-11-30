@@ -285,6 +285,93 @@ def test_take_and_hand_over() -> None:
         check(out.returncode == 1 and "--as" in out.stderr, f"no actor not refused: {out}")
 
 
+def test_review_and_ship_path() -> None:
+    """The assignee follows the state from the worker's finish to the shipper's queue."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        d = root / ".ana" / "issues"
+        d.mkdir(parents=True)
+        settings = root / ".ana" / "settings.json"
+
+        def item(number: str, **meta) -> None:
+            (d / f"{number}-x.md").write_text(ana_items.dump({"id": number, "title": "X", "state": "ready", **meta}, "\nbody\n"))
+
+        def refused(fn, *args, **kwargs) -> str:
+            try:
+                fn(d, *args, **kwargs)
+            except ana_items.ItemError as err:
+                return err.message
+            fail(f"{fn.__name__}{args} was not refused")
+
+        # Entering review: the reviewer holds it, with no verdict or approval from an earlier round.
+        item("0001", reviewVerdict="fail", approved="2026-11-01", approvedBy="agent")
+        check("not in-progress" in refused(ana_items.to_review, "0001", "worker"), "a ready item went to review untaken")
+        ana_items.take(d, "0001", "worker", "r1")
+        check("held by worker" in refused(ana_items.to_review, "0001", "reviewer"), "another agent sent the worker's item to review")
+        meta = ana_items.to_review(d, "0001", "worker")
+        check((meta["state"], meta["assignee"]) == ("review", "reviewer"), f"to review: {meta}")
+        for key in ("takenBy", "reviewVerdict", "approved", "approvedBy"):
+            check(key not in meta, f"to review left {key}: {meta}")
+
+        # Fail: back to the worker, approval cleared, counted as a hand-over.
+        meta = ana_items.verdict(d, "0001", "reviewer", "fail")
+        check((meta["state"], meta["assignee"], meta["reviewVerdict"], meta["handedBy"], meta["handoffs"])
+              == ("ready", "worker", "fail", "reviewer", "1"), f"fail: {meta}")
+        check("not review" in refused(ana_items.verdict, "0001", "reviewer", "pass"), "a verdict on a ready item")
+
+        # Pass, human approval required (no settings, so human): waits on Tiago, still in review.
+        ana_items.take(d, "0001", "worker", "r2")
+        ana_items.to_review(d, "0001", "worker")
+        check("human mode" in refused(ana_items.verdict, "0001", "reviewer", "pass", approve=True), "approved in human mode")
+        meta = ana_items.verdict(d, "0001", "reviewer", "pass")
+        check((meta["state"], meta["assignee"], meta["reviewVerdict"]) == ("review", "human", "pass"), f"pass, human: {meta}")
+        check("approved" not in meta and "approvedBy" not in meta, f"reviewer set approval in human mode: {meta}")
+        check(meta["handoffs"] == "1", f"forward moves counted as hand-overs: {meta}")
+
+        # Tiago approves: the same move to the shipper's queue.
+        meta = ana_items.approve(d, "0001", today="2026-11-30")
+        check((meta["state"], meta["assignee"], meta["approved"], meta["approvedBy"], meta["reviewVerdict"])
+              == ("ready", "shipper", "2026-11-30", "human", "pass"), f"approve: {meta}")
+        check("assigned to shipper" in refused(ana_items.take, "0001", "worker", "r3"), "the worker took the shipper's item")
+        check("only a passed review" in refused(ana_items.approve, "0001"), "approved twice")
+
+        # Pass in ship mode: agent approval, ready for the shipper.
+        settings.write_text('{"shipMode": "ship"}')
+        item("0002", state="review")
+        meta = ana_items.verdict(d, "0002", "reviewer", "pass", approve=True, today="2026-11-30")
+        check((meta["state"], meta["assignee"], meta["approved"], meta["approvedBy"], meta["handedBy"])
+              == ("ready", "shipper", "2026-11-30", "agent", "reviewer"), f"pass, ship: {meta}")
+        # The item itself can keep Tiago in.
+        item("0003", state="review", shipMode="human")
+        check("human mode" in refused(ana_items.verdict, "0003", "reviewer", "pass", approve=True), "item shipMode human ignored")
+        item("0004", state="review")
+        check("only a pass" in refused(ana_items.verdict, "0004", "reviewer", "fail", approve=True), "a fail approved")
+        check("pass or fail" in refused(ana_items.verdict, "0004", "reviewer", "maybe"), "an unknown verdict")
+        item("0005", state="review")
+        check("no verdict" in refused(ana_items.approve, "0005"), "an unreviewed item approved")
+
+        # The shipper's queue may be deferred on a soft stop; closing clears the assignee.
+        meta = ana_items.defer(d, "0002", minutes=15, reason="dirty master")
+        check(meta["state"] == "ready" and meta["dispatchAttempts"] == "1", f"defer on the ship queue: {meta}")
+        check("assignee" not in ana_items.read(ana_items.close_item(d, "0002")), "close kept the assignee")
+
+        # Through the command line.
+        env = {**os.environ, "ANA_AGENT": "worker", "ANA_RUN_DIR": "/x/runs/20261130-1300-worker"}
+        item("0006")
+        def cli(*words, who="worker"):
+            return subprocess.run([sys.executable, str(BIN / "ana"), "issue", *words, "--dir", str(root)],
+                                  env={**env, "ANA_AGENT": who}, capture_output=True, text=True)
+        out = cli("take", "6")
+        check(out.returncode == 0, f"cli take: {out.stderr}")
+        out = cli("review", "6")
+        check(out.returncode == 0 and "waiting for reviewer" in out.stdout, f"cli review: {out}")
+        out = cli("verdict", "6", "pass", "--approve", who="reviewer")
+        check(out.returncode == 0 and "waiting for shipper" in out.stdout, f"cli verdict: {out}")
+        item("0007", state="review", reviewVerdict="pass", assignee="human")
+        out = cli("approve", "7", who="")
+        check(out.returncode == 0 and "by human" in out.stdout and "waiting for shipper" in out.stdout, f"cli approve: {out}")
+
+
 def test_defer() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
@@ -530,6 +617,7 @@ def main() -> None:
     test_index_keeps_hand_text()
     test_new_item_and_duplicates()
     test_take_and_hand_over()
+    test_review_and_ship_path()
     test_defer()
     test_split_and_close()
     test_close_moves_into_closed_dir()
