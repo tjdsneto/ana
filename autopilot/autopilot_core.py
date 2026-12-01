@@ -1015,12 +1015,8 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
 
 
 PREAMBLE = HERE / "preamble.md"
-# Ana's own tools every agent may use, whatever its allowedTools say.
+# On every Claude-family run PATH, so `ana` resolves without an allow-list entry.
 ANA_BIN = HERE.parent / "cli"
-ANA_TOOLS = ["Bash(date:*)", "Bash(agt inbox ask:*)", "Bash(agt inbox get:*)", "Bash(agt inbox wait:*)", "Bash(agt inbox reply:*)",
-             "Bash(agt inbox post:*)",
-             *(f"Bash({ana} issue {verb}:*)" for ana in ("ana", ANA_BIN / "ana")
-               for verb in ("take", "hand-over", "index", "working", "report-post"))]
 
 import ana_rules  # noqa: E402  the project's .claude/rules/ana.md, owned by the ana protocol
 
@@ -1152,14 +1148,6 @@ def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None 
 # ---------- claiming a runnable dir (Watts's dev-env) ----------
 
 CLI = HERE / "autopilot"
-
-
-def dev_env_tools() -> list[str]:
-    """The commands an agent with `devEnv: true` may run to claim and free a runnable dir."""
-    # Both spellings: the full path, and the bare name the run's PATH resolves (guard_env puts HERE first).
-    return [f"Bash({CLI} claim:*)", f"Bash({CLI} release:*)", "Bash(autopilot claim:*)", "Bash(autopilot release:*)",
-            f"Bash({ANA_BIN / 'ana'} claim:*)", f"Bash({ANA_BIN / 'ana'} release:*)",
-            "Bash(ana claim:*)", "Bash(ana release:*)"]
 
 
 def _run_env(env: dict) -> tuple[str, str, Path]:
@@ -1315,67 +1303,19 @@ def settle_claims(config: dict, run: dict, meta: dict) -> None:
                        "runDir": str(run_dir), "checkouts": left, "inboxPost": meta.get("checkoutAlert")})
 
 
-PATH_TOOLS = {"Edit", "Write", "Read", "MultiEdit", "NotebookEdit"}
-RULE_RE = re.compile(r"^(\w+)\((.*)\)$", re.DOTALL)
-
-
-def anchored(rule: str, root: str) -> str | None:
-    """The rule anchored at the project root, or None when it has no relative path. Claude Code resolves a
-    relative rule against the session's *current* dir, so `Edit(repo-wt/**)` stops matching once the agent
-    cds into its worktree (seen in am-videos, 2026-11-25). Path tools get the `//abs` form; in a Bash rule each
-    word that names something at the project root (a folder, or a word with a slash or a leading dot) gets its
-    absolute path, so `git -C /…/repo log` matches as well as `git -C repo log`."""
-    m = RULE_RE.match(rule)
-    if not m:
-        return None
-    tool, body = m.groups()
-    if tool in PATH_TOOLS:
-        if not body or body.startswith(("/", "~")):
-            return None
-        return f"{tool}(//{root.lstrip('/')}/{body[2:] if body.startswith('./') else body})"
-    if tool != "Bash":
-        return None
-    words, changed = body.split(" "), False
-    for i, word in enumerate(words):
-        if not word or word.startswith(("-", "/", "~", "$")):
-            continue
-        bare = word[2:] if word.startswith("./") else word
-        stem = re.sub(r"(?::?\*)+$", "", bare).rstrip("/")
-        if not stem or "*" in stem:
-            continue
-        target = Path(root) / stem
-        is_path = word.startswith("./") or "/" in bare or bare.startswith(".") or target.is_dir()
-        if is_path and target.exists():
-            words[i] = f"{root}/{bare}"
-            changed = True
-    return f"Bash({' '.join(words)})" if changed else None
-
-
-def root_anchored(tools: list[str], root: Path) -> list[str]:
-    """Root-anchored twins of the relative rules, for the root as written and resolved (Claude Code checks an
-    allow rule against both the requested and the resolved path)."""
-    roots = list(dict.fromkeys([str(root.resolve()), str(root)]))
-    twins = [a for r in roots for a in (anchored(t, r) for t in tools) if a]
-    return [t for t in dict.fromkeys(twins) if t not in tools]
-
-
 def engine_options(agent: Agent, engine: str | None = None) -> list[str]:
-    """Model, allowed tools and, for Claude, the definition deny rules; shared by a run and an ask.
+    """Model and, for Claude-family engines, the definition deny rules; shared by a run and an ask.
 
-    `engine` is the one being launched (a fallback's), else the file's. Codex has no allow-list flag. Its model is
-    passed by `launch_command`; its sandbox and approvals are its own config.
+    No positive `--allowedTools` list: Claude and DeepSeek explore with the engine's defaults. The self-edit
+    wall stays as `--disallowedTools` from `guard_rules` (plus the agent-guard hook). `allowedTools` in an
+    agent file is ignored for dispatch (kept only so older files parse; chat subagents may still read it).
+    `engine` is the one being launched (a fallback's), else the file's. Codex and Cursor never take these
+    flags — their model is passed by `launch_command`; sandbox and approvals stay in their own config.
     """
     claude = (engine or agent.meta.get("engine", "claude")) in CLAUDE_FAMILY
     opts: list[str] = []
     if agent.meta.get("model"):
         opts += ["--model", agent.meta["model"]]
-    # `:*` matches only with a space or the end after its prefix, so `Bash(mv .ana/issues/:*)` never matches a
-    # path that goes on after the slash; such a rule is passed as the glob `Bash(mv .ana/issues/*)`.
-    tools = [re.sub(r"/:\*\)$", "/*)", t.strip()) for t in agent.meta.get("allowedTools", "").split(",") if t.strip()]
-    if claude:
-        tools += root_anchored(tools, agent.root)
-    ana_tools = ANA_TOOLS + (dev_env_tools() if agent.flag("devEnv") else [])
-    opts += ["--allowedTools", *tools, *(t for t in ana_tools if t not in tools)]
     if claude:
         opts += ["--disallowedTools", *guard_rules(agent)]
     return opts
@@ -1410,7 +1350,7 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
                    choice: tuple[str, str | None] | None = None) -> list[str]:
     """The engine argv for a new run or an ask.
 
-    Claude takes a session id we choose, the allow-list, and the preamble as a system prompt. Codex (`codex exec`)
+    Claude takes a session id we choose, the definition deny list, and the preamble as a system prompt. Codex (`codex exec`)
     and Cursor (`agent -p`) assign the session themselves, take the model only, and read the prompt on stdin.
     The preamble is part of that prompt: neither has a system-prompt flag that keeps its own instructions.
     Cursor is `--force` and `--trust` so an unattended run does not stop on an approval or a trust prompt.

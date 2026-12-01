@@ -48,14 +48,13 @@ def test_shipper_conflict_is_origin_analysis_not_ship_blocked() -> None:
 	check("resolved conflicts in" in record and "origins you used" in record, "ship record does not name the origins it used")
 
 
-def test_shipper_tools_can_resolve_but_not_push() -> None:
-	tools = [t.strip() for t in frontmatter((TEMPLATES / "shipper" / "agent.md").read_text())["allowedTools"].split(",")]
-	check("Edit" in tools, f"shipper cannot edit conflicted project files: {tools}")
-	check("Edit(.ana/**)" not in tools, f"shipper still limited to .ana edits: {tools}")
-	for tool in ("Bash(git merge:*)", "Bash(git blame:*)", "Bash(git add:*)", "Bash(git commit:*)", "Bash(git reset:*)"):
-		check(tool in tools, f"shipper lacks {tool}")
-	check(not any("push" in t for t in tools), f"shipper may push: {tools}")
-	check(not any(t in ("Bash", "Write") or t.startswith("Bash(*") for t in tools), f"shipper got an open shell or Write: {tools}")
+def test_templates_omit_allowed_tools() -> None:
+	"""Claude-family dispatch ignores allowedTools; templates must not keep Bash path lists."""
+	for name in ("worker", "reviewer", "shipper", "project-manager"):
+		meta = frontmatter((TEMPLATES / name / "agent.md").read_text())
+		check("allowedTools" not in meta, f"template {name} still lists allowedTools")
+	readme = (TEMPLATES / "README.md").read_text()
+	check("allowedTools" in readme and "ignore" in readme.lower(), "template README does not say allowedTools is ignored")
 
 
 def test_worker_finishes_a_shipper_conflict_back_in_review() -> None:
@@ -69,7 +68,7 @@ def test_worker_finishes_a_shipper_conflict_back_in_review() -> None:
 
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
-	test_shipper_tools_can_resolve_but_not_push()
+	test_templates_omit_allowed_tools()
 	test_worker_finishes_a_shipper_conflict_back_in_review()
 	if FAILURES:
 		for f in FAILURES:

@@ -573,10 +573,10 @@ def test_preamble() -> None:
         check("through the item" in odd and "'PR' is not one of issue, pull-request" in odd, "an unknown reviewMode was not issue and reported")
         settings.write_text(json.dumps(base))
         cmd = core.build_command(config, worker, "sid", tmp / "run")
-        tools = cmd[cmd.index("--allowedTools") + 1:cmd.index("--disallowedTools")]
-        check(tools.count("Bash(agt inbox get:*)") == 1 and "Bash(agt inbox ask:*)" in tools, f"ana tools not added once: {tools}")
+        check("--allowedTools" not in cmd, f"Claude still got a positive allow-list: {cmd}")
+        check("--disallowedTools" in cmd, f"Claude lost the definition deny list: {cmd}")
         bare = core.build_command(config, core.find_agent(registry, "proj", "bare"), "sid", tmp / "run")
-        check("Bash(agt inbox ask:*)" in bare, f"an agent without allowedTools cannot ask: {bare}")
+        check("--allowedTools" not in bare and "--disallowedTools" in bare, f"bare Claude argv wrong: {bare}")
 
         # No Claude run starts while CLAUDE.local.md does not import the boundaries.
         state = core.empty_state()
@@ -976,7 +976,7 @@ def test_cursor_engine() -> None:
 
 
 def test_deepseek_engine() -> None:
-    """DeepSeek is Claude Code on another API: the Claude argv, allow-list, deny rules and boundaries."""
+    """DeepSeek is Claude Code on another API: the Claude argv, deny rules and boundaries (no allow-list)."""
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {
@@ -1046,7 +1046,7 @@ def test_deepseek_engine() -> None:
         check(f"--session-id {run['sessionId']}" in args, f"session id not passed: {args}")
         cmd = meta["command"]
         check(cmd.count("--model") == 1 and cmd[cmd.index("--model") + 1] == "deepseek-v4-pro[1m]", f"model wrong: {cmd}")
-        check("--allowedTools" in cmd and "Read" in cmd and "--disallowedTools" in cmd, f"claude permissions missing: {cmd}")
+        check("--allowedTools" not in cmd and "--disallowedTools" in cmd, f"deepseek allow/deny wrong: {cmd}")
         rooted = f"//{str(root.resolve()).lstrip('/')}"
         check(f"Edit({rooted}/.ana/agents/**/agent.md)" in cmd, f"definition deny rules missing for deepseek: {cmd}")
         context = cmd[cmd.index("--append-system-prompt") + 1]
@@ -1087,8 +1087,9 @@ def test_dispatch_and_reap() -> None:
             "model": "sonnet", "allowedTools": "Read, Bash(git -C repo log:*)", "_prompt": "assess the backlog"}})
         agent = core.find_agent(registry, "proj", "project-manager")
         cmd = core.build_command(config, agent, "sid", tmp)
-        start = cmd.index("--allowedTools")
-        check(cmd[start + 1:start + 3] == ["Read", "Bash(git -C repo log:*)"], f"allowedTools split wrong: {cmd}")
+        check("--allowedTools" not in cmd, f"Claude still got a positive allow-list: {cmd}")
+        check("--disallowedTools" in cmd and "--model" in cmd and cmd[cmd.index("--model") + 1] == "sonnet",
+              f"Claude model/deny wrong: {cmd}")
         agent = core.find_agent(registry, "proj", "project-manager")
         state = core.empty_state()
         run = core.dispatch(config, state, agent, datetime.now(), "manual", dry_run=False)
@@ -1101,7 +1102,8 @@ def test_dispatch_and_reap() -> None:
         out = json.loads((run_dir / "output.json").read_text())
         check(out["prompt"] == "assess the backlog", f"prompt did not reach the engine on stdin: {out}")
         check(f"--session-id {run['sessionId']}" in out["args"], "session id not passed")
-        check("--model sonnet" in out["args"] and "--allowedTools Read Bash(git -C repo log:*)" in out["args"], f"agent options not passed: {out['args']}")
+        check("--model sonnet" in out["args"] and "--allowedTools" not in out["args"] and "--disallowedTools" in out["args"],
+              f"agent options wrong: {out['args']}")
         check(str(run_dir) in out["args"], "run context does not name the run directory")
         # The engine starts in the project root, so relative permission rules (Edit(.ana/**)) resolve there.
         check(Path(out["cwd"]).resolve() == root.resolve(), f"engine did not start in the project root: {out['cwd']}")
@@ -1185,35 +1187,16 @@ def test_codex_engine() -> None:
               f"codex subagent model missing or after the instructions: {codex[:240]}")
 
 
-def test_slash_prefix_rules() -> None:
-    """`Bash(mv .ana/issues/:*)` never matches `mv .ana/issues/0139-x.md …` (`:*` needs a space or the end after the
-    prefix), so a rule whose prefix ends in `/` is passed on as the glob `Bash(mv .ana/issues/*)`, which does."""
+def test_claude_ignores_allowed_tools_frontmatter() -> None:
+    """An older agent file may still list allowedTools; Claude-family argv must not pass --allowedTools."""
     with tempfile.TemporaryDirectory() as t:
-        root, registry, config = make_world(Path(t), {"shipper": {"allowedTools": "Read, Bash(mv .ana/issues/:*), Bash(cd repo-wt/:*), Bash(git log:*)"}})
-        opts = core.engine_options(core.find_agent(registry, "proj", "shipper"))
-        check("Bash(mv .ana/issues/*)" in opts and "Bash(cd repo-wt/*)" in opts, f"slash prefix rules not rewritten: {opts}")
-        check("Bash(mv .ana/issues/:*)" not in opts and "Bash(git log:*)" in opts, f"rules rewritten wrongly: {opts}")
-
-
-def test_rules_anchored_at_root() -> None:
-    """Claude Code resolves a relative rule against the session's current dir, which moves when the agent cds
-    into a worktree. Each relative path rule also goes out anchored at the project root."""
-    with tempfile.TemporaryDirectory() as t:
-        root, registry, config = make_world(Path(t), {"worker": {"allowedTools":
-            "Read, Edit(.ana/**), Edit(./repo-wt/**), Read(//etc/hosts), Edit(~/x/**), Bash(git -C repo log:*), "
-            "Bash(cd repo-wt/:*), Bash(mv .ana/issues/:*), Bash(npm test:*), Bash(git status:*)"}})
-        (root / "repo").mkdir()
-        (root / "repo-wt").mkdir()
-        r = str(root.resolve())
+        root, registry, config = make_world(Path(t), {"worker": {
+            "allowedTools": "Read, Edit(.ana/**), Bash(git -C repo log:*), Bash(mv .ana/issues/:*)"}})
         opts = core.engine_options(core.find_agent(registry, "proj", "worker"))
-        want = [f"Edit(//{r.lstrip('/')}/.ana/**)", f"Edit(//{r.lstrip('/')}/repo-wt/**)",
-                f"Bash(git -C {r}/repo log:*)", f"Bash(cd {r}/repo-wt/*)", f"Bash(mv {r}/.ana/issues/*)"]
-        for rule in want:
-            check(rule in opts, f"no root-anchored twin {rule}: {opts}")
-        for rule in ("Edit(.ana/**)", "Bash(git -C repo log:*)", "Read(//etc/hosts)", "Edit(~/x/**)", "Bash(npm test:*)", "Bash(git status:*)"):
-            check(rule in opts, f"original rule lost: {rule}")
-        check(not any(o.startswith("Read(//") and "etc/hosts" in o and o != "Read(//etc/hosts)" for o in opts), "an absolute rule got a twin")
-        check(not any("npm " + r in o or "status " + r in o for o in opts), f"a word that is not a path got anchored: {opts}")
+        check("--allowedTools" not in opts, f"allowedTools still on argv: {opts}")
+        check("--disallowedTools" in opts, f"deny wall missing: {opts}")
+        check("Bash(git -C repo log:*)" not in opts and "Edit(.ana/**)" not in opts,
+              f"frontmatter allow rules leaked into opts: {opts}")
 
 
 def test_edit_claude_folders_opt_in() -> None:
@@ -1255,12 +1238,10 @@ def test_dev_env_claims() -> None:
         config["devEnv"] = [str(fake)]
         shipper = core.find_agent(registry, "proj", "shipper")
         worker = core.find_agent(registry, "proj", "worker")
-        claim_rule = f"Bash({core.CLI} claim:*)"
-        check(claim_rule in core.engine_options(shipper) and f"Bash({core.CLI} release:*)" in core.engine_options(shipper), "devEnv agent not allowed claim/release")
-        check(claim_rule not in core.engine_options(worker), "an agent without devEnv may claim")
-        # A prompt may type the bare `autopilot claim`: the run's PATH starts with the autopilot dir, and the rule allows it.
-        check("Bash(autopilot claim:*)" in core.engine_options(shipper) and "Bash(autopilot release:*)" in core.engine_options(shipper), "bare autopilot claim not allowed")
+        # No allow-list fence: claim/release stay available because Claude has no --allowedTools, and PATH puts ana first.
+        check("--allowedTools" not in core.engine_options(shipper), "devEnv still got a positive allow-list")
         check(core.guard_env(shipper)["PATH"].split(os.pathsep)[0] == str(core.HERE), "autopilot dir not first on the run's PATH")
+        check(str(core.ANA_BIN) in core.guard_env(shipper)["PATH"].split(os.pathsep), "cli/ana not on the run's PATH")
         check("ana claim" in core.run_context(shipper, tmp), "devEnv agent not told how to claim")
         check(f"{core.CLI} claim" not in core.run_context(worker, tmp), "agent without devEnv told how to claim")
 
@@ -1379,8 +1360,8 @@ def test_live_check_guards() -> None:
             check("ANA_NO_MERGE" not in core.guard_env(shipper), "a run inherited ANA_NO_MERGE")
         finally:
             del os.environ["ANA_NO_MERGE"]
-        check("Bash(git merge:*)" not in core.engine_options(reviewer) and "Bash(git push:*)" not in core.engine_options(shipper),
-              "merge is still a tool deny")
+        check("--allowedTools" not in core.engine_options(reviewer) and "--allowedTools" not in core.engine_options(shipper),
+              "Claude still got a positive allow-list")
         check("Testing a branch on a claimed dir" in core.run_context(reviewer, tmp), "devEnv agent not told the live-check protocol")
 
 
@@ -1415,7 +1396,7 @@ def test_ask_resumes_latest_session() -> None:
         out = json.loads(answer)
         check(code == 0 and out["prompt"] == "Why is 0062 above 0071?", f"question did not reach the engine: {out}")
         check(f"--resume {run['sessionId']}" in out["args"], f"latest session not resumed: {out['args']}")
-        check("--model opus" in out["args"] and "--allowedTools Read Edit(.ana/**)" in out["args"], f"agent's model and tools not kept: {out['args']}")
+        check("--model opus" in out["args"] and "--allowedTools" not in out["args"], f"ask still passed allow-list: {out['args']}")
         check(not called.is_file(), "ask called the budget tool")
         check("--dangerously-skip-permissions" not in out["args"], "ask turned permission checks off")
         check("--disallowedTools" in out["args"] and out["env"].get("ANA_AGENT") == "project-manager", f"ask lost the definition guard: {out}")
@@ -1735,11 +1716,11 @@ def test_agent_templates() -> None:
                 for needle in ("ana issue verdict <id> fail", "ana issue verdict <id> pass --approve",
                                "ana issue verdict <id> pass`", "ana issue approve <id>", "assignee: human"):
                     check(needle in agent.prompt, f"template reviewer missing {needle!r}")
-                check("Bash(ana issue verdict:*)" in agent.meta["allowedTools"], "template reviewer cannot run ana issue verdict")
+                check("allowedTools" not in agent.meta, "template reviewer still lists allowedTools")
                 check("Leave `state: review` so the shipper ships" not in agent.prompt, "template reviewer still leaves approved items in review")
             if agent.name == "worker":
-                check("ana issue review <id>" in agent.prompt and "Bash(ana issue review:*)" in agent.meta["allowedTools"],
-                      "template worker does not send items to review through ana issue review")
+                check("ana issue review <id>" in agent.prompt and "allowedTools" not in agent.meta,
+                      "template worker missing review handoff or still lists allowedTools")
                 check("and set `state: review`" not in agent.prompt, "template worker still sets state review by hand")
             if agent.name == "shipper":
                 check(agent.meta["triggerState"] == "ready" and "assignee: shipper" in agent.prompt,
@@ -2522,8 +2503,7 @@ def test_issue_tags() -> None:
 
 def test_ana_command_path() -> None:
     check(core.ANA_BIN == HERE.parent / "cli", f"ana command is not cli/: {core.ANA_BIN}")
-    allow = " ".join(core.ANA_TOOLS)
-    check(str(HERE.parent / "cli" / "ana") in allow and "issue take" in allow, f"allow-list does not name cli/ana: {allow}")
+    check(not hasattr(core, "ANA_TOOLS"), "ANA_TOOLS allow-list still exists after dropping --allowedTools")
 
 
 def test_ana_runs_command() -> None:
@@ -2580,7 +2560,7 @@ def test_ana_daemon_verbs() -> None:
         _, shipper_registry, _ = make_world(tmp / "ship", {"shipper": {"devEnv": "true"}})
         shipper = core.find_agent(shipper_registry, "proj", "shipper")
         check("ana claim" in core.run_context(shipper, tmp), "a devEnv agent is not told to claim with ana")
-        check("Bash(ana claim:*)" in core.engine_options(shipper), "ana claim is not allowed")
+        check("--allowedTools" not in core.engine_options(shipper), "devEnv Claude still got a positive allow-list")
 
 
 def test_cli() -> None:
@@ -2715,8 +2695,7 @@ def main() -> None:
     test_dispatch_and_reap()
     test_codex_engine()
     test_edit_claude_folders_opt_in()
-    test_rules_anchored_at_root()
-    test_slash_prefix_rules()
+    test_claude_ignores_allowed_tools_frontmatter()
     test_dev_env_claims()
     test_live_check_guards()
     test_reap_posts_to_inbox()

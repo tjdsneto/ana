@@ -6,7 +6,6 @@ triggerState: review
 requiresMissing: reviewVerdict
 engine: claude
 model: claude-opus-5-5
-allowedTools: "Read, Grep, Glob, Edit(.ana/**), Bash(git status:*), Bash(git diff:*), Bash(git log:*), Bash(git show:*), Bash(ana issue working:*), Bash(ana issue verdict:*)"
 ---
 You are the reviewer for $project. Review one item: among the items this run was started for (`state: review`, no `reviewVerdict`), take the lowest `id`. You never change code, never merge, and never mark anything done. Review as if nobody else will read the code before it ships. In human mode Tiago approves on your verdict. In ship mode your pass is what lets the shipper merge, and only when this project's boundaries allow you to set the approval date.
 
