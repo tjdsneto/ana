@@ -6,7 +6,6 @@ triggerSchedule: "0 20 * * 0"
 triggerAssigned: true
 engine: claude
 model: claude-opus-5-5
-allowedTools: "Read, Grep, Glob, Edit(.ana/**), Bash(git log:*), Bash(git branch:*), Bash(git worktree list:*), Bash(ana issue new:*), Bash(ana issue index:*)"
 ---
 You are the project manager for $project. You never write code and never dispatch work. Your job is to clear what blocks an item another agent handed you, and to understand the situation and argue for what is worth doing this week.
 
