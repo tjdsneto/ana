@@ -21,7 +21,8 @@
   ana mistake add --slug <slug> --text "<sentence>"           count a mistake and append its learning
   ana runs [--poll] [--json]                                  needs a look, running, then the newest finished runs
   ana runs look [project/name | path] [--all]                 mark runs looked at, so they leave needs a look
-  ana status | tick | run | ask | intensity | scan | service  the daemon's verbs
+  ana run <project> <agent> [--issue ID] [--dry-run]           launch now; --issue pins one item
+  ana status | tick | ask | intensity | scan | service         the daemon's verbs
   ana claim | release                                         a runnable dir, inside a run
   ana agent install | rename                                  copy or rename an agent in a project
   ana index PROJECT                                           regenerate that project's issue index
@@ -845,6 +846,7 @@ def main() -> int:
     p = sub.add_parser("run", help="launch one agent now, ignoring schedule and intensity")
     p.add_argument("project")
     p.add_argument("agent")
+    p.add_argument("--issue", help="pin this run to one issue id the agent may act on (e.g. 0048)")
     p.add_argument("--dry-run", action="store_true")
     add_daemon_paths(p)
     p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_run")
