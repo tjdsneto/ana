@@ -1713,7 +1713,7 @@ def test_agent_templates() -> None:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {})
         names = sorted(p.parent.name for p in (HERE.parent / "agent-layer" / "templates" / "agents").glob("*/agent.md"))
-        check(names == ["project-manager", "reviewer", "shipper", "worker"], f"templates: {names}")
+        check(names == ["project-manager", "reviewer", "shipper", "visual-bug-finder", "worker"], f"templates: {names}")
         for name in names:
             out = subprocess.run([sys.executable, str(ana), "agent", "add", name, "--dir", str(root), "--project", "demo"], capture_output=True, text=True)
             check(out.returncode == 0, f"add {name} failed: {out.stderr}")
@@ -1755,6 +1755,14 @@ def test_agent_templates() -> None:
                 check(agent.meta["requiresFields"] == "reviewVerdict=pass, approved, approvedBy"
                       and agent.meta["requiresMissing"] == "shippedAs, shipBlocked", "template shipper field checks changed")
                 check("leave state `review`" not in agent.prompt, "template shipper still parks soft stops in review")
+            if agent.name == "visual-bug-finder":
+                check(agent.meta.get("triggerSchedule") in ("daily", "daily@09:00") or
+                      expand_schedule(agent.meta.get("triggerSchedule", "")) == "0 9 * * *",
+                      f"finder schedule: {agent.meta.get('triggerSchedule')}")
+                for needle in (".ana/app-map.md", "visualBugFinder.promotion", "inbox-all",
+                               "tags: visual", "state: backlog", "Playwright", "Never", "app map"):
+                    check(needle in agent.prompt or needle.lower() in agent.prompt.lower(),
+                          f"template visual-bug-finder missing {needle!r}")
         check(core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True) == [], "a template agent decided while off")
 
 
