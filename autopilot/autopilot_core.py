@@ -372,6 +372,49 @@ def items_fingerprint(paths: list[Path]) -> str:
     return digest.hexdigest()
 
 
+def pinned_items(agent: Agent, issue_id: str, now: datetime | None = None) -> list[str]:
+    """Resolve `ana run --issue`: the id must be one this agent would normally wait on.
+
+    Returns a singleton list for dispatch / meta / the preamble. Refuses when the agent is not
+    item-triggered, the file is missing, or the item fails the same triggerState / assignee /
+    requires* / dispatchAfter checks as a normal fire.
+    """
+    issues = agent.root / ".ana" / "issues"
+    try:
+        path = ana_items.find(issues, issue_id)
+    except ana_items.ItemError as err:
+        raise AutopilotError(err.message) from err
+    meta = ana_items.read(path)
+    iid = item_id(path)
+    if agent.meta.get("triggerState"):
+        wanted = agent.meta["triggerState"]
+        missing = agent.meta.get("requiresMissing")
+        present = agent.meta.get("requiresFields")
+        if dispatch_deferred(meta, now):
+            raise AutopilotError(f"--issue {iid}: dispatchAfter is still in the future")
+        if not item_matches(meta, wanted, missing, present, agent.name):
+            bits = [f"state {wanted}"]
+            if missing:
+                bits.append(f"without {missing}")
+            if present:
+                bits.append(f"with {present}")
+            if wanted == "ready":
+                bits.append(f"assignee {agent.name} or unassigned")
+            raise AutopilotError(f"--issue {iid}: not waiting for {agent.name} ({', '.join(bits)})")
+    elif agent.flag("triggerAssigned"):
+        if not item_matches(meta, "ready", agent=agent.name, assigned_only=True):
+            raise AutopilotError(
+                f"--issue {iid}: not a ready item assigned to {agent.name}"
+            )
+        if dispatch_deferred(meta, now):
+            raise AutopilotError(f"--issue {iid}: dispatchAfter is still in the future")
+    else:
+        raise AutopilotError(
+            f"{agent.key} is not item-triggered; --issue needs triggerState or triggerAssigned"
+        )
+    return [iid]
+
+
 # ---------- runs ----------
 
 def pid_alive(pid: int) -> bool:

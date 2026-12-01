@@ -101,19 +101,22 @@ def cmd_run(args, config, state) -> int:
     agent = core.find_agent(args.registry, args.project, args.agent)
     now = datetime.now()
     settings = core.project_settings(agent.root)
+    items = core.pinned_items(agent, args.issue, now) if getattr(args, "issue", None) else None
     choice, picked = core.choose_launch(config, state, agent, settings, now)
     if choice is None:
         print(picked)
         return 1
-    run = core.dispatch(config, state, agent, now, "manual", dry_run=args.dry_run, choice=choice)
+    run = core.dispatch(config, state, agent, now, "manual", dry_run=args.dry_run, items=items, choice=choice)
     if args.dry_run:
         print("DRY RUN would launch:")
-        cmd = core.build_command(config, agent, run["sessionId"], Path(run["runDir"]), choice=choice)
+        cmd = core.build_command(config, agent, run["sessionId"], Path(run["runDir"]), items=items, choice=choice)
         if choice[0] == "codex":
             print("  " + shlex.join(cmd))
             print("  prompt on stdin: the run preamble, then the role")
         else:
             print("  " + shlex.join(cmd[:-1]) + " '<run context>'")
+        if items:
+            print(f"  items: {', '.join(items)}")
     else:
         core.save_json(args.state, state)
         print(f"launched {agent.key} pid {run['pid']} session {run['sessionId']}")
@@ -236,6 +239,7 @@ def main() -> int:
     p = sub.add_parser("run")
     p.add_argument("project")
     p.add_argument("agent")
+    p.add_argument("--issue", help="pin this run to one issue id the agent may act on")
     p.add_argument("--dry-run", action="store_true")
     p = sub.add_parser("ask", help="resume an agent's latest session with a question")
     p.add_argument("project")

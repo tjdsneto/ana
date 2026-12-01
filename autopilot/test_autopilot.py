@@ -2605,6 +2605,85 @@ def test_cli() -> None:
         check(out.returncode == 1 and "no agent" in out.stderr, "unknown agent not reported")
 
 
+
+def test_run_pin_issue() -> None:
+    """`ana run --issue` pins one waiting item; mismatches refuse; unpinned still works."""
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {
+            "worker": {"triggerState": "ready"},
+            "reviewer": {"triggerState": "review", "requiresMissing": "reviewVerdict"},
+            "planner": {"triggerSchedule": "0 9 * * 1"},
+        })
+        cfg = tmp / "config.json"
+        cfg.write_text(json.dumps(config))
+        state = tmp / "state.json"
+        flags = ["--config", str(cfg), "--state", str(state), "--registry", str(registry)]
+        issues = root / ".ana" / "issues"
+        (issues / "0001-one.md").write_text(core.ana_items.dump(
+            {"id": "0001", "title": "one", "state": "ready"}, "\n"))
+        (issues / "0002-two.md").write_text(core.ana_items.dump(
+            {"id": "0002", "title": "two", "state": "ready", "priority": "1"}, "\n"))
+        (issues / "0003-review.md").write_text(core.ana_items.dump(
+            {"id": "0003", "title": "review me", "state": "review"}, "\n"))
+        (issues / "0004-theirs.md").write_text(core.ana_items.dump(
+            {"id": "0004", "title": "theirs", "state": "ready", "assignee": "other"}, "\n"))
+
+        worker = core.find_agent(registry, "proj", "worker")
+        pinned = core.pinned_items(worker, "2")
+        check(pinned == ["0002"], f"pin did not normalize id: {pinned}")
+        context = core.run_context(worker, tmp / "run", items=pinned)
+        check("You were started for item 0002," in context and "0001" not in context.split("## This run")[1].split("##")[0],
+              f"preamble did not pin 0002 alone: {context}")
+        try:
+            core.pinned_items(worker, "0003")
+        except core.AutopilotError as err:
+            check("not waiting" in err.message and "0003" in err.message, f"wrong refuse for review item: {err.message}")
+        else:
+            fail("worker accepted a review item")
+        try:
+            core.pinned_items(worker, "0004")
+        except core.AutopilotError as err:
+            check("not waiting" in err.message, f"wrong refuse for other assignee: {err.message}")
+        else:
+            fail("worker accepted an item assigned to someone else")
+        try:
+            core.pinned_items(core.find_agent(registry, "proj", "planner"), "0001")
+        except core.AutopilotError as err:
+            check("not item-triggered" in err.message, f"schedule-only agent pin message: {err.message}")
+        else:
+            fail("schedule-only agent accepted --issue")
+
+        def run(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(cli), *args, *flags], capture_output=True, text=True, timeout=20)
+
+        out = run("run", "proj", "worker", "--issue", "0002", "--dry-run")
+        check(out.returncode == 0 and "DRY RUN" in out.stdout and "items: 0002" in out.stdout,
+              f"pinned dry-run failed: {out.stdout}{out.stderr}")
+        out = run("run", "proj", "worker", "--issue", "0003", "--dry-run")
+        check(out.returncode == 1 and "not waiting" in out.stderr, f"mismatch not refused via cli: {out.stdout}{out.stderr}")
+        out = run("run", "proj", "worker", "--dry-run")
+        check(out.returncode == 0 and "DRY RUN" in out.stdout and "items:" not in out.stdout,
+              f"unpinned ana run broke: {out.stdout}{out.stderr}")
+        help_out = run("run", "--help")
+        check(help_out.returncode == 0 and "--issue" in help_out.stdout, f"ana run --help missing --issue: {help_out.stdout}")
+
+        state_data = core.empty_state()
+        run_rec = core.dispatch(config, state_data, worker, datetime.now(), "manual", dry_run=False, items=["0002"])
+        meta = json.loads(Path(run_rec["runDir"]).joinpath("meta.json").read_text())
+        check(meta.get("items") == ["0002"], f"meta.json items not singleton: {meta}")
+        prompt = Path(run_rec["runDir"]).joinpath("prompt.md").read_text()
+        # Claude path: preamble is system prompt, role file is prompt.md only — items are in meta + run_context.
+        # With default claude engine, prompt.md is just the role. Check run_context + meta instead; for engines
+        # that inline the preamble, also accept it in prompt.md.
+        check(meta["items"] == ["0002"] and "0002" in core.run_context(worker, Path(run_rec["runDir"]), items=meta["items"]),
+              "pinned dispatch did not record the singleton")
+        # Sibling ready items stay ready; pin did not mutate them.
+        ready = {core.item_id(p) for p in core.waiting_items(root, "ready", agent="worker")}
+        check(ready == {"0001", "0002"}, f"pin mutated the ready set: {ready}")
+
+
 def main() -> None:
     test_cron()
     test_intensity()
@@ -2665,6 +2744,7 @@ def main() -> None:
     test_ana_command_path()
     test_ana_runs_command()
     test_ana_daemon_verbs()
+    test_run_pin_issue()
     print("ok: autopilot")
 
 
