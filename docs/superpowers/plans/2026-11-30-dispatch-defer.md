@@ -542,7 +542,7 @@ Add under Shipping / Steps (wording may be tightened, but must include):
 
 ```markdown
 - **Soft stop (not yet):** dirty or wrong-branch main checkout, missing worktree you will not recreate, or an unshipped `dependsOn`. Append a Log line. Read `dispatchAttempts` (default 0). Cap is this agent's `retries` or 3. If under cap: `ana issue defer <id> --minutes <n> --reason "<short>"` with minutes `15`, `30`, then `60` by attempt; if a human must act (dirty tree), also `agt inbox ask --script autopilot` but leave state `review`. If at cap: ask inbox, then `ana issue hand-over <id> --to human --inbox <entry>` (sets `blocked` + `resumeState`). Do not set `shipBlocked` on soft stops.
-- **Hard stop:** merge conflict or re-test failure — undo merge, set `shipBlocked`, as today.
+- **Hard stop:** a re-test failure only — undo merge, set `shipBlocked: tests failed`. A merge conflict is never a hard stop: resolve it or hand it to the worker (shipper template step 3).
 ```
 
 Mirror the same rules into `agent-layer/templates/agents/shipper/agent.md`.
