@@ -15,7 +15,7 @@ What we need: the **agent** decides it must be tried again, leaves a durable sig
 1. **The agent arms the retry.** The daemon does not treat “items unchanged” as a reason to retry. Unchanged-items hold stays for true no-ops.
 2. **The item stays in its trigger state while deferring.** A shipper item stays `review` with pass/approval; a property delays the next fire.
 3. **Log is for people.** A Log line does not schedule the retry. Scheduling is frontmatter the daemon reads.
-4. **Hard ship failures stay `shipBlocked`.** Tests failed / merge conflict are unchanged. Soft “not yet” uses defer; they are different paths.
+4. **Hard ship failures stay `shipBlocked`.** A re-test failure after the merge still sets `shipBlocked: tests failed`. A merge conflict does not: the shipper resolves compatible sides or hands the item to the worker with origin notes (see the shipper template and `docs/autonomous-backlog-design.md`). Soft “not yet” uses defer; they are different paths.
 5. **The project owns the signal** on the issue file. Daemon state is not the source of truth for the clock.
 
 ## Frontmatter
@@ -44,7 +44,7 @@ When at least one waiting item becomes eligible because `dispatchAfter` has pass
 
 ## Agent soft-stop (shipper is the first caller)
 
-When the shipper cannot ship and the cause is soft (dirty or wrong-branch checkout, missing worktree it will not recreate, dependency not shipped yet, and similar “not yet” stops — **not** merge conflict / re-test failure):
+When the shipper cannot ship and the cause is soft (dirty or wrong-branch checkout, missing worktree it will not recreate, dependency not shipped yet, and similar “not yet” stops — **not** a re-test failure, and not a merge conflict, which uses the resolve-or-hand-to-worker path instead of defer):
 
 1. Append a Log line: who, why, and whether it deferred or handed to human.
 2. Read `dispatchAttempts` (default 0).
@@ -52,7 +52,7 @@ When the shipper cannot ship and the cause is soft (dirty or wrong-branch checko
 4. If `attempts + 1 >= cap`: ask through the inbox, then `ana issue hand-over <id> --to human --inbox <entry>`, which sets `state: blocked`, `assignee: human`. Also set `resumeState` to the state before the hand-over (`review` for the shipper). Clear `dispatchAfter` (no timer while blocked). Keep `dispatchAttempts` and `dispatchDeferReason` for the record until answer or explicit clear.
 5. Report in five lines or fewer what stopped it and what it armed.
 
-Hard stops still set `shipBlocked` and undo merges as today. They do not set `dispatchAfter`.
+Hard stops (re-test failure only) still set `shipBlocked: tests failed` and undo merges as today. They do not set `dispatchAfter`.
 
 ### Helper
 
