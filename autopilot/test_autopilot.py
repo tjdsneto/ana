@@ -294,6 +294,59 @@ def test_dispatch_after_waiting() -> None:
         check(ids == ["0002"], f"future defer should be skipped: {ids}")
 
 
+def test_ship_queue_is_ready_for_shipper() -> None:
+    """The shipper waits on ready items assigned to it with a pass and an approval; the worker does not take them."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        shipper = core.ana_items.parse((HERE.parent / "agent-layer" / "templates" / "agents" / "shipper" / "agent.md").read_text())[0]
+        root, registry, config = make_world(tmp, {"shipper": {
+            key: shipper[key] for key in ("triggerState", "requiresFields", "requiresMissing")
+        }, "worker": {"triggerState": "ready"}})
+        issues = root / ".ana" / "issues"
+        approved = {"state": "ready", "reviewVerdict": "pass", "approved": "2026-11-30", "approvedBy": "agent"}
+        for number, meta in (
+            ("0001", {**approved, "assignee": "shipper"}),
+            ("0002", {"state": "ready", "assignee": "worker"}),
+            ("0003", {"state": "ready"}),
+            ("0004", {**approved, "assignee": "shipper", "shipBlocked": "tests failed"}),
+            ("0005", {"state": "review", "reviewVerdict": "pass", "assignee": "human"}),
+        ):
+            (issues / f"{number}-x.md").write_text(core.ana_items.dump({"id": number, "title": "x", **meta}, "\n"))
+
+        def waiting(name: str) -> list[str]:
+            agent = core.find_agent(registry, "proj", name)
+            return sorted(core.item_id(p) for p in core.waiting_items(
+                root, agent.meta["triggerState"], agent.meta.get("requiresMissing"), agent.meta.get("requiresFields"), name))
+
+        check(waiting("shipper") == ["0001"], f"shipper waits on: {waiting('shipper')}")
+        check(waiting("worker") == ["0002", "0003"], f"worker waits on: {waiting('worker')}")
+
+
+def test_answer_restores_ship_queue() -> None:
+    """A shipper soft stop handed to Tiago comes back ready for the shipper, and its held fingerprint is dropped."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"shipper": {"triggerState": "ready"}})
+        issues = root / ".ana" / "issues"
+        answer = tmp / "answer.json"
+        answer.write_text(json.dumps({"id": "ib-7", "answer": {"value": "committed", "via": "web"}}))
+        inbox = tmp / "fake-inbox"
+        inbox.write_text(f"#!{sys.executable}\nprint(open({str(answer)!r}).read())\n")
+        inbox.chmod(0o755)
+        config["inbox"] = [str(inbox)]
+        (issues / "0012-x.md").write_text(core.ana_items.dump({
+            "id": "0012", "title": "x", "state": "ready", "assignee": "shipper", "handedBy": "reviewer",
+            "reviewVerdict": "pass", "approved": "2026-11-30", "approvedBy": "agent",
+        }, "\n"))
+        core.ana_items.hand_over(issues, "0012", "shipper", "human", inbox="ib-7")
+        state = core.empty_state()
+        state["lastItems"] = {"proj/shipper": "stale-fingerprint"}
+        core.route_items(config, "proj", root, state=state)
+        meta = core.ana_items.read(issues / "0012-x.md")
+        check((meta["state"], meta.get("assignee")) == ("ready", "shipper"), f"answer did not restore the ship queue: {meta}")
+        check("proj/shipper" not in state.get("lastItems", {}), f"lastItems not cleared: {state.get('lastItems')}")
+
+
 def test_dispatch_after_clears_unchanged() -> None:
     """After dispatchAfter passes, shipper fires even if lastItems still holds the pre-due fingerprint."""
     with tempfile.TemporaryDirectory() as t:
@@ -1679,6 +1732,21 @@ def test_agent_templates() -> None:
                       f"template reviewer still uses reviewMode for approval")
                 check("completed-work" in agent.prompt and "inbox artifacts" in agent.prompt,
                       "template reviewer does not consume completed-work evidence")
+                for needle in ("ana issue verdict <id> fail", "ana issue verdict <id> pass --approve",
+                               "ana issue verdict <id> pass`", "ana issue approve <id>", "assignee: human"):
+                    check(needle in agent.prompt, f"template reviewer missing {needle!r}")
+                check("Bash(ana issue verdict:*)" in agent.meta["allowedTools"], "template reviewer cannot run ana issue verdict")
+                check("Leave `state: review` so the shipper ships" not in agent.prompt, "template reviewer still leaves approved items in review")
+            if agent.name == "worker":
+                check("ana issue review <id>" in agent.prompt and "Bash(ana issue review:*)" in agent.meta["allowedTools"],
+                      "template worker does not send items to review through ana issue review")
+                check("and set `state: review`" not in agent.prompt, "template worker still sets state review by hand")
+            if agent.name == "shipper":
+                check(agent.meta["triggerState"] == "ready" and "assignee: shipper" in agent.prompt,
+                      f"template shipper does not wait on ready items assigned to it: {agent.meta['triggerState']}")
+                check(agent.meta["requiresFields"] == "reviewVerdict=pass, approved, approvedBy"
+                      and agent.meta["requiresMissing"] == "shippedAs, shipBlocked", "template shipper field checks changed")
+                check("leave state `review`" not in agent.prompt, "template shipper still parks soft stops in review")
         check(core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True) == [], "a template agent decided while off")
 
 
@@ -2546,6 +2614,8 @@ def main() -> None:
     test_item_trigger()
     test_item_field_checks()
     test_dispatch_after_waiting()
+    test_ship_queue_is_ready_for_shipper()
+    test_answer_restores_ship_queue()
     test_dispatch_after_clears_unchanged()
     test_dispatch_after_fires_once_when_due()
     test_item_project_cap()

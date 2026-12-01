@@ -2,9 +2,10 @@
 """Read and write .ana/issues item files: flat YAML frontmatter plus a markdown body."""
 from __future__ import annotations
 
+import json
 import re
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 STATES = (
@@ -456,6 +457,93 @@ def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | Non
     return update(issues_dir, item_id, change)
 
 
+# ---------- the review and ship path ----------
+#
+# The forward path moves `assignee` with the state, so the list says who acts next: the worker sends a
+# finished item to review (`reviewer`); a fail goes back to the worker; a pass waits in review on Tiago
+# (`human`) when the effective ship mode needs his approval, and otherwise, approved, becomes `ready` for
+# the shipper. Tiago's approval sends a waiting item the same way. The forward moves do not count as
+# hand-overs: the limit is for items that bounce, and a pass ends a bounce.
+
+WORKER = "worker"
+REVIEWER = "reviewer"
+SHIPPER = "shipper"
+APPROVAL_KEYS = ("approved", "approvedBy")
+
+
+def project_ship_mode(issues_dir: Path) -> str | None:
+    """`shipMode` from the project's `.ana/settings.json` (the folder above the issues folder)."""
+    path = issues_dir.parent / "settings.json"
+    try:
+        settings = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    mode = settings.get("shipMode") if isinstance(settings, dict) else None
+    return mode if isinstance(mode, str) else None
+
+
+def to_review(issues_dir: Path, item_id: str, by: str) -> dict[str, str]:
+    """`by` finished an item it holds: it goes to review, waiting for the reviewer, with no verdict and no
+    approval left from an earlier round."""
+    def change(meta: dict) -> None:
+        if meta.get("state") != "in-progress":
+            raise ItemError(f"item {meta.get('id')} is {meta.get('state')}, not in-progress; take it first")
+        if meta.get("assignee") not in (None, "", by):
+            raise ItemError(f"item {meta['id']} is held by {meta['assignee']}, not {by}")
+        meta.update(state="review", assignee=REVIEWER, takenBy=None, reviewVerdict=None,
+                    **{key: None for key in APPROVAL_KEYS})
+    return update(issues_dir, item_id, change)
+
+
+def _to_shipper(meta: dict, by: str, approved_by: str, today: str) -> None:
+    meta.update(state="ready", assignee=SHIPPER, handedBy=by, approved=today, approvedBy=approved_by,
+                takenBy=None, answered=None, inbox=None)
+
+
+def verdict(issues_dir: Path, item_id: str, by: str, value: str, approve: bool = False,
+            today: str | None = None) -> dict[str, str]:
+    """`by` records a review verdict on an item in review.
+
+    `fail` clears any approval and hands the item to the worker. `pass` without `approve` leaves it in
+    review, waiting on Tiago (`assignee: human`). `pass` with `approve` stamps the agent approval and makes
+    it ready for the shipper; it is refused when the effective ship mode is `human`. Whether the project's
+    boundaries let the reviewer approve is the reviewer's to read."""
+    if value not in ("pass", "fail"):
+        raise ItemError(f"verdict {value!r} is not pass or fail")
+    if approve and value != "pass":
+        raise ItemError("only a pass can be approved")
+    today = today or date.today().isoformat()
+    project_mode = project_ship_mode(issues_dir)
+
+    def change(meta: dict) -> None:
+        if meta.get("state") != "review":
+            raise ItemError(f"item {meta.get('id')} is {meta.get('state')}, not review")
+        meta["reviewVerdict"] = value
+        if value == "fail":
+            meta.update(state="ready", assignee=WORKER, handedBy=by, handoffs=str(handoffs(meta) + 1),
+                        takenBy=None, **{key: None for key in APPROVAL_KEYS})
+        elif approve:
+            if effective_ship_mode(project_mode, meta.get("shipMode")) != "ship":
+                raise ItemError(f"item {meta['id']} ships in human mode; Tiago approves it (`ana issue approve`)")
+            _to_shipper(meta, by, "agent", today)
+        else:
+            meta.update(assignee=HUMAN, **{key: None for key in APPROVAL_KEYS})
+    return update(issues_dir, item_id, change)
+
+
+def approve(issues_dir: Path, item_id: str, by: str = HUMAN, today: str | None = None) -> dict[str, str]:
+    """Tiago approves an item that passed review: `approved` today, `approvedBy: human`, ready for the
+    shipper."""
+    today = today or date.today().isoformat()
+
+    def change(meta: dict) -> None:
+        if meta.get("state") != "review" or meta.get("reviewVerdict") != "pass":
+            verdict_text = meta.get("reviewVerdict") or "no verdict"
+            raise ItemError(f"item {meta.get('id')} is {meta.get('state')} with {verdict_text}; only a passed review is approved")
+        _to_shipper(meta, by, HUMAN, today)
+    return update(issues_dir, item_id, change)
+
+
 def defer(
     issues_dir: Path,
     item_id: str,
@@ -464,12 +552,12 @@ def defer(
     minutes: int | None = None,
     after: str | None = None,
     attempts: int | None = None,
-    allowed_states: tuple[str, ...] = ("review",),
+    allowed_states: tuple[str, ...] = ("review", "ready"),
 ) -> dict[str, str]:
     """Arm a later re-dispatch: set dispatchAfter, bump dispatchAttempts, set dispatchDeferReason.
 
     Exactly one of `minutes` or `after` (ISO datetime string) is required. `attempts` overrides the bump
-    (for tests). Only `allowed_states` (default review) may be deferred.
+    (for tests). Only `allowed_states` (default review, and ready for the shipper's queue) may be deferred.
     """
     if (minutes is None) == (after is None):
         raise ItemError("defer needs exactly one of minutes= or after=")

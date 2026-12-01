@@ -543,6 +543,7 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
                 continue
 
             restored = "ready"
+            asker = item.get("handedBy")
 
             def back(m: dict) -> None:
                 nonlocal restored
@@ -566,8 +567,12 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
                 config, root, item["id"], back,
                 {**event, "event": "item.answered", "inbox": item["inbox"], "assignee": item.get("handedBy")},
             ):
-                if state is not None and restored == "review":
-                    state.setdefault("lastItems", {}).pop(f"{project}/shipper", None)
+                if state is not None:
+                    seen = state.setdefault("lastItems", {})
+                    if asker:
+                        seen.pop(f"{project}/{asker}", None)
+                    if restored == "review":
+                        seen.pop(f"{project}/shipper", None)
     # A split item is finished when all its parts are; a closed split can finish its own parent in turn.
     issues = root / ".ana" / "issues"
     for _ in range(10):
