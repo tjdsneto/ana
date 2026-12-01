@@ -14,7 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import autopilot_core as core
-from cron import Cron, CronError
+from cron import Cron, CronError, expand_schedule
 import subagents
 import agents
 
@@ -54,6 +54,21 @@ def test_cron() -> None:
         except CronError:
             continue
         fail(f"bad cron accepted: {bad!r}")
+
+    check(expand_schedule("daily") == "0 9 * * *", "daily alias")
+    check(expand_schedule("weekdays") == "0 9 * * 1-5", "weekdays alias")
+    check(expand_schedule("weekly") == "0 9 * * 1", "weekly alias")
+    check(expand_schedule("daily@14:30") == "30 14 * * *", "daily@HH:MM")
+    check(expand_schedule("weekly@sun") == "0 9 * * 0", "weekly@day")
+    check(expand_schedule("weekly@fri@18:00") == "0 18 * * 5", "weekly@day@HH:MM")
+    check(expand_schedule("0 20 * * 0") == "0 20 * * 0", "raw cron unchanged")
+    check(Cron(expand_schedule("daily")).matches(at(0, "09:00")), "expanded daily matches")
+    for bad in ("yearly", "daily@25:00", "weekly@fun", "daily@", "weekly@mon@"):
+        try:
+            expand_schedule(bad)
+        except CronError:
+            continue
+        fail(f"bad alias accepted: {bad!r}")
 
 
 CONFIG = {

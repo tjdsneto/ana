@@ -13,6 +13,64 @@ class CronError(Exception):
         self.message = message
 
 
+_BARE = {
+    "daily": "0 9 * * *",
+    "weekdays": "0 9 * * 1-5",
+    "weekly": "0 9 * * 1",
+}
+
+
+def expand_schedule(expr: str) -> str:
+    """Turn daily / weekly[@day][@HH:MM] into five-field cron; leave five-field cron unchanged."""
+    text = (expr or "").strip()
+    if not text:
+        raise CronError("empty triggerSchedule")
+    if text in _BARE:
+        return _BARE[text]
+    if " " in text:
+        return text  # five-field (or invalid) cron — Cron validates
+    # alias forms: daily@HH:MM | weekly@day | weekly@day@HH:MM
+    head, _, rest = text.partition("@")
+    if not rest:
+        raise CronError(f"{expr!r} is not a cron expression or known alias (daily, weekdays, weekly)")
+    if head == "daily":
+        minute, hour = _parse_hhmm(rest)
+        return f"{minute} {hour} * * *"
+    if head == "weekly":
+        day_part, _, time_part = rest.partition("@")
+        if not time_part and rest != day_part:
+            raise CronError(f"{expr!r} is not a cron expression or known alias (daily, weekdays, weekly)")
+        dow = _parse_dow(day_part)
+        if time_part:
+            minute, hour = _parse_hhmm(time_part)
+        else:
+            minute, hour = 0, 9
+        return f"{minute} {hour} * * {dow}"
+    raise CronError(f"{expr!r} is not a cron expression or known alias (daily, weekdays, weekly)")
+
+
+def _parse_hhmm(token: str) -> tuple[int, int]:
+    if len(token) != 5 or token[2] != ":" or not token[:2].isdigit() or not token[3:].isdigit():
+        raise CronError(f"{token!r} is not HH:MM")
+    hour, minute = int(token[:2]), int(token[3:])
+    if hour > 23 or minute > 59:
+        raise CronError(f"{token!r} is out of range")
+    return minute, hour
+
+
+def _parse_dow(token: str) -> int:
+    key = token.lower()
+    if key in DOW_NAMES:
+        return DOW_NAMES[key]
+    if token.isdigit():
+        value = int(token)
+        if value == 7:
+            return 0
+        if 0 <= value <= 6:
+            return value
+    raise CronError(f"{token!r} is not a weekday (sun…sat or 0–6)")
+
+
 def _number(token: str, field: int) -> int:
     if field == 4 and token.lower() in DOW_NAMES:
         return DOW_NAMES[token.lower()]
