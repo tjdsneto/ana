@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "agent-layer" / "scripts"))
 import ana_items  # noqa: E402
 import ana_registry  # noqa: E402
-from cron import Cron, CronError  # noqa: E402
+from cron import Cron, CronError, expand_schedule  # noqa: E402
 
 INTENSITIES = ("off", "low", "medium", "high")
 DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
@@ -193,7 +193,7 @@ def load_agents(project: str, root: Path) -> list[Agent]:
                 agent.problems.append(f"{key} {meta[key]!r} is not an item state")
         if meta.get("triggerSchedule"):
             try:
-                agent.cron = Cron(meta["triggerSchedule"])
+                agent.cron = Cron(expand_schedule(meta["triggerSchedule"]))
             except CronError as err:
                 agent.problems.append(f"triggerSchedule: {err.message}")
         for entry in _fields(meta.get("fallbacks")):

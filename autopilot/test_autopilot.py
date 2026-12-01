@@ -71,6 +71,18 @@ def test_cron() -> None:
         fail(f"bad alias accepted: {bad!r}")
 
 
+def test_trigger_schedule_aliases_load() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        root, _, _ = make_world(Path(t), {"finder": {"triggerSchedule": "daily"}})
+        agents = {a.name: a for a in core.load_agents("proj", root)}
+        check(not agents["finder"].problems, f"daily alias failed: {agents['finder'].problems}")
+        check(agents["finder"].cron is not None and agents["finder"].cron.matches(at(0, "09:00")),
+              "loaded daily cron does not match 09:00")
+        root2, _, _ = make_world(Path(t) / "b", {"bad": {"triggerSchedule": "yearly"}})
+        bad = {a.name: a for a in core.load_agents("proj", root2)}["bad"]
+        check(bad.problems and "triggerSchedule" in bad.problems[0], f"yearly not rejected: {bad.problems}")
+
+
 CONFIG = {
     "presets": {"off": {"maxAgents": 0}, "low": {"maxAgents": 0}, "medium": {"maxAgents": 1}, "high": {"maxAgents": 2}},
     "schedule": [
@@ -2681,6 +2693,7 @@ def test_run_pin_issue() -> None:
 
 def main() -> None:
     test_cron()
+    test_trigger_schedule_aliases_load()
     test_intensity()
     test_tick_schedule_and_capacity()
     test_project_cap_and_disabled()

@@ -34,6 +34,8 @@ A project may also set `shipMode` to `ship`. Absent, or any other value, the mod
 
 Rolling it out: an existing project needs no change to stay on `issue` (missing `reviewMode`), and `update-ana-projects` never adds `shipMode` or `reviewMode`. Write `"reviewMode": "issue"` to make a no-pull-request project explicit (personal projects, and am-videos, which is a work project with no pull requests). Only a project that really reviews through pull requests gets `"reviewMode": "pull-request"`, set by hand; check that its own worker, reviewer and shipper files agree with it. A GitHub remote does not imply pull requests.
 
+`visualBugFinder.promotion` (optional): `inbox-all` (default if missing), `inbox-critical`, or `auto-ready`. Read only by the visual-bug-finder agent.
+
 ## Agent files
 
 Each agent has its own folder, `.ana/agents/<name>/`. The definition is `agent.md` in it: flat frontmatter, then the prompt. The same folder holds the agent's generated skill (`SKILL.md`) and whatever it keeps for later (the project-manager's `plans/`). A file left in an older layout (`.ana/agents/<name>.md`, or `<name>/<name>.md`) is reported as broken rather than ignored. The folder name is the agent's name; a `name` field that disagrees is reported too.
@@ -51,7 +53,7 @@ The prompt the agent runs with.
 
 | Key | Meaning |
 |---|---|
-| `triggerSchedule` | five-field cron, local time |
+| `triggerSchedule` | five-field cron, local time; also accepts `daily`, `weekdays`, `weekly`, `daily@HH:MM`, `weekly@day`, `weekly@day@HH:MM` (`day` is sun…sat or 0–6). Raw cron strings are unchanged |
 | `triggerState` | run as soon as an item in `.ana/issues/` has this `state` (e.g. `ready` for a worker, `review` for a reviewer), one run at a time, and again after each run while items are still waiting. It needs no schedule. A run that leaves the waiting items exactly as it found them is not repeated until one of them changes, except to retry a failed run (see `retries`); with a `triggerSchedule` as well, the schedule retries them too |
 | `triggerAssigned` | `true`: run as soon as a `ready` item is assigned to this agent (`assignee: <name>`), with the same one-at-a-time and unchanged-items rules as `triggerState`. A `triggerSchedule` beside it keeps running on its own (the project manager's weekly visit), not as a retry. With `triggerState`, a ready item assigned to another agent is not counted; see "Assignment and hand-over" in the design, section 4 |
 | `retries` | with `triggerState`: how many times a failed run is retried while its items are unchanged (default 3). The first retry waits `retryAfterMinutes` from `config.json` (default 15), each later one twice as long. A finished run, or a change to the items, resets the count |
