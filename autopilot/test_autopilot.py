@@ -894,23 +894,23 @@ def test_cursor_engine() -> None:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"worker": {
             "engine": "codex", "model": "gpt-6.2-sol",
-            "fallbacks": "cursor/claude-opus-5-5-medium",
+            "fallbacks": "cursor/auto",
             "_prompt": "ship the item",
         }}, settings={"enabled": True, "maxAgents": 1, "engines": ["codex", "cursor"]})
         config["engines"]["cursor"] = [str(tmp / "fake-engine")]
         config["engines"]["codex"] = [str(tmp / "fake-engine"), "exec"]
         agent = core.find_agent(registry, "proj", "worker")
-        cmd = core.build_command(config, agent, "sid", tmp / "run", choice=("cursor", "claude-opus-5-5-medium"))
+        cmd = core.build_command(config, agent, "sid", tmp / "run", choice=("cursor", "auto"))
         check(cmd[0] == str(tmp / "fake-engine"), f"cursor binary wrong: {cmd}")
         check("--print" in cmd and "--output-format" in cmd and cmd[cmd.index("--output-format") + 1] == "json",
               f"cursor is not a scripted run: {cmd}")
         check("--force" in cmd and "--trust" in cmd, f"cursor would stop for approval: {cmd}")
-        check(cmd[cmd.index("--model") + 1] == "claude-opus-5-5-medium", f"cursor model wrong: {cmd}")
+        check(cmd[cmd.index("--model") + 1] == "auto", f"cursor model wrong: {cmd}")
         check("--allowedTools" not in cmd and "--append-system-prompt" not in cmd, f"claude flags passed to cursor: {cmd}")
 
         state = core.empty_state()
         run = core.dispatch(config, state, agent, datetime.now(), "manual", dry_run=False,
-                            choice=("cursor", "claude-opus-5-5-medium"))
+                            choice=("cursor", "auto"))
         run_dir = Path(run["runDir"])
         for _ in range(50):
             if (run_dir / "exit_code").is_file():
@@ -918,7 +918,7 @@ def test_cursor_engine() -> None:
             time.sleep(0.1)
         prompt = (run_dir / "prompt.md").read_text()
         meta = json.loads((run_dir / "meta.json").read_text())
-        check(meta["engine"] == "cursor" and meta["model"] == "claude-opus-5-5-medium", f"cursor run not recorded: {meta}")
+        check(meta["engine"] == "cursor" and meta["model"] == "auto", f"cursor run not recorded: {meta}")
         check("ship the item" in prompt and "Boundaries" in prompt, f"preamble missing from the cursor prompt: {prompt[:300]}")
 
 
@@ -2164,7 +2164,7 @@ def test_agent_set() -> None:
         agent = root / ".ana" / "agents" / "worker" / "agent.md"
         agent.parent.mkdir(parents=True)
         head = "---\nname: worker\nengine: codex\n"
-        tail = ("fallbacks: cursor/claude-opus-5-5-medium, claude/claude-opus-5-5\n"
+        tail = ("fallbacks: cursor/auto, claude/claude-opus-5-5\n"
                 'allowedTools: "Read, Grep"\n---\n')
         body = "You are the worker.\n\n## Steps\n\n1. model: not frontmatter\n"
         agent.write_text(head + "model: gpt-5.5\n" + tail + body)
