@@ -2,6 +2,8 @@
 
 Approved by Tiago on 2026-12-01. Standing ana agent that crawls a project's visual app via Playwright, screenshots surfaces from a drift-resistant app map, files ana issues for visual problems, and reports new finds through the inbox. Companion: friendly `triggerSchedule` aliases in the autopilot.
 
+Plan: `docs/superpowers/plans/2026-12-01-visual-bug-finder.md`.
+
 ## Problem
 
 Visual regressions in product UIs (am-videos dashboard, obra-manager, later others) are caught late or by hand. We want an unattended, scheduled pass that navigates the real app, records evidence, and opens backlog items — without inventing routes, thrashing a hand-maintained page inventory, or fixing code itself.
