@@ -1370,6 +1370,10 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
             cmd += ["resume", session_id, "--json", "--skip-git-repo-check"]
         else:
             cmd += ["--json", "--color", "never", "--skip-git-repo-check"]
+        # Autopilot sets ANA_* on the codex process; ~/.codex often uses
+        # shell_environment_policy.inherit=core, which drops them from shell tools.
+        # Override only for this run so claim/ana issue see the guard env.
+        cmd += ["-c", "shell_environment_policy.inherit=all"]
         if model:
             cmd += ["--model", model]
         cmd += ["--output-last-message", str(Path(run_dir) / "last_message.md"), "-"]
