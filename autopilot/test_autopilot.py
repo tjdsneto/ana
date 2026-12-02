@@ -1169,6 +1169,8 @@ def test_codex_engine() -> None:
         check(cmd[:2] == [str(tmp / "fake-engine"), "exec"], f"codex base wrong: {cmd}")
         check("--allowedTools" not in cmd and "--session-id" not in cmd and "--disallowedTools" not in cmd
               and "sid-we-chose" not in cmd, f"claude flags passed to codex: {cmd}")
+        check(cmd[cmd.index("-c") + 1] == "shell_environment_policy.inherit=all",
+              f"codex run does not override shell env inherit: {cmd}")
         check(cmd[cmd.index("--model") + 1] == "gpt-6-astra", f"model not passed: {cmd}")
         check(cmd[-1] == "-" and cmd[cmd.index("--output-last-message") + 1] == str(tmp / "run" / "last_message.md"),
               f"stdin or last-message path wrong: {cmd}")
@@ -1183,6 +1185,8 @@ def test_codex_engine() -> None:
         out = json.loads((run_dir / "output.json").read_text())
         check("assess the backlog" in out["prompt"] and str(run_dir) in out["prompt"], f"preamble or role missing: {out['prompt'][:400]}")
         check("--model gpt-6-astra" in out["args"] and out["args"].rstrip().endswith("-"), f"launch args wrong: {out['args']}")
+        check("-c shell_environment_policy.inherit=all" in out["args"],
+              f"dispatched codex lost the shell env inherit override: {out['args']}")
         (run_dir / "output.json").write_text("\n".join([
             json.dumps({"type": "thread.started", "thread_id": "thread-1"}),
             json.dumps({"type": "turn.completed", "usage": {"input_tokens": 3, "cached_input_tokens": 1, "cache_write_input_tokens": 4, "output_tokens": 2}}),
@@ -1203,6 +1207,8 @@ def test_codex_engine() -> None:
               f"ask prompt wrong: {asked_out['prompt'][:300]}")
         check("resume thread-1" in asked_out["args"] and "--model gpt-6-astra" in asked_out["args"] and "--color" not in asked_out["args"],
               f"ask did not resume the codex thread: {asked_out['args']}")
+        check("-c shell_environment_policy.inherit=all" in asked_out["args"],
+              f"codex ask/resume lost the shell env inherit override: {asked_out['args']}")
         check(answer, "ask returned no answer")
 
         subprocess.run(["git", "init", "-q", str(root)], check=True)
