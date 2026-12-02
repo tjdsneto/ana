@@ -1364,7 +1364,13 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
         raise AutopilotError(f"{agent.key}: engine {engine!r} is not configured")
     base[0] = resolve_tool(base[0])
     if engine == "codex":
-        cmd = [*base]
+        # ana 0039: codex's shell_environment_policy inherit="core" (~/.codex/config.toml) strips the
+        # autopilot's ANA_* run vars from the agent's shell commands, so `autopilot claim` / `ana issue`
+        # refuse and nothing ships. Pass the process env through (the codex process already holds ANA_*,
+        # including the live ANA_RUN_PID) as a global `-c` before the subcommand. Scoped to autopilot
+        # codex runs; Claude already inherits its full env. Verified: with this flag codex forwards ANA_*
+        # to the agent's shell; without it the shipper's claim refused.
+        cmd = [base[0], "-c", 'shell_environment_policy.inherit="all"', *base[1:]]
         if resume:
             # `exec resume` has no `--color`. The other flags match `exec`.
             cmd += ["resume", session_id, "--json", "--skip-git-repo-check"]
