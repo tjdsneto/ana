@@ -824,6 +824,97 @@ def run_usage(run_dir: Path) -> dict | None:
     return _usage_dict(last["usage"], last, turns, None)
 
 
+# Cursor's Agents window hides a Claude session by this flag. The transcript file is untouched,
+# so a later `autopilot ask` can still resume it. The key matches JSON.stringify({cwd, sessionId}).
+AGENTS_WINDOW_REGISTRY = "glass.claudeCodeSessionRegistry.v1"
+
+
+def agents_window_db() -> Path | None:
+    """Where Cursor keeps the Agents-window archive list, or None when archiving is off.
+
+    `ANA_AGENTS_WINDOW_DB=off` (or empty) skips it. Any other value is the database to write.
+    Unset uses Cursor's own database on this Mac.
+    """
+    override = os.environ.get("ANA_AGENTS_WINDOW_DB")
+    if override is not None:
+        if override in ("", "off"):
+            return None
+        return Path(override)
+    return Path.home() / "Library/Application Support/Cursor/User/globalStorage/state.vscdb"
+
+
+def agents_window_key(cwd: str, session_id: str) -> str:
+    return json.dumps({"cwd": cwd, "sessionId": session_id}, separators=(",", ":"), ensure_ascii=False)
+
+
+def archive_agents_window(cwd: str, session_id: str) -> str:
+    """Hide this Claude session from the Agents window. Returns a short status. Never raises.
+
+    `archived` means the flag was written, `already` means it was set, `skipped` means archiving
+    is off, `missing` means Cursor's database is not there. Anything else starts with `error:`.
+    """
+    path = agents_window_db()
+    if path is None:
+        return "skipped"
+    if not path.is_file():
+        return "missing"
+    key = agents_window_key(cwd, session_id)
+    try:
+        import sqlite3
+        con = sqlite3.connect(path, timeout=5)
+    except sqlite3.Error as exc:
+        return f"error: {exc}"
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute(
+            "SELECT value FROM ItemTable WHERE key = ?", (AGENTS_WINDOW_REGISTRY,)
+        ).fetchone()
+        if row is None:
+            registry: dict = {"archivedSessions": {}, "composerAssociations": {}}
+        else:
+            registry = json.loads(row[0])
+        archived = registry.setdefault("archivedSessions", {})
+        if archived.get(key) is True:
+            con.rollback()
+            return "already"
+        archived[key] = True
+        registry.setdefault("composerAssociations", {})
+        payload = json.dumps(registry, separators=(",", ":"), ensure_ascii=False)
+        if row is None:
+            con.execute(
+                "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
+                (AGENTS_WINDOW_REGISTRY, payload),
+            )
+        else:
+            con.execute(
+                "UPDATE ItemTable SET value = ? WHERE key = ?",
+                (payload, AGENTS_WINDOW_REGISTRY),
+            )
+        con.commit()
+        return "archived"
+    except (OSError, sqlite3.Error, json.JSONDecodeError, TypeError, KeyError) as exc:
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            pass
+        return f"error: {exc}"
+    finally:
+        con.close()
+
+
+def note_agents_window(meta: dict, run: dict) -> None:
+    """Archive a finished Claude run in the Agents window, and record the status on the run."""
+    if meta.get("engine", "claude") != "claude" or not run.get("sessionId"):
+        return
+    try:
+        cwd = str(Path(run["runDir"]).parents[2])  # <project>/.ana/runs/<stamp>
+    except (KeyError, IndexError):
+        return
+    result = archive_agents_window(cwd, str(run["sessionId"]))
+    if result != "skipped":
+        meta["agentsWindow"] = result
+
+
 def codex_thread_id(run_dir: Path) -> str | None:
     """The session id Codex assigned, from its `thread.started` event. Claude's result has none."""
     try:
@@ -996,6 +1087,7 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
                 meta["busy"] = busy
             else:
                 state.get("busy", {}).pop(key, None)
+            note_agents_window(meta, run)
             if config and config.get("dispatchLog") and not meta.get("endLogged"):
                 log_event(config, {
                     "event": "run.end", "project": run["project"], "agent": run["agent"], "runDir": str(run_dir),
@@ -1535,6 +1627,7 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
         usage["sessionCostUsd"] = usage["costUsd"]
         usage["costUsd"] = round(usage["costUsd"] - previous_usage["costUsd"], 6)
     meta.update({"ended": datetime.now().isoformat(timespec="seconds"), "exitCode": str(proc.returncode), "endLogged": True})
+    note_agents_window(meta, {"runDir": str(run_dir), "sessionId": session_id})
     if usage:
         meta["usage"] = usage
     save_json(run_dir / "meta.json", meta)

@@ -13,6 +13,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+# Reaping a run must not archive anything in the real Agents window.
+os.environ.setdefault("ANA_AGENTS_WINDOW_DB", "off")
 import autopilot_core as core
 from cron import Cron, CronError, expand_schedule
 import subagents
@@ -2705,6 +2707,60 @@ def test_run_pin_issue() -> None:
         check(ready == {"0001", "0002"}, f"pin mutated the ready set: {ready}")
 
 
+def test_archive_agents_window() -> None:
+    """A finished Claude run is flagged archived. The transcript is not a file we touch.
+    Cursor and Codex runs are not written into that list. off skips the real database."""
+    import sqlite3
+
+    previous = os.environ.get("ANA_AGENTS_WINDOW_DB")
+    try:
+        os.environ["ANA_AGENTS_WINDOW_DB"] = "off"
+        check(core.archive_agents_window("/tmp/proj", "sid") == "skipped", "off did not skip")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.vscdb"
+            os.environ["ANA_AGENTS_WINDOW_DB"] = str(db)
+            check(core.archive_agents_window("/tmp/proj", "sid") == "missing", "missing db was not missing")
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
+            kept = core.agents_window_key("/keep", "kept-session")
+            other = {"localComposerId": "composer-1", "associatedAt": 1}
+            registry = {
+                "archivedSessions": {kept: True},
+                "composerAssociations": {kept: [other]},
+            }
+            con.execute(
+                "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
+                (core.AGENTS_WINDOW_REGISTRY, json.dumps(registry)),
+            )
+            con.commit()
+            con.close()
+
+            check(core.archive_agents_window("/proj", "run-1") == "archived", "flag not written")
+            check(core.archive_agents_window("/proj", "run-1") == "already", "second write was not a no-op")
+            saved = json.loads(sqlite3.connect(db).execute(
+                "SELECT value FROM ItemTable WHERE key = ?", (core.AGENTS_WINDOW_REGISTRY,)
+            ).fetchone()[0])
+            new_key = core.agents_window_key("/proj", "run-1")
+            check(saved["archivedSessions"].get(kept) is True, "an older archive was dropped")
+            check(saved["archivedSessions"].get(new_key) is True, "the new session was not flagged")
+            check(saved["composerAssociations"][kept] == [other], "associations were rewritten")
+
+            run_dir = Path(tmp) / "proj" / ".ana" / "runs" / "stamp-worker"
+            run_dir.mkdir(parents=True)
+            meta = {"engine": "claude"}
+            core.note_agents_window(meta, {"runDir": str(run_dir), "sessionId": "run-2"})
+            check(meta.get("agentsWindow") == "archived", f"reap note wrong: {meta}")
+            cursor = {"engine": "cursor"}
+            core.note_agents_window(cursor, {"runDir": str(run_dir), "sessionId": "cursor-1"})
+            check("agentsWindow" not in cursor, "a cursor run was archived as a Claude session")
+    finally:
+        if previous is None:
+            os.environ.pop("ANA_AGENTS_WINDOW_DB", None)
+        else:
+            os.environ["ANA_AGENTS_WINDOW_DB"] = previous
+
+
 def main() -> None:
     test_cron()
     test_trigger_schedule_aliases_load()
@@ -2734,6 +2790,7 @@ def main() -> None:
     test_try_again_reset()
     test_cursor_engine()
     test_deepseek_engine()
+    test_archive_agents_window()
     test_dispatch_and_reap()
     test_codex_engine()
     test_edit_claude_folders_opt_in()
