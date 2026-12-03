@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http"
 import type { Config } from "./config.js"
 import type { Db } from "./db.js"
 import { notify } from "./db.js"
-import { markLooked, projectEnabled, readAgents, readJson, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRunDetail, resolveRunDir, RUN_NAME_RE } from "./files.js"
+import { AGENT_NAME_RE, ISSUE_ID_RE, markLooked, projectEnabled, readAgentDetail, readAgents, readIssueDetail, readJson, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRunDetail, resolveRunDir, RUN_NAME_RE } from "./files.js"
 
 // The read API, plus one write: marking a run looked at. That write records the same `looked` file as
 // `ana runs look`, under a registered project's run folder. Other levers stay on the CLI.
@@ -218,6 +218,24 @@ export async function handle(config: Config, db: Db, req: IncomingMessage, res: 
 			send(res, detail ? 200 : 404, detail ?? { error: "no such run" })
 		} else if (url.pathname === "/api/agents") send(res, 200, await agents(config, db))
 		else if (url.pathname === "/api/projects") send(res, 200, await projects(config, db))
+		else if (parts.length === 5 && parts[1] === "projects" && parts[3] === "issues") {
+			const entry = readRegistry(config.registry).find((p) => p.name === parts[2])
+			if (!entry) send(res, 404, { error: "no such project" })
+			else if (!ISSUE_ID_RE.test(parts[4]!)) send(res, 404, { error: "no such issue" })
+			else {
+				const detail = readIssueDetail(entry, parts[4]!)
+				send(res, detail ? 200 : 404, detail ?? { error: "no such issue" })
+			}
+		}
+		else if (parts.length === 5 && parts[1] === "projects" && parts[3] === "agents") {
+			const entry = readRegistry(config.registry).find((p) => p.name === parts[2])
+			if (!entry) send(res, 404, { error: "no such project" })
+			else if (!AGENT_NAME_RE.test(parts[4]!)) send(res, 404, { error: "no such agent" })
+			else {
+				const detail = readAgentDetail(entry, parts[4]!)
+				send(res, detail ? 200 : 404, detail ?? { error: "no such agent" })
+			}
+		}
 		else if (parts.length === 3 && parts[1] === "projects") {
 			const detail = await project(config, db, parts[2]!)
 			send(res, detail ? 200 : 404, detail ?? { error: "no such project" })

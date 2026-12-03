@@ -18,12 +18,18 @@ const TABS = [
 function Shell() {
 	const route = useRoute()
 	const { connected } = useLive()
-	const [view, project, name] = route
+	const [view, project, sectionOrName, issueOrExtra, issueId] = route
 	let page
-	if (view === "runs" && project && name) page = <Run project={project} name={name} />
+	if (view === "runs" && project && sectionOrName) page = <Run project={project} name={sectionOrName} />
 	else if (view === "runs") page = <Runs />
 	else if (view === "agents") page = <Agents />
-	else if (view === "projects" && project) page = <Project name={project} />
+	else if (view === "projects" && project && sectionOrName === "issues" && issueOrExtra) {
+		page = <Project name={project} section="issues" focusId={issueOrExtra} />
+	} else if (view === "projects" && project && sectionOrName === "agents" && issueOrExtra) {
+		page = <Project name={project} section="agents" focusId={issueOrExtra} />
+	} else if (view === "projects" && project) {
+		page = <Project name={project} section={sectionOrName} focusId={issueId} />
+	}
 	else if (view === "projects") page = <Projects />
 	else if (view === "log") page = <Log />
 	else page = <Now />

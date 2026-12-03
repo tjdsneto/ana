@@ -3,7 +3,7 @@ import { marked } from "marked"
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react"
 import { get, type Outcome } from "./api"
 
-// ---------- routing: #/now, #/runs, #/runs/<project>/<name>, #/agents, #/log ----------
+// ---------- routing: #/now, #/runs/…, #/agents, #/projects/:name/:section, #/projects/:name/issues/:id, #/log ----------
 
 export function useRoute(): string[] {
 	const read = (): string[] => (window.location.hash.replace(/^#\/?/, "") || "now").split("/").map(decodeURIComponent)

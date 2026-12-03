@@ -1,8 +1,8 @@
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { hasRules, markLooked, parseFrontmatter, readAgents, readProjectDetail, readProjectInfo, readRun, readRunDetail, resolveRunDir, runOutcome } from "./files.js"
+import { hasRules, markLooked, parseFrontmatter, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readProjectDetail, readProjectInfo, readRun, readRunDetail, resolveRunDir, runOutcome } from "./files.js"
 
 function project(): { name: string; path: string } {
 	const path = mkdtempSync(join(tmpdir(), "ana-files-"))
@@ -104,6 +104,28 @@ describe("readAgents", () => {
 		expect(pm).toMatchObject({ name: "project-manager", description: "Plans", schedule: "0 20 * * 0", enabled: true, problem: null })
 		expect(worker).toMatchObject({ name: "worker", enabled: false, problem: "empty prompt" })
 	})
+
+	it("reads an agent's prompt and the other files in its folder", () => {
+		const p = project()
+		mkdirSync(join(p.path, ".ana", "agents", "reviewer"), { recursive: true })
+		writeFileSync(join(p.path, ".ana", "agents", "reviewer", "agent.md"), "---\nname: reviewer\ndescription: Judges\ntriggerState: review\n---\n\nReview the item.\n")
+		writeFileSync(join(p.path, ".ana", "agents", "reviewer", "notes-0001.md"), "# Notes\n\nLooked at 0001.\n")
+		writeFileSync(join(p.path, ".ana", "agents", "reviewer", "template.json"), '{"from":"reviewer"}\n')
+		mkdirSync(join(p.path, ".ana", "agents", "reviewer", "plans"))
+		writeFileSync(join(p.path, ".ana", "agents", "reviewer", "plans", "2026-W48.md"), "# Plan\n")
+		const detail = readAgentDetail(p, "reviewer")
+		expect(detail).toMatchObject({
+			name: "reviewer",
+			enabled: true,
+			problem: null,
+			meta: expect.objectContaining({ description: "Judges", triggerState: "review" }),
+		})
+		expect(detail?.body).toContain("Review the item.")
+		expect(detail?.files.map((f) => f.name)).toEqual(["notes-0001.md", "plans", "plans/2026-W48.md", "template.json"])
+		expect(detail?.files.find((f) => f.name === "notes-0001.md")?.text).toContain("Looked at 0001")
+		expect(readAgentDetail(p, "missing")).toBeNull()
+		expect(readAgentDetail(p, "../x")).toBeNull()
+	})
 })
 
 describe("readProjectInfo", () => {
@@ -128,12 +150,38 @@ describe("readProjectInfo", () => {
 		expect(info.items).toEqual({ ready: 2, done: 2 })
 		expect(info.boundaries).toBe(false)
 		expect(info.rulesFile).toBe(false)
+		const slot = (id: string) => info.layer.slots.find((s) => s.id === id)
+		expect(slot("settings")).toMatchObject({ present: true, count: null })
+		expect(slot("issues")).toMatchObject({ present: true, count: 2 })
+		expect(slot("agents")).toMatchObject({ present: true, count: 2 })
+		expect(slot("runs")).toMatchObject({ present: true, count: 0 })
+		expect(slot("memory")?.present).toBe(false)
+		expect(slot("notes")?.count ?? null).toBe(null)
+		expect(info.layer.slots.some((s) => s.id === "todo" || s.id === "done")).toBe(false)
+		expect(info.layer.extra).toEqual([])
 	})
 
 	it("says a project whose folder lost its .ana is not present", () => {
 		const info = readProjectInfo({ name: "gone", path: join(tmpdir(), "ana-no-such-project") })
 		expect(info.present).toBe(false)
 		expect(info.agents.total).toBe(0)
+		expect(info.layer.slots.every((s) => !s.present)).toBe(true)
+		expect(info.layer.extra).toEqual([])
+	})
+
+	it("lists what .ana holds, and skips a symlink and a name that is not one safe segment", () => {
+		const p = project()
+		writeFileSync(join(p.path, ".ana", "app-map.md"), "# Map\n")
+		writeFileSync(join(p.path, ".ana", "todo.md"), "# Todo\n")
+		writeFileSync(join(p.path, ".ana", "weird name.md"), "nope\n")
+		mkdirSync(join(p.path, ".ana", "tmp"))
+		writeFileSync(join(p.path, ".ana", "tmp", "scratch.txt"), "x")
+		symlinkSync(join(p.path, ".ana", "app-map.md"), join(p.path, ".ana", "linked.md"))
+		mkdirSync(join(p.path, ".ana", "settings.json"))
+		const info = readProjectInfo(p)
+		expect(info.layer.slots.find((s) => s.id === "settings")).toMatchObject({ present: false })
+		expect(info.layer.extra.map((n) => n.name)).toEqual(["app-map.md", "settings.json", "tmp"])
+		expect(info.layer.extra.find((n) => n.name === "tmp")).toMatchObject({ kind: "dir", count: 1 })
 	})
 })
 
@@ -156,6 +204,74 @@ describe("readProjectDetail", () => {
 		expect(detail.learnings).toContain("- one")
 		expect(detail.mistakes.map((m) => m.slug)).toEqual(["b", "a"])
 		expect(detail.openItems.map((i) => i.id)).toEqual(["0002", "0001", "0003"])
+		expect(detail.issues.map((i) => i.id)).toEqual(["0002", "0001", "0003", "0004"])
+		expect(detail.issues.find((i) => i.id === "0004")).toMatchObject({
+			closed: true,
+			file: "closed-0004-d.md",
+			meta: expect.objectContaining({ title: "Done", state: "done" }),
+		})
+		expect(detail.settingsFile).toBeNull()
+		expect(detail.memoryFiles).toEqual([])
+		expect(detail.learningsBytes).toBeGreaterThan(0)
+		expect(detail.mistakesBytes).toBeGreaterThan(0)
+	})
+
+	it("indexes closed/ and deferred issues, and reads one issue's body", () => {
+		const p = project()
+		mkdirSync(join(p.path, ".ana", "issues"))
+		writeFileSync(join(p.path, ".ana", "issues", "0001-open.md"), '---\nid: "0001"\ntitle: "Open"\nstate: ready\nassignee: worker\nseverity: high\n---\n\n# Body\n\nDo the thing.\n')
+		writeFileSync(join(p.path, ".ana", "issues", "deferred-0002-later.md"), '---\nid: "0002"\ntitle: "Later"\nstate: deferred\n---\n\nwait\n')
+		mkdirSync(join(p.path, ".ana", "issues", "closed"))
+		writeFileSync(join(p.path, ".ana", "issues", "closed", "0003-shipped.md"), '---\nid: "0003"\ntitle: "Shipped"\nstate: done\n---\n\nDone.\n')
+		const index = readIssueIndex(p)
+		expect(index.map((i) => [i.id, i.closed, i.file])).toEqual([
+			["0001", false, "0001-open.md"],
+			["0002", true, "deferred-0002-later.md"],
+			["0003", true, "closed/0003-shipped.md"],
+		])
+		expect(index[0]?.meta).toMatchObject({ assignee: "worker", severity: "high" })
+		const open = readIssueDetail(p, "0001")
+		expect(open).toMatchObject({ id: "0001", closed: false, file: "0001-open.md" })
+		expect(open?.body).toContain("Do the thing.")
+		expect(open?.meta.title).toBe("Open")
+		expect(readIssueDetail(p, "0003")).toMatchObject({ id: "0003", closed: true, file: "closed/0003-shipped.md" })
+		expect(readIssueDetail(p, "0003")?.body).toContain("Done.")
+		expect(readIssueDetail(p, "9999")).toBeNull()
+		expect(readIssueDetail(p, "../x")).toBeNull()
+		expect(readIssueDetail(p, "1")).toBeNull()
+	})
+
+	it("reads settings, memory, notes and any other prose file, and caps a long notes directory", () => {
+		const p = project()
+		writeFileSync(join(p.path, ".ana", "settings.json"), '{"version":1,"shipMode":"ship"}')
+		mkdirSync(join(p.path, ".ana", "memory"))
+		writeFileSync(join(p.path, ".ana", "memory", "b.md"), "bee\n")
+		writeFileSync(join(p.path, ".ana", "memory", "MEMORY.md"), "# Index\n")
+		writeFileSync(join(p.path, ".ana", "memory", "a.md"), "ay\n")
+		writeFileSync(join(p.path, ".ana", "memory", "blob.bin"), "\0")
+		mkdirSync(join(p.path, ".ana", "notes"))
+		for (let i = 0; i <= 30; i++) writeFileSync(join(p.path, ".ana", "notes", `note-${String(i).padStart(2, "0")}.md`), `n${i}`)
+		writeFileSync(join(p.path, ".ana", "app-map.md"), "# Map\n")
+		const detail = readProjectDetail(p)
+		expect(detail.settingsFile).toEqual({ ok: true, json: { version: 1, shipMode: "ship" } })
+		expect(detail.memoryFiles.map((f) => [f.name, f.text, f.bytes > 0])).toEqual([
+			["MEMORY.md", "# Index\n", true],
+			["a.md", "ay\n", true],
+			["b.md", "bee\n", true],
+			["blob.bin", null, true],
+		])
+		expect(detail.memoryOmitted).toBe(0)
+		expect(detail.notes).toHaveLength(30)
+		expect(detail.notes[0].name).toBe("note-30.md")
+		expect(detail.notes.at(-1)?.name).toBe("note-01.md")
+		expect(detail.notesOmitted).toBe(1)
+		expect(detail.extraFiles).toEqual([{ name: "app-map.md", text: "# Map\n", bytes: expect.any(Number) }])
+	})
+
+	it("keeps an unreadable settings file as text", () => {
+		const p = project()
+		writeFileSync(join(p.path, ".ana", "settings.json"), "{ not json")
+		expect(readProjectDetail(p).settingsFile).toEqual({ ok: false, raw: "{ not json" })
 	})
 
 	it("tells a rule from the starter's comments and headings", () => {

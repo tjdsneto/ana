@@ -91,6 +91,17 @@ export interface AgentRow {
 	lastDecision: { action: string; reason: string } | null
 }
 
+export interface AnaNode {
+	name: string
+	kind: "file" | "dir"
+	count: number | null
+}
+
+export interface AnaSlot extends AnaNode {
+	id: string
+	present: boolean
+}
+
 export interface ProjectRow {
 	name: string
 	path: string
@@ -105,16 +116,50 @@ export interface ProjectRow {
 	items: Record<string, number>
 	boundaries: boolean
 	rulesFile: boolean
+	layer: { slots: AnaSlot[]; extra: AnaNode[] }
 	lastRun: { agent: string; name: string; started: string | null; outcome: Outcome } | null
+}
+
+export interface IssueIndexEntry {
+	id: string
+	file: string
+	closed: boolean
+	meta: Record<string, string>
+}
+
+export interface IssueDetail {
+	id: string
+	file: string
+	closed: boolean
+	meta: Record<string, string>
+	body: string
+}
+
+export interface AgentDetail {
+	name: string
+	meta: Record<string, string>
+	body: string
+	enabled: boolean
+	problem: string | null
+	files: { name: string; kind: "file" | "dir"; bytes: number | null; count: number | null; text: string | null }[]
 }
 
 export interface ProjectDetail extends Omit<ProjectRow, "boundaries"> {
 	boundaries: { text: string; hasRules: boolean } | null
 	learnings: string | null
+	learningsBytes: number | null
 	mistakes: { slug: string; text: string; count: number; firstSeen: string | null; lastSeen: string | null }[]
+	mistakesBytes: number | null
 	openItems: { id: string; title: string; state: string; priority: string | null; file: string }[]
+	issues: IssueIndexEntry[]
 	agentList: { name: string; description: string; enabled: boolean; problem: string | null }[]
 	recentRuns: RunRow[]
+	settingsFile: { ok: true; json: unknown } | { ok: false; raw: string } | null
+	memoryFiles: { name: string; text: string | null; bytes: number }[]
+	memoryOmitted: number
+	notes: { name: string; text: string | null; bytes: number }[]
+	notesOmitted: number
+	extraFiles: { name: string; text: string | null; bytes: number }[]
 }
 
 export interface LogEvent {

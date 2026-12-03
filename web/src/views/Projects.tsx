@@ -1,9 +1,31 @@
-import type { ProjectRow } from "../api"
+import type { AnaNode, AnaSlot, ProjectRow } from "../api"
 import { ago, href, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
 
 // The states worth a glance, in the order work moves through them; done and deferred are not open.
 const OPEN_STATES = ["ready", "in-progress", "review", "blocked", "split", "backlog", "proposed"] as const
 const CLOSED_STATES = new Set(["done", "deferred"])
+
+export function anaSlotLabel(slot: Pick<AnaSlot, "name" | "kind" | "count">): string {
+	const name = slot.name.replace(/\.(json|md)$/, "")
+	if (slot.count != null) return `${name} ${slot.count}`
+	return name
+}
+
+export function anaExtraLabel(node: AnaNode): string {
+	return node.kind === "dir" ? `${node.name} ${node.count ?? 0}` : node.name
+}
+
+// Agents, issues and runs already have their own columns.
+const GLANCE_SKIP = new Set(["agents", "issues", "runs"])
+
+export function anaGlance(project: ProjectRow): string {
+	if (!project.present) return "missing"
+	const parts = [
+		...project.layer.slots.filter((s) => s.present && !GLANCE_SKIP.has(s.id)).map(anaSlotLabel),
+		...project.layer.extra.map(anaExtraLabel),
+	]
+	return parts.join(" · ") || "—"
+}
 
 export const STATUS = {
 	current: { label: "Current", badge: "badge-finished", hint: "Has every change of the ana protocol" },
@@ -38,6 +60,7 @@ export function Projects() {
 							<th scope="col">Autopilot</th>
 							<th scope="col">Agents</th>
 							<th scope="col">Open items</th>
+							<th scope="col">.ana</th>
 							<th scope="col">Last run</th>
 						</tr>
 					</thead>
@@ -90,6 +113,9 @@ export function Projects() {
 												</div>
 											</div>
 										)}
+									</td>
+									<td data-label=".ana">
+										<span className="muted small">{anaGlance(p)}</span>
 									</td>
 									<td data-label="Last run">
 										{p.lastRun ? (
