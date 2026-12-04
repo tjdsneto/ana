@@ -903,14 +903,22 @@ def archive_agents_window(cwd: str, session_id: str) -> str:
 
 
 def note_agents_window(meta: dict, run: dict) -> None:
-    """Archive a finished Claude run in the Agents window, and record the status on the run."""
-    if meta.get("engine", "claude") != "claude" or not run.get("sessionId"):
+    """Archive this run's own Claude session in the Agents window, and record the status.
+
+    Only the session id ana chose at launch (and wrote on `meta`) is archived — never another
+    chat that happens to share the project directory.
+    """
+    if meta.get("engine", "claude") != "claude":
+        return
+    session_id = run.get("sessionId")
+    # The id on the run must be the one this run recorded when it launched.
+    if not session_id or str(meta.get("sessionId") or "") != str(session_id):
         return
     try:
         cwd = str(Path(run["runDir"]).parents[2])  # <project>/.ana/runs/<stamp>
     except (KeyError, IndexError):
         return
-    result = archive_agents_window(cwd, str(run["sessionId"]))
+    result = archive_agents_window(cwd, str(session_id))
     if result != "skipped":
         meta["agentsWindow"] = result
 

@@ -2748,12 +2748,18 @@ def test_archive_agents_window() -> None:
 
             run_dir = Path(tmp) / "proj" / ".ana" / "runs" / "stamp-worker"
             run_dir.mkdir(parents=True)
-            meta = {"engine": "claude"}
+            meta = {"engine": "claude", "sessionId": "run-2"}
             core.note_agents_window(meta, {"runDir": str(run_dir), "sessionId": "run-2"})
             check(meta.get("agentsWindow") == "archived", f"reap note wrong: {meta}")
-            cursor = {"engine": "cursor"}
+            cursor = {"engine": "cursor", "sessionId": "cursor-1"}
             core.note_agents_window(cursor, {"runDir": str(run_dir), "sessionId": "cursor-1"})
             check("agentsWindow" not in cursor, "a cursor run was archived as a Claude session")
+            mismatched = {"engine": "claude", "sessionId": "launched-id"}
+            core.note_agents_window(mismatched, {"runDir": str(run_dir), "sessionId": "other-id"})
+            check("agentsWindow" not in mismatched, "a session id ana did not launch was archived")
+            missing_meta = {"engine": "claude"}
+            core.note_agents_window(missing_meta, {"runDir": str(run_dir), "sessionId": "run-3"})
+            check("agentsWindow" not in missing_meta, "a run without a launch session id was archived")
     finally:
         if previous is None:
             os.environ.pop("ANA_AGENTS_WINDOW_DB", None)
