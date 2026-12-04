@@ -2708,14 +2708,15 @@ def test_run_pin_issue() -> None:
 
 
 def test_archive_agents_window() -> None:
-    """A finished Claude run is flagged archived. The transcript is not a file we touch.
-    Cursor and Codex runs are not written into that list. off skips the real database."""
+    """A finished ana run is archived for its own engine only. off skips every engine."""
     import sqlite3
 
     previous = os.environ.get("ANA_AGENTS_WINDOW_DB")
     try:
         os.environ["ANA_AGENTS_WINDOW_DB"] = "off"
         check(core.archive_agents_window("/tmp/proj", "sid") == "skipped", "off did not skip")
+        check(core.archive_codex_session("sid") == "skipped", "codex off did not skip")
+        check(core.archive_cursor_session("sid") == "skipped", "cursor off did not skip")
 
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "state.vscdb"
@@ -2723,6 +2724,10 @@ def test_archive_agents_window() -> None:
             check(core.archive_agents_window("/tmp/proj", "sid") == "missing", "missing db was not missing")
             con = sqlite3.connect(db)
             con.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
+            con.execute(
+                "CREATE TABLE composerHeaders ("
+                "composerId TEXT PRIMARY KEY, isArchived INTEGER, lastUpdatedAt INTEGER, value TEXT)"
+            )
             kept = core.agents_window_key("/keep", "kept-session")
             other = {"localComposerId": "composer-1", "associatedAt": 1}
             registry = {
@@ -2732,6 +2737,10 @@ def test_archive_agents_window() -> None:
             con.execute(
                 "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
                 (core.AGENTS_WINDOW_REGISTRY, json.dumps(registry)),
+            )
+            con.execute(
+                "INSERT INTO composerHeaders (composerId, isArchived, lastUpdatedAt, value) VALUES (?, 0, 1, ?)",
+                ("cursor-chat-1", json.dumps({"composerId": "cursor-chat-1", "isArchived": False})),
             )
             con.commit()
             con.close()
@@ -2746,20 +2755,69 @@ def test_archive_agents_window() -> None:
             check(saved["archivedSessions"].get(new_key) is True, "the new session was not flagged")
             check(saved["composerAssociations"][kept] == [other], "associations were rewritten")
 
+            check(core.archive_cursor_session("cursor-chat-1") == "archived", "cursor composer not archived")
+            check(core.archive_cursor_session("cursor-chat-1") == "already", "cursor second write was not a no-op")
+            row = sqlite3.connect(db).execute(
+                "SELECT isArchived, value FROM composerHeaders WHERE composerId = ?",
+                ("cursor-chat-1",),
+            ).fetchone()
+            check(row and row[0] == 1, "cursor isArchived column not set")
+            check(json.loads(row[1]).get("isArchived") is True, "cursor value flag not set")
+
             run_dir = Path(tmp) / "proj" / ".ana" / "runs" / "stamp-worker"
             run_dir.mkdir(parents=True)
             meta = {"engine": "claude", "sessionId": "run-2"}
             core.note_agents_window(meta, {"runDir": str(run_dir), "sessionId": "run-2"})
             check(meta.get("agentsWindow") == "archived", f"reap note wrong: {meta}")
-            cursor = {"engine": "cursor", "sessionId": "cursor-1"}
-            core.note_agents_window(cursor, {"runDir": str(run_dir), "sessionId": "cursor-1"})
-            check("agentsWindow" not in cursor, "a cursor run was archived as a Claude session")
+
+            (run_dir / "output.json").write_text(json.dumps({
+                "type": "result", "session_id": "cursor-chat-1", "result": "done",
+            }))
+            cursor = {"engine": "cursor", "sessionId": "launch-cursor"}
+            core.note_agents_window(cursor, {"runDir": str(run_dir), "sessionId": "launch-cursor"})
+            check(cursor.get("agentsWindow") == "already", f"cursor reap wrong: {cursor}")
+            check(cursor.get("engineSessionId") == "cursor-chat-1", f"cursor engine id not recorded: {cursor}")
+
+            (run_dir / "output.json").write_text(
+                json.dumps({"type": "thread.started", "thread_id": "codex-thread-1"}) + "\n"
+            )
+            fake_codex = Path(tmp) / "fake-codex"
+            fake_codex.write_text("#!/bin/sh\necho Archived session \"$2\".\n")
+            fake_codex.chmod(0o755)
+            previous_path = os.environ.get("PATH")
+            os.environ["PATH"] = f"{tmp}:{previous_path}"
+            try:
+                # resolve_tool looks at homebrew/nvm first; force via wrapping archive_codex_session
+                # by putting fake-codex as `codex` on PATH — resolve_tool may still find a real one.
+                # Call the helper with a monkeypatch of resolve_tool instead.
+                real_resolve = core.resolve_tool
+                core.resolve_tool = lambda name: str(fake_codex) if name == "codex" else real_resolve(name)  # type: ignore[assignment]
+                try:
+                    codex = {"engine": "codex", "sessionId": "launch-codex"}
+                    core.note_agents_window(codex, {"runDir": str(run_dir), "sessionId": "launch-codex"})
+                    check(codex.get("agentsWindow") == "archived", f"codex reap wrong: {codex}")
+                    check(codex.get("engineSessionId") == "codex-thread-1", f"codex engine id not recorded: {codex}")
+                    check(core.cursor_session_id(run_dir) is None, "cursor parser read a codex event as a chat id")
+                finally:
+                    core.resolve_tool = real_resolve  # type: ignore[assignment]
+            finally:
+                if previous_path is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = previous_path
+
             mismatched = {"engine": "claude", "sessionId": "launched-id"}
             core.note_agents_window(mismatched, {"runDir": str(run_dir), "sessionId": "other-id"})
             check("agentsWindow" not in mismatched, "a session id ana did not launch was archived")
             missing_meta = {"engine": "claude"}
             core.note_agents_window(missing_meta, {"runDir": str(run_dir), "sessionId": "run-3"})
             check("agentsWindow" not in missing_meta, "a run without a launch session id was archived")
+
+            # cursor_session_id reads the result object
+            (run_dir / "output.json").write_text(json.dumps({
+                "type": "result", "session_id": "from-result", "result": "ok",
+            }))
+            check(core.cursor_session_id(run_dir) == "from-result", "cursor session id not parsed")
     finally:
         if previous is None:
             os.environ.pop("ANA_AGENTS_WINDOW_DB", None)

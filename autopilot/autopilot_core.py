@@ -824,21 +824,28 @@ def run_usage(run_dir: Path) -> dict | None:
     return _usage_dict(last["usage"], last, turns, None)
 
 
-# Cursor's Agents window hides a Claude session by this flag. The transcript file is untouched,
-# so a later `autopilot ask` can still resume it. The key matches JSON.stringify({cwd, sessionId}).
+# Finished ana dispatches are archived per engine so they leave the session lists Tiago browses.
+# Claude: Cursor Agents-window flag (transcript untouched). Cursor: composerHeaders / chat meta.
+# Codex: `codex archive`. `ANA_AGENTS_WINDOW_DB=off` (or empty) disables every engine's archive.
 AGENTS_WINDOW_REGISTRY = "glass.claudeCodeSessionRegistry.v1"
 
 
-def agents_window_db() -> Path | None:
-    """Where Cursor keeps the Agents-window archive list, or None when archiving is off.
+def session_archive_enabled() -> bool:
+    """False when archiving is turned off for tests or an explicit opt-out."""
+    override = os.environ.get("ANA_AGENTS_WINDOW_DB")
+    return override not in ("", "off")
 
-    `ANA_AGENTS_WINDOW_DB=off` (or empty) skips it. Any other value is the database to write.
-    Unset uses Cursor's own database on this Mac.
+
+def agents_window_db() -> Path | None:
+    """Where Cursor keeps Agents-window state, or None when archiving is off.
+
+    `ANA_AGENTS_WINDOW_DB=off` (or empty) skips archive for every engine. Any other value is the
+    database path for Claude/Cursor writes. Unset uses Cursor's own database on this Mac.
     """
+    if not session_archive_enabled():
+        return None
     override = os.environ.get("ANA_AGENTS_WINDOW_DB")
     if override is not None:
-        if override in ("", "off"):
-            return None
         return Path(override)
     return Path.home() / "Library/Application Support/Cursor/User/globalStorage/state.vscdb"
 
@@ -902,23 +909,126 @@ def archive_agents_window(cwd: str, session_id: str) -> str:
         con.close()
 
 
-def note_agents_window(meta: dict, run: dict) -> None:
-    """Archive this run's own Claude session in the Agents window, and record the status.
+def archive_cursor_session(session_id: str) -> str:
+    """Hide a Cursor-engine chat from the Agents window when Cursor has indexed it. Never raises."""
+    path = agents_window_db()
+    if path is None:
+        return "skipped"
+    if not path.is_file():
+        return "missing"
+    now_ms = int(datetime.now().timestamp() * 1000)
+    try:
+        import sqlite3
+        con = sqlite3.connect(path, timeout=5)
+    except sqlite3.Error as exc:
+        return f"error: {exc}"
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute(
+            "SELECT isArchived, value FROM composerHeaders WHERE composerId = ?",
+            (session_id,),
+        ).fetchone()
+        if row is not None:
+            was_archived, raw = row
+            if was_archived:
+                con.rollback()
+                return "already"
+            try:
+                header = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                header = {}
+            if not isinstance(header, dict):
+                header = {}
+            header["isArchived"] = True
+            header["archivedAt"] = now_ms
+            con.execute(
+                "UPDATE composerHeaders SET isArchived = 1, value = ?, lastUpdatedAt = ? WHERE composerId = ?",
+                (json.dumps(header, separators=(",", ":"), ensure_ascii=False), now_ms, session_id),
+            )
+            con.commit()
+            return "archived"
+        con.rollback()
+    except (OSError, sqlite3.Error, TypeError) as exc:
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            pass
+        return f"error: {exc}"
+    finally:
+        con.close()
+    # Headless `agent -p` chats often never get a composerHeaders row. Mark the on-disk chat meta
+    # so a later Agents-window import can treat it as archived.
+    metas = list((Path.home() / ".cursor" / "chats").glob(f"*/{session_id}/meta.json"))
+    if not metas:
+        return "missing"
+    meta_path = metas[0]
+    try:
+        chat_meta = json.loads(meta_path.read_text())
+        if not isinstance(chat_meta, dict):
+            chat_meta = {}
+        if chat_meta.get("isArchived") is True:
+            return "already"
+        chat_meta["isArchived"] = True
+        chat_meta["archivedAt"] = now_ms
+        meta_path.write_text(json.dumps(chat_meta, indent=2, ensure_ascii=False) + "\n")
+        return "archived"
+    except (OSError, json.JSONDecodeError, TypeError) as exc:
+        return f"error: {exc}"
 
-    Only the session id ana chose at launch (and wrote on `meta`) is archived — never another
-    chat that happens to share the project directory.
+
+def archive_codex_session(session_id: str) -> str:
+    """Move a Codex thread into ~/.codex/archived_sessions via `codex archive`. Never raises."""
+    if not session_archive_enabled():
+        return "skipped"
+    archived_dir = Path.home() / ".codex" / "archived_sessions"
+    if archived_dir.is_dir() and any(session_id in path.name for path in archived_dir.iterdir()):
+        return "already"
+    import subprocess
+    try:
+        proc = subprocess.run(
+            [resolve_tool("codex"), "archive", session_id],
+            capture_output=True, text=True, timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"error: {exc}"
+    if proc.returncode == 0:
+        return "archived"
+    if archived_dir.is_dir() and any(session_id in path.name for path in archived_dir.iterdir()):
+        return "already"
+    detail = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
+    return f"error: {detail}"
+
+
+def note_agents_window(meta: dict, run: dict) -> None:
+    """Archive this run's own engine session, and record the status on the run.
+
+    Only a session that belongs to this ana run is archived: the launch id on `meta` must match
+    the run, then the engine-native id (Claude's launch id, Cursor's `session_id`, Codex's
+    `thread_id`) is the one that is flagged.
     """
-    if meta.get("engine", "claude") != "claude":
-        return
-    session_id = run.get("sessionId")
-    # The id on the run must be the one this run recorded when it launched.
-    if not session_id or str(meta.get("sessionId") or "") != str(session_id):
+    launch_id = run.get("sessionId")
+    if not launch_id or str(meta.get("sessionId") or "") != str(launch_id):
         return
     try:
-        cwd = str(Path(run["runDir"]).parents[2])  # <project>/.ana/runs/<stamp>
-    except (KeyError, IndexError):
+        run_dir = Path(run["runDir"])
+        cwd = str(run_dir.parents[2])  # <project>/.ana/runs/<stamp>
+    except (KeyError, IndexError, TypeError):
         return
-    result = archive_agents_window(cwd, str(session_id))
+    engine = meta.get("engine", "claude")
+    if engine in CLAUDE_FAMILY:
+        result = archive_agents_window(cwd, str(launch_id))
+    elif engine == "cursor":
+        engine_id = cursor_session_id(run_dir) or str(launch_id)
+        if engine_id != str(launch_id):
+            meta["engineSessionId"] = engine_id
+        result = archive_cursor_session(engine_id)
+    elif engine == "codex":
+        engine_id = codex_thread_id(run_dir) or str(launch_id)
+        if engine_id != str(launch_id):
+            meta["engineSessionId"] = engine_id
+        result = archive_codex_session(engine_id)
+    else:
+        result = f"skipped: engine {engine}"
     if result != "skipped":
         meta["agentsWindow"] = result
 
@@ -936,6 +1046,34 @@ def codex_thread_id(run_dir: Path) -> str | None:
             continue
         if isinstance(row, dict) and row.get("type") == "thread.started" and row.get("thread_id"):
             return str(row["thread_id"])
+    return None
+
+
+def cursor_session_id(run_dir: Path) -> str | None:
+    """The chat id Cursor's `agent` assigned, from the run's JSON result `session_id`."""
+    try:
+        text = (run_dir / "output.json").read_text().strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    candidates: list[dict] = []
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            candidates.append(parsed)
+    except json.JSONDecodeError:
+        for line in text.splitlines():
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(row, dict):
+                candidates.append(row)
+    for row in reversed(candidates):
+        sid = row.get("session_id") or row.get("sessionId")
+        if sid:
+            return str(sid)
     return None
 
 
@@ -1598,7 +1736,16 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
     previous_dir, previous = found
     if not (previous_dir / "exit_code").is_file() and previous.get("pid") and pid_alive(previous["pid"]):
         raise AutopilotError(f"{agent.key} is still running ({previous_dir.name}); ask when it finishes")
-    session_id = (codex_thread_id(previous_dir) if engine == "codex" else None) or previous["sessionId"]
+    if engine == "codex":
+        session_id = codex_thread_id(previous_dir) or previous["sessionId"]
+    elif engine == "cursor":
+        session_id = (
+            previous.get("engineSessionId")
+            or cursor_session_id(previous_dir)
+            or previous["sessionId"]
+        )
+    else:
+        session_id = previous["sessionId"]
     run_dir = agent.root / ".ana" / "runs" / f"{now:%Y%m%d-%H%M%S}-{agent.name}"
     # Refuse a missing engine before creating the folder. The last-message path does not need the folder yet.
     cmd = launch_command(config, agent, session_id, run_dir, resume=True, context=ASK_CONTEXT)
