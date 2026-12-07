@@ -19,8 +19,6 @@ import autopilot_core as core
 from cron import Cron, CronError, expand_schedule
 import subagents
 import agents
-import models
-import probe
 
 CLI = HERE / "autopilot"
 MONDAY = datetime(2026, 11, 23)  # a Monday
@@ -2832,47 +2830,6 @@ def test_archive_agents_window() -> None:
             os.environ["ANA_AGENTS_WINDOW_DB"] = previous
 
 
-def test_models_parsers() -> None:
-    cursor = models.parse_cursor("auto - Auto (current, default)\ngpt-5.2 - GPT-5.2\n")
-    check(cursor == [{"id": "auto", "name": "Auto (current, default)"}, {"id": "gpt-5.2", "name": "GPT-5.2"}],
-          f"cursor parse wrong: {cursor}")
-    codex = models.parse_codex({"result": {"data": [{"model": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol", "isDefault": True}]}})
-    check(codex == [{"id": "gpt-6.2-sol", "name": "GPT-6.2-Sol", "default": True}], f"codex parse wrong: {codex}")
-    claude = models.parse_claude({"response": {"response": {"models": [{"value": "opus", "displayName": "Opus 5.5", "description": "complex work"}]}}})
-    check(claude == [{"id": "opus", "name": "Opus 5.5", "description": "complex work"}], f"claude parse wrong: {claude}")
-    deepseek = models.parse_deepseek({"data": [{"id": "deepseek-v4-pro", "name": "DeepSeek-V4-Pro", "context_window": 1048576}]})
-    check(deepseek == [{"id": "deepseek-v4-pro", "name": "DeepSeek-V4-Pro", "context_window": 1048576}],
-          f"deepseek parse wrong: {deepseek}")
-    check(models.ALIAS_KINDS["claude"] == "alias" and models.ALIAS_KINDS["codex"] == "canonical"
-          and models.ALIAS_KINDS["deepseek"] == "canonical", "id kinds wrong")
-
-
-def _run_with(stdout: str, rc: int = 0):
-    class Run:
-        def __init__(self, stdout, rc):
-            self.stdout = stdout
-            self.returncode = rc
-    return Run(stdout, rc)
-
-
-def test_models_discovery_and_cache() -> None:
-    with tempfile.TemporaryDirectory() as t:
-        tmp = Path(t)
-        config = {"engines": {"cursor": ["agent"]}}
-        out = models.discover_cursor(config, run=lambda *a, **k: _run_with("auto - Auto (current, default)\nopus - Opus 5.5\n"))
-        check(out["models"] == [{"id": "auto", "name": "Auto (current, default)"}, {"id": "opus", "name": "Opus 5.5"}],
-              f"cursor discover wrong: {out}")
-        bad = models.discover_safe({"engines": {"cursor": [str(tmp / "no-such-binary")]}}, "cursor")
-        check(bad.get("error") is not None and "error" in bad, f"missing executable was not an error: {bad}")
-        cache = tmp / "cache.json"
-        cache.write_text(json.dumps({"catalogs": {"cursor": {
-            "engine": "cursor", "at": "2026-12-07T10:00:00-03:00", "models": [{"id": "x", "name": "X"}], "live": True}}}))
-        rec = models.catalog(config, "cursor", given=cache)
-        check(rec["live"] is False and rec["models"][0]["id"] == "x", f"cache not served: {rec}")
-        rec2 = models.catalog(config, "cursor", refresh=True, given=cache, run=lambda *a, **k: _run_with("y - Y\n"))
-        check(rec2["live"] is True and rec2["models"][0]["id"] == "y", f"refresh ignored the cache: {rec2}")
-
-
 def test_diagnose_launch() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -2911,52 +2868,6 @@ def test_diagnose_launch() -> None:
         rows = core.diagnose_launch(config, state, agent, {}, at(0, "12:00"))
         check("out until" in rows[0]["reason"], f"exhausted mark not shown: {rows[0]}")
         check(json.dumps(state) == before, f"diagnose_launch mutated state: {state}")
-
-
-def test_probe() -> None:
-    with tempfile.TemporaryDirectory() as t:
-        tmp = Path(t)
-        claude = tmp / "fake-claude"
-        claude.write_text("#!" + sys.executable + "\nimport json\n"
-                          "print(json.dumps({'result': 'OK', 'modelUsage': {'claude-opus-5-5': {'canonicalModel': 'claude-opus-5-5'}}}))\n")
-        claude.chmod(0o755)
-        result = probe.run_probe({"engines": {"claude": [str(claude)]}}, "claude", "claude-opus-5-5")
-        check(result["exit"] == 0 and result["failure"] is None, f"probe claude failed: {result}")
-        check(result["model_reported"] == "claude-opus-5-5" and result["response"] == "OK", f"probe claude wrong: {result}")
-        check(str(result["tools"]).startswith("disabled"), f"claude tools not disabled: {result}")
-
-        limited = tmp / "fake-limited"
-        limited.write_text("#!" + sys.executable + "\nimport sys\nsys.stderr.write(\"You've hit your usage limit\")\nsys.exit(1)\n")
-        limited.chmod(0o755)
-        result = probe.run_probe({"engines": {"claude": [str(limited)]}}, "claude", "opus")
-        check(result["failure"] == "usage_limit", f"usage limit not classified: {result}")
-
-        codex = tmp / "fake-codex"
-        codex.write_text("#!" + sys.executable + "\nimport json,sys\nsys.stdin.read()\n"
-                         "print(json.dumps({'type': 'thread.started', 'model': 'gpt-6.2-sol'}))\n")
-        codex.chmod(0o755)
-        result = probe.run_probe({"engines": {"codex": [str(codex), "exec"]}}, "codex", "gpt-6.2-sol")
-        check(result["exit"] == 0 and result["model_reported"] == "gpt-6.2-sol", f"codex probe wrong: {result}")
-
-
-def test_models_command() -> None:
-    cli = HERE.parent / "cli" / "ana"
-    with tempfile.TemporaryDirectory() as t:
-        tmp = Path(t)
-        cfg = tmp / "config.json"
-        cfg.write_text(json.dumps({"engines": {"cursor": ["agent"]}}))
-        cache = tmp / "cache.json"
-        cache.write_text(json.dumps({"catalogs": {"cursor": {
-            "engine": "cursor", "resolved": "/usr/bin/agent", "source": "agent models", "id_kind": "model",
-            "at": "2026-12-07T10:00:00-03:00", "live": True, "models": [{"id": "auto", "name": "Auto"}]}}}))
-        out = subprocess.run(
-            [sys.executable, str(cli), "models", "--json", "--config", str(cfg), "--cache", str(cache)],
-            capture_output=True, text=True, timeout=20,
-        )
-        check(out.returncode == 0, f"ana models failed: {out.stdout}{out.stderr}")
-        data = json.loads(out.stdout)
-        check(data["catalogs"][0]["engine"] == "cursor" and data["catalogs"][0]["live"] is False
-              and data["catalogs"][0]["models"][0]["id"] == "auto", f"ana models cache json wrong: {data}")
 
 
 def test_dispatch_test_command() -> None:
@@ -3111,11 +3022,7 @@ def main() -> None:
     test_ana_runs_command()
     test_ana_daemon_verbs()
     test_run_pin_issue()
-    test_models_parsers()
-    test_models_discovery_and_cache()
     test_diagnose_launch()
-    test_probe()
-    test_models_command()
     test_dispatch_test_command()
     test_dispatch_manual()
     test_dispatch_run_command()

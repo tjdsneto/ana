@@ -26,8 +26,7 @@
   ana runs look [project/name | path] [--all]                 mark runs looked at, so they leave needs a look
   ana run <project> <agent> [--issue ID] [--dry-run]           launch now; --issue pins one item
   ana status | tick | ask | intensity | scan | service         the daemon's verbs
-  ana models [engine…] [--refresh] [--json]                   model discovery per configured harness
-  ana dispatch test <project> <agent> [--probe --model E/M]    diagnose a launch, or probe one candidate
+  ana dispatch test <project> <agent> [--probe --model E/M]    diagnose a launch, or probe via `agt models probe`
   ana dispatch run [agent] <engine/model> <prompt…>            run this project's agent under a model
   ana validate [--json]                                       check this project's .ana/ is sound
   ana claim | release                                         a runnable dir, inside a run
@@ -59,8 +58,6 @@ import ana_registry  # noqa: E402
 import ana_report  # noqa: E402
 import ana_rules  # noqa: E402
 import autopilot_core  # noqa: E402
-import models  # noqa: E402
-import probe  # noqa: E402
 
 
 TEMPLATES = ROOT / "agent-layer" / "templates" / "agents"
@@ -723,69 +720,6 @@ def cmd_runs_look(args) -> int:
     return 0
 
 
-def _paginate(catalog: dict, limit: int, offset: int) -> dict:
-    """Slice one catalog for output and annotate the page; the source record is not changed."""
-    total = len(catalog.get("models", []))
-    models = catalog.get("models", [])
-    if limit and limit > 0:
-        models = models[offset:offset + limit]
-    else:
-        models = models[offset:]
-    out = dict(catalog)
-    out["models"] = models
-    out["total"] = total
-    out["offset"] = offset
-    out["limit"] = limit
-    return out
-
-
-def _model_line(model: dict) -> str:
-    bits = [f"  {model.get('id')}", model.get("name")]
-    if model.get("description"):
-        bits.append(f"— {model['description']}")
-    if model.get("default"):
-        bits.append("[default]")
-    if model.get("context_window") is not None:
-        bits.append(f"ctx {model['context_window']}")
-    return "  ".join(str(b) for b in bits if b)
-
-
-def _print_catalog(catalog: dict) -> None:
-    live = "live" if catalog.get("live") else "cache"
-    resolved = catalog.get("resolved") or "not found"
-    head = f"{catalog.get('engine')}  {resolved}  ({catalog.get('id_kind', '?')} ids)  {live} {catalog.get('at', '')}"
-    print(head)
-    if catalog.get("error"):
-        print(f"  error: {catalog['error'].get('type')}: {catalog['error'].get('detail')}")
-        return
-    for model in catalog.get("models", []):
-        print(_model_line(model))
-    shown = catalog.get("total", len(catalog.get("models", [])))
-    print(f"  {shown} model{'s' if shown != 1 else ''}; source: {catalog.get('source', '')}")
-    if catalog.get("note"):
-        print(f"  note: {catalog['note']}")
-
-
-def cmd_models(args) -> int:
-    """List the models each configured harness accepts, live or from the cache."""
-    config = autopilot_core.load_json(args.config, {})
-    engines = [part.strip() for part in args.engine] if args.engine else None
-    if engines:
-        unknown = [e for e in engines if e not in models.DISCOVERERS]
-        if unknown:
-            raise ana_items.ItemError(f"unknown engine {unknown[0]!r}; there are: {', '.join(models.DISCOVERERS)}")
-    catalogs = models.catalogs(config, refresh=args.refresh, engines=engines, given=args.cache)
-    paged = [_paginate(c, args.limit, args.offset) for c in catalogs]
-    if args.json:
-        print(json.dumps({"at": models.now_iso(), "catalogs": paged}, ensure_ascii=False, indent=2))
-        return 0
-    for i, catalog in enumerate(paged):
-        if i:
-            print()
-        _print_catalog(catalog)
-    return 0
-
-
 def _format_diagnosis(agent, rows) -> str:
     lines = [f"dispatch for {agent.project}/{agent.name}:"]
     for i, row in enumerate(rows, 1):
@@ -796,39 +730,35 @@ def _format_diagnosis(agent, rows) -> str:
     return "\n".join(lines)
 
 
-def _format_probe(result: dict) -> str:
-    lines = [
-        f"probe {result.get('engine')}/{result.get('model_requested')}",
-        f"  harness: {result.get('harness') or 'not found'}",
-        f"  requested: {result.get('model_requested')}   reported: {result.get('model_reported')}",
-        f"  exit: {result.get('exit')}   failure: {result.get('failure') or 'none'}   timed out: {result.get('timed_out')}",
-        f"  tools: {result.get('tools')}",
-        f"  isolation: {result.get('isolation', {}).get('cwd')} ({result.get('isolation', {}).get('session')})",
-    ]
-    if result.get("response"):
-        lines.append(f"  response: {result['response']}")
-    if result.get("error_tail"):
-        lines.append(f"  error tail: {result['error_tail']}")
-    return "\n".join(lines)
-
-
 def cmd_dispatch_test(args) -> int:
-    """Inspect how one project agent would be launched; `--probe` runs one candidate for real."""
-    config = autopilot_core.load_json(args.config, {})
-    state = autopilot_core.load_json(args.state, autopilot_core.empty_state())
-    registry = args.registry or DEFAULT_REGISTRY
-    agent = autopilot_core.find_agent(registry, args.project, args.agent)
-    settings = autopilot_core.project_settings(agent.root)
+    """Inspect how one project agent would be launched; `--probe` delegates to `agt models probe`."""
     if args.probe:
         if not args.model:
             raise ana_items.ItemError("--probe needs --model ENGINE/MODEL to name the candidate explicitly")
         engine, slash, model = args.model.partition("/")
         if not slash or not engine or not model:
             raise ana_items.ItemError("--model must be ENGINE/MODEL, e.g. claude/claude-opus-5-5")
-        result = probe.run_probe(config, engine, model, prompt=args.prompt or probe.HARMLESS_PROMPT,
-                                 timeout=args.timeout, workdir=args.workdir)
-        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else _format_probe(result))
-        return 0
+        import shutil
+        import subprocess
+
+        agt = shutil.which("agt") or "agt"
+        cmd = [agt, "models", "probe", f"{engine}/{model}"]
+        if args.prompt:
+            cmd += [args.prompt]
+        cmd += ["--timeout", str(args.timeout)]
+        if args.workdir:
+            cmd += ["--workdir", str(args.workdir)]
+        if args.json:
+            cmd += ["--json"]
+        try:
+            return subprocess.run(cmd).returncode
+        except OSError as err:
+            raise ana_items.ItemError(f"could not run `agt models probe`: {err}") from err
+    config = autopilot_core.load_json(args.config, {})
+    state = autopilot_core.load_json(args.state, autopilot_core.empty_state())
+    registry = args.registry or DEFAULT_REGISTRY
+    agent = autopilot_core.find_agent(registry, args.project, args.agent)
+    settings = autopilot_core.project_settings(agent.root)
     rows = autopilot_core.diagnose_launch(config, state, agent, settings, datetime.now())
     if args.json:
         print(json.dumps({"project": args.project, "agent": args.agent, "candidates": rows},
@@ -1254,15 +1184,6 @@ def main() -> int:
     p.add_argument("--interval", type=int, default=60)
     add_daemon_paths(p)
     p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_service")
-    p = sub.add_parser("models", help="list the models each configured harness accepts (live or cached)")
-    p.add_argument("engine", nargs="*", help="only these ana engines (default: every configured one)")
-    p.add_argument("--refresh", action="store_true", help="query the harnesses now instead of the cache")
-    p.add_argument("--json", action="store_true", help="one JSON object with every catalog")
-    p.add_argument("--limit", type=int, default=0, help="models per catalog (0 = all)")
-    p.add_argument("--offset", type=int, default=0, help="models to skip per catalog")
-    p.add_argument("--config", type=Path, default=ROOT / "autopilot" / "config.json", help="autopilot config (engines map)")
-    p.add_argument("--cache", type=Path, help="model-cache file (default: autopilot/state/models.json)")
-    p.set_defaults(handler=cmd_models)
     dispatch = sub.add_parser("dispatch", help="inspect or probe how an agent would be launched").add_subparsers(dest="action", required=True)
     t = dispatch.add_parser("test", help="show the candidates in order and why each is skipped; --probe runs one for real")
     t.add_argument("project", help="the registry name of the project")
