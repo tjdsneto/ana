@@ -102,6 +102,28 @@ Signs an issue should be split: its done criteria fall in different parts of the
 
 Read `todo.md` before changing it, when choosing work, or when asked what is open. Read today's note when continuing today's work, or when asked what happened today. Read another day only when that day is the subject. Read `done.md` before inserting a finish, or when asked what we finished. Read a linked issue when the line has one, or the edit needs the body. Read `issues/index.md` when filing, closing, or deferring a local ticket.
 
+## Model routing and stalled-run diagnosis
+
+### Personal-project routing policy
+
+For **tjdsneto-setup, ana, agent-tools, goflow, tray, obra-manager and cockpit**, Tiago's required order for every existing agent is **Cursor Auto → DeepSeek → Codex → Claude Code Opus**, i.e. `engine: cursor, model: auto` with `fallbacks: deepseek/deepseek-v4-pro, codex/gpt-6.2-sol, claude/claude-opus-5-5`. Include disabled agents when updating routing, but preserve their `enabled` value. This policy belongs to each agent in each named project, not to a central Agent Tools configuration; do not extend it to company projects or change interactive-session models.
+
+### Changing a chain
+
+1. Inventory `.ana/agents/*/agent.md` in every requested project and read its `.ana/settings.json`. Show the exact destination paths and scope before a bulk edit so per-agent routing cannot be mistaken for global harness configuration.
+2. Discover the real ids, don't guess: `agt models list [engine…]` shows what each harness accepts (live or cached, alias-vs-canonical), and `agt models probe ENGINE/MODEL` proves one id generates. Use the bare DeepSeek API id — `deepseek-v4-pro`, not `deepseek-v4-pro[1m]` (`[1m]` is a Claude Code context hint, not an API id). Distinguish the provider from its CLI: Ana's `deepseek` engine invokes `claude-deepseek` (Claude Code using DeepSeek's API), which is not the Anthropic Claude fallback, and the native `dsh` CLI is not a drop-in for it.
+3. Set each agent's `engine` and `model` to the first candidate and `fallbacks` to the remaining ordered `engine/model` pairs. Preserve role instructions, boundaries, permissions and enabled state. Correct any prose in the definition that still describes a conflicting order.
+4. Check `.ana/settings.json` → `autopilot.engines`: it is an eligibility filter, not the chain. Where explicitly enumerated, permit the engines required by the agent chains; an omitted provider can otherwise be skipped despite appearing in `fallbacks`. Do not create a project restriction merely to express ordering.
+5. Parse and count the resulting definitions with Ana's loader, then `ana dispatch test <project> <agent>` — it shows the candidates in order, the skip reason for each, and cross-checks each against the `agt models` catalog. Confirm `deepseek` is pickable (not "engine not allowed") and the order is Cursor → DeepSeek → Codex → Claude. Distinguish saved routing from runtime selection and successful execution. Do not launch real work solely to validate a configuration change.
+6. Separate definition/settings edits from daemon-code changes when deciding whether an install or restart is needed. Report any remaining activation or validation step explicitly; a partial frontmatter edit is not a completed rollout. If interrupted, report which files changed and which steps remain without silently resuming a wider rollout.
+
+### Diagnosing apparent lack of progress
+
+1. Read the issue's current state, then inspect `ana runs` and the latest relevant `.ana/runs/<run>/meta.json`, `output.json` and `stderr.log`. An issue still in `ready` does not establish that no worker tried it; failures can happen before `ana issue take`.
+2. Read each run's actual engine/model and selection reason before explaining fallback behavior. Trace skipped candidates to configuration, eligibility, budget answers or cooldown state. Treat budget `unknown` as unknown, not proof of exhausted quota. Distinguish a provider's reported reset from Ana's retry/cooldown deadline.
+3. Inspect tool denials and the final result even when the process exited zero. A run can finish normally without taking the issue, writing its report or doing useful work. Treat a worker's proposed root cause as a hypothesis until checked against the launch command and code.
+4. Distinguish a running daemon from a productive worker. Report the demonstrated failure and its scope; do not restart the daemon, broaden permissions, enable paid overage or rewrite cooldown state merely to make a retry happen.
+
 ## Dispatching a project's agents
 
 Each agent (`.ana/agents/<name>/agent.md`) is also installed as a subagent named `<name>` in the project (by the autopilot): `.claude/agents/<name>.md` for Claude Code and Cursor, `.codex/agents/<name>.toml` for Codex. When Tiago wants work done in one of those roles (for example "have the reviewer look at 0131"), dispatch that subagent with the task rather than doing the role yourself. It reports back in its final message; relay what it says, and any question it raises for Tiago.
