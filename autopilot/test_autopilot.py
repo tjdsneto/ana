@@ -2892,6 +2892,34 @@ def test_dispatch_test_command() -> None:
         check(out.returncode == 1 and "--model" in out.stderr, f"--probe without --model not refused: {out.stdout}{out.stderr}")
 
 
+def test_dispatch_test_catalog() -> None:
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        _, registry, config = make_world(tmp, {"worker": {
+            "engine": "claude", "model": "claude-opus-5-5", "fallbacks": "codex/gpt-6.2-sol"}})
+        config["engines"]["codex"] = [config["engines"]["claude"][0], "exec"]
+        cfg = tmp / "config.json"
+        cfg.write_text(json.dumps(config))
+        state = tmp / "state.json"
+        state.write_text(json.dumps(core.empty_state()))
+        cache = tmp / "models.json"
+        cache.write_text(json.dumps({"catalogs": {
+            "claude": {"engine": "claude", "models": [{"id": "opus", "name": "Opus 5.5"}, {"id": "sonnet", "name": "Sonnet 5.5"}]},
+            "codex": {"engine": "codex", "models": [{"id": "gpt-6.2-sol", "name": "GPT-6.2-Sol"}]},
+        }}))
+        env = {**os.environ, "AGT_MODELS_CACHE": str(cache)}
+        flags = ["--config", str(cfg), "--state", str(state), "--registry", str(registry)]
+        out = subprocess.run([sys.executable, str(cli), "dispatch", "test", "proj", "worker", "--json", *flags],
+                             capture_output=True, text=True, timeout=20, env=env)
+        check(out.returncode == 0, f"dispatch test catalog failed: {out.stdout}{out.stderr}")
+        by_key = {r["key"]: r for r in json.loads(out.stdout)["candidates"]}
+        check(by_key["claude/claude-opus-5-5"]["catalog"] == "unlisted",
+              f"claude canonical id not marked unlisted: {by_key['claude/claude-opus-5-5']}")
+        check(by_key["codex/gpt-6.2-sol"]["catalog"] == "in",
+              f"codex catalog id not marked in: {by_key['codex/gpt-6.2-sol']}")
+
+
 def test_dispatch_manual() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -3024,6 +3052,7 @@ def main() -> None:
     test_run_pin_issue()
     test_diagnose_launch()
     test_dispatch_test_command()
+    test_dispatch_test_catalog()
     test_dispatch_manual()
     test_dispatch_run_command()
     test_validate_command()

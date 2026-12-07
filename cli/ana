@@ -720,6 +720,57 @@ def cmd_runs_look(args) -> int:
     return 0
 
 
+def _catalog_ids(engine: str) -> set[str] | None:
+    """The model ids in the `agt models` catalog for `engine`, or None when there is none cached."""
+    import json as _json
+    import os as _os
+
+    from pathlib import Path as _Path
+
+    path = _Path(_os.environ.get("AGT_MODELS_CACHE") or _Path.home() / ".local" / "state" / "agent-tools" / "models.json")
+    try:
+        data = _json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    catalogs = data.get("catalogs") or {}
+    cat = catalogs.get(engine)
+    if not isinstance(cat, dict) or cat.get("error") or not cat.get("models"):
+        return None
+    return {str(m["id"]) for m in cat["models"] if isinstance(m, dict) and m.get("id")}
+
+
+def _annotate_catalog(rows: list[dict]) -> list[dict]:
+    """Add `catalog` + `catalog_note` to each candidate, from the `agt models` catalog.
+
+    Codex/DeepSeek/Cursor catalogs hold canonical ids, so an id absent from them is a wrong string.
+    Claude's catalog holds picker aliases; an id present there is an alias (the agent should use the
+    canonical id), and a canonical id is legitimately unlisted.
+    """
+    ids_by_engine: dict[str, set[str] | None] = {}
+    for row in rows:
+        engine = row["engine"]
+        if engine not in ids_by_engine:
+            ids_by_engine[engine] = _catalog_ids(engine)
+        ids = ids_by_engine[engine]
+        if ids is None:
+            row["catalog"] = "unknown"
+            row["catalog_note"] = f"run `agt models list {engine} --refresh` to populate the catalog"
+        elif row["model"] in ids:
+            if engine == "claude":
+                row["catalog"] = "alias"
+                row["catalog_note"] = f"{row['model']!r} is a picker alias; the agent should use the canonical id"
+            else:
+                row["catalog"] = "in"
+                row["catalog_note"] = "in catalog"
+        elif engine == "claude":
+            row["catalog"] = "unlisted"
+            row["catalog_note"] = "not a picker alias; canonical ids are unlisted (verify with agt models probe)"
+        else:
+            row["catalog"] = "missing"
+            row["catalog_note"] = f"{row['model']!r} is not in the {engine} catalog"
+    return rows
+
+
 def _format_diagnosis(agent, rows) -> str:
     lines = [f"dispatch for {agent.project}/{agent.name}:"]
     for i, row in enumerate(rows, 1):
@@ -727,6 +778,8 @@ def _format_diagnosis(agent, rows) -> str:
         reason = row["reason"] or ("would launch" if row["pickable"] else "")
         resolved = row.get("resolved") or "not found"
         lines.append(f"  {i}. {row['key']:34} {mark:5} {reason}  ({resolved})")
+        if row.get("catalog") not in (None, "in"):
+            lines.append(f"         catalog: {row['catalog']} — {row.get('catalog_note') or ''}")
     return "\n".join(lines)
 
 
@@ -760,6 +813,7 @@ def cmd_dispatch_test(args) -> int:
     agent = autopilot_core.find_agent(registry, args.project, args.agent)
     settings = autopilot_core.project_settings(agent.root)
     rows = autopilot_core.diagnose_launch(config, state, agent, settings, datetime.now())
+    _annotate_catalog(rows)
     if args.json:
         print(json.dumps({"project": args.project, "agent": args.agent, "candidates": rows},
                          ensure_ascii=False, indent=2))
