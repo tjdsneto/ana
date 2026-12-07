@@ -604,6 +604,9 @@ def test_preamble() -> None:
         cmd = core.build_command(config, worker, "sid", tmp / "run")
         check("--allowedTools" not in cmd, f"Claude still got a positive allow-list: {cmd}")
         check("--disallowedTools" in cmd, f"Claude lost the definition deny list: {cmd}")
+        # An unattended `claude -p` approves nothing by default: without this every Bash call was refused.
+        check("--permission-mode" in cmd and cmd[cmd.index("--permission-mode") + 1] == "bypassPermissions",
+              f"dispatched Claude run would have its tools refused: {cmd}")
         bare = core.build_command(config, core.find_agent(registry, "proj", "bare"), "sid", tmp / "run")
         check("--allowedTools" not in bare and "--disallowedTools" in bare, f"bare Claude argv wrong: {bare}")
 
@@ -1433,7 +1436,8 @@ def test_ask_resumes_latest_session() -> None:
         check(f"--resume {run['sessionId']}" in out["args"], f"latest session not resumed: {out['args']}")
         check("--model opus" in out["args"] and "--allowedTools" not in out["args"], f"ask still passed allow-list: {out['args']}")
         check(not called.is_file(), "ask called the budget tool")
-        check("--dangerously-skip-permissions" not in out["args"], "ask turned permission checks off")
+        check("--dangerously-skip-permissions" not in out["args"] and "bypassPermissions" not in out["args"],
+              "ask turned permission checks off")
         check("--disallowedTools" in out["args"] and out["env"].get("ANA_AGENT") == "project-manager", f"ask lost the definition guard: {out}")
         check(out["env"].get("ANA_SESSION_ID") == run["sessionId"] and out["env"].get("ANA_RUN_PID") == str(os.getpid()), f"ask run env incomplete: {out['env']}")
         meta = json.loads((run_dir / "meta.json").read_text())

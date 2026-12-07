@@ -1636,6 +1636,12 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
     if opts[:1] == ["--model"]:
         opts = opts[2:]
     cmd += opts
+    if not resume:
+        # A dispatched Claude-family run is unattended: `claude -p` approves nothing by default, so with
+        # no allow-list (2c3e2c3) every Bash call and write was refused. Bypass prompts, like Cursor's
+        # `--force`; the self-edit wall (--disallowedTools) and the agent-guard hook still apply.
+        # An ask (resume) keeps permission checks on.
+        cmd += ["--permission-mode", "bypassPermissions"]
     cmd += ["--append-system-prompt", context]
     return cmd
 
