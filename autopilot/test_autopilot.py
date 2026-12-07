@@ -19,6 +19,8 @@ import autopilot_core as core
 from cron import Cron, CronError, expand_schedule
 import subagents
 import agents
+import models
+import probe
 
 CLI = HERE / "autopilot"
 MONDAY = datetime(2026, 11, 23)  # a Monday
@@ -1171,10 +1173,11 @@ def test_codex_engine() -> None:
         config["engines"]["codex"] = [str(tmp / "fake-engine"), "exec"]
         agent = core.find_agent(registry, "proj", "project-manager")
         cmd = core.build_command(config, agent, "sid-we-chose", tmp / "run")
-        check(cmd[:2] == [str(tmp / "fake-engine"), "exec"], f"codex base wrong: {cmd}")
+        check(cmd[0] == str(tmp / "fake-engine") and cmd[1] == "-c" and cmd[3] == "exec",
+              f"codex base wrong: {cmd}")
         check("--allowedTools" not in cmd and "--session-id" not in cmd and "--disallowedTools" not in cmd
               and "sid-we-chose" not in cmd, f"claude flags passed to codex: {cmd}")
-        check(cmd[cmd.index("-c") + 1] == "shell_environment_policy.inherit=all",
+        check(cmd[cmd.index("-c") + 1] == 'shell_environment_policy.inherit="all"',
               f"codex run does not override shell env inherit: {cmd}")
         check(cmd[cmd.index("--model") + 1] == "gpt-6-astra", f"model not passed: {cmd}")
         check(cmd[-1] == "-" and cmd[cmd.index("--output-last-message") + 1] == str(tmp / "run" / "last_message.md"),
@@ -1190,7 +1193,7 @@ def test_codex_engine() -> None:
         out = json.loads((run_dir / "output.json").read_text())
         check("assess the backlog" in out["prompt"] and str(run_dir) in out["prompt"], f"preamble or role missing: {out['prompt'][:400]}")
         check("--model gpt-6-astra" in out["args"] and out["args"].rstrip().endswith("-"), f"launch args wrong: {out['args']}")
-        check("-c shell_environment_policy.inherit=all" in out["args"],
+        check('-c shell_environment_policy.inherit="all"' in out["args"],
               f"dispatched codex lost the shell env inherit override: {out['args']}")
         (run_dir / "output.json").write_text("\n".join([
             json.dumps({"type": "thread.started", "thread_id": "thread-1"}),
@@ -1212,7 +1215,7 @@ def test_codex_engine() -> None:
               f"ask prompt wrong: {asked_out['prompt'][:300]}")
         check("resume thread-1" in asked_out["args"] and "--model gpt-6-astra" in asked_out["args"] and "--color" not in asked_out["args"],
               f"ask did not resume the codex thread: {asked_out['args']}")
-        check("-c shell_environment_policy.inherit=all" in asked_out["args"],
+        check('-c shell_environment_policy.inherit="all"' in asked_out["args"],
               f"codex ask/resume lost the shell env inherit override: {asked_out['args']}")
         check(answer, "ask returned no answer")
 
@@ -2829,6 +2832,223 @@ def test_archive_agents_window() -> None:
             os.environ["ANA_AGENTS_WINDOW_DB"] = previous
 
 
+def test_models_parsers() -> None:
+    cursor = models.parse_cursor("auto - Auto (current, default)\ngpt-5.2 - GPT-5.2\n")
+    check(cursor == [{"id": "auto", "name": "Auto (current, default)"}, {"id": "gpt-5.2", "name": "GPT-5.2"}],
+          f"cursor parse wrong: {cursor}")
+    codex = models.parse_codex({"result": {"data": [{"model": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol", "isDefault": True}]}})
+    check(codex == [{"id": "gpt-6.2-sol", "name": "GPT-6.2-Sol", "default": True}], f"codex parse wrong: {codex}")
+    claude = models.parse_claude({"response": {"response": {"models": [{"value": "opus", "displayName": "Opus 5.5", "description": "complex work"}]}}})
+    check(claude == [{"id": "opus", "name": "Opus 5.5", "description": "complex work"}], f"claude parse wrong: {claude}")
+    deepseek = models.parse_deepseek({"data": [{"id": "deepseek-v4-pro", "name": "DeepSeek-V4-Pro", "context_window": 1048576}]})
+    check(deepseek == [{"id": "deepseek-v4-pro", "name": "DeepSeek-V4-Pro", "context_window": 1048576}],
+          f"deepseek parse wrong: {deepseek}")
+    check(models.ALIAS_KINDS["claude"] == "alias" and models.ALIAS_KINDS["codex"] == "canonical"
+          and models.ALIAS_KINDS["deepseek"] == "canonical", "id kinds wrong")
+
+
+def _run_with(stdout: str, rc: int = 0):
+    class Run:
+        def __init__(self, stdout, rc):
+            self.stdout = stdout
+            self.returncode = rc
+    return Run(stdout, rc)
+
+
+def test_models_discovery_and_cache() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        config = {"engines": {"cursor": ["agent"]}}
+        out = models.discover_cursor(config, run=lambda *a, **k: _run_with("auto - Auto (current, default)\nopus - Opus 5.5\n"))
+        check(out["models"] == [{"id": "auto", "name": "Auto (current, default)"}, {"id": "opus", "name": "Opus 5.5"}],
+              f"cursor discover wrong: {out}")
+        bad = models.discover_safe({"engines": {"cursor": [str(tmp / "no-such-binary")]}}, "cursor")
+        check(bad.get("error") is not None and "error" in bad, f"missing executable was not an error: {bad}")
+        cache = tmp / "cache.json"
+        cache.write_text(json.dumps({"catalogs": {"cursor": {
+            "engine": "cursor", "at": "2026-12-07T10:00:00-03:00", "models": [{"id": "x", "name": "X"}], "live": True}}}))
+        rec = models.catalog(config, "cursor", given=cache)
+        check(rec["live"] is False and rec["models"][0]["id"] == "x", f"cache not served: {rec}")
+        rec2 = models.catalog(config, "cursor", refresh=True, given=cache, run=lambda *a, **k: _run_with("y - Y\n"))
+        check(rec2["live"] is True and rec2["models"][0]["id"] == "y", f"refresh ignored the cache: {rec2}")
+
+
+def test_diagnose_launch() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {
+            "engine": "claude", "model": "claude-opus-5-5", "fallbacks": "codex/gpt-6.2-sol",
+        }})
+        config["engines"]["codex"] = [config["engines"]["claude"][0], "exec"]
+        agent = core.find_agent(registry, "proj", "worker")
+
+        def budget(words: dict) -> None:
+            script = tmp / "budget"
+            script.write_text("#!" + sys.executable + "\nimport sys\n"
+                              "k=sys.argv[sys.argv.index('--engine')+1]+'/'+sys.argv[sys.argv.index('--model')+1]\n"
+                              "print(" + repr(words) + ".get(k, 'unknown'))\n")
+            script.chmod(0o755)
+            config["budget"] = [str(script)]
+
+        budget({"claude/claude-opus-5-5": "unavailable"})
+        rows = core.diagnose_launch(config, core.empty_state(), agent, {}, at(0, "12:00"))
+        check(rows[0]["pickable"] is False and "unavailable" in rows[0]["reason"], f"unavailable not skipped: {rows[0]}")
+        check(rows[1]["pickable"] is True and rows[1]["resolved"], f"fallback not pickable: {rows[1]}")
+
+        budget({})
+        rows = core.diagnose_launch(config, core.empty_state(), agent, {}, at(0, "12:00"))
+        check(rows[0]["pickable"] is True and rows[0]["reason"] == "", f"unknown did not pick the primary: {rows[0]}")
+
+        del config["engines"]["codex"]
+        rows = core.diagnose_launch(config, core.empty_state(), agent, {}, at(0, "12:00"))
+        check(rows[1]["reason"].endswith("engine not configured"), f"missing engine not reported: {rows[1]}")
+
+        config["engines"]["codex"] = [config["engines"]["claude"][0], "exec"]
+        state = core.empty_state()
+        state["exhausted"] = {"proj/worker": {"claude/claude-opus-5-5": {
+            "at": "2026-11-20T00:00:00", "until": at(0, "18:00").isoformat(), "sawUnavailable": False}}}
+        before = json.dumps(state)
+        rows = core.diagnose_launch(config, state, agent, {}, at(0, "12:00"))
+        check("out until" in rows[0]["reason"], f"exhausted mark not shown: {rows[0]}")
+        check(json.dumps(state) == before, f"diagnose_launch mutated state: {state}")
+
+
+def test_probe() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        claude = tmp / "fake-claude"
+        claude.write_text("#!" + sys.executable + "\nimport json\n"
+                          "print(json.dumps({'result': 'OK', 'modelUsage': {'claude-opus-5-5': {'canonicalModel': 'claude-opus-5-5'}}}))\n")
+        claude.chmod(0o755)
+        result = probe.run_probe({"engines": {"claude": [str(claude)]}}, "claude", "claude-opus-5-5")
+        check(result["exit"] == 0 and result["failure"] is None, f"probe claude failed: {result}")
+        check(result["model_reported"] == "claude-opus-5-5" and result["response"] == "OK", f"probe claude wrong: {result}")
+        check(str(result["tools"]).startswith("disabled"), f"claude tools not disabled: {result}")
+
+        limited = tmp / "fake-limited"
+        limited.write_text("#!" + sys.executable + "\nimport sys\nsys.stderr.write(\"You've hit your usage limit\")\nsys.exit(1)\n")
+        limited.chmod(0o755)
+        result = probe.run_probe({"engines": {"claude": [str(limited)]}}, "claude", "opus")
+        check(result["failure"] == "usage_limit", f"usage limit not classified: {result}")
+
+        codex = tmp / "fake-codex"
+        codex.write_text("#!" + sys.executable + "\nimport json,sys\nsys.stdin.read()\n"
+                         "print(json.dumps({'type': 'thread.started', 'model': 'gpt-6.2-sol'}))\n")
+        codex.chmod(0o755)
+        result = probe.run_probe({"engines": {"codex": [str(codex), "exec"]}}, "codex", "gpt-6.2-sol")
+        check(result["exit"] == 0 and result["model_reported"] == "gpt-6.2-sol", f"codex probe wrong: {result}")
+
+
+def test_models_command() -> None:
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        cfg = tmp / "config.json"
+        cfg.write_text(json.dumps({"engines": {"cursor": ["agent"]}}))
+        cache = tmp / "cache.json"
+        cache.write_text(json.dumps({"catalogs": {"cursor": {
+            "engine": "cursor", "resolved": "/usr/bin/agent", "source": "agent models", "id_kind": "model",
+            "at": "2026-12-07T10:00:00-03:00", "live": True, "models": [{"id": "auto", "name": "Auto"}]}}}))
+        out = subprocess.run(
+            [sys.executable, str(cli), "models", "--json", "--config", str(cfg), "--cache", str(cache)],
+            capture_output=True, text=True, timeout=20,
+        )
+        check(out.returncode == 0, f"ana models failed: {out.stdout}{out.stderr}")
+        data = json.loads(out.stdout)
+        check(data["catalogs"][0]["engine"] == "cursor" and data["catalogs"][0]["live"] is False
+              and data["catalogs"][0]["models"][0]["id"] == "auto", f"ana models cache json wrong: {data}")
+
+
+def test_dispatch_test_command() -> None:
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        _, registry, config = make_world(tmp, {"worker": {"engine": "claude", "model": "claude-opus-5-5"}})
+        cfg = tmp / "config.json"
+        cfg.write_text(json.dumps(config))
+        state = tmp / "state.json"
+        state.write_text(json.dumps(core.empty_state()))
+        flags = ["--config", str(cfg), "--state", str(state), "--registry", str(registry)]
+        out = subprocess.run([sys.executable, str(cli), "dispatch", "test", "proj", "worker", "--json", *flags],
+                             capture_output=True, text=True, timeout=20)
+        check(out.returncode == 0, f"ana dispatch test failed: {out.stdout}{out.stderr}")
+        data = json.loads(out.stdout)
+        check(data["candidates"][0]["key"] == "claude/claude-opus-5-5" and data["candidates"][0]["pickable"] is True,
+              f"dispatch test json wrong: {data}")
+        # --probe requires an explicit candidate
+        out = subprocess.run([sys.executable, str(cli), "dispatch", "test", "proj", "worker", "--probe", *flags],
+                             capture_output=True, text=True, timeout=20)
+        check(out.returncode == 1 and "--model" in out.stderr, f"--probe without --model not refused: {out.stdout}{out.stderr}")
+
+
+def test_dispatch_manual() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {
+            "engine": "claude", "model": "claude-opus-5-5", "_prompt": "You are the worker."}})
+        agent = core.find_agent(registry, "proj", "worker")
+        role = core.manual_role(agent, "test run")
+        check("You are the worker." in role and "## Your task" in role and role.endswith("test run\n"),
+              f"manual role wrong: {role!r}")
+        bare = core.Agent("proj", root, "dispatch", root / "x.md", {"engine": "claude"}, "")
+        check(core.manual_role(bare, "bare test") == "bare test\n",
+              f"bare manual role wrong: {core.manual_role(bare, 'bare test')!r}")
+        state = core.empty_state()
+        run = core.dispatch_manual(config, state, agent, "claude", "opus", "test run", datetime.now(), dry_run=True)
+        check(run["trigger"] == "manual test claude/opus" and run["agent"] == "worker" and "items" not in run,
+              f"manual dispatch record wrong: {run}")
+        check(state.get("running") == [], f"dry-run appended a running run: {state}")
+
+
+def test_dispatch_run_command() -> None:
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, _, config = make_world(tmp, {"worker": {"engine": "claude", "model": "claude-opus-5-5"}})
+        cfg = tmp / "config.json"
+        cfg.write_text(json.dumps(config))
+        state = tmp / "state.json"
+        state.write_text(json.dumps(core.empty_state()))
+        base = [sys.executable, str(cli), "dispatch", "run", "--dir", str(root),
+                "--config", str(cfg), "--state", str(state), "--dry-run"]
+        out = subprocess.run([*base, "worker", "claude/opus", "test run"], capture_output=True, text=True, timeout=20)
+        check(out.returncode == 0 and "DRY RUN" in out.stdout and "-worker" in out.stdout,
+              f"dispatch run (agent) failed: {out.stdout}{out.stderr}")
+        out = subprocess.run([*base, "claude/opus", "bare"], capture_output=True, text=True, timeout=20)
+        check(out.returncode == 0 and "-dispatch" in out.stdout,
+              f"dispatch run (bare) failed: {out.stdout}{out.stderr}")
+        out = subprocess.run([*base, "worker", "nope"], capture_output=True, text=True, timeout=20)
+        check(out.returncode == 1 and "ENGINE/MODEL" in out.stderr,
+              f"bad model string not refused: {out.stdout}{out.stderr}")
+
+
+def test_validate_command() -> None:
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {"triggerState": "ready"}})
+        core.ana_rules.ensure_boundaries(root)
+        core.ana_rules.ensure(root)
+        out = subprocess.run([sys.executable, str(cli), "validate", "--dir", str(root),
+                              "--registry", str(registry), "--json"], capture_output=True, text=True, timeout=20)
+        check(out.returncode == 0, f"clean validate failed: {out.stdout}{out.stderr}")
+        check(json.loads(out.stdout)["ok"] is True, f"clean validate not ok: {out.stdout}")
+
+        issues = root / ".ana" / "issues"
+        (issues / "0001-bad.md").write_text("---\nid: \"0001\"\ntitle: bad\nstate: notastate\nassignee: ghost\n---\nbody\n")
+        bad = root / ".ana" / "agents" / "ghost2" / "agent.md"
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_text("---\nname: ghost2\nbogusKey: x\n---\n\n")
+        out = subprocess.run([sys.executable, str(cli), "validate", "--dir", str(root),
+                              "--registry", str(registry), "--json"], capture_output=True, text=True, timeout=20)
+        check(out.returncode == 1, f"broken validate did not exit 1: {out.stdout}{out.stderr}")
+        data = json.loads(out.stdout)
+        messages = [p["message"] for p in data["problems"]]
+        check(any("notastate" in m for m in messages), f"bad state not reported: {messages}")
+        check(any("ghost" in m for m in messages), f"dangling assignee not reported: {messages}")
+        check(any("bogusKey" in m for m in messages), f"unknown agent key not reported: {messages}")
+
+
 def main() -> None:
     test_cron()
     test_trigger_schedule_aliases_load()
@@ -2891,6 +3111,15 @@ def main() -> None:
     test_ana_runs_command()
     test_ana_daemon_verbs()
     test_run_pin_issue()
+    test_models_parsers()
+    test_models_discovery_and_cache()
+    test_diagnose_launch()
+    test_probe()
+    test_models_command()
+    test_dispatch_test_command()
+    test_dispatch_manual()
+    test_dispatch_run_command()
+    test_validate_command()
     print("ok: autopilot")
 
 

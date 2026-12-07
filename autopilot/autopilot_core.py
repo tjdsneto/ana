@@ -298,6 +298,54 @@ def choose_launch(config: dict, state: dict, agent: Agent, settings: dict, now: 
     return None, "; ".join(notes) if notes else "no model"
 
 
+def diagnose_launch(config: dict, state: dict, agent: Agent, settings: dict, now: datetime) -> list[dict]:
+    """Read-only dispatch walk: every candidate in order, its resolved binary, the command the
+    daemon would build, and why each candidate is picked or skipped. Mirrors `choose_launch`
+    (same per-candidate rules and reason strings) but never mutates the daemon's state, its
+    cooldowns, items or agent definitions; a throwaway copy holds the walk."""
+    import copy
+
+    snapshot = copy.deepcopy(state)
+    allowed = settings.get("engines")
+    rows: list[dict] = []
+    for engine, model in agent_candidates(agent):
+        key = _pair_key(engine, model)
+        base = config.get("engines", {}).get(engine) or []
+        resolved = resolve_tool(base[0]) if base else None
+        row = {"engine": engine, "model": model, "key": key, "resolved": resolved,
+               "pickable": False, "reason": ""}
+        if engine == "dsh":
+            row["reason"] = f"{key} has no ana adapter yet (native dsh integration is separate work)"
+            rows.append(row)
+            continue
+        if engine not in config.get("engines", {}):
+            row["reason"] = f"{key} engine not configured"
+        elif allowed and engine not in allowed:
+            row["reason"] = f"{key} engine not allowed"
+        else:
+            answer, _reset = budget_answer(config, engine, model)
+            mark = snapshot.get("exhausted", {}).get(agent.key, {}).get(key)
+            if mark:
+                until = datetime.fromisoformat(mark["until"])
+                cleared = answer == "available" and (now >= until or mark.get("sawUnavailable"))
+                if cleared:
+                    row["pickable"] = True
+                elif now >= until:
+                    row["reason"] = f"{key} waiting on availability ({answer})"
+                else:
+                    row["reason"] = f"{key} out until {mark['until']}"
+            elif answer == "unavailable":
+                row["reason"] = f"{key} unavailable"
+            else:
+                row["pickable"] = True
+        if row["pickable"]:
+            run_dir = agent.root / ".ana" / "tmp" / "dispatch-test"
+            row["command"] = build_command(config, agent, str(uuid.uuid4()), run_dir, items=None,
+                                           choice=(engine, model))
+        rows.append(row)
+    return rows
+
+
 def _dispatch_after_time(meta: dict) -> datetime | None:
     raw = meta.get("dispatchAfter")
     if not raw:
@@ -1614,10 +1662,6 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
             cmd += ["resume", session_id, "--json", "--skip-git-repo-check"]
         else:
             cmd += ["--json", "--color", "never", "--skip-git-repo-check"]
-        # Autopilot sets ANA_* on the codex process; ~/.codex often uses
-        # shell_environment_policy.inherit=core, which drops them from shell tools.
-        # Override only for this run so claim/ana issue see the guard env.
-        cmd += ["-c", "shell_environment_policy.inherit=all"]
         if model:
             cmd += ["--model", model]
         cmd += ["--output-last-message", str(Path(run_dir) / "last_message.md"), "-"]
@@ -1654,7 +1698,8 @@ def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path, it
 
 
 def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: str, dry_run: bool,
-             items: list[str] | None = None, choice: tuple[str, str | None] | None = None) -> dict:
+             items: list[str] | None = None, choice: tuple[str, str | None] | None = None,
+             role: str | None = None) -> dict:
     engine, model = choice if choice is not None else (agent.meta.get("engine", "claude"), agent.meta.get("model"))
     if engine in CLAUDE_FAMILY and not boundaries_in_instructions(agent.root):
         raise AutopilotError(f"{agent.key}: {RULES} does not carry .ana/boundaries.md and could not be updated")
@@ -1674,7 +1719,8 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     import subprocess
 
     run_dir.mkdir(parents=True, exist_ok=False)
-    role = agent.prompt if agent.prompt.endswith("\n") else agent.prompt + "\n"
+    if role is None:
+        role = agent.prompt if agent.prompt.endswith("\n") else agent.prompt + "\n"
     # Codex and Cursor read one prompt on stdin. The preamble goes in front of the role; Claude gets it as a system prompt.
     if engine in ("codex", "cursor"):
         role = f"{run_context(agent, run_dir, items, engine=engine)}\n\n# Your role\n\n{role}"
@@ -1701,6 +1747,26 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
         **({"items": items} if items else {}),
     })
     return run
+
+
+def manual_role(agent: Agent, prompt: str) -> str:
+    """The task a manual test run gets: the agent's role (when it has one) plus the custom prompt."""
+    task = prompt.strip()
+    base = agent.prompt.strip()
+    if base:
+        return (agent.prompt if agent.prompt.endswith("\n") else agent.prompt + "\n") + "\n## Your task\n" + task + "\n"
+    return task + "\n"
+
+
+def dispatch_manual(config: dict, state: dict, agent: Agent, engine: str, model: str, prompt: str,
+                    now: datetime, dry_run: bool = False) -> dict:
+    """A manual test dispatch: run `agent` under exactly `engine/model` with a custom prompt.
+
+    The agent's role is kept when it has one; the prompt is appended as the task. No items, no
+    fallback chain, no budget gating — the point is to prove this exact model works for this agent.
+    """
+    return dispatch(config, state, agent, now, f"manual test {engine}/{model}", dry_run,
+                    items=None, choice=(engine, model), role=manual_role(agent, prompt))
 
 
 # ---------- asking an agent ----------

@@ -26,6 +26,10 @@
   ana runs look [project/name | path] [--all]                 mark runs looked at, so they leave needs a look
   ana run <project> <agent> [--issue ID] [--dry-run]           launch now; --issue pins one item
   ana status | tick | ask | intensity | scan | service         the daemon's verbs
+  ana models [engine…] [--refresh] [--json]                   model discovery per configured harness
+  ana dispatch test <project> <agent> [--probe --model E/M]    diagnose a launch, or probe one candidate
+  ana dispatch run [agent] <engine/model> <prompt…>            run this project's agent under a model
+  ana validate [--json]                                       check this project's .ana/ is sound
   ana claim | release                                         a runnable dir, inside a run
   ana agent install | rename                                  copy or rename an agent in a project
   ana index PROJECT                                           regenerate that project's issue index
@@ -41,16 +45,22 @@ import argparse
 import json
 import os
 import re
+import shlex
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "agent-layer" / "scripts"))
 sys.path.insert(0, str(ROOT / "autopilot"))
 import ana_items  # noqa: E402
+import ana_registry  # noqa: E402
 import ana_report  # noqa: E402
+import ana_rules  # noqa: E402
 import autopilot_core  # noqa: E402
+import models  # noqa: E402
+import probe  # noqa: E402
 
 
 TEMPLATES = ROOT / "agent-layer" / "templates" / "agents"
@@ -713,6 +723,323 @@ def cmd_runs_look(args) -> int:
     return 0
 
 
+def _paginate(catalog: dict, limit: int, offset: int) -> dict:
+    """Slice one catalog for output and annotate the page; the source record is not changed."""
+    total = len(catalog.get("models", []))
+    models = catalog.get("models", [])
+    if limit and limit > 0:
+        models = models[offset:offset + limit]
+    else:
+        models = models[offset:]
+    out = dict(catalog)
+    out["models"] = models
+    out["total"] = total
+    out["offset"] = offset
+    out["limit"] = limit
+    return out
+
+
+def _model_line(model: dict) -> str:
+    bits = [f"  {model.get('id')}", model.get("name")]
+    if model.get("description"):
+        bits.append(f"— {model['description']}")
+    if model.get("default"):
+        bits.append("[default]")
+    if model.get("context_window") is not None:
+        bits.append(f"ctx {model['context_window']}")
+    return "  ".join(str(b) for b in bits if b)
+
+
+def _print_catalog(catalog: dict) -> None:
+    live = "live" if catalog.get("live") else "cache"
+    resolved = catalog.get("resolved") or "not found"
+    head = f"{catalog.get('engine')}  {resolved}  ({catalog.get('id_kind', '?')} ids)  {live} {catalog.get('at', '')}"
+    print(head)
+    if catalog.get("error"):
+        print(f"  error: {catalog['error'].get('type')}: {catalog['error'].get('detail')}")
+        return
+    for model in catalog.get("models", []):
+        print(_model_line(model))
+    shown = catalog.get("total", len(catalog.get("models", [])))
+    print(f"  {shown} model{'s' if shown != 1 else ''}; source: {catalog.get('source', '')}")
+    if catalog.get("note"):
+        print(f"  note: {catalog['note']}")
+
+
+def cmd_models(args) -> int:
+    """List the models each configured harness accepts, live or from the cache."""
+    config = autopilot_core.load_json(args.config, {})
+    engines = [part.strip() for part in args.engine] if args.engine else None
+    if engines:
+        unknown = [e for e in engines if e not in models.DISCOVERERS]
+        if unknown:
+            raise ana_items.ItemError(f"unknown engine {unknown[0]!r}; there are: {', '.join(models.DISCOVERERS)}")
+    catalogs = models.catalogs(config, refresh=args.refresh, engines=engines, given=args.cache)
+    paged = [_paginate(c, args.limit, args.offset) for c in catalogs]
+    if args.json:
+        print(json.dumps({"at": models.now_iso(), "catalogs": paged}, ensure_ascii=False, indent=2))
+        return 0
+    for i, catalog in enumerate(paged):
+        if i:
+            print()
+        _print_catalog(catalog)
+    return 0
+
+
+def _format_diagnosis(agent, rows) -> str:
+    lines = [f"dispatch for {agent.project}/{agent.name}:"]
+    for i, row in enumerate(rows, 1):
+        mark = "pick" if row["pickable"] else "skip"
+        reason = row["reason"] or ("would launch" if row["pickable"] else "")
+        resolved = row.get("resolved") or "not found"
+        lines.append(f"  {i}. {row['key']:34} {mark:5} {reason}  ({resolved})")
+    return "\n".join(lines)
+
+
+def _format_probe(result: dict) -> str:
+    lines = [
+        f"probe {result.get('engine')}/{result.get('model_requested')}",
+        f"  harness: {result.get('harness') or 'not found'}",
+        f"  requested: {result.get('model_requested')}   reported: {result.get('model_reported')}",
+        f"  exit: {result.get('exit')}   failure: {result.get('failure') or 'none'}   timed out: {result.get('timed_out')}",
+        f"  tools: {result.get('tools')}",
+        f"  isolation: {result.get('isolation', {}).get('cwd')} ({result.get('isolation', {}).get('session')})",
+    ]
+    if result.get("response"):
+        lines.append(f"  response: {result['response']}")
+    if result.get("error_tail"):
+        lines.append(f"  error tail: {result['error_tail']}")
+    return "\n".join(lines)
+
+
+def cmd_dispatch_test(args) -> int:
+    """Inspect how one project agent would be launched; `--probe` runs one candidate for real."""
+    config = autopilot_core.load_json(args.config, {})
+    state = autopilot_core.load_json(args.state, autopilot_core.empty_state())
+    registry = args.registry or DEFAULT_REGISTRY
+    agent = autopilot_core.find_agent(registry, args.project, args.agent)
+    settings = autopilot_core.project_settings(agent.root)
+    if args.probe:
+        if not args.model:
+            raise ana_items.ItemError("--probe needs --model ENGINE/MODEL to name the candidate explicitly")
+        engine, slash, model = args.model.partition("/")
+        if not slash or not engine or not model:
+            raise ana_items.ItemError("--model must be ENGINE/MODEL, e.g. claude/claude-opus-5-5")
+        result = probe.run_probe(config, engine, model, prompt=args.prompt or probe.HARMLESS_PROMPT,
+                                 timeout=args.timeout, workdir=args.workdir)
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else _format_probe(result))
+        return 0
+    rows = autopilot_core.diagnose_launch(config, state, agent, settings, datetime.now())
+    if args.json:
+        print(json.dumps({"project": args.project, "agent": args.agent, "candidates": rows},
+                         ensure_ascii=False, indent=2))
+    else:
+        print(_format_diagnosis(agent, rows))
+    return 0
+
+
+def _resolve_run_agent(root: Path, name: str | None, engine: str, model: str):
+    """The agent to test, or a `dispatch` pseudo-agent when none is named (no role, just the prompt)."""
+    if name is None:
+        return autopilot_core.Agent(root.name, root, "dispatch",
+                                    root / ".ana" / "agents" / "dispatch" / "agent.md",
+                                    {"engine": engine, "model": model}, "")
+    for agent in autopilot_core.load_agents(root.name, root):
+        if agent.name == name:
+            return agent
+    raise ana_items.ItemError(f"no agent {name!r} in {root / '.ana' / 'agents'}")
+
+
+def cmd_dispatch_run(args) -> int:
+    """Run this project's agent (or a bare prompt) under exactly ENGINE/MODEL, with a custom task."""
+    tokens = list(args.spec)
+    if not tokens:
+        raise ana_items.ItemError("dispatch run needs [agent] <engine/model> <prompt…>")
+    if "/" not in tokens[0]:
+        if len(tokens) < 2:
+            raise ana_items.ItemError("dispatch run needs <engine/model> after the agent name")
+        agent_name, engine_model, prompt_bits = tokens[0], tokens[1], tokens[2:]
+    else:
+        agent_name, engine_model, prompt_bits = None, tokens[0], tokens[1:]
+    engine, slash, model = engine_model.partition("/")
+    if not slash or not engine or not model:
+        raise ana_items.ItemError(f"{engine_model!r} is not ENGINE/MODEL")
+    prompt = " ".join(prompt_bits).strip()
+    if not prompt:
+        raise ana_items.ItemError("dispatch run needs a prompt")
+    root = args.dir or project_root()
+    config = autopilot_core.load_json(args.config, {})
+    state = autopilot_core.load_json(args.state, autopilot_core.empty_state())
+    agent = _resolve_run_agent(root, agent_name, engine, model)
+    run = autopilot_core.dispatch_manual(config, state, agent, engine, model, prompt, datetime.now(),
+                                         dry_run=args.dry_run)
+    if not args.dry_run:
+        autopilot_core.save_json(args.state, state)
+    if args.json:
+        print(json.dumps(run, ensure_ascii=False, indent=2))
+        return 0
+    if args.dry_run:
+        cmd = autopilot_core.build_command(config, agent, run["sessionId"], Path(run["runDir"]),
+                                           choice=(engine, model))
+        print("DRY RUN would launch:")
+        if engine == "codex":
+            print("  " + shlex.join(cmd))
+            print("  prompt on stdin: the run preamble, then the role and your task")
+        else:
+            print("  " + shlex.join(cmd[:-1]) + " '<run context>'")
+    else:
+        print(f"launched {agent.name} ({engine}/{model}) pid {run['pid']} session {run['sessionId']}")
+    print(f"  run dir: {run['runDir']}")
+    return 0
+
+
+def _id_list(value: str | None) -> list[str]:
+    """The ids a reference field names, whether comma-separated or a JSON array (`["0207", "0211"]`)."""
+    raw = (value or "").strip()
+    if not raw:
+        return []
+    if raw.startswith("[") and raw.endswith("]"):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+        if isinstance(data, list):
+            return [str(item).strip() for item in data if str(item).strip()]
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _validate_settings(root: Path, problems: list) -> None:
+    path = root / ".ana" / "settings.json"
+    if not path.is_file():
+        return
+    try:
+        data = json.loads(path.read_text())
+    except ValueError as err:
+        problems.append({"area": "settings", "ref": str(path), "message": f"not JSON: {err}"})
+        return
+    if not isinstance(data, dict):
+        problems.append({"area": "settings", "ref": str(path), "message": "not a JSON object"})
+        return
+    auto = data.get("autopilot")
+    if auto is None:
+        return
+    if not isinstance(auto, dict):
+        problems.append({"area": "settings", "ref": "autopilot", "message": "autopilot is not an object"})
+        return
+    if "maxAgents" in auto and not (isinstance(auto["maxAgents"], int) and not isinstance(auto["maxAgents"], bool)
+                                    and auto["maxAgents"] >= 0):
+        problems.append({"area": "settings", "ref": "autopilot.maxAgents",
+                         "message": f"not a non-negative integer: {auto['maxAgents']!r}"})
+    if "engines" in auto and not (isinstance(auto["engines"], list)
+                                  and all(isinstance(e, str) for e in auto["engines"])):
+        problems.append({"area": "settings", "ref": "autopilot.engines", "message": "not a list of strings"})
+    if "enabled" in auto and not isinstance(auto["enabled"], bool):
+        problems.append({"area": "settings", "ref": "autopilot.enabled", "message": f"not a boolean: {auto['enabled']!r}"})
+
+
+def _validate_agents(root: Path, problems: list) -> set[str]:
+    names = set()
+    for agent in autopilot_core.load_agents(root.name, root):
+        names.add(agent.name)
+        for problem in agent.problems:
+            problems.append({"area": "agents", "ref": agent.name, "message": problem})
+    return names
+
+
+def _validate_issues(root: Path, agent_names: set[str], problems: list) -> None:
+    issues = root / ".ana" / "issues"
+    if not issues.is_dir():
+        return
+    entries: list[tuple[Path, dict | None, str | None]] = []
+    for path in ana_items.item_paths(issues):
+        try:
+            meta, _ = ana_items.parse(path.read_text())
+        except (OSError, ana_items.ItemError) as err:
+            entries.append((path, None, str(err)))
+        else:
+            entries.append((path, meta, None))
+    ids: set[str] = set()
+    for path, meta, err in entries:
+        if err is not None:
+            problems.append({"area": "issues", "ref": path.name, "message": err})
+            continue
+        reason = ana_items.invalid_reason(meta)
+        if reason:
+            problems.append({"area": "issues", "ref": path.name, "message": reason})
+        ids.add(meta["id"])
+    for item_id, names in ana_items.duplicate_ids(issues).items():
+        problems.append({"area": "issues", "ref": item_id, "message": f"duplicate id used by {', '.join(names)}"})
+    parts: dict[str, list[dict]] = {}
+    for path, meta, err in entries:
+        if err is not None or meta is None:
+            continue
+        parent = meta.get("parent")
+        if parent:
+            parts.setdefault(parent, []).append(meta)
+        for ref_key in ("parent", "dependsOn"):
+            for dep in _id_list(meta.get(ref_key)):
+                if dep not in ids:
+                    problems.append({"area": "issues", "ref": meta["id"], "message": f"{ref_key} {dep} has no file"})
+        if meta.get("assignee") and meta["assignee"] not in agent_names and meta["assignee"] != ana_items.HUMAN:
+            problems.append({"area": "issues", "ref": meta["id"],
+                             "message": f"assignee {meta['assignee']!r} is not an agent here"})
+        if meta.get("dispatchAfter"):
+            try:
+                datetime.fromisoformat(meta["dispatchAfter"])
+            except ValueError:
+                problems.append({"area": "issues", "ref": meta["id"],
+                                 "message": f"dispatchAfter is not an ISO timestamp: {meta['dispatchAfter']!r}"})
+    for path, meta, err in entries:
+        if err is not None or meta is None or meta["state"] != "split":
+            continue
+        children = parts.get(meta["id"], [])
+        if children and all(c["state"] == "done" for c in children):
+            problems.append({"area": "issues", "ref": meta["id"], "message": "all its parts are done; close it"})
+        elif not children:
+            problems.append({"area": "issues", "ref": meta["id"], "message": "no item names it as `parent`"})
+
+
+def _validate_boundaries(root: Path, problems: list) -> None:
+    if not (root / ".ana" / "boundaries.md").is_file():
+        problems.append({"area": "boundaries", "ref": ".ana/boundaries.md", "message": "missing"})
+    elif not ana_rules.current(root):
+        problems.append({"area": "boundaries", "ref": ana_rules.RULES,
+                         "message": "rules file is missing or out of date with .ana/boundaries.md"})
+
+
+def _validate_registry(root: Path, registry: Path, problems: list) -> None:
+    data = ana_registry.load(registry)
+    protocol = data.get("protocolVersion")
+    entry = next((e for e in data.get("projects", []) if Path(e["path"]).resolve() == root.resolve()), None)
+    if entry is None:
+        problems.append({"area": "registry", "ref": root.name, "message": "not registered (run `ana scan`)"})
+    elif entry.get("appliedVersion") != protocol:
+        problems.append({"area": "registry", "ref": root.name,
+                         "message": f"protocolVersion {protocol}, appliedVersion {entry.get('appliedVersion')} (behind)"})
+
+
+def cmd_validate(args) -> int:
+    """Check this project's .ana/ is sound: settings, agents, issues, boundaries, registry."""
+    root = args.dir or project_root()
+    problems: list[dict] = []
+    _validate_settings(root, problems)
+    agent_names = _validate_agents(root, problems)
+    _validate_issues(root, agent_names, problems)
+    _validate_boundaries(root, problems)
+    _validate_registry(root, args.registry or DEFAULT_REGISTRY, problems)
+    if args.json:
+        print(json.dumps({"project": root.name, "root": str(root), "ok": not problems, "problems": problems},
+                         ensure_ascii=False, indent=2))
+    elif not problems:
+        print(f"{root.name}: ok")
+    else:
+        print(f"{root.name}: {len(problems)} problem{'s' if len(problems) != 1 else ''}")
+        for p in problems:
+            ref = f" ({p['ref']})" if p.get("ref") else ""
+            print(f"  {p['area']}: {p['message']}{ref}")
+    return 0 if not problems else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="ana", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -927,6 +1254,40 @@ def main() -> int:
     p.add_argument("--interval", type=int, default=60)
     add_daemon_paths(p)
     p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_service")
+    p = sub.add_parser("models", help="list the models each configured harness accepts (live or cached)")
+    p.add_argument("engine", nargs="*", help="only these ana engines (default: every configured one)")
+    p.add_argument("--refresh", action="store_true", help="query the harnesses now instead of the cache")
+    p.add_argument("--json", action="store_true", help="one JSON object with every catalog")
+    p.add_argument("--limit", type=int, default=0, help="models per catalog (0 = all)")
+    p.add_argument("--offset", type=int, default=0, help="models to skip per catalog")
+    p.add_argument("--config", type=Path, default=ROOT / "autopilot" / "config.json", help="autopilot config (engines map)")
+    p.add_argument("--cache", type=Path, help="model-cache file (default: autopilot/state/models.json)")
+    p.set_defaults(handler=cmd_models)
+    dispatch = sub.add_parser("dispatch", help="inspect or probe how an agent would be launched").add_subparsers(dest="action", required=True)
+    t = dispatch.add_parser("test", help="show the candidates in order and why each is skipped; --probe runs one for real")
+    t.add_argument("project", help="the registry name of the project")
+    t.add_argument("agent", help="the agent name")
+    t.add_argument("--model", help="with --probe: the candidate as ENGINE/MODEL")
+    t.add_argument("--probe", action="store_true", help="run the selected candidate in a throwaway session")
+    t.add_argument("--prompt", help="probe prompt (default: a harmless one)")
+    t.add_argument("--timeout", type=int, default=120, help="probe timeout in seconds")
+    t.add_argument("--workdir", type=Path, help="keep probe evidence here (a supervised smoke test)")
+    t.add_argument("--json", action="store_true")
+    add_daemon_paths(t)
+    t.set_defaults(handler=cmd_dispatch_test)
+    r = dispatch.add_parser("run", help="run this project's agent under a model with a custom prompt (a real test dispatch)")
+    r.add_argument("spec", nargs="+", help="[agent] <engine/model> <prompt…>")
+    r.add_argument("--dir", type=Path, help="project root (default: nearest .ana from the current folder)")
+    r.add_argument("--dry-run", action="store_true")
+    r.add_argument("--json", action="store_true")
+    r.add_argument("--config", type=Path, default=ROOT / "autopilot" / "config.json", help="autopilot config (engines map)")
+    r.add_argument("--state", type=Path, default=DEFAULT_STATE, help="daemon state (running runs)")
+    r.set_defaults(handler=cmd_dispatch_run)
+    p = sub.add_parser("validate", help="check this project's .ana/ is sound (settings, agents, issues, boundaries, registry)")
+    p.add_argument("--dir", type=Path, help="project root (default: nearest .ana from the current folder)")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY, help="project registry (default: this repo's)")
+    p.set_defaults(handler=cmd_validate)
     args = parser.parse_args()
     try:
         return args.handler(args)
