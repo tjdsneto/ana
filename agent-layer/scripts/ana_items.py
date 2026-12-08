@@ -430,6 +430,27 @@ def take(issues_dir: Path, item_id: str, agent: str, run: str) -> dict[str, str]
     return update(issues_dir, item_id, change)
 
 
+# A session Tiago drives is not an agent the autopilot dispatches: it works on whatever item he names, in
+# any open state, and holds it as `interactive-session` until it finishes, so no run picks it up meanwhile.
+INTERACTIVE = "interactive-session"
+
+
+def start(issues_dir: Path, item_id: str, session: str) -> dict[str, str]:
+    """An interactive session starts on an item now: in-progress, assigned to `interactive-session`, taken by
+    `session`. Unlike `take`, the item need not be ready, since Tiago picked it. It refuses a closed, deferred
+    or split item, and one another run or session is working on. A blocked item's open question is dropped:
+    Tiago is now working on it himself."""
+    def change(meta: dict) -> None:
+        state, taken_by = meta.get("state"), meta.get("takenBy")
+        if state in ("done", "deferred", "split"):
+            raise ItemError(f"item {meta.get('id')} is {state}; reopen it (or work on its parts) first")
+        if state == "in-progress" and taken_by not in (None, "", session):
+            raise ItemError(f"item {meta.get('id')} is in progress, taken by {taken_by}")
+        meta.update(state="in-progress", assignee=INTERACTIVE, takenBy=session, inbox=None, answered=None,
+                    resumeState=None, dispatchAfter=None, dispatchAttempts=None, dispatchDeferReason=None)
+    return update(issues_dir, item_id, change)
+
+
 def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | None = None) -> dict[str, str]:
     """`by` hands the item to agent `to`, to `back` (whoever handed it to `by`), or to `human` with the
     inbox entry that asks him. The item becomes ready for an agent and blocked for a human."""

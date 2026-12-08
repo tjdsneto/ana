@@ -285,6 +285,53 @@ def test_take_and_hand_over() -> None:
         check(out.returncode == 1 and "--as" in out.stderr, f"no actor not refused: {out}")
 
 
+def test_interactive_start() -> None:
+    """A session Tiago drives starts on any open item, holds it as interactive-session, and keeps runs off it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        for n, state in (("1", "backlog"), ("2", "done"), ("3", "split"), ("5", "ready")):
+            (d / f"000{n}-x.md").write_text(ana_items.dump({"id": f"000{n}", "title": "X", "state": state}, "\nbody kept\n"))
+
+        def refused(*args) -> str:
+            try:
+                ana_items.start(d, *args)
+            except ana_items.ItemError as err:
+                return err.message
+            fail(f"start{args} was not refused")
+
+        meta = ana_items.start(d, "1", "sess-a")
+        check((meta["state"], meta["assignee"], meta["takenBy"]) == ("in-progress", "interactive-session", "sess-a"),
+              f"start from backlog wrong: {meta}")
+        check("body kept" in (d / "0001-x.md").read_text(), "body lost")
+        check(ana_items.start(d, "1", "sess-a")["takenBy"] == "sess-a", "the same session could not start again")
+        check("taken by sess-a" in refused("1", "sess-b"), "a second session took a held item")
+        check("is done" in refused("2", "sess-a"), "a done item was started")
+        check("is split" in refused("3", "sess-a"), "a split item was started")
+        ana_items.start(d, "5", "sess-a")
+        try:
+            ana_items.take(d, "5", "worker", "run-1")
+            fail("the worker took an item a session holds")
+        except ana_items.ItemError as err:
+            check("not ready" in err.message, f"take refusal wrong: {err.message}")
+
+        (d / "0004-x.md").write_text(ana_items.dump({"id": "0004", "title": "X", "state": "blocked", "assignee": "human",
+                                                     "inbox": "ib-1", "resumeState": "ready"}, "\n"))
+        meta = ana_items.start(d, "4", "sess-a")
+        check("inbox" not in meta and "resumeState" not in meta, f"blocked question kept after start: {meta}")
+
+        # Through the command line: refused inside an autopilot run, session from the environment otherwise.
+        base = {k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_AGENT", "CLAUDE_CODE_SESSION_ID", "ANA_SESSION_ID")}
+        (d / "0006-y.md").write_text(ana_items.dump({"id": "0006", "title": "Y", "state": "backlog"}, "\n"))
+        run = {**base, "ANA_RUN_DIR": "/x/runs/20261126-1300-worker", "CLAUDE_CODE_SESSION_ID": "s"}
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "start", "6", "--dir", str(d)], env=run, capture_output=True, text=True)
+        check(out.returncode == 1 and "ana issue take" in out.stderr, f"start inside a run not refused: {out}")
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "start", "6", "--dir", str(d)], env=base, capture_output=True, text=True)
+        check(out.returncode == 1 and "--session" in out.stderr, f"start with no session not refused: {out}")
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "start", "6", "--dir", str(d)],
+                             env={**base, "CLAUDE_CODE_SESSION_ID": "sess-c"}, capture_output=True, text=True)
+        check(out.returncode == 0 and ana_items.read(d / "0006-y.md")["takenBy"] == "sess-c", f"cli start: {out}")
+
+
 def test_review_and_ship_path() -> None:
     """The assignee follows the state from the worker's finish to the shipper's queue."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -617,6 +664,7 @@ def main() -> None:
     test_index_keeps_hand_text()
     test_new_item_and_duplicates()
     test_take_and_hand_over()
+    test_interactive_start()
     test_review_and_ship_path()
     test_defer()
     test_split_and_close()

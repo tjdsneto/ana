@@ -11,6 +11,7 @@
   ana agent export <name> --baseline F [--select 1,3]         read-only: list the copy's changes; print chosen ones as a template patch
   ana agent set <name> <key> <value>                          set one frontmatter key on that agent's file
   ana issue take <id>                                         start on a ready item (in-progress, yours)
+  ana issue start <id>                                        interactive session: start on any open item now
   ana issue working <id>                                      record the issue this run is on, without taking it
   ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…]   hand it on; human needs the question's id
   ana issue review <id>                                       send an item you hold to review (assignee reviewer)
@@ -185,6 +186,19 @@ def cmd_take(args) -> int:
     meta = ana_items.take(issues_dir(args.dir), args.id, _as(args), run)
     _note_this_run(meta["id"])
     print(f"{meta['id']} taken by {meta['assignee']} (run {run}); state in-progress")
+    return 0
+
+
+def cmd_start(args) -> int:
+    """An interactive session starts on an item Tiago named, whatever its open state."""
+    if os.environ.get("ANA_RUN_DIR"):
+        raise ana_items.ItemError("ana issue start is for an interactive session; an autopilot run uses ana issue take")
+    session = args.session or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("ANA_SESSION_ID")
+    if not session:
+        raise ana_items.ItemError("name the session with --session <id> (no $CLAUDE_CODE_SESSION_ID here)")
+    meta = ana_items.start(issues_dir(args.dir), args.id, session)
+    ana_items.write_index(issues_dir(args.dir))
+    print(f"{meta['id']} in-progress, assigned to {meta['assignee']} (session {session})")
     return 0
 
 
@@ -1056,6 +1070,11 @@ def main() -> int:
     p.add_argument("--run", help="the run taking it (default: this autopilot run's folder name)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_take)
+    p = issue.add_parser("start", help="in an interactive session: start on an item now, whatever its open state (in-progress, interactive-session)")
+    p.add_argument("id")
+    p.add_argument("--session", help="the session taking it (default: $CLAUDE_CODE_SESSION_ID, else $ANA_SESSION_ID)")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_start)
     p = issue.add_parser("working", help="record the issue this run is on, without taking it")
     p.add_argument("id")
     p.add_argument("--dir", type=Path)
