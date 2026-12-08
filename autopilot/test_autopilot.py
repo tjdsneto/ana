@@ -187,6 +187,62 @@ def test_project_cap_and_disabled() -> None:
         check(core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True) == [], "disabled project ticked")
 
 
+def test_routes_by_assignee() -> None:
+    """0052: every item-triggered agent is started for the ready items assigned to it; the worker also for
+    unassigned ones; nobody for Tiago's or an interactive session's. Old routing keys still work, and warn."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {
+            "worker": {"triggerAssigned": "true", "takesUnassigned": "true"},
+            "reviewer": {"triggerAssigned": "true"},
+            "shipper": {"triggerAssigned": "true"},
+            "old-reviewer": {"triggerState": "review", "requiresMissing": "reviewVerdict"},
+        })
+        issues = root / ".ana" / "issues"
+
+        def item(number: str, **meta) -> Path:
+            path = issues / f"{number}-x.md"
+            path.write_text(core.ana_items.dump({"id": number, "title": "x", "state": "ready", **meta}, "\n"))
+            return path
+
+        def waiting(name: str) -> list[str]:
+            return [core.item_id(p) for p in core.agent_waiting(core.find_agent(registry, "proj", name))]
+
+        item("0001")
+        item("0002", assignee="worker")
+        item("0003", assignee="reviewer")
+        item("0004", assignee="shipper", reviewVerdict="pass", approved="2026-12-08", approvedBy="human")
+        item("0005", assignee="human", inbox="ib-1")
+        item("0006", state="in-progress", assignee="interactive-session", takenBy="sess")
+        item("0007", assignee="interactive-session")
+        item("0008", state="review")
+        item("0009", state="backlog")
+        item("0010", assignee="old-reviewer")
+        check(waiting("worker") == ["0001", "0002"], f"worker: {waiting('worker')}")
+        check(waiting("reviewer") == ["0003"], f"reviewer: {waiting('reviewer')}")
+        check(waiting("shipper") == ["0004"], f"shipper: {waiting('shipper')}")
+        check(waiting("old-reviewer") == ["0008", "0010"], f"old reviewer missed new or legacy items: {waiting('old-reviewer')}")
+
+        got = actions(core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True))
+        check(all(got.get(f"proj/{n}") in ("fire", "wait") for n in ("worker", "reviewer", "shipper", "old-reviewer")),
+              f"an agent with an item was skipped: {got}")
+        for number in ("0001", "0002", "0003", "0004", "0008", "0010"):
+            (issues / f"{number}-x.md").unlink()
+        got = core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True)
+        check(all(d.action == "skip" for d in got), f"an agent fired for Tiago's or a session's item: {got}")
+        check(any("or unassigned" in d.reason for d in got if d.agent == "proj/worker"), f"worker skip reason: {got}")
+
+        worker = core.find_agent(registry, "proj", "worker")
+        try:
+            core.pinned_items(worker, "0005")
+            fail("a pin on Tiago's item was accepted")
+        except core.AutopilotError as err:
+            check("for human" in err.message and "assigned to worker or unassigned" in err.message, err.message)
+        check(core.routing_warnings(worker) == [], "a warning for the new routing")
+        warned = core.routing_warnings(core.find_agent(registry, "proj", "old-reviewer"))
+        check(warned and "triggerState, requiresMissing" in warned[0], f"old keys not warned: {warned}")
+
+
 def test_requires_ready_and_broken_agent() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -3116,6 +3172,7 @@ def main() -> None:
     test_tick_schedule_and_capacity()
     test_project_cap_and_disabled()
     test_requires_ready_and_broken_agent()
+    test_routes_by_assignee()
     test_item_trigger()
     test_item_field_checks()
     test_dispatch_after_waiting()

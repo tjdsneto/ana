@@ -828,11 +828,14 @@ def cmd_dispatch_test(args) -> int:
     settings = autopilot_core.project_settings(agent.root)
     rows = autopilot_core.diagnose_launch(config, state, agent, settings, datetime.now())
     _annotate_catalog(rows)
+    warnings = autopilot_core.routing_warnings(agent)
     if args.json:
-        print(json.dumps({"project": args.project, "agent": args.agent, "candidates": rows},
+        print(json.dumps({"project": args.project, "agent": args.agent, "candidates": rows, "warnings": warnings},
                          ensure_ascii=False, indent=2))
     else:
         print(_format_diagnosis(agent, rows))
+        for warning in warnings:
+            print(f"warning: {warning}")
     return 0
 
 

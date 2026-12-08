@@ -157,8 +157,8 @@ def registry_projects(registry: Path) -> list[tuple[str, Path]]:
 # written for a newer daemon (say, a gate this one does not know) must not run with the gate dropped.
 AGENT_KEYS = {
     "name", "description", "enabled", "essential", "engine", "model", "fallbacks", "allowedTools", "editClaudeFolders",
-    "devEnv", "mayMerge", "triggerSchedule", "triggerState", "triggerAssigned", "requiresState", "requiresMissing",
-    "requiresFields", "retries",
+    "devEnv", "mayMerge", "triggerSchedule", "triggerState", "triggerAssigned", "takesUnassigned", "requiresState",
+    "requiresMissing", "requiresFields", "retries",
 }
 
 
@@ -443,6 +443,38 @@ def waiting_items(root: Path, state: str, missing: str | None = None, present: s
         return []
 
 
+# The routing keys from before the ready + assignee model (0052). An agent that still has one is routed
+# through the compatibility path in `agent_waiting` for one release, and `ana dispatch test` warns.
+ROUTING_COMPAT_KEYS = ("triggerState", "requiresFields", "requiresMissing")
+
+
+def routing_warnings(agent: "Agent") -> list[str]:
+    keys = [key for key in ROUTING_COMPAT_KEYS if agent.meta.get(key)]
+    if not keys:
+        return []
+    return [f"{', '.join(keys)}: routing from before the ready + assignee model, read for one release only; "
+            "use triggerAssigned: true (with takesUnassigned: true on the worker)"]
+
+
+def agent_waiting(agent: "Agent", now: datetime | None = None) -> list[Path]:
+    """The items an item-triggered agent is started for: the ready ones assigned to it, and with
+    `takesUnassigned` the unassigned ones too. No agent is started for an item assigned to `human` or
+    `interactive-session`.
+
+    Compatibility path, for an agent file that still has `triggerState`: the items its old filters match
+    (`requiresFields`, `requiresMissing`; a legacy state such as `review` in a project not yet migrated),
+    plus the ready ones assigned to it that pass the same filters, which is where the reviewer's and the
+    shipper's items are now."""
+    root, name = agent.root, agent.name
+    wanted = agent.meta.get("triggerState")
+    if wanted:
+        missing, present = agent.meta.get("requiresMissing"), agent.meta.get("requiresFields")
+        old = waiting_items(root, wanted, missing, present, name, now=now)
+        new = [] if wanted == "ready" else waiting_items(root, "ready", missing, present, name, assigned_only=True, now=now)
+        return sorted(set(old) | set(new))
+    return waiting_items(root, "ready", agent=name, assigned_only=not agent.flag("takesUnassigned"), now=now)
+
+
 def has_waiting_item(root: Path, state: str, missing: str | None = None, present: str | None = None,
                      agent: str | None = None, now: datetime | None = None) -> bool:
     return bool(waiting_items(root, state, missing, present, agent, now=now))
@@ -479,32 +511,16 @@ def pinned_items(agent: Agent, issue_id: str, now: datetime | None = None) -> li
         raise AutopilotError(err.message) from err
     meta = ana_items.read(path)
     iid = item_id(path)
-    if agent.meta.get("triggerState"):
-        wanted = agent.meta["triggerState"]
-        missing = agent.meta.get("requiresMissing")
-        present = agent.meta.get("requiresFields")
-        if dispatch_deferred(meta, now):
-            raise AutopilotError(f"--issue {iid}: dispatchAfter is still in the future")
-        if not item_matches(meta, wanted, missing, present, agent.name):
-            bits = [f"state {wanted}"]
-            if missing:
-                bits.append(f"without {missing}")
-            if present:
-                bits.append(f"with {present}")
-            if wanted == "ready":
-                bits.append(f"assignee {agent.name} or unassigned")
-            raise AutopilotError(f"--issue {iid}: not waiting for {agent.name} ({', '.join(bits)})")
-    elif agent.flag("triggerAssigned"):
-        if not item_matches(meta, "ready", agent=agent.name, assigned_only=True):
-            raise AutopilotError(
-                f"--issue {iid}: not a ready item assigned to {agent.name}"
-            )
-        if dispatch_deferred(meta, now):
-            raise AutopilotError(f"--issue {iid}: dispatchAfter is still in the future")
-    else:
+    if not (agent.meta.get("triggerState") or agent.flag("triggerAssigned")):
         raise AutopilotError(
-            f"{agent.key} is not item-triggered; --issue needs triggerState or triggerAssigned"
+            f"{agent.key} is not item-triggered; --issue needs triggerAssigned (or the older triggerState)"
         )
+    if dispatch_deferred(meta, now):
+        raise AutopilotError(f"--issue {iid}: dispatchAfter is still in the future")
+    if path not in agent_waiting(agent, now):
+        whose = f"assigned to {agent.name}" + (" or unassigned" if agent.flag("takesUnassigned") else "")
+        raise AutopilotError(f"--issue {iid}: not waiting for {agent.name} (it is {meta['state']} for "
+                             f"{meta.get('assignee') or 'nobody'}; it needs to be ready, {whose})")
     return [iid]
 
 
@@ -2126,12 +2142,8 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
     With `assigned` (an agent with `triggerAssigned`), the items are the ready ones assigned to it, and its
     schedule is its own, not a retry: it is left to the caller.
     """
-    if assigned:
-        wanted = "ready"
-        waiting = waiting_items(agent.root, wanted, agent=agent.name, assigned_only=True, now=now)
-    else:
-        wanted = agent.meta["triggerState"]
-        waiting = waiting_items(agent.root, wanted, agent.meta.get("requiresMissing"), agent.meta.get("requiresFields"), agent.name, now=now)
+    wanted = "ready" if assigned else agent.meta["triggerState"]
+    waiting = agent_waiting(agent, now)
     last_fired = state.setdefault("lastFired", {})
     retry_due = None
     if agent.cron is not None and not assigned:
@@ -2150,7 +2162,8 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
         conditions = [f"with {agent.meta['requiresFields']}"] if agent.meta.get("requiresFields") else []
         conditions += [f"without {agent.meta['requiresMissing']}"] if agent.meta.get("requiresMissing") else []
         if assigned:
-            return Decision(agent.key, "skip", "no ready item assigned to it")
+            unassigned = " or unassigned" if agent.flag("takesUnassigned") else ""
+            return Decision(agent.key, "skip", f"no ready item assigned to it{unassigned}")
         return Decision(agent.key, "skip", " ".join([f"no item in state {wanted}", *conditions]))
     count = f"{len(waiting)} {wanted} {'item' if len(waiting) == 1 else 'items'}" + (" assigned to it" if assigned else "")
     if running:
