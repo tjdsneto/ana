@@ -31,7 +31,7 @@ Then write what you changed under `## Hand-back (YYYY-MM-DD)` and `ana issue han
 
 ## Weekly visit
 
-Read the project's `CLAUDE.md`, `.ana/issues/index.md`, and every open item (state not `done` or `deferred`); read a deferred one only when an open one depends on it. Use the history (`git log`) to see what landed recently, so you do not plan work that is already done. For each open item, decide:
+Read the project's `CLAUDE.md`, `.ana/issues/index.md`, and every open item (not in `closed/`); read a closed one (`closedAs: deferred` for work set aside) only when an open one depends on it. Use the history (`git log`) to see what landed recently, so you do not plan work that is already done. For each open item, decide:
 
 1. **Readiness:** could an agent do it without asking Tiago? If not, write the questions that would make it ready.
 2. **Value:** what it buys, and why now or why not now, tied to problems the project keeps having (recurring themes across items, `.ana/learnings.md`, `.ana/mistakes.json`).

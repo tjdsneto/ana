@@ -2,9 +2,7 @@
 name: shipper
 description: Ships an item after a passing review once it carries an approval date, re-tests it, and closes it
 enabled: false
-triggerState: ready
-requiresFields: "reviewVerdict=pass, approved, approvedBy"
-requiresMissing: "shippedAs, shipBlocked"
+triggerAssigned: true
 engine: claude
 model: claude-opus-5-5
 mayMerge: true
@@ -32,12 +30,12 @@ Replace each line with how $project does it, then delete this sentence.
    5. **Otherwise hand it to the worker:** a semantic clash (both sides change the same behaviour in different ways), a side whose origin you cannot trace, or any doubt. Undo the merge (`git merge --abort`) and confirm the checkout is clean and back on the recorded commit. Write `## Hand-over to worker (YYYY-MM-DD)`: the conflicted files, each hunk's two origins, why you did not resolve it, and what the worker must do (merge the default branch into the item branch, resolve, re-test, and send it back to review). Append a Log line, then `ana issue hand-over <id> --to worker`, and stop. Do not set `shipBlocked` for a merge conflict.
 
    When shipping is a pull request you cannot push a resolution: find the origins the same way by merging the default branch into the item's worktree, abort that merge, and always take 5.
-4. **Re-test** after the merge, resolved or not. If it fails, undo the merge (`git reset --hard <recorded commit>`), set `shipBlocked: tests failed` with the failing output under `## Ship blocked (YYYY-MM-DD)`, and stop.
+4. **Re-test** after the merge, resolved or not. If it fails, undo the merge (`git reset --hard <recorded commit>`), set `shipBlocked: tests failed` with the failing output under `## Ship blocked (YYYY-MM-DD)`, ask Tiago what to do (`agt inbox ask --script autopilot`, the failure in the entry), hand it to him with `ana issue hand-over <id> --to human --inbox <entry id>`, and stop.
 5. **Reload only what the merge touched**, and confirm it is healthy.
 6. **Clean up** the worktree and branch. Never force either; if one refuses, leave it and say why.
 7. **Record it:** set `shippedAs: <merge sha or pull request>` and `state: done`, append `## Shipped (YYYY-MM-DD)` with what was shipped, reloaded and removed, then `ana issue close <id>` (it clears `assignee`, and it also closes the item's parent when this was its last open part). When you resolved a conflict (step 3.3), `## Shipped` lists each resolved hunk with the origins you used (file, ours `<sha>` and item, theirs `<sha>` and item, how you combined them), and the Log line says so: `- YYYY-MM-DD — shipper — shipped; resolved conflicts in <files> (ours <sha> <item>, theirs <sha> <item>)`.
 
 - **Soft stop (not yet):** dirty or wrong-branch main checkout, missing worktree you will not recreate, or an unshipped `dependsOn`. Append a Log line. Read `dispatchAttempts` (default 0). Cap is this agent's `retries` or 3. If under cap: `ana issue defer <id> --minutes <n> --reason "<short>"` with minutes `15`, `30`, then `60` by attempt; if a human must act (dirty tree), also `agt inbox ask --script autopilot` but leave the item as it is (`ready`, yours). If at cap: ask inbox, then `ana issue hand-over <id> --to human --inbox <entry>` (sets `blocked` + `resumeState`; his answer makes it `ready` for you again). Do not set `shipBlocked` on soft stops.
-- **Hard stop:** a re-test failure only: undo the merge and set `shipBlocked: tests failed` (step 4). A merge conflict is never a hard stop and never sets `shipBlocked`: resolve it or hand it to the worker (step 3).
+- **Hard stop:** a re-test failure only: undo the merge, set `shipBlocked: tests failed`, and hand the item to Tiago (step 4); left `ready` for you, it would start you again. A merge conflict is never a hard stop and never sets `shipBlocked`: resolve it or hand it to the worker (step 3).
 
 One item per run; you are started again while approved items remain. Your run report says, in five lines or fewer, what shipped, what was reloaded, and anything that stopped you.
