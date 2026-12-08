@@ -120,15 +120,15 @@ def antigravity_tools(agent: core.Agent) -> list[str]:
 
 
 def render_antigravity(agent: core.Agent) -> str:
-    """Antigravity's custom agent: a folder per agent, YAML frontmatter, the role under an H1. `subagent: true`
-    keeps it dispatchable while `mainAgent: false` keeps it out of the session's own agent picker. Antigravity
-    reads no `.claude/rules`, so the boundaries are pasted in like Codex's."""
+    """Antigravity's custom agent: a folder per agent, YAML frontmatter, the role under an H1. Both
+    `subagent: true` and `mainAgent: true`, so it is dispatchable and can also start a session as itself.
+    Antigravity reads no `.claude/rules`, so the boundaries are pasted in like Codex's."""
     return "\n".join([
         "---",
         f"name: {agent.name}",
         f"description: {description(agent)}",
         "subagent: true",
-        "mainAgent: false",
+        "mainAgent: true",
         f"tools: [{', '.join(antigravity_tools(agent))}]",
         "---",
         "",

@@ -1952,7 +1952,7 @@ def test_subagents() -> None:
         check((root / ".codex" / "agents" / "worker.toml").is_file(), "worker missing from codex")
         agy = (root / ".agents" / "agents" / "project-manager" / "agent.md").read_text()
         meta, body = core.ana_items.parse(agy)
-        check(meta["name"] == "project-manager" and meta["subagent"] == "true" and meta["mainAgent"] == "false",
+        check(meta["name"] == "project-manager" and meta["subagent"] == "true" and meta["mainAgent"] == "true",
               f"antigravity agent frontmatter wrong: {meta}")
         check(meta["tools"] == "[read_file, edit_file, run_command, manage_task]", f"antigravity tools wrong: {meta.get('tools')}")
         check("- Never push." in body and ".claude/rules/ana.md" not in body and "do the project-manager job" in body,

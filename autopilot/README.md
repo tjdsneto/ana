@@ -111,7 +111,7 @@ Every agent is also installed wherever a chat session in its project can dispatc
 
 - `.claude/agents/<name>.md` — Claude Code, and Cursor, which reads that folder too.
 - `.codex/agents/<name>.toml` — Codex (`name`, `description`, `developer_instructions`).
-- `.agents/agents/<name>/agent.md` — Antigravity, which lists it as a custom subagent (`subagent: true`) without offering it as a session's own agent (`mainAgent: false`).
+- `.agents/agents/<name>/agent.md` — Antigravity, which lists it as a custom subagent (`subagent: true`) and lets it start a session as itself (`mainAgent: true`).
 - `.dsh/skills/<name>/SKILL.md` — DeepSeek Harness, which has no project-level agent files: a session takes the role by loading the skill, or hands that text to a subagent it starts.
 
 Each holds the chat preamble (`preamble-chat.md`: boundaries, where mistakes and learnings are, where kept documents go, and that its final message is its report) followed by the agent's prompt under "Your role". Codex, Antigravity and DeepSeek Harness have the boundaries pasted in; the Claude file relies on `.claude/rules/ana.md` (see Boundaries). Claude and Codex were each checked to list all four am-videos agents (2026-11-25); Cursor was not checked.
