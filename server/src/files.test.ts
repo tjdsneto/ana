@@ -105,6 +105,18 @@ describe("readAgents", () => {
 		expect(worker).toMatchObject({ name: "worker", enabled: false, problem: "empty prompt" })
 	})
 
+	it("reads an agent's routing: assigned items, unassigned ones, or the older trigger", () => {
+		const p = project()
+		for (const [name, meta] of [["worker", "triggerAssigned: true\ntakesUnassigned: true"], ["reviewer", "triggerAssigned: true"], ["old", "triggerState: review"]]) {
+			mkdirSync(join(p.path, ".ana", "agents", name!), { recursive: true })
+			writeFileSync(join(p.path, ".ana", "agents", name!, "agent.md"), `---\nname: ${name}\n${meta}\n---\n\ndo it\n`)
+		}
+		const byName = Object.fromEntries(readAgents(p).map((a) => [a.name, a]))
+		expect(byName.worker).toMatchObject({ triggerAssigned: true, takesUnassigned: true, triggerState: null })
+		expect(byName.reviewer).toMatchObject({ triggerAssigned: true, takesUnassigned: false })
+		expect(byName.old).toMatchObject({ triggerAssigned: false, triggerState: "review" })
+	})
+
 	it("reads an agent's prompt and the other files in its folder", () => {
 		const p = project()
 		mkdirSync(join(p.path, ".ana", "agents", "reviewer"), { recursive: true })
@@ -138,7 +150,7 @@ describe("readProjectInfo", () => {
 		writeFileSync(join(p.path, ".ana", "agents", "off", "agent.md"), "---\nname: off\nenabled: false\n---\nx\n")
 		mkdirSync(join(p.path, ".ana", "issues"))
 		writeFileSync(join(p.path, ".ana", "issues", "0001-a.md"), '---\nid: "0001"\nstate: ready\n---\n')
-		writeFileSync(join(p.path, ".ana", "issues", "0002-b.md"), '---\nid: "0002"\nstate: ready\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0002-b.md"), '---\nid: "0002"\nstate: ready\nassignee: human\ninbox: ib-1\n---\n')
 		writeFileSync(join(p.path, ".ana", "issues", "closed-0003-c.md"), '---\nid: "0003"\nstate: done\n---\n')
 		mkdirSync(join(p.path, ".ana", "issues", "closed"))
 		writeFileSync(join(p.path, ".ana", "issues", "closed", "0004-d.md"), '---\nid: "0004"\nstate: done\n---\n')
@@ -148,6 +160,7 @@ describe("readProjectInfo", () => {
 		expect(info.autopilot).toEqual({ enabled: true, maxAgents: 2 })
 		expect(info.agents).toEqual({ total: 2, on: 1, broken: 0 })
 		expect(info.items).toEqual({ ready: 2, done: 2 })
+		expect(info.forTiago).toBe(1)
 		expect(info.boundaries).toBe(false)
 		expect(info.rulesFile).toBe(false)
 		const slot = (id: string) => info.layer.slots.find((s) => s.id === id)
@@ -223,12 +236,15 @@ describe("readProjectDetail", () => {
 		writeFileSync(join(p.path, ".ana", "issues", "deferred-0002-later.md"), '---\nid: "0002"\ntitle: "Later"\nstate: deferred\n---\n\nwait\n')
 		mkdirSync(join(p.path, ".ana", "issues", "closed"))
 		writeFileSync(join(p.path, ".ana", "issues", "closed", "0003-shipped.md"), '---\nid: "0003"\ntitle: "Shipped"\nstate: done\n---\n\nDone.\n')
+		writeFileSync(join(p.path, ".ana", "issues", "closed", "0004-set-aside.md"), '---\nid: "0004"\ntitle: "Set aside"\nstate: done\nclosedAs: deferred\n---\n\nNot now.\n')
 		const index = readIssueIndex(p)
 		expect(index.map((i) => [i.id, i.closed, i.file])).toEqual([
 			["0001", false, "0001-open.md"],
 			["0002", true, "deferred-0002-later.md"],
 			["0003", true, "closed/0003-shipped.md"],
+			["0004", true, "closed/0004-set-aside.md"],
 		])
+		expect(index[3]?.meta.closedAs).toBe("deferred")
 		expect(index[0]?.meta).toMatchObject({ assignee: "worker", severity: "high" })
 		const open = readIssueDetail(p, "0001")
 		expect(open).toMatchObject({ id: "0001", closed: false, file: "0001-open.md" })

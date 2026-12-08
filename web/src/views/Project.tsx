@@ -46,11 +46,23 @@ function noteDateLabel(name: string): string {
 	return date.toLocaleDateString(undefined, { weekday: "short", year: "numeric", month: "short", day: "numeric" })
 }
 
-function stateBadge(state: string): string {
+// Whose turn the item is shows on its badge: a ready item assigned to human waits on Tiago, and a closed one
+// says how it closed when that was not as completed.
+function stateBadge(meta: Record<string, string>): string {
+	const state = meta.state ?? ""
+	if ((state === "ready" && meta.assignee === "human") || state === "blocked") return "badge-failed"
 	if (state === "ready" || state === "in-progress" || state === "review") return "badge-running"
-	if (state === "blocked") return "badge-failed"
 	if (state === "done") return "badge-finished"
 	return "badge-muted"
+}
+
+function stateLabel(meta: Record<string, string>): string {
+	const state = meta.state ?? "unknown"
+	if (state === "ready" && meta.assignee === "human") return "for you"
+	if (state === "ready" && meta.assignee) return `ready · ${meta.assignee}`
+	if (state === "in-progress" && meta.assignee) return `in progress · ${meta.assignee}`
+	if (state === "done" && meta.closedAs && meta.closedAs !== "completed") return `done · ${meta.closedAs}`
+	return state
 }
 
 function IssuesPane({ project, name, focusId }: { project: ProjectDetail; name: string; focusId?: string }) {
@@ -124,7 +136,7 @@ function IssuesPane({ project, name, focusId }: { project: ProjectDetail; name: 
 									<span className="row-sub mono">{item.file}</span>
 								</span>
 								<span className="row-side">
-									<span className={`badge ${stateBadge(item.meta.state ?? "")}`}>{item.meta.state ?? "unknown"}</span>
+									<span className={`badge ${stateBadge(item.meta)}`}>{stateLabel(item.meta)}</span>
 									{item.meta.priority && <span className="muted small num">P{item.meta.priority}</span>}
 								</span>
 							</a>
@@ -155,7 +167,7 @@ function IssuePane({ name, issueId }: { name: string; issueId: string }) {
 					<h2>{item.meta.title ?? item.file}</h2>
 					<p className="muted mono">{item.file}{item.closed ? " · closed" : ""}</p>
 				</div>
-				{item.meta.state && <span className={`badge ${stateBadge(item.meta.state)}`}>{item.meta.state}</span>}
+				{item.meta.state && <span className={`badge ${stateBadge(item.meta)}`}>{stateLabel(item.meta)}</span>}
 			</header>
 			{props.length > 0 && (
 				<dl className="facts facts-wide">

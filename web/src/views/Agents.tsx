@@ -45,11 +45,17 @@ export function Agents() {
 											{!a.enabled && <div className="muted small">Off because its <code>agent.md</code> says <code>enabled: false</code>. Delete that line to turn it on.</div>}
 										</td>
 										<td data-label="Runs when">
-											{a.triggerState ? (
+											{a.triggerAssigned && !a.triggerState ? (
+												<div>
+													<div>a ready item is assigned to it{a.takesUnassigned && <span className="muted"> or has no assignee</span>}</div>
+													{a.schedule && <div className="muted small">and on its own schedule, <span className="mono">{a.schedule}</span></div>}
+												</div>
+											) : a.triggerState ? (
 												<div>
 													<div>
 														a {a.triggerState} item is waiting{a.requiresFields && <span className="muted"> with {a.requiresFields}</span>}{a.requiresMissing && <span className="muted"> without {a.requiresMissing}</span>}
 													</div>
+													<div className="muted small">older routing, read for one release: move it to <code>triggerAssigned: true</code></div>
 													{a.schedule && <div className="muted small">retries unchanged items on <span className="mono">{a.schedule}</span></div>}
 												</div>
 											) : a.schedule ? (

@@ -206,6 +206,10 @@ export function readRunDetail(project: Project, name: string): RunDetail | null 
 	}
 }
 
+function isTrue(value: string | undefined): boolean {
+	return ["true", "yes", "1"].includes((value ?? "").toLowerCase())
+}
+
 export interface AgentInfo {
 	project: string
 	name: string
@@ -215,6 +219,10 @@ export interface AgentInfo {
 	enabled: boolean
 	essential: boolean
 	requiresState: string | null
+	// Runs for the ready items assigned to it (and, with takesUnassigned, the unassigned ones).
+	triggerAssigned: boolean
+	takesUnassigned: boolean
+	// Routing from before the ready + assignee model, read by the daemon for one release.
 	triggerState: string | null
 	requiresMissing: string | null
 	requiresFields: string | null
@@ -273,8 +281,10 @@ export function readAgents(project: Project): AgentInfo[] {
 			schedule: meta.triggerSchedule ?? null,
 			model: meta.model ?? null,
 			enabled: (meta.enabled ?? "true").toLowerCase() !== "false",
-			essential: ["true", "yes", "1"].includes((meta.essential ?? "").toLowerCase()),
+			essential: isTrue(meta.essential),
 			requiresState: meta.requiresState ?? null,
+			triggerAssigned: isTrue(meta.triggerAssigned),
+			takesUnassigned: isTrue(meta.takesUnassigned),
 			triggerState: meta.triggerState ?? null,
 			requiresMissing: meta.requiresMissing ?? null,
 			requiresFields: meta.requiresFields ?? null,
@@ -366,6 +376,8 @@ export interface ProjectInfo {
 	autopilot: { enabled: boolean; maxAgents: number | null }
 	agents: { total: number; on: number; broken: number }
 	items: Record<string, number>
+	// Open items whose turn is Tiago's: ready and assigned to human.
+	forTiago: number
 	boundaries: boolean
 	rulesFile: boolean
 	layer: AnaLayer
@@ -485,14 +497,17 @@ export function readProjectInfo(project: Project): ProjectInfo {
 	const settings = readJson<{ autopilot?: { enabled?: boolean; maxAgents?: number } }>(join(ana, "settings.json"), {})
 	const agents = readAgents(project)
 	const items: Record<string, number> = {}
+	let forTiago = 0
 	const issues = join(ana, "issues")
 	const files = [
 		...itemFiles(issues).map((f) => join(issues, f)),
 		...itemFiles(join(issues, "closed")).map((f) => join(issues, "closed", f)),
 	]
 	for (const file of files) {
-		const state = parseFrontmatter(readText(file) ?? "").meta.state ?? "unknown"
+		const meta = parseFrontmatter(readText(file) ?? "").meta
+		const state = meta.state ?? "unknown"
 		items[state] = (items[state] ?? 0) + 1
+		if (state === "ready" && meta.assignee === "human") forTiago += 1
 	}
 	const agentCount = agents.length
 	const openIssues = Object.entries(items)
@@ -503,6 +518,7 @@ export function readProjectInfo(project: Project): ProjectInfo {
 		autopilot: { enabled: settings.autopilot?.enabled === true, maxAgents: settings.autopilot?.maxAgents ?? null },
 		agents: { total: agentCount, on: agents.filter((a) => a.enabled && !a.problem).length, broken: agents.filter((a) => a.problem).length },
 		items,
+		forTiago,
 		boundaries: existsSync(join(ana, "boundaries.md")),
 		rulesFile: existsSync(join(project.path, ".claude", "rules", "ana.md")),
 		layer: readAnaLayer(ana, { openIssues, agents: agentCount }),
@@ -625,7 +641,9 @@ function readProseDir(dir: string, cap: number, newestFirst: boolean): { files: 
 	}
 }
 
-const STATE_ORDER = ["ready", "in-progress", "review", "blocked", "split", "backlog", "proposed", "deferred", "done"]
+// The open states in the order work moves through them, then the states from before the ready + assignee
+// model (still read until a project is migrated), then closed.
+const STATE_ORDER = ["ready", "in-progress", "split", "backlog", "review", "blocked", "proposed", "deferred", "done"]
 
 function idFromIssueFile(file: string): string {
 	const base = file.replace(/^closed-|^deferred-/, "")

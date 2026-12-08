@@ -81,6 +81,8 @@ export interface AgentRow {
 	enabled: boolean
 	essential: boolean
 	requiresState: string | null
+	triggerAssigned: boolean
+	takesUnassigned: boolean
 	triggerState: string | null
 	requiresMissing: string | null
 	requiresFields: string | null
@@ -114,6 +116,7 @@ export interface ProjectRow {
 	autopilot: { enabled: boolean; maxAgents: number | null }
 	agents: { total: number; on: number; broken: number }
 	items: Record<string, number>
+	forTiago: number
 	boundaries: boolean
 	rulesFile: boolean
 	layer: { slots: AnaSlot[]; extra: AnaNode[] }
