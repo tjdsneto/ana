@@ -214,10 +214,59 @@ def _fields(spec: str | None) -> list[str]:
 # the boundaries from the project's rules file. `deepseek` is `claude-deepseek`, Claude Code on DeepSeek's API.
 CLAUDE_FAMILY = frozenset({"claude", "deepseek"})
 
+# Another name for the same harness, so an agent file may say `antigravity` or `deepseek-harness`.
+ENGINE_ALIASES = {"antigravity": "agy", "deepseek-harness": "dsh"}
+
+
+def normalize_engine(name: str | None) -> str:
+    key = (name or "claude").strip().lower()
+    return ENGINE_ALIASES.get(key, key)
+
+
+_DSH_ROUTE: dict = {}
+
+
+def dsh_route(config: dict) -> dict:
+    """The headless profile's default route ({provider, model}), read once from `dsh --dump-config`.
+
+    DeepSeek Harness pins a model per session; a run overrides the profile's `agent-default-model` entry
+    with a patch, and that entry requires a provider as well as a model. The provider is whatever the
+    profile routes by default, so an agent names only the model.
+    """
+    import subprocess
+
+    if _DSH_ROUTE:
+        return _DSH_ROUTE
+    base = [str(part) for part in config.get("engines", {}).get("dsh") or ["dsh"]]
+    binary = resolve_tool(base[0])
+    try:
+        out = subprocess.run([binary, "--profile", "headless", "--dump-config"],
+                             capture_output=True, text=True, timeout=60)
+        lines = out.stdout.splitlines() if out.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired):
+        lines = []
+    provider = model = None
+    for i, line in enumerate(lines):
+        if line.strip() != "- id: agent-default-model":
+            continue
+        for row in lines[i + 1:]:
+            if row.startswith("- id:") or row.startswith("# =="):
+                break
+            key, _, value = row.strip().partition(":")
+            if key == "provider" and value.strip():
+                provider = value.strip()
+            elif key == "model" and value.strip():
+                model = value.strip()
+        break
+    if current := {"provider": provider, "model": model} if provider else {}:
+        _DSH_ROUTE.update(current)
+        return _DSH_ROUTE
+    raise AutopilotError("dsh: could not read the headless profile's agent-default-model provider from `dsh --dump-config`")
+
 
 def agent_candidates(agent: Agent) -> list[tuple[str, str | None]]:
     """Primary (engine, model), then each fallback. A repeated pair is dropped. Model may be None."""
-    engine = agent.meta.get("engine") or "claude"
+    engine = normalize_engine(agent.meta.get("engine"))
     primary = (engine, agent.meta.get("model") or None)
     seen = {primary}
     out = [primary]
@@ -225,7 +274,7 @@ def agent_candidates(agent: Agent) -> list[tuple[str, str | None]]:
         eng, slash, model = entry.partition("/")
         if not slash or not eng or not model:
             continue
-        pair = (eng, model)
+        pair = (normalize_engine(eng), model)
         if pair in seen:
             continue
         seen.add(pair)
@@ -314,10 +363,6 @@ def diagnose_launch(config: dict, state: dict, agent: Agent, settings: dict, now
         resolved = resolve_tool(base[0]) if base else None
         row = {"engine": engine, "model": model, "key": key, "resolved": resolved,
                "pickable": False, "reason": ""}
-        if engine == "dsh":
-            row["reason"] = f"{key} has no ana adapter yet (native dsh integration is separate work)"
-            rows.append(row)
-            continue
         if engine not in config.get("engines", {}):
             row["reason"] = f"{key} engine not configured"
         elif allowed and engine not in allowed:
@@ -833,6 +878,9 @@ def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sle
 
 
 def _usage_dict(usage: dict, out: dict, turns, duration) -> dict:
+    duration_ms = out.get("duration_ms")
+    if duration_ms is None and out.get("duration_seconds") is not None:
+        duration_ms = round(float(out["duration_seconds"]) * 1000)
     return {
         "inputTokens": usage.get("input_tokens", 0),
         "cacheCreationTokens": usage.get("cache_creation_input_tokens", usage.get("cache_write_input_tokens", 0)),
@@ -840,8 +888,29 @@ def _usage_dict(usage: dict, out: dict, turns, duration) -> dict:
         "outputTokens": usage.get("output_tokens", 0),
         "costUsd": out.get("total_cost_usd", usage.get("cost_usd")),
         "turns": out.get("num_turns") if turns is None else turns,
-        "durationMs": out.get("duration_ms") if duration is None else duration,
+        "durationMs": duration_ms if duration is None else duration,
     }
+
+
+def _dsh_usage(text: str) -> dict | None:
+    """DeepSeek Harness writes newline-delimited events; the last step carries camelCase usage."""
+    usage, turns = None, 0
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("phase") == "turn_end":
+            turns += 1
+        if isinstance(row.get("usage"), dict):
+            usage = row["usage"]
+    if usage is None:
+        return None
+    return {"inputTokens": usage.get("inputTokens", 0), "cacheCreationTokens": usage.get("cacheWriteTokens", 0),
+            "cacheReadTokens": usage.get("cacheReadTokens", 0), "outputTokens": usage.get("outputTokens", 0),
+            "costUsd": None, "turns": turns or None, "durationMs": None}
 
 
 def run_usage(run_dir: Path) -> dict | None:
@@ -859,6 +928,10 @@ def run_usage(run_dir: Path) -> dict | None:
         out = None
     if isinstance(out, dict) and isinstance(out.get("usage"), dict):
         return _usage_dict(out["usage"], out, None, None)
+    if '"type":"session"' in text.replace(" ", "") or "\"type\": \"session\"" in text:
+        dsh = _dsh_usage(text)
+        if dsh is not None:
+            return dsh
     last, turns = None, 0
     for line in text.splitlines():
         try:
@@ -1075,6 +1148,11 @@ def note_agents_window(meta: dict, run: dict) -> None:
         if engine_id != str(launch_id):
             meta["engineSessionId"] = engine_id
         result = archive_codex_session(engine_id)
+    elif engine in ("agy", "dsh"):
+        engine_id = engine_session_id(run_dir, normalize_engine(engine))
+        if engine_id:
+            meta["engineSessionId"] = engine_id
+        result = f"skipped: engine {engine}"
     else:
         result = f"skipped: engine {engine}"
     if result != "skipped":
@@ -1137,10 +1215,50 @@ def engine_result(run_dir: Path) -> str:
     try:
         parsed = json.loads((run_dir / "output.json").read_text())
     except (OSError, json.JSONDecodeError, AttributeError):
-        return ""
+        return dsh_final_text(run_dir)
     if isinstance(parsed, dict):
-        return str(parsed.get("result") or "").strip()
+        return str(parsed.get("result") or parsed.get("response") or "").strip()
     return ""
+
+
+def dsh_final_text(run_dir: Path) -> str:
+    """The `final` event's text from a DeepSeek Harness run's newline-delimited output."""
+    try:
+        lines = (run_dir / "output.json").read_text().splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("type") == "final":
+            return str(row.get("text") or "").strip()
+    return ""
+
+
+def engine_session_id(run_dir: Path, engine: str) -> str | None:
+    """The session id the engine assigned: Antigravity's conversation id, or DSH's first event.
+
+    Claude's is the one ana chose; Codex and Cursor have their own readers.
+    """
+    try:
+        text = (run_dir / "output.json").read_text()
+    except OSError:
+        return None
+    if engine == "agy":
+        try:
+            return str(json.loads(text).get("conversation_id") or "") or None
+        except (json.JSONDecodeError, AttributeError):
+            return None
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("sessionId"):
+            return str(row["sessionId"])
+    return None
 
 
 def log_event(config: dict | None, event: dict) -> None:
@@ -1645,6 +1763,7 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
         engine, model = agent.meta.get("engine", "claude"), agent.meta.get("model")
     else:
         engine, model = choice
+    engine = normalize_engine(engine)
     base = [str(part) for part in config.get("engines", {}).get(engine) or []]
     if not base:
         raise AutopilotError(f"{agent.key}: engine {engine!r} is not configured")
@@ -1672,6 +1791,25 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
             cmd += ["--resume", session_id]
         if model:
             cmd += ["--model", model]
+        return cmd
+    if engine == "agy":
+        # Antigravity takes the prompt as the value of --print, so dispatch's shell appends it as an argument.
+        cmd = [*base, "--output-format", "json", "--dangerously-skip-permissions"]
+        if resume and session_id:
+            cmd += ["--conversation", session_id]
+        if model:
+            cmd += ["--model", model]
+        cmd += ["--print"]
+        return cmd
+    if engine == "dsh":
+        # The launcher's own flags (--profile, --patch) must precede the headless app's; `-` reads the task from stdin.
+        cmd = [base[0], "--profile", "headless", *base[1:]]
+        if model:
+            cmd += ["--patch", str(Path(run_dir) / "model.yml")]
+        cmd += ["--json", "--permission-mode", "danger-full-access", "--approval-policy", "never"]
+        if resume and session_id:
+            cmd += ["--session-id", session_id]
+        cmd += ["-"]
         return cmd
     cmd = [*base, "--resume" if resume else "--session-id", session_id]
     if model:
@@ -1721,8 +1859,10 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     run_dir.mkdir(parents=True, exist_ok=False)
     if role is None:
         role = agent.prompt if agent.prompt.endswith("\n") else agent.prompt + "\n"
-    # Codex and Cursor read one prompt on stdin. The preamble goes in front of the role; Claude gets it as a system prompt.
-    if engine in ("codex", "cursor"):
+    engine = normalize_engine(engine)
+    # Codex, Cursor, Antigravity and DeepSeek Harness have no system-prompt flag, so the preamble goes in
+    # front of the role. Claude gets it as a system prompt.
+    if engine in ("codex", "cursor", "agy", "dsh"):
         role = f"{run_context(agent, run_dir, items, engine=engine)}\n\n# Your role\n\n{role}"
     (run_dir / "prompt.md").write_text(role)
     meta = {**run, "engine": engine, "model": model, "command": cmd}
@@ -1731,7 +1871,20 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     # (Edit(.ana/**), Bash(git -C repo …)) against its cwd, so starting in the run folder denied every write.
     # The run files are addressed through the run folder ($0) instead. ANA_RUN_PID is this shell, which lives
     # exactly as long as the run: the pid `autopilot claim` hands dev-env.
-    shell = 'ANA_RUN_PID=$$; export ANA_RUN_PID; "$@" < "$0/prompt.md" > "$0/output.json" 2> "$0/stderr.log"; echo $? > "$0/exit_code"'
+    if engine == "dsh" and model:
+        # A DSH session picks its route per session; a patch pins this run's model on the profile's provider.
+        route = dsh_route(config)
+        (run_dir / "model.yml").write_text(
+            "- id: agent-default-model\n"
+            "  name: '@deepseek-ai/dsh-agent-default-model'\n"
+            "  config:\n"
+            f"    provider: {route['provider']}\n"
+            f"    model: {model}\n")
+    # Antigravity takes its prompt as an argument; every other engine reads it on stdin.
+    if engine == "agy":
+        shell = 'ANA_RUN_PID=$$; export ANA_RUN_PID; "$@" "$(cat "$0/prompt.md")" < /dev/null > "$0/output.json" 2> "$0/stderr.log"; echo $? > "$0/exit_code"'
+    else:
+        shell = 'ANA_RUN_PID=$$; export ANA_RUN_PID; "$@" < "$0/prompt.md" > "$0/output.json" 2> "$0/stderr.log"; echo $? > "$0/exit_code"'
     proc = subprocess.Popen(
         ["/bin/sh", "-c", shell, str(run_dir), *cmd],
         cwd=agent.root, env=guard_env(agent, session_id, run_dir, items), start_new_session=True,
@@ -1801,7 +1954,7 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
     """
     import subprocess
 
-    engine = agent.meta.get("engine", "claude")
+    engine = normalize_engine(agent.meta.get("engine"))
     found = latest_run(agent, engine=engine)
     if found is None:
         raise AutopilotError(f"{agent.key} has no run to ask about yet")
@@ -1816,6 +1969,8 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
             or cursor_session_id(previous_dir)
             or previous["sessionId"]
         )
+    elif engine in ("agy", "dsh"):
+        session_id = previous.get("engineSessionId") or previous["sessionId"]
     else:
         session_id = previous["sessionId"]
     run_dir = agent.root / ".ana" / "runs" / f"{now:%Y%m%d-%H%M%S}-{agent.name}"
@@ -1837,9 +1992,13 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
     })
     # Asked in the foreground: this process lives as long as the asked session, so it is the run's pid.
     env = {**guard_env(agent, session_id, run_dir), "ANA_RUN_PID": str(os.getpid())}
-    # Codex and Cursor have no system-prompt flag, so the ask context rides in front of the question. Claude gets it as a flag.
-    prompt = f"{ASK_CONTEXT}\n\n{question}" if engine in ("codex", "cursor") else question
-    proc = subprocess.run(cmd, cwd=agent.root, env=env, input=prompt, capture_output=True, text=True)
+    # Codex, Cursor, Antigravity and DeepSeek Harness have no system-prompt flag, so the ask context rides in
+    # front of the question. Antigravity takes the whole prompt as the value of --print, as an argument.
+    prompt = f"{ASK_CONTEXT}\n\n{question}" if engine in ("codex", "cursor", "agy", "dsh") else question
+    if engine == "agy":
+        proc = subprocess.run([*cmd, prompt], cwd=agent.root, env=env, capture_output=True, text=True)
+    else:
+        proc = subprocess.run(cmd, cwd=agent.root, env=env, input=prompt, capture_output=True, text=True)
     (run_dir / "output.json").write_text(proc.stdout)
     (run_dir / "stderr.log").write_text(proc.stderr)
     (run_dir / "exit_code").write_text(f"{proc.returncode}\n")

@@ -47,9 +47,18 @@
     ],
     "cursor": [
       "agent"
+    ],
+    "agy": [
+      "agy"
+    ],
+    "dsh": [
+      "dsh"
     ]
   },
-  "budget": ["agt", "budget"],
+  "budget": [
+    "agt",
+    "budget"
+  ],
   "inbox": [
     "agt",
     "inbox"

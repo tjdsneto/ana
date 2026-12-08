@@ -980,6 +980,91 @@ def test_try_again_reset() -> None:
           "the older resets phrase broke")
 
 
+def test_antigravity_and_dsh_engines() -> None:
+    """Antigravity takes the prompt as an argument of --print; DeepSeek Harness reads it on stdin and
+    takes its model from a profile patch. Both record the session id their engine assigned."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        agy = tmp / "fake-agy"
+        agy.write_text("#!" + sys.executable + "\n"
+                       "import json\n"
+                       "print(json.dumps({'conversation_id': 'conv-1', 'status': 'SUCCESS', 'response': 'OK-AGY',\n"
+                       "                  'num_turns': 1, 'duration_seconds': 1.5,\n"
+                       "                  'usage': {'input_tokens': 10, 'output_tokens': 2}}))\n")
+        agy.chmod(0o755)
+        dsh = tmp / "fake-dsh"
+        dsh.write_text("#!" + sys.executable + "\n"
+                       "import json, sys\n"
+                       "if '--dump-config' in sys.argv:\n"
+                       "    print(\"- id: agent-default-model\")\n"
+                       "    print(\"  name: '@deepseek-ai/dsh-agent-default-model'\")\n"
+                       "    print(\"  config:\")\n"
+                       "    print(\"    provider: deepseek-official\")\n"
+                       "    print(\"    model: deepseek-flash\")\n"
+                       "    sys.exit(0)\n"
+                       "sys.stdin.read()\n"
+                       "print(json.dumps({'type': 'session', 'sessionId': 'session-1', 'cwd': '/tmp'}))\n"
+                       "print(json.dumps({'type': 'status', 'phase': 'step_end', 'usage': {'inputTokens': 100, 'outputTokens': 5}}))\n"
+                       "print(json.dumps({'type': 'status', 'phase': 'turn_end', 'reason': {'kind': 'completed'}}))\n"
+                       "print(json.dumps({'type': 'final', 'sessionId': 'session-1', 'text': 'OK-DSH'}))\n")
+        dsh.chmod(0o755)
+        root, registry, config = make_world(tmp, {"worker": {"engine": "agy", "model": "gemini-4-hydrogen-low",
+                                                             "fallbacks": "antigravity/gemini-4-hydrogen-high",
+                                                             "_prompt": "do the work"}},
+                                             settings={"enabled": True, "maxAgents": 1, "engines": ["agy", "dsh"]})
+        config["engines"]["agy"] = [str(agy)]
+        config["engines"]["dsh"] = [str(dsh)]
+        core._DSH_ROUTE.clear()
+        agent = core.find_agent(registry, "proj", "worker")
+        check(core.agent_candidates(agent) == [("agy", "gemini-4-hydrogen-low"), ("agy", "gemini-4-hydrogen-high")],
+              f"engine alias not normalized: {core.agent_candidates(agent)}")
+
+        cmd = core.build_command(config, agent, "sid", tmp / "run", choice=("agy", "gemini-4-hydrogen-low"))
+        check(cmd[0] == str(agy) and cmd[-1] == "--print" and "--output-format" in cmd,
+              f"antigravity is not a scripted run: {cmd}")
+        check("--model" in cmd and cmd[cmd.index("--model") + 1] == "gemini-4-hydrogen-low", f"agy model wrong: {cmd}")
+        check("--dangerously-skip-permissions" in cmd and "--append-system-prompt" not in cmd,
+              f"antigravity flags wrong: {cmd}")
+
+        state = core.empty_state()
+        run = core.dispatch(config, state, agent, datetime.now(), "manual test", dry_run=False,
+                            choice=("agy", "gemini-4-hydrogen-low"))
+        run_dir = Path(run["runDir"])
+        for _ in range(50):
+            if (run_dir / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+        check((run_dir / "prompt.md").read_text().startswith("# You are an ana agent"), "agy prompt lost the preamble")
+        check(core.engine_result(run_dir) == "OK-AGY", f"agy result not read: {core.engine_result(run_dir)}")
+        usage = core.run_usage(run_dir)
+        check(usage and usage["inputTokens"] == 10 and usage["durationMs"] == 1500, f"agy usage wrong: {usage}")
+        check(core.engine_session_id(run_dir, "agy") == "conv-1", "agy conversation id not read")
+
+        # DeepSeek Harness: the model is pinned with a profile patch on the profile's own provider.
+        cmd = core.build_command(config, agent, "sid", tmp / "dsh-run", choice=("dsh", "deepseek-v4-pro"))
+        check(cmd[:3] == [str(dsh), "--profile", "headless"] and cmd[-1] == "-", f"dsh command wrong: {cmd}")
+        check("--patch" in cmd and cmd[cmd.index("--patch") + 1].endswith("model.yml"), f"dsh model not pinned: {cmd}")
+        check("--json" in cmd and cmd[cmd.index("--permission-mode") + 1] == "danger-full-access"
+              and cmd[cmd.index("--approval-policy") + 1] == "never", f"dsh permissions wrong: {cmd}")
+
+        run = core.dispatch(config, state, agent, datetime.now() + timedelta(seconds=2), "manual test", dry_run=False,
+                            choice=("dsh", "deepseek-v4-pro"))
+        run_dir = Path(run["runDir"])
+        for _ in range(50):
+            if (run_dir / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+        patch = (run_dir / "model.yml").read_text()
+        check("provider: deepseek-official" in patch and "model: deepseek-v4-pro" in patch, f"dsh patch wrong: {patch}")
+        check(core.engine_result(run_dir) == "OK-DSH", f"dsh result not read: {core.engine_result(run_dir)}")
+        usage = core.run_usage(run_dir)
+        check(usage and usage["inputTokens"] == 100 and usage["turns"] == 1, f"dsh usage wrong: {usage}")
+        check(core.engine_session_id(run_dir, "dsh") == "session-1", "dsh session id not read")
+        meta = core.load_json(run_dir / "meta.json", {})
+        core.note_agents_window(meta, {"runDir": str(run_dir), "sessionId": meta.get("sessionId")})
+        check(meta.get("engineSessionId") == "session-1", f"dsh session id not recorded: {meta}")
+        core._DSH_ROUTE.clear()
+
 def test_cursor_engine() -> None:
     """Cursor is `agent -p`: the model, no approval prompt, and the preamble on stdin with the role."""
     with tempfile.TemporaryDirectory() as t:
@@ -3037,6 +3122,7 @@ def main() -> None:
     test_window_failure_tries_the_next_model()
     test_exhausted_mark()
     test_try_again_reset()
+    test_antigravity_and_dsh_engines()
     test_cursor_engine()
     test_deepseek_engine()
     test_archive_agents_window()
