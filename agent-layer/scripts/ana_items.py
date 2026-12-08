@@ -411,6 +411,9 @@ def migrate_states(issues_dir: Path, dry: bool = False) -> list[str]:
     planned = []
     for path, meta in entries:
         change = migrated_state(meta)
+        if change and path.parent == issues_dir / CLOSED_DIR:
+            # Already closed: it stays closed, whatever open state it still names.
+            change = {"state": "done", "closedAs": "deferred" if meta["state"] == "deferred" else "completed"}
         closing = (change or {}).get("state") == "done" or (
             path.name.startswith("deferred-") and path.parent == issues_dir)
         if change is None and not closing:

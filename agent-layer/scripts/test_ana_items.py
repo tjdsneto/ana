@@ -350,11 +350,13 @@ def test_migrate_states() -> None:
         for name, meta in rows.items():
             (d / name).write_text(ana_items.dump({"id": name.split("-")[-2] if name.startswith("deferred-") else name[:4],
                                                   "title": "X", **meta}, "\nbody kept\n"))
+        (d / "closed").mkdir()
+        (d / "closed" / "0009-old.md").write_text(ana_items.dump({"id": "0009", "title": "X", "state": "review"}, "\n"))
         ana_items.write_index(d)
-        check(len(ana_items.legacy_problems(d)) == 7, f"legacy problems: {ana_items.legacy_problems(d)}")
+        check(len(ana_items.legacy_problems(d)) == 8, f"legacy problems: {ana_items.legacy_problems(d)}")
         before = {p.name: p.read_text() for p in d.glob("*.md")}
         preview = ana_items.migrate_states(d, dry=True)
-        check(len(preview) == 7 and {p.name: p.read_text() for p in d.glob("*.md")} == before, f"dry run wrote or missed: {preview}")
+        check(len(preview) == 8 and {p.name: p.read_text() for p in d.glob("*.md")} == before, f"dry run wrote or missed: {preview}")
 
         ana_items.migrate_states(d)
         got = {m["id"]: m for _, m in ana_items.items(d)}
@@ -369,6 +371,8 @@ def test_migrate_states() -> None:
             check((d / "closed" / name).is_file() and "body kept" in (d / "closed" / name).read_text(), f"{name} not in closed/")
         check(not list(d.glob("deferred-*")) and not (d / "0008-h.md").exists(), "a deferred file left open")
         check(got["0007"]["state"] == "backlog", "a current state changed")
+        check((got["0009"]["state"], got["0009"]["closedAs"]) == ("done", "completed") and (d / "closed" / "0009-old.md").is_file(),
+              f"a closed item reopened: {got['0009']}")
         check(ana_items.legacy_problems(d) == [] and ana_items.migrate_states(d) == [], "a second migration found work")
         check("done (deferred)" in (d / "index.md").read_text(), "index does not say closed as deferred")
 
