@@ -22,6 +22,20 @@ Read, when the file exists:
 
 Claude Code also injects the top mistakes through `inject-mistakes` at session start. Cursor and Codex do not, so the read above is what reaches them.
 
+### What "issue" means here
+
+`issueTracker` in `.ana/settings.json` says which tracker a bare "issue" names. `ana`: an ana issue in `.ana/issues/`, so "work on issue 52" means `.ana/issues/0052-…`, and Tiago does not have to say "ana issue". `github`: an issue on the `origin` GitHub repo. When the key is missing, a bare "issue" is an ana issue when `origin` is not a GitHub remote; when it is one, ask once which he means, and suggest setting the key. Set it in a project when Tiago says which tracker it uses; the rules file (`.claude/rules/ana.md`) then says it to every Claude session there.
+
+### Working on an issue in a session Tiago drives
+
+When Tiago, in a session he drives, asks to work on an ana issue, the session takes it and does the work itself:
+
+1. `ana issue start <id>`. The issue becomes `in-progress`, `assignee: interactive-session`, `takenBy` the session id (from `$CLAUDE_CODE_SESSION_ID`; pass `--session <id>` elsewhere), whatever open state it was in, so no autopilot run picks it up meanwhile. Do not mark it `ready`: that hands it to the worker. Add a `## Log` line saying it was taken in an interactive session.
+2. Do the work in the session.
+3. When it is finished, close it (`ana issue close <id>`), or send it to the reviewer with `ana issue review <id> --as interactive-session` when it should be reviewed. When the session stops before it is finished, either leave it `in-progress` with a Log line saying where it stands, or hand it on with `ana issue hand-over <id> --to worker --as interactive-session` when the autopilot should finish it.
+
+When he asks for work that no issue covers, and it is more than a few minutes, suggest filing one. On a yes, `ana issue new <slug> "<title>"`, fill in the body, and start it the same way. An autopilot run never uses `start`; it uses `take` on a `ready` item.
+
 ## Learnings and mistakes
 
 A learning and a mistake are one event. An approach failed, another was tried, and the right approach is now known. Record it when the lesson is non-obvious: a tool quirk, a flag, an environment behavior, or a convention of this codebase. Skip typos and anything a developer would already know.
@@ -94,7 +108,7 @@ Signs an issue should be split: its done criteria fall in different parts of the
 | Occasion | What to do |
 |---|---|
 | Work is named and is not being done now | Add one dated line to `todo.md`, with why. Refresh the count line when groups exist. Suggest GitHub, or write `.ana/issues/`, only under the rules above |
-| A todo is picked | Leave the line in its group. Append `- Picked: item` to today's note. If that Picked line is already there today, do not add another. A local ticket's `state` becomes `in-progress` |
+| A todo is picked | Leave the line in its group. Append `- Picked: item` to today's note. If that Picked line is already there today, do not add another. A local ticket is started with `ana issue start <id>` |
 | A todo is finished | Remove the line and refresh the count. Insert the dated line at the top of `done.md`. Append `- Done: item` to today's note. Close a linked local ticket, or run `gh issue close` on a linked GitHub issue. The todo still goes to `done.md` |
 | Work finishes that was never a todo | Append one factual line to today's note. Leave `done.md` unchanged |
 | A decision, outcome, or blocker is worth keeping | Append one factual line to today's note |
@@ -195,6 +209,7 @@ A run the daemon started already has `ANA_AGENT` and `ANA_RUN_DIR`. `take`, `han
 | `ana issue index` | Rewrites the generated tables in `index.md`. Fails, naming the files, when two files share an id. |
 | `ana issue close <id>` | Sets `done` and moves the file into `.ana/issues/closed/`. The last open part closes its parent too. Inside a run, records the id on that run. |
 | `ana issue take <id>` | A ready item becomes `in-progress`, assigned to this agent, `takenBy` this run. Refuses an item that is not ready, or one assigned to someone else. Records the id on the run. |
+| `ana issue start <id>` | In a session Tiago drives: any open item becomes `in-progress`, `assignee: interactive-session`, `takenBy` the session (`--session`, default `$CLAUDE_CODE_SESSION_ID`). Refuses inside an autopilot run, and on a done, deferred or split item or one another session holds. |
 | `ana issue working <id>` | Records the id on this run and leaves the item as it is. A review or a ship calls it once the item is chosen. |
 | `ana issue hand-over <id> --to <agent\|back\|human>` | Hands the item on. `back` returns it to `handedBy`. `--to human` needs `--inbox <entry>`, the question that asks Tiago. |
 

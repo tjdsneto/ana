@@ -36,7 +36,23 @@ def test_rules_file() -> None:
         text = rules.read_text()
         check(text.startswith(ana_rules.MARKER) and "ana project" in text and ".ana/learnings.md" in text, f"rules file wrong: {text}")
         check("<boundaries>" not in text, "a boundaries section without boundaries")
+        check("ana issue start" in text and "interactive-session" in text, "interactive take rule missing")
+        check("bare \"issue\"" not in text, "issue-tracker line without issueTracker: ana")
         check(ana_rules.ensure(root) == [], "second ensure was not a no-op")
+
+        # issueTracker: ana makes a bare "issue" mean an ana issue; github or no key does not.
+        settings = root / ".ana" / "settings.json"
+        settings.write_text('{"version": 1, "issueTracker": "github"}\n')
+        check(ana_rules.ensure(root) == [] and "bare \"issue\"" not in rules.read_text(), "github tracker got the ana line")
+        settings.write_text('{"version": 1, "issueTracker": "ana"}\n')
+        check(not ana_rules.current(root), "a tracker change left the rules counted as current")
+        ana_rules.ensure(root)
+        check("bare \"issue\" means an ana issue" in rules.read_text(), f"ana tracker line missing: {rules.read_text()}")
+        settings.write_text("not json")
+        ana_rules.ensure(root)
+        check("bare \"issue\"" not in rules.read_text(), "unreadable settings still got the ana line")
+        settings.unlink()
+        ana_rules.ensure(root)
         check("/.claude/rules/ana.md" in (root / ".git" / "info" / "exclude").read_text().splitlines(), "rules file not kept out of git")
 
         # Boundaries are copied in, and kept in step.

@@ -14,6 +14,7 @@ Standard library only, like the rest of agent-layer.
 """
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -66,6 +67,17 @@ def ensure_boundaries(root: Path, dry: bool = False) -> list[str]:
     return [f"create {path} (no rules yet)"]
 
 
+def issue_tracker(root: Path) -> str | None:
+    """`issueTracker` from `.ana/settings.json`: `ana` when a bare "issue" means `.ana/issues/`, `github` when
+    it means the origin's GitHub issues. None when the file or the key is missing."""
+    try:
+        settings = json.loads((root / ".ana" / "settings.json").read_text())
+    except (OSError, ValueError):
+        return None
+    value = settings.get("issueTracker") if isinstance(settings, dict) else None
+    return value if isinstance(value, str) else None
+
+
 def render(root: Path) -> str:
     lines = [
         MARKER,
@@ -76,6 +88,22 @@ def render(root: Path) -> str:
         "Recurring mistakes are in `.ana/mistakes.json` and learnings in `.ana/learnings.md`. Before a step "
         "where one could apply, read the entries that bear on it; they are not loaded up front, to keep "
         "context for the work.",
+        "",
+        "## Issues",
+        "",
+    ]
+    if issue_tracker(root) == "ana":
+        lines += [
+            "Here a bare \"issue\" means an ana issue: a file in `.ana/issues/`, worked with `ana issue …` "
+            "(`.ana/settings.json` sets `issueTracker: ana`). A GitHub issue is called a GitHub issue.",
+            "",
+        ]
+    lines += [
+        "In a session Tiago drives, when he asks to work on an ana issue, run `ana issue start <id>` and do the "
+        "work in that session: the issue becomes `in-progress`, assigned to `interactive-session`, whatever "
+        "state it was in. Do not mark it `ready`; that hands it to the autopilot. When he asks for work no issue "
+        "covers, suggest filing one (`ana issue new`), and on a yes start it the same way. An autopilot run "
+        "uses `ana issue take` instead.",
     ]
     boundaries = boundaries_text(root)
     if boundaries:
