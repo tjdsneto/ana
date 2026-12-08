@@ -380,30 +380,35 @@ def test_dispatch_after_waiting() -> None:
 
 
 def test_ship_queue_is_ready_for_shipper() -> None:
-    """The shipper waits on ready items assigned to it with a pass and an approval; the worker does not take them."""
+    """With the templates' routing, the shipper waits on the ready items assigned to it; the worker on its own and
+    unassigned ones; a ship-blocked item handed to Tiago waits for nobody."""
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        shipper = core.ana_items.parse((HERE.parent / "agent-layer" / "templates" / "agents" / "shipper" / "agent.md").read_text())[0]
-        root, registry, config = make_world(tmp, {"shipper": {
-            key: shipper[key] for key in ("triggerState", "requiresFields", "requiresMissing")
-        }, "worker": {"triggerState": "ready"}})
+        templates = HERE.parent / "agent-layer" / "templates" / "agents"
+
+        def routing(name: str) -> dict:
+            meta = core.ana_items.parse((templates / name / "agent.md").read_text())[0]
+            check(not any(meta.get(key) for key in core.ROUTING_COMPAT_KEYS), f"{name} template keeps old routing: {meta}")
+            return {key: meta[key] for key in ("triggerAssigned", "takesUnassigned") if key in meta}
+        root, registry, config = make_world(tmp, {"shipper": routing("shipper"), "worker": routing("worker"),
+                                                  "reviewer": routing("reviewer")})
         issues = root / ".ana" / "issues"
         approved = {"state": "ready", "reviewVerdict": "pass", "approved": "2026-11-30", "approvedBy": "agent"}
         for number, meta in (
             ("0001", {**approved, "assignee": "shipper"}),
             ("0002", {"state": "ready", "assignee": "worker"}),
             ("0003", {"state": "ready"}),
-            ("0004", {**approved, "assignee": "shipper", "shipBlocked": "tests failed"}),
-            ("0005", {"state": "review", "reviewVerdict": "pass", "assignee": "human"}),
+            ("0004", {**approved, "assignee": "human", "shipBlocked": "tests failed", "inbox": "ib-1"}),
+            ("0005", {"state": "ready", "reviewVerdict": "pass", "assignee": "human"}),
+            ("0006", {"state": "ready", "assignee": "reviewer"}),
         ):
             (issues / f"{number}-x.md").write_text(core.ana_items.dump({"id": number, "title": "x", **meta}, "\n"))
 
         def waiting(name: str) -> list[str]:
-            agent = core.find_agent(registry, "proj", name)
-            return sorted(core.item_id(p) for p in core.waiting_items(
-                root, agent.meta["triggerState"], agent.meta.get("requiresMissing"), agent.meta.get("requiresFields"), name))
+            return sorted(core.item_id(p) for p in core.agent_waiting(core.find_agent(registry, "proj", name)))
 
         check(waiting("shipper") == ["0001"], f"shipper waits on: {waiting('shipper')}")
+        check(waiting("reviewer") == ["0006"], f"reviewer waits on: {waiting('reviewer')}")
         check(waiting("worker") == ["0002", "0003"], f"worker waits on: {waiting('worker')}")
 
 
@@ -693,7 +698,13 @@ def test_preamble() -> None:
 def test_child_repo_links() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        root, registry, _ = make_world(tmp, {"worker": {"description": "Does ready items"}, "shipper": {}})
+        root, registry, _ = make_world(tmp, {
+            "worker": {
+                "description": "Does ready items",
+                "fallbacks": "cursor/auto, codex/gpt-6.2-sol, agy/gemini-4-hydrogen-high, dsh/deepseek-v4-pro",
+            },
+            "shipper": {},
+        })
         backend = root / "local-backend" / "backend"
         for repo in (root / "repo", backend):
             subprocess.run(["git", "init", "-q", str(repo)], check=True)
@@ -1318,7 +1329,8 @@ def test_codex_engine() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"project-manager": {
-            "engine": "codex", "model": "gpt-6-astra", "allowedTools": "Read", "_prompt": "assess the backlog"}})
+            "engine": "codex", "model": "gpt-6-astra", "allowedTools": "Read",
+            "fallbacks": "claude/claude-opus-5-5", "_prompt": "assess the backlog"}})
         config["engines"]["codex"] = [str(tmp / "fake-engine"), "exec"]
         agent = core.find_agent(registry, "proj", "project-manager")
         cmd = core.build_command(config, agent, "sid-we-chose", tmp / "run")
@@ -1914,11 +1926,13 @@ def test_agent_templates() -> None:
                 check("ana issue review <id>" in agent.prompt and "allowedTools" not in agent.meta,
                       "template worker missing review handoff or still lists allowedTools")
                 check("and set `state: review`" not in agent.prompt, "template worker still sets state review by hand")
+            check(core.routing_warnings(agent) == [], f"template {agent.name} keeps the old routing keys")
+            if agent.name == "worker":
+                check(agent.flag("triggerAssigned") and agent.flag("takesUnassigned"), f"template worker routing: {agent.meta}")
             if agent.name == "shipper":
-                check(agent.meta["triggerState"] == "ready" and "assignee: shipper" in agent.prompt,
-                      f"template shipper does not wait on ready items assigned to it: {agent.meta['triggerState']}")
-                check(agent.meta["requiresFields"] == "reviewVerdict=pass, approved, approvedBy"
-                      and agent.meta["requiresMissing"] == "shippedAs, shipBlocked", "template shipper field checks changed")
+                check(agent.flag("triggerAssigned") and "assignee: shipper" in agent.prompt,
+                      f"template shipper does not wait on ready items assigned to it: {agent.meta}")
+                check("--to human --inbox" in agent.prompt, "template shipper leaves a ship-blocked item ready for itself")
                 check("leave state `review`" not in agent.prompt, "template shipper still parks soft stops in review")
             if agent.name == "visual-bug-finder":
                 check(agent.meta.get("triggerSchedule") in ("daily", "daily@09:00") or
@@ -2062,7 +2076,9 @@ def test_subagents() -> None:
         tmp = Path(t)
         root, registry, _ = make_world(tmp, {
             "project-manager": {"description": "Argues a ranked weekly plan. Never writes code", "triggerSchedule": "0 9 * * 1",
-                                "model": "claude-opus-5-5", "allowedTools": "Read, Edit(.ana/**), Bash(git -C repo log:*), Bash(date:*)"},
+                                "model": "claude-opus-5-5",
+                                "fallbacks": "cursor/auto, codex/gpt-6.2-sol, agy/gemini-4-hydrogen-high, dsh/deepseek-v4-pro",
+                                "allowedTools": "Read, Edit(.ana/**), Bash(git -C repo log:*), Bash(date:*)"},
             "worker": {"_prompt": "You take the next ready item. Then you test it."},
             "reviewer": {"_prompt": "You review the work.", "allowedTools": "Read, Grep"},
         })
@@ -2162,6 +2178,31 @@ def test_subagents() -> None:
         wrapper, _, _ = make_world(tmp / "w", {"project-manager": {"triggerSchedule": "0 9 * * 1"}})
         subagents.sync("w", wrapper)
         check((wrapper / ".claude" / "agents" / "project-manager.md").is_file() and not (wrapper / ".git").exists(), "wrapper subagent missing")
+
+
+def test_subagent_targets_follow_engines() -> None:
+    """Only the harnesses an agent names get a project dir; changing fallbacks adds and removes copies."""
+    with tempfile.TemporaryDirectory() as t:
+        root, registry, _ = make_world(Path(t), {"worker": {"engine": "codex", "model": "gpt-6.2-sol"}})
+        subagents.sync("proj", root)
+        check((root / ".codex" / "agents" / "worker.toml").is_file(), "codex target missing for a codex-only agent")
+        for unwanted in (root / ".claude" / "agents" / "worker.md", root / ".cursor" / "agents" / "worker.md",
+                         root / ".agents" / "agents" / "worker", root / ".dsh" / "skills" / "worker"):
+            check(not unwanted.exists(), f"unused harness target written: {unwanted}")
+
+        path = core.agent_file(root, "worker")
+        meta, body = core.ana_items.parse(path.read_text())
+        meta["fallbacks"] = "claude/claude-opus-5-5"
+        path.write_text(core.ana_items.dump(meta, body))
+        subagents.sync("proj", root)
+        check((root / ".claude" / "agents" / "worker.md").is_file(), "claude target missing after adding a claude fallback")
+        check((root / ".codex" / "agents" / "worker.toml").is_file(), "codex target disappeared after adding a claude fallback")
+
+        meta.pop("fallbacks", None)
+        path.write_text(core.ana_items.dump(meta, body))
+        subagents.sync("proj", root)
+        check(not (root / ".claude" / "agents" / "worker.md").exists(), "claude target stayed after its fallback was removed")
+        check((root / ".codex" / "agents" / "worker.toml").is_file(), "codex target was removed with the claude fallback")
 
 
 def test_install_rename() -> None:
@@ -3212,6 +3253,7 @@ def main() -> None:
     test_ask_resumes_latest_session()
     test_dispatch_log()
     test_subagents()
+    test_subagent_targets_follow_engines()
     test_install_rename()
     test_cli()
     test_run_list()

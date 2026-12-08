@@ -19,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "agent-layer" / "scripts"))
 import ana_items  # noqa: E402
 import ana_registry  # noqa: E402
+import harnesses  # noqa: E402
 from cron import Cron, CronError, expand_schedule  # noqa: E402
 
 INTENSITIES = ("off", "low", "medium", "high")
@@ -200,8 +201,13 @@ def load_agents(project: str, root: Path) -> list[Agent]:
             engine, slash, model = entry.partition("/")
             if not slash or not engine or not model:
                 agent.problems.append(f"fallbacks entry {entry!r} is not engine/model")
+                continue
+            if normalize_engine(engine) not in harnesses.all_engine_names():
+                agent.problems.append(f"fallbacks entry {entry!r} names an engine outside the harness registry")
         if not agent.prompt:
             agent.problems.append("empty prompt")
+        if normalize_engine(meta.get("engine")) not in harnesses.all_engine_names():
+            agent.problems.append(f"engine {meta.get('engine')!r} is outside the harness registry")
         agents.append(agent)
     return agents
 
@@ -313,9 +319,13 @@ def choose_launch(config: dict, state: dict, agent: Agent, settings: dict, now: 
                   ) -> tuple[tuple[str, str | None] | None, str]:
     """The first candidate the budget tool allows, and a reason naming every skip."""
     allowed = settings.get("engines")
+    enabled = harnesses.engines()
     notes: list[str] = []
     for engine, model in agent_candidates(agent):
         key = _pair_key(engine, model)
+        if engine not in enabled:
+            notes.append(f"{key} engine not enabled")
+            continue
         if engine not in config.get("engines", {}):
             notes.append(f"{key} engine not configured")
             continue
@@ -356,6 +366,7 @@ def diagnose_launch(config: dict, state: dict, agent: Agent, settings: dict, now
 
     snapshot = copy.deepcopy(state)
     allowed = settings.get("engines")
+    enabled = harnesses.engines()
     rows: list[dict] = []
     for engine, model in agent_candidates(agent):
         key = _pair_key(engine, model)
@@ -363,7 +374,9 @@ def diagnose_launch(config: dict, state: dict, agent: Agent, settings: dict, now
         resolved = resolve_tool(base[0]) if base else None
         row = {"engine": engine, "model": model, "key": key, "resolved": resolved,
                "pickable": False, "reason": ""}
-        if engine not in config.get("engines", {}):
+        if engine not in enabled:
+            row["reason"] = f"{key} engine not enabled"
+        elif engine not in config.get("engines", {}):
             row["reason"] = f"{key} engine not configured"
         elif allowed and engine not in allowed:
             row["reason"] = f"{key} engine not allowed"

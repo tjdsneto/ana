@@ -1,7 +1,9 @@
-"""Install each project agent in every tool that can be handed a role, so a chat session in that project can
+"""Install each project agent in every enabled harness its engines use, so a chat session in that project can
 dispatch it.
 
-For every agent (`.ana/agents/<name>/agent.md`) the project gets generated files in each tool's own shape:
+The enabled harnesses, their project-agent folders, filenames, layouts, and renderer keys come from
+agent-tools/manifest.toml (`autopilot/harnesses.py`). A harness is materialized only when some agent names
+one of its engines in `engine` or `fallbacks`; the agent files are rendered in that harness's own shape:
 `.claude/agents/<name>.md` (Claude Code), `.cursor/agents/<name>.md` (Cursor's native subagent format),
 `.codex/agents/<name>.toml` (Codex), `.agents/agents/<name>/agent.md` (Antigravity, which dispatches it as a
 custom subagent) and `.dsh/skills/<name>/SKILL.md` (DeepSeek Harness, which has no project-level agent files:
@@ -26,6 +28,7 @@ from string import Template
 from typing import Callable, NamedTuple
 
 import autopilot_core as core
+import harnesses
 
 HERE = Path(__file__).resolve().parent
 CHAT_PREAMBLE = HERE / "preamble-chat.md"
@@ -191,13 +194,33 @@ class Target(NamedTuple):
     render: Callable[[core.Agent], str]
 
 
-TARGETS = (
-    Target(".claude/agents", "{name}.md", False, render_claude),
-    Target(".cursor/agents", "{name}.md", False, render_cursor),
-    Target(".codex/agents", "{name}.toml", False, render_codex),
-    Target(".agents/agents", "{name}/agent.md", True, render_antigravity),
-    Target(".dsh/skills", "{name}/SKILL.md", True, render_dsh),
-)
+RENDERERS = {
+    "claude": render_claude,
+    "cursor": render_cursor,
+    "codex": render_codex,
+    "antigravity": render_antigravity,
+    "dsh": render_dsh,
+}
+
+
+def target_for(spec: dict) -> Target | None:
+    render = RENDERERS.get(spec.get("format", ""))
+    if render is None:
+        return None
+    return Target(spec["dir"], spec["file"], spec.get("layout") == "per-dir", render)
+
+
+def all_targets() -> tuple[Target, ...]:
+    """Every enabled harness that has a project-agent target."""
+    return tuple(t for t in (target_for(spec) for spec in harnesses.agent_targets()) if t is not None)
+
+
+def targets_for(agents: list[core.Agent]) -> tuple[Target, ...]:
+    """Targets for the harnesses these agents name in their primary engine or fallbacks."""
+    used: set[str] = set()
+    for agent in agents:
+        used.update(engine for engine, _model in core.agent_candidates(agent))
+    return tuple(t for t in (target_for(spec) for spec in harnesses.agent_targets(used)) if t is not None)
 
 
 def is_generated(path: Path) -> bool:
@@ -311,14 +334,15 @@ def _unlink(path: Path, target: Target) -> None:
             pass
 
 
-def _link_children(root: Path, installed: dict[str, list[str]]) -> list[str]:
+def _link_children(root: Path, installed: dict[str, list[str]], targets: tuple[Target, ...]) -> list[str]:
     """Link each generated subagent into every child repo, so a session started in that repo can dispatch
     it: every tool looks for project subagents only where the session starts. A file the child repo has
-    under an agent's name is its own and is never touched."""
+    under an agent's name is its own and is never touched. Targets with no installed agents are still
+    walked so links to agents that no longer use that harness are removed."""
     changes: list[str] = []
     for child in child_repos(root):
         linked: list[str] = []
-        for target in TARGETS:
+        for target in targets:
             base = child / target.folder
             source = root / target.folder
             names = installed.get(target.folder, [])
@@ -361,9 +385,12 @@ def sync(project: str, root: Path) -> list[str]:
     changes = _remove_old_skills(root) + ensure_instructions(root)
     written: list[str] = []
     installed: dict[str, list[str]] = {}
-    for target in TARGETS:
+    targets = all_targets()
+    write_targets = set(targets_for(good))
+    for target in targets:
         base = root / target.folder
-        for agent in good:
+        used = target in write_targets
+        for agent in good if used else []:
             path = base / target.filename.format(name=agent.name)
             text = target.render(agent)
             if path.exists() and not is_generated(path):
@@ -377,12 +404,14 @@ def sync(project: str, root: Path) -> list[str]:
             path.write_text(text)
             changes.append(f"wrote {path}")
         for entry in _entries(base, target):
-            if _entry_name(entry, target) not in known and is_generated(entry):
+            name = _entry_name(entry, target)
+            stale = not used or name not in known
+            if stale and is_generated(entry):
                 _unlink(entry, target)
-                changes.append(f"removed {entry} (agent gone)")
+                changes.append(f"removed {entry} ({'agent no longer uses this harness' if used else 'no agent uses this harness'})")
     if written:
         _exclude(root, written)
-    return changes + _link_children(root, installed)
+    return changes + _link_children(root, installed, targets)
 
 
 def sync_all(registry: Path) -> list[str]:
