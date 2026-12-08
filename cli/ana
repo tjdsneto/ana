@@ -98,7 +98,7 @@ def _issue_line(meta: dict) -> str:
 def cmd_issues(args) -> int:
     """List this project's issues. With no --state, the open ones (not done, not deferred)."""
     states = [part.strip() for part in _flag_pieces(args.state) if part.strip()]
-    unknown = [state for state in states if state not in ana_items.STATES]
+    unknown = [state for state in states if state not in ana_items.STATES + ana_items.LEGACY_STATES]
     if unknown:
         raise ana_items.ItemError(f"state {unknown[0]!r} is not one of {', '.join(ana_items.STATES)}")
     raw_tags = _flag_pieces(args.tag)
@@ -120,7 +120,7 @@ def cmd_issues(args) -> int:
             if wanted_tags and not any(tag in ana_items.tag_list(meta.get("tags")) for tag in wanted_tags):
                 continue
             rows.append(meta)
-    order = ("ready", "in-progress", "review", "blocked", "split", "backlog", "proposed")
+    order = ("ready", "in-progress", "review", "blocked", "split", "backlog", "proposed")  # legacy states sort in between until migrated
     rows.sort(key=lambda meta: (
         order.index(meta["state"]) if meta["state"] in order else len(order),
         int(meta["priority"]) if str(meta.get("priority") or "").isdigit() else 99,
@@ -163,7 +163,7 @@ def _note_this_run(item_id: str) -> None:
 
 def cmd_close(args) -> int:
     folder = issues_dir(args.dir)
-    print(ana_items.close_item(folder, args.id))
+    print(ana_items.close_item(folder, args.id, args.closed_as))
     _note_this_run(args.id)
     for item_id in ana_items.finished_splits(folder):
         print(ana_items.close_item(folder, item_id))  # the last part closes its split
@@ -528,7 +528,7 @@ def cmd_agent_set(args) -> int:
 def cmd_index(args) -> int:
     folder = issues_dir(args.dir)
     print(ana_items.write_index(folder))
-    for problem in ana_items.split_problems(folder):
+    for problem in ana_items.split_problems(folder) + ana_items.legacy_problems(folder):
         print(f"ana: {problem}", file=sys.stderr)
     dupes = ana_items.duplicate_ids(folder)
     for item_id, names in dupes.items():
@@ -1059,6 +1059,8 @@ def main() -> int:
     p.set_defaults(handler=cmd_new)
     p = issue.add_parser("close", help="close an item (done, moved into closed/); a split whose parts are all done closes too")
     p.add_argument("id")
+    p.add_argument("--as", dest="closed_as", choices=ana_items.CLOSED_AS, default="completed",
+                   help="how it closed: completed (default), discarded, or deferred (not now; reopen by moving it back)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_close)
     p = issue.add_parser("index", help="regenerate index.md; fails when two files share an id")

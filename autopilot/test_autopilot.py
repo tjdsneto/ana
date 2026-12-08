@@ -1747,12 +1747,12 @@ else:
         item("bouncing", id="0003", state="ready", assignee="project-manager", handedBy="worker", handoffs="3")
         core.route_items(config, "proj", root)
         meta = core.ana_items.read(issues / "0003-bouncing.md")
-        check((meta["state"], meta["assignee"], meta["handedBy"], meta.get("inbox")) == ("blocked", "human", "project-manager", "ib-7"),
+        check((meta["state"], meta["assignee"], meta["handedBy"], meta.get("inbox")) == ("ready", "human", "project-manager", "ib-7"),
               f"an item past the limit was not sent to Tiago: {meta}")
         asks = [json.loads(line) for line in inbox_log.read_text().splitlines() if json.loads(line)["verb"] == "ask"]
         check(asks and asks[-1]["control"] == {"type": "text"} and "0003" in asks[-1]["title"], f"no question asked: {asks}")
         core.route_items(config, "proj", root)
-        check(core.ana_items.read(issues / "0003-bouncing.md")["state"] == "blocked", "routed back before he answered")
+        check(core.ana_items.read(issues / "0003-bouncing.md")["assignee"] == "human", "routed back before he answered")
         answer.write_text(json.dumps({"id": "ib-7", "answer": {"value": "split it in two", "via": "web"}}))
         core.route_items(config, "proj", root)
         meta = core.ana_items.read(issues / "0003-bouncing.md")
@@ -1770,7 +1770,8 @@ else:
               f"finished splits not closed: {sorted(p.name for p in issues.rglob('*.md'))}")
 
 
-def test_resume_state_review_on_answer() -> None:
+def test_answer_returns_item_to_asker() -> None:
+    """A shipper that asked Tiago gets the item back ready when he answers; no state to resume."""
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"shipper": {"triggerState": "review"}})
@@ -1797,7 +1798,7 @@ else:
         core.ana_items.hand_over(issues, "0012", "shipper", "human", inbox="ib-9")
         meta = core.ana_items.read(issues / "0012-x.md")
         check(
-            meta["state"] == "blocked" and meta.get("resumeState") == "review" and "dispatchAfter" not in meta,
+            (meta["state"], meta["assignee"]) == ("ready", "human") and "resumeState" not in meta and "dispatchAfter" not in meta,
             f"hand-over to human: {meta}",
         )
         check(meta.get("dispatchAttempts") == "3" and meta.get("dispatchDeferReason") == "dirty master",
@@ -1807,7 +1808,7 @@ else:
         state["lastItems"] = {"proj/shipper": "stale-fingerprint"}
         core.route_items(config, "proj", root, state=state)
         meta = core.ana_items.read(issues / "0012-x.md")
-        check(meta["state"] == "review", f"answer restored ready instead of review: {meta}")
+        check(meta["state"] == "ready", f"answer did not make it ready: {meta}")
         check(meta.get("assignee") == "shipper", f"assignee: {meta}")
         check("dispatchAfter" not in meta and "dispatchAttempts" not in meta, f"defer not cleared: {meta}")
         check("resumeState" not in meta, f"resumeState left: {meta}")
@@ -3147,7 +3148,7 @@ def main() -> None:
     test_live_check_guards()
     test_reap_posts_to_inbox()
     test_assignment_and_hand_over()
-    test_resume_state_review_on_answer()
+    test_answer_returns_item_to_asker()
     test_agent_templates()
     test_agent_drift()
     test_agent_export()

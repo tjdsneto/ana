@@ -8,13 +8,18 @@ from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-STATES = (
-    "proposed", "backlog", "ready", "in-progress",
-    "review", "blocked", "split", "deferred", "done",
-)
+# An open item is in backlog (waiting for prioritization), ready (its assignee's turn: an agent, `human` for
+# Tiago, none for the worker) or in-progress (its assignee is on it), or is a split parent; a closed one is
+# done, in closed/, with `closedAs` saying how.
+STATES = ("backlog", "ready", "in-progress", "split", "done")
+# The states before 0052. They are still read, so a project not yet migrated keeps working;
+# `migrate_states` (run by apply-ana-project) moves them to the states above, and the index flags them.
+LEGACY_STATES = ("proposed", "review", "blocked", "deferred")
+CLOSED_AS = ("completed", "discarded", "deferred")
 # Frontmatter keys in the order they are written. Unknown keys are kept after these.
 KEY_ORDER = ("id", "title", "state", "severity", "tags", "priority", "permission")
 FILE_RE = re.compile(r"^(?:(closed|deferred)-)?(\d{4})-[a-z0-9][a-z0-9-]*\.md$")
+FILE_PREFIX_RE = re.compile(r"^(?:closed|deferred)-")
 # Closed items live in this subfolder of the issues folder, under their open name.
 CLOSED_DIR = "closed"
 GENERATED_START = "<!-- ana:index:start -->"
@@ -166,7 +171,7 @@ def invalid_reason(meta: dict[str, str]) -> str | None:
             return f"missing {key}"
     if not re.fullmatch(r"\d{4}", meta["id"]):
         return "id is not four digits"
-    if meta["state"] not in STATES:
+    if meta["state"] not in STATES + LEGACY_STATES:
         return f"state {meta['state']!r} is not one of {', '.join(STATES)}"
     return None
 
@@ -199,11 +204,18 @@ def _cell(value: str) -> str:
     return value.replace("|", "\\|").replace("\n", " ")
 
 
+def _state_cell(meta: dict[str, str]) -> str:
+    """`done` names how it closed when that is not the default."""
+    closed_as = meta.get("closedAs")
+    if meta["state"] == "done" and closed_as and closed_as != "completed":
+        return f"done ({_cell(closed_as)})"
+    return meta["state"]
+
+
 def index_tables(entries: list[tuple[Path, dict[str, str]]]) -> str:
     groups = (
         ("Open", lambda s: s not in ("deferred", "done")),
-        ("Deferred", lambda s: s == "deferred"),
-        ("Closed", lambda s: s == "done"),
+        ("Closed", lambda s: s in ("deferred", "done")),
     )
     out = []
     for heading, belongs in groups:
@@ -216,7 +228,7 @@ def index_tables(entries: list[tuple[Path, dict[str, str]]]) -> str:
             tags = ", ".join(tag_list(meta.get("tags")))
             out.append(
                 f"| [{meta['id']}]({_link(path)}) | {_cell(meta['title'])} "
-                f"| {meta['state']} | {_cell(meta.get('assignee', ''))} | {_cell(meta.get('severity', ''))} "
+                f"| {_state_cell(meta)} | {_cell(meta.get('assignee', ''))} | {_cell(meta.get('severity', ''))} "
                 f"| {_cell(tags)} |"
             )
         out.append("")
@@ -273,6 +285,8 @@ def new_item(issues_dir: Path, slug: str, title: str, state: str = "backlog", se
     it keeps the why and waits for its parts, and nobody holds it any more."""
     if not SLUG_RE.match(slug):
         raise ItemError(f"slug {slug!r} must be lowercase letters, digits and dashes")
+    if state not in STATES or state == "done":
+        raise ItemError(f"state {state!r} is not one of {', '.join(s for s in STATES if s != 'done')}")
     meta = {"id": "0000", "title": title, "state": state}
     if severity:
         meta["severity"] = severity
@@ -300,16 +314,19 @@ def new_item(issues_dir: Path, slug: str, title: str, state: str = "backlog", se
     return path
 
 
-def close_item(issues_dir: Path, item_id: str) -> Path:
-    """Close an item: `state: done` and the move into `closed/`. Returns the new path."""
+def close_item(issues_dir: Path, item_id: str, closed_as: str = "completed") -> Path:
+    """Close an item: `state: done`, `closedAs` (completed, discarded or deferred), and the move into
+    `closed/`. Returns the new path."""
+    if closed_as not in CLOSED_AS:
+        raise ItemError(f"closed as {closed_as!r} is not one of {', '.join(CLOSED_AS)}")
     with _locked(issues_dir):
         path = find(issues_dir, item_id)
         meta, body = parse(path.read_text())
-        meta["state"] = "done"
+        meta.update(state="done", closedAs=closed_as)
         for key in ("assignee", "takenBy", "dispatchAfter", "dispatchAttempts",
                     "dispatchDeferReason", "resumeState"):
             meta.pop(key, None)
-        closed = issues_dir / CLOSED_DIR / path.name
+        closed = issues_dir / CLOSED_DIR / FILE_PREFIX_RE.sub("", path.name)
         if closed.exists():
             raise ItemError(f"{_link(closed)} already exists")
         closed.parent.mkdir(exist_ok=True)
@@ -341,6 +358,87 @@ def move_closed(issues_dir: Path, dry: bool = False) -> list[str]:
         for path, target in moves:
             if path.exists() and not target.exists():
                 path.rename(target)
+    if (issues_dir / "index.md").is_file():
+        try:
+            write_index(issues_dir)
+        except ItemError as err:
+            actions.append(f"WARNING: {issues_dir / 'index.md'} not regenerated: {err.message}")
+    return actions
+
+
+def migrated_state(meta: dict[str, str]) -> dict[str, str | None] | None:
+    """The change that moves an item in a legacy state to the 0052 model, or None when it needs none.
+    `review` becomes ready for the reviewer, or for Tiago when it passed and waits for his approval, or for
+    the shipper when it was approved; `blocked` and `proposed` become ready for Tiago; `deferred` closes as
+    deferred."""
+    state = meta.get("state")
+    if state == "review":
+        if meta.get("reviewVerdict") == "pass" and meta.get("approvedBy"):
+            return {"state": "ready", "assignee": SHIPPER}
+        if meta.get("reviewVerdict") == "pass":
+            return {"state": "ready", "assignee": HUMAN}
+        return {"state": "ready", "assignee": REVIEWER}
+    if state in ("blocked", "proposed"):
+        return {"state": "ready", "assignee": HUMAN, "resumeState": None}
+    if state == "deferred":
+        return {"state": "done", "closedAs": "deferred", "assignee": None, "takenBy": None,
+                "dispatchAfter": None, "dispatchAttempts": None, "dispatchDeferReason": None, "resumeState": None}
+    return None
+
+
+def legacy_problems(issues_dir: Path) -> list[str]:
+    """What the index flags: an item still in a state from before 0052, or a deferred- file still open."""
+    problems = []
+    for path, meta in items(issues_dir):
+        if meta["state"] in LEGACY_STATES:
+            problems.append(f"{meta['id']}: state {meta['state']} is from before the ready + assignee model; "
+                            "run update-ana-projects --apply")
+        elif path.parent != issues_dir / CLOSED_DIR and path.name.startswith("deferred-"):
+            problems.append(f"{path.name}: a deferred file outside closed/; run update-ana-projects --apply")
+    return problems
+
+
+def migrate_states(issues_dir: Path, dry: bool = False) -> list[str]:
+    """Move every item in a legacy state to the 0052 model (`migrated_state`); a deferred item, and any
+    `deferred-` file, goes into `closed/` under its plain name. Then regenerate an existing index. Returns
+    what it did, or with `dry` what it would do. A file whose destination is taken stays, with a WARNING."""
+    if not issues_dir.is_dir():
+        return []
+    try:
+        entries = items(issues_dir)
+    except ItemError as err:
+        return [f"WARNING: {issues_dir} not migrated: {err.message}"]
+    planned = []
+    for path, meta in entries:
+        change = migrated_state(meta)
+        closing = (change or {}).get("state") == "done" or (
+            path.name.startswith("deferred-") and path.parent == issues_dir)
+        if change is None and not closing:
+            continue
+        target = issues_dir / CLOSED_DIR / FILE_PREFIX_RE.sub("", path.name) if closing else path
+        if closing and change is None:
+            change = {"state": "done", "closedAs": meta.get("closedAs") or "deferred"}
+        if target != path and target.exists():
+            planned.append((f"WARNING: {path} not migrated; {target} exists", None))
+            continue
+        moved = f" -> {target}" if target != path else ""
+        summary = ", ".join(f"{k}: {v}" for k, v in change.items() if v is not None)
+        planned.append((f"migrate {path}{moved} ({meta['state']} -> {summary})", (path, target, change)))
+    actions = [text for text, _ in planned]
+    work = [job for _, job in planned if job]
+    if dry or not work:
+        return actions
+    with _locked(issues_dir):
+        for path, target, change in work:
+            if not path.exists() or (target != path and target.exists()):
+                continue
+            meta, body = parse(path.read_text())
+            meta.update(change)
+            meta = {k: v for k, v in meta.items() if v is not None}
+            target.parent.mkdir(exist_ok=True)
+            target.write_text(dump(meta, body))
+            if target != path:
+                path.unlink()
     if (issues_dir / "index.md").is_file():
         try:
             write_index(issues_dir)
@@ -453,7 +551,7 @@ def start(issues_dir: Path, item_id: str, session: str) -> dict[str, str]:
 
 def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | None = None) -> dict[str, str]:
     """`by` hands the item to agent `to`, to `back` (whoever handed it to `by`), or to `human` with the
-    inbox entry that asks him. The item becomes ready for an agent and blocked for a human."""
+    inbox entry that asks him. The item becomes ready, for whoever it went to."""
     def change(meta: dict) -> None:
         target = meta.get("handedBy") if to == BACK else to
         if not target:
@@ -463,13 +561,11 @@ def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | Non
         if target == HUMAN and not inbox:
             raise ItemError("a hand-over to human needs --inbox <entry id>, the question that asks him")
         if target == HUMAN:
-            resume = meta.get("state")
             meta.update(
                 assignee=target, handedBy=by, handoffs=str(handoffs(meta) + 1),
-                state="blocked", takenBy=None, answered=None,
-                inbox=inbox, resumeState=resume,
+                state="ready", takenBy=None, answered=None, inbox=inbox,
+                resumeState=None, dispatchAfter=None,
             )
-            meta.pop("dispatchAfter", None)
         else:
             meta.update(
                 assignee=target, handedBy=by, handoffs=str(handoffs(meta) + 1),
@@ -504,16 +600,30 @@ def project_ship_mode(issues_dir: Path) -> str | None:
 
 
 def to_review(issues_dir: Path, item_id: str, by: str) -> dict[str, str]:
-    """`by` finished an item it holds: it goes to review, waiting for the reviewer, with no verdict and no
+    """`by` finished an item it holds: it goes to review, `ready` for the reviewer, with no verdict and no
     approval left from an earlier round."""
     def change(meta: dict) -> None:
         if meta.get("state") != "in-progress":
             raise ItemError(f"item {meta.get('id')} is {meta.get('state')}, not in-progress; take it first")
         if meta.get("assignee") not in (None, "", by):
             raise ItemError(f"item {meta['id']} is held by {meta['assignee']}, not {by}")
-        meta.update(state="review", assignee=REVIEWER, takenBy=None, reviewVerdict=None,
+        meta.update(state="ready", assignee=REVIEWER, handedBy=by, takenBy=None, reviewVerdict=None,
                     **{key: None for key in APPROVAL_KEYS})
     return update(issues_dir, item_id, change)
+
+
+def in_review(meta: dict) -> bool:
+    """The item waits for a verdict: ready for (or taken by) the reviewer, or in the legacy `review` state."""
+    if meta.get("state") == "review":
+        return True
+    return meta.get("state") in ("ready", "in-progress") and meta.get("assignee") == REVIEWER
+
+
+def waits_for_approval(meta: dict) -> bool:
+    """The item passed review and waits for Tiago to approve it."""
+    if meta.get("reviewVerdict") != "pass" or meta.get("approvedBy"):
+        return False
+    return meta.get("state") == "review" or (meta.get("state") == "ready" and meta.get("assignee") == HUMAN)
 
 
 def _to_shipper(meta: dict, by: str, approved_by: str, today: str) -> None:
@@ -525,8 +635,8 @@ def verdict(issues_dir: Path, item_id: str, by: str, value: str, approve: bool =
             today: str | None = None) -> dict[str, str]:
     """`by` records a review verdict on an item in review.
 
-    `fail` clears any approval and hands the item to the worker. `pass` without `approve` leaves it in
-    review, waiting on Tiago (`assignee: human`). `pass` with `approve` stamps the agent approval and makes
+    `fail` clears any approval and hands the item to the worker. `pass` without `approve` makes it ready
+    for Tiago (`assignee: human`), to approve. `pass` with `approve` stamps the agent approval and makes
     it ready for the shipper; it is refused when the effective ship mode is `human`. Whether the project's
     boundaries let the reviewer approve is the reviewer's to read."""
     if value not in ("pass", "fail"):
@@ -537,8 +647,9 @@ def verdict(issues_dir: Path, item_id: str, by: str, value: str, approve: bool =
     project_mode = project_ship_mode(issues_dir)
 
     def change(meta: dict) -> None:
-        if meta.get("state") != "review":
-            raise ItemError(f"item {meta.get('id')} is {meta.get('state')}, not review")
+        if not in_review(meta):
+            raise ItemError(f"item {meta.get('id')} is {meta.get('state')} for {meta.get('assignee') or 'the worker'}, "
+                            f"not waiting for review")
         meta["reviewVerdict"] = value
         if value == "fail":
             meta.update(state="ready", assignee=WORKER, handedBy=by, handoffs=str(handoffs(meta) + 1),
@@ -548,7 +659,7 @@ def verdict(issues_dir: Path, item_id: str, by: str, value: str, approve: bool =
                 raise ItemError(f"item {meta['id']} ships in human mode; Tiago approves it (`ana issue approve`)")
             _to_shipper(meta, by, "agent", today)
         else:
-            meta.update(assignee=HUMAN, **{key: None for key in APPROVAL_KEYS})
+            meta.update(state="ready", assignee=HUMAN, handedBy=by, takenBy=None, **{key: None for key in APPROVAL_KEYS})
     return update(issues_dir, item_id, change)
 
 
@@ -558,9 +669,10 @@ def approve(issues_dir: Path, item_id: str, by: str = HUMAN, today: str | None =
     today = today or date.today().isoformat()
 
     def change(meta: dict) -> None:
-        if meta.get("state") != "review" or meta.get("reviewVerdict") != "pass":
+        if not waits_for_approval(meta):
             verdict_text = meta.get("reviewVerdict") or "no verdict"
-            raise ItemError(f"item {meta.get('id')} is {meta.get('state')} with {verdict_text}; only a passed review is approved")
+            raise ItemError(f"item {meta.get('id')} is {meta.get('state')} for {meta.get('assignee') or 'the worker'} "
+                            f"with {verdict_text}; only a passed review waiting for Tiago is approved")
         _to_shipper(meta, by, HUMAN, today)
     return update(issues_dir, item_id, change)
 
@@ -573,12 +685,12 @@ def defer(
     minutes: int | None = None,
     after: str | None = None,
     attempts: int | None = None,
-    allowed_states: tuple[str, ...] = ("review", "ready"),
+    allowed_states: tuple[str, ...] = ("ready", "review"),
 ) -> dict[str, str]:
     """Arm a later re-dispatch: set dispatchAfter, bump dispatchAttempts, set dispatchDeferReason.
 
     Exactly one of `minutes` or `after` (ISO datetime string) is required. `attempts` overrides the bump
-    (for tests). Only `allowed_states` (default review, and ready for the shipper's queue) may be deferred.
+    (for tests). Only `allowed_states` (default ready, and the legacy review) may be deferred.
     """
     if (minutes is None) == (after is None):
         raise ItemError("defer needs exactly one of minutes= or after=")

@@ -269,9 +269,10 @@ def test_take_and_hand_over() -> None:
         check((meta["state"], meta["assignee"], meta["handedBy"], meta["handoffs"]) == ("ready", "worker", "project-manager", "2"),
               f"hand back wrong: {meta}")
         meta = ana_items.hand_over(d, "0001", "worker", "human", inbox="ib-abcd")
-        check((meta["state"], meta["assignee"], meta["inbox"], meta["handoffs"]) == ("blocked", "human", "ib-abcd", "3"),
+        check((meta["state"], meta["assignee"], meta["inbox"], meta["handoffs"]) == ("ready", "human", "ib-abcd", "3"),
               f"hand to human wrong: {meta}")
-        check(meta.get("resumeState") == "ready", f"resumeState not set from prior state: {meta}")
+        check("resumeState" not in meta, f"resumeState written: {meta}")
+        check("assigned to human" in refused(ana_items.take, "0001", "worker", "r4"), "the worker took Tiago's item")
 
         # Through the command line, as an agent in a run calls it.
         (d / "0002-y.md").write_text(ana_items.dump({"id": "0002", "title": "Y", "state": "ready"}, "\n"))
@@ -332,6 +333,46 @@ def test_interactive_start() -> None:
         check(out.returncode == 0 and ana_items.read(d / "0006-y.md")["takenBy"] == "sess-c", f"cli start: {out}")
 
 
+def test_migrate_states() -> None:
+    """Items in a state from before 0052 move to ready + assignee, and deferred ones close as deferred."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        rows = {
+            "0001-a.md": {"state": "review", "assignee": "reviewer"},
+            "0002-b.md": {"state": "review", "assignee": "human", "reviewVerdict": "pass"},
+            "0003-c.md": {"state": "review", "reviewVerdict": "pass", "approved": "2026-12-01", "approvedBy": "human"},
+            "0004-d.md": {"state": "blocked", "assignee": "human", "inbox": "ib-1", "handedBy": "worker", "resumeState": "review"},
+            "0005-e.md": {"state": "proposed"},
+            "deferred-0006-f.md": {"state": "deferred", "assignee": "worker"},
+            "0007-g.md": {"state": "backlog"},
+            "0008-h.md": {"state": "deferred"},
+        }
+        for name, meta in rows.items():
+            (d / name).write_text(ana_items.dump({"id": name.split("-")[-2] if name.startswith("deferred-") else name[:4],
+                                                  "title": "X", **meta}, "\nbody kept\n"))
+        ana_items.write_index(d)
+        check(len(ana_items.legacy_problems(d)) == 7, f"legacy problems: {ana_items.legacy_problems(d)}")
+        before = {p.name: p.read_text() for p in d.glob("*.md")}
+        preview = ana_items.migrate_states(d, dry=True)
+        check(len(preview) == 7 and {p.name: p.read_text() for p in d.glob("*.md")} == before, f"dry run wrote or missed: {preview}")
+
+        ana_items.migrate_states(d)
+        got = {m["id"]: m for _, m in ana_items.items(d)}
+        check((got["0001"]["state"], got["0001"]["assignee"]) == ("ready", "reviewer"), f"review: {got['0001']}")
+        check((got["0002"]["state"], got["0002"]["assignee"]) == ("ready", "human"), f"passed review: {got['0002']}")
+        check((got["0003"]["state"], got["0003"]["assignee"]) == ("ready", "shipper"), f"approved review: {got['0003']}")
+        check((got["0004"]["state"], got["0004"]["assignee"], got["0004"]["inbox"], got["0004"]["handedBy"])
+              == ("ready", "human", "ib-1", "worker") and "resumeState" not in got["0004"], f"blocked: {got['0004']}")
+        check((got["0005"]["state"], got["0005"]["assignee"]) == ("ready", "human"), f"proposed: {got['0005']}")
+        for iid, name in (("0006", "0006-f.md"), ("0008", "0008-h.md")):
+            check((got[iid]["state"], got[iid]["closedAs"]) == ("done", "deferred") and "assignee" not in got[iid], f"deferred: {got[iid]}")
+            check((d / "closed" / name).is_file() and "body kept" in (d / "closed" / name).read_text(), f"{name} not in closed/")
+        check(not list(d.glob("deferred-*")) and not (d / "0008-h.md").exists(), "a deferred file left open")
+        check(got["0007"]["state"] == "backlog", "a current state changed")
+        check(ana_items.legacy_problems(d) == [] and ana_items.migrate_states(d) == [], "a second migration found work")
+        check("done (deferred)" in (d / "index.md").read_text(), "index does not say closed as deferred")
+
+
 def test_review_and_ship_path() -> None:
     """The assignee follows the state from the worker's finish to the shipper's queue."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -356,7 +397,8 @@ def test_review_and_ship_path() -> None:
         ana_items.take(d, "0001", "worker", "r1")
         check("held by worker" in refused(ana_items.to_review, "0001", "reviewer"), "another agent sent the worker's item to review")
         meta = ana_items.to_review(d, "0001", "worker")
-        check((meta["state"], meta["assignee"]) == ("review", "reviewer"), f"to review: {meta}")
+        check((meta["state"], meta["assignee"], meta["handedBy"]) == ("ready", "reviewer", "worker"), f"to review: {meta}")
+        check("assigned to reviewer" in refused(ana_items.take, "0001", "worker", "r1b"), "the worker took the reviewer's item")
         for key in ("takenBy", "reviewVerdict", "approved", "approvedBy"):
             check(key not in meta, f"to review left {key}: {meta}")
 
@@ -364,14 +406,15 @@ def test_review_and_ship_path() -> None:
         meta = ana_items.verdict(d, "0001", "reviewer", "fail")
         check((meta["state"], meta["assignee"], meta["reviewVerdict"], meta["handedBy"], meta["handoffs"])
               == ("ready", "worker", "fail", "reviewer", "1"), f"fail: {meta}")
-        check("not review" in refused(ana_items.verdict, "0001", "reviewer", "pass"), "a verdict on a ready item")
+        check("not waiting for review" in refused(ana_items.verdict, "0001", "reviewer", "pass"), "a verdict on the worker's item")
 
         # Pass, human approval required (no settings, so human): waits on Tiago, still in review.
         ana_items.take(d, "0001", "worker", "r2")
         ana_items.to_review(d, "0001", "worker")
         check("human mode" in refused(ana_items.verdict, "0001", "reviewer", "pass", approve=True), "approved in human mode")
         meta = ana_items.verdict(d, "0001", "reviewer", "pass")
-        check((meta["state"], meta["assignee"], meta["reviewVerdict"]) == ("review", "human", "pass"), f"pass, human: {meta}")
+        check((meta["state"], meta["assignee"], meta["reviewVerdict"]) == ("ready", "human", "pass"), f"pass, human: {meta}")
+        check("not waiting for review" in refused(ana_items.verdict, "0001", "reviewer", "fail"), "a second verdict on Tiago's item")
         check("approved" not in meta and "approvedBy" not in meta, f"reviewer set approval in human mode: {meta}")
         check(meta["handoffs"] == "1", f"forward moves counted as hand-overs: {meta}")
 
@@ -381,6 +424,13 @@ def test_review_and_ship_path() -> None:
               == ("ready", "shipper", "2026-11-30", "human", "pass"), f"approve: {meta}")
         check("assigned to shipper" in refused(ana_items.take, "0001", "worker", "r3"), "the worker took the shipper's item")
         check("only a passed review" in refused(ana_items.approve, "0001"), "approved twice")
+        # A reviewer that took its item still gives the verdict.
+        item("0005", assignee="reviewer")
+        ana_items.take(d, "0005", "reviewer", "r5")
+        check(ana_items.verdict(d, "0005", "reviewer", "fail")["assignee"] == "worker", "verdict on a taken review item")
+        # A ready item for Tiago that did not pass review is a question, not an approval.
+        item("0006", assignee="human", inbox="ib-1")
+        check("only a passed review" in refused(ana_items.approve, "0006"), "approved a question")
 
         # Pass in ship mode: agent approval, ready for the shipper.
         settings.write_text('{"shipMode": "ship"}')
@@ -515,7 +565,15 @@ def test_close_moves_into_closed_dir() -> None:
         check(path == d / "closed" / "0004-thing.md", f"closed to the wrong path: {path}")
         check(not (d / "0004-thing.md").exists() and not list(d.glob("closed-*")), "the open file or a closed- file is left")
         meta, body = ana_items.parse(path.read_text())
-        check(meta == {"id": "0004", "title": "Thing", "state": "done", "branch": "b"} and body == "\nbody kept\n", f"closed file wrong: {meta}")
+        check(meta == {"id": "0004", "title": "Thing", "state": "done", "branch": "b", "closedAs": "completed"}
+              and body == "\nbody kept\n", f"closed file wrong: {meta}")
+        (d / "0003-later.md").write_text(ana_items.dump({"id": "0003", "title": "Later", "state": "backlog"}, "\n"))
+        check(ana_items.read(ana_items.close_item(d, "3", "deferred"))["closedAs"] == "deferred", "closed as deferred lost")
+        try:
+            ana_items.close_item(d, "4", "abandoned")
+            fail("an unknown closedAs was accepted")
+        except ana_items.ItemError as err:
+            check("not one of" in err.message, err.message)
         check(ana_items.new_item(d, "next", "Next").name == "0005-next.md", "a closed/ file's number not counted")
         (d / "closed" / "0005-next.md").write_text(ana_items.dump({"id": "0005", "title": "Same", "state": "done"}, "\n"))
         check(ana_items.duplicate_ids(d) == {"0005": ["0005-next.md", "closed/0005-next.md"]}, f"duplicate in closed/ missed: {ana_items.duplicate_ids(d)}")
@@ -666,6 +724,7 @@ def main() -> None:
     test_take_and_hand_over()
     test_interactive_start()
     test_review_and_ship_path()
+    test_migrate_states()
     test_defer()
     test_split_and_close()
     test_close_moves_into_closed_dir()

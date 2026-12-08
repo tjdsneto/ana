@@ -189,7 +189,7 @@ def load_agents(project: str, root: Path) -> list[Agent]:
         if meta.get("name") and meta["name"] != name:
             agent.problems.append(f"name {meta['name']!r} does not match its folder {name!r}")
         for key in ("requiresState", "triggerState"):
-            if meta.get(key) and meta[key] not in ana_items.STATES:
+            if meta.get(key) and meta[key] not in ana_items.STATES + ana_items.LEGACY_STATES:
                 agent.problems.append(f"{key} {meta[key]!r} is not an item state")
         if meta.get("triggerSchedule"):
             try:
@@ -672,24 +672,20 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
             asked = asked if asked and not asked.startswith("error:") else None
 
             def to_human(m: dict, who=who, asked=asked) -> None:
-                m.update(state="blocked", assignee=ana_items.HUMAN, handedBy=who, inbox=asked, takenBy=None)
+                m.update(state="ready", assignee=ana_items.HUMAN, handedBy=who, inbox=asked, takenBy=None)
             _item_change(config, root, item["id"], to_human, {**event, "event": "item.limit", "inbox": asked})
-        elif item["state"] == "blocked" and who == ana_items.HUMAN and item.get("inbox") and config.get("inbox"):
+        elif (item["state"] in ("ready", "blocked") and who == ana_items.HUMAN and item.get("inbox")
+              and config.get("inbox")):
             if inbox_answer(config, item["inbox"]) is None:
                 continue
 
-            restored = "ready"
             asker = item.get("handedBy")
 
             def back(m: dict) -> None:
-                nonlocal restored
-                resume = m.get("resumeState")
-                if resume not in ana_items.STATES or resume in ("done", "deferred", "blocked", "split"):
-                    resume = "ready"
-                restored = resume
                 # handedBy is cleared: the item is the asker's own again, not one handed to it to hand back.
+                # It is always ready again: a review is `ready` for the reviewer, so nothing else to resume.
                 m.update(
-                    state=resume,
+                    state="ready",
                     assignee=m.get("handedBy"),
                     handedBy=None,
                     handoffs="0",
@@ -707,8 +703,6 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
                     seen = state.setdefault("lastItems", {})
                     if asker:
                         seen.pop(f"{project}/{asker}", None)
-                    if restored == "review":
-                        seen.pop(f"{project}/shipper", None)
     # A split item is finished when all its parts are; a closed split can finish its own parent in turn.
     issues = root / ".ana" / "issues"
     for _ in range(10):
