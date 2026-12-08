@@ -2,13 +2,13 @@
 dispatch it.
 
 For every agent (`.ana/agents/<name>/agent.md`) the project gets generated files in each tool's own shape:
-`.claude/agents/<name>.md` (Claude Code; Cursor reads that folder too), `.codex/agents/<name>.toml` (Codex),
-`.agents/agents/<name>/agent.md` (Antigravity, which dispatches it as a custom subagent) and
-`.dsh/skills/<name>/SKILL.md` (DeepSeek Harness, which has no project-level agent files: a session takes a
-role by loading a skill). Each holds the chat preamble (`preamble-chat.md`: boundaries, where mistakes and
+`.claude/agents/<name>.md` (Claude Code), `.cursor/agents/<name>.md` (Cursor's native subagent format),
+`.codex/agents/<name>.toml` (Codex), `.agents/agents/<name>/agent.md` (Antigravity, which dispatches it as a
+custom subagent) and `.dsh/skills/<name>/SKILL.md` (DeepSeek Harness, which has no project-level agent files:
+a session takes a role by loading a skill). Each holds the chat preamble (`preamble-chat.md`: boundaries, where mistakes and
 learnings are, where things go) and then the agent's own prompt, so the agent file stays plain. Claude gets
-the boundaries through `.claude/rules/ana.md`, where this module keeps a copy of `.ana/boundaries.md`; Codex,
-Antigravity and DeepSeek Harness have the boundaries pasted in. A file this module wrote carries a marker
+the boundaries through `.claude/rules/ana.md`, where this module keeps a copy of `.ana/boundaries.md`; Cursor,
+Codex, Antigravity and DeepSeek Harness have the boundaries pasted in. A file this module wrote carries a marker
 line; a file without it is the project's own and is never touched. The daemon re-syncs every tick, so a
 changed agent file or boundaries.md reaches every copy within a minute.
 
@@ -119,6 +119,35 @@ def antigravity_tools(agent: core.Agent) -> list[str]:
     return mapped or AGY_ALL_TOOLS
 
 
+# Tool names that edit, so a Cursor subagent is writable only when its agent may edit.
+CURSOR_EDIT_TOOLS = frozenset({"edit", "write", "multiedit", "applypatch", "str_replace"})
+
+
+def cursor_readonly(agent: core.Agent) -> bool:
+    """An agent that names no tools is unrestricted in an autopilot run, so it stays writable here too."""
+    names = tool_names(agent)
+    return bool(names) and not any(name.lower() in CURSOR_EDIT_TOOLS for name in names)
+
+
+def render_cursor(agent: core.Agent) -> str:
+    """Cursor's native subagent: YAML frontmatter with `model` and `readonly` instead of a tool list, and no
+    system-prompt flag, so the boundaries are pasted in. Cursor's own model ids are used when the agent runs
+    on Cursor; otherwise the subagent inherits the session's model."""
+    model = agent.meta["model"] if agent.meta.get("engine") == "cursor" and agent.meta.get("model") else "inherit"
+    return "\n".join([
+        "---",
+        f"name: {agent.name}",
+        f"description: {description(agent)}",
+        f"model: {model}",
+        f"readonly: {'true' if cursor_readonly(agent) else 'false'}",
+        "---",
+        "",
+        f"<!-- {MARKER.format(name=agent.name)} -->",
+        "",
+        instructions(agent, paste_boundaries=True),
+    ])
+
+
 def render_antigravity(agent: core.Agent) -> str:
     """Antigravity's custom agent: a folder per agent, YAML frontmatter, the role under an H1. Both
     `subagent: true` and `mainAgent: true`, so it is dispatchable and can also start a session as itself.
@@ -164,6 +193,7 @@ class Target(NamedTuple):
 
 TARGETS = (
     Target(".claude/agents", "{name}.md", False, render_claude),
+    Target(".cursor/agents", "{name}.md", False, render_cursor),
     Target(".codex/agents", "{name}.toml", False, render_codex),
     Target(".agents/agents", "{name}/agent.md", True, render_antigravity),
     Target(".dsh/skills", "{name}/SKILL.md", True, render_dsh),

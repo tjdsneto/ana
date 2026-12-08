@@ -660,16 +660,19 @@ def test_child_repo_links() -> None:
         check((backend / ".codex" / "agents" / "worker.toml").is_symlink(), "codex subagent not linked into a nested child repo")
         check((backend / ".agents" / "agents" / "worker" / "agent.md").is_symlink(), "antigravity agent not linked into a nested child repo")
         check((root / "repo" / ".dsh" / "skills" / "worker" / "SKILL.md").is_symlink(), "dsh skill not linked into a child repo")
+        check((root / "repo" / ".cursor" / "agents" / "worker.md").is_symlink(), "cursor agent not linked into a child repo")
         check(own.read_text().endswith("the repo's own\n") and not own.is_symlink(), "the child repo's own subagent was replaced")
         check(not (worktree / ".claude").exists() and not (deps / ".claude").exists(), "linked into a worktree or a dependency")
         exclude = (root / "repo" / ".git" / "info" / "exclude").read_text().splitlines()
-        check("/.claude/agents/worker.md" in exclude and "/.agents/agents/worker/agent.md" in exclude
+        check("/.claude/agents/worker.md" in exclude and "/.cursor/agents/worker.md" in exclude
+              and "/.agents/agents/worker/agent.md" in exclude
               and "/.dsh/skills/worker/SKILL.md" in exclude, f"child link not kept out of git: {exclude}")
         check(subagents.sync("proj", root) == [f"kept {own} (the repo's own; rename the agent or that subagent)"], "second sync was not a no-op")
         # A deleted agent's links go with it.
         core.agent_file(root, "worker").unlink()
         subagents.sync("proj", root)
         check(not link.is_symlink() and not (backend / ".codex" / "agents" / "worker.toml").is_symlink()
+              and not (backend / ".cursor" / "agents" / "worker.md").exists()
               and not (backend / ".agents" / "agents" / "worker" / "agent.md").exists()
               and not (root / "repo" / ".dsh" / "skills" / "worker" / "SKILL.md").exists(),
               "a deleted agent's links were left")
@@ -2004,6 +2007,7 @@ def test_subagents() -> None:
             "project-manager": {"description": "Argues a ranked weekly plan. Never writes code", "triggerSchedule": "0 9 * * 1",
                                 "model": "claude-opus-5-5", "allowedTools": "Read, Edit(.ana/**), Bash(git -C repo log:*), Bash(date:*)"},
             "worker": {"_prompt": "You take the next ready item. Then you test it."},
+            "reviewer": {"_prompt": "You review the work.", "allowedTools": "Read, Grep"},
         })
         (root / ".ana" / "boundaries.md").write_text("# Boundaries\n\n- Never push.\n")
         subprocess.run(["git", "init", "-q", str(root)], check=True)
@@ -2042,6 +2046,13 @@ def test_subagents() -> None:
         check(meta["tools"] == "[read_file, edit_file, run_command, manage_task]", f"antigravity tools wrong: {meta.get('tools')}")
         check("- Never push." in body and ".claude/rules/ana.md" not in body and "do the project-manager job" in body,
               "antigravity agent lacks pasted boundaries or its prompt")
+        cursor_agent = (root / ".cursor" / "agents" / "project-manager.md").read_text()
+        meta, body = core.ana_items.parse(cursor_agent)
+        check(meta["name"] == "project-manager" and meta["model"] == "inherit" and meta["readonly"] == "false",
+              f"cursor agent frontmatter wrong: {meta}")
+        check("- Never push." in body and "do the project-manager job" in body, "cursor agent lost its boundaries or role")
+        meta, _ = core.ana_items.parse((root / ".cursor" / "agents" / "reviewer.md").read_text())
+        check(meta["readonly"] == "true", f"a read-only cursor agent was made writable: {meta}")
         dsh = (root / ".dsh" / "skills" / "worker" / "SKILL.md").read_text()
         meta, body = core.ana_items.parse(dsh)
         check(meta["name"] == "worker" and "This project's ana worker." in meta["description"], f"dsh skill frontmatter wrong: {meta}")
@@ -2052,11 +2063,12 @@ def test_subagents() -> None:
         check(hand_skill.is_file(), "a hand-written skill was removed")
         exclude = (root / ".git" / "info" / "exclude").read_text().splitlines()
         check("/.claude/agents/project-manager.md" in exclude and "/.codex/agents/worker.toml" in exclude
+              and "/.cursor/agents/project-manager.md" in exclude
               and "/.agents/agents/project-manager/agent.md" in exclude and "/.dsh/skills/worker/SKILL.md" in exclude
               and "/.claude/agents/worker.md" not in exclude,
               f"generated subagents not kept out of git, or the project's own excluded: {exclude}")
         status = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=all"], capture_output=True, text=True).stdout
-        check(".claude/agents/project-manager" not in status and ".codex/" not in status
+        check(".claude/agents/project-manager" not in status and ".cursor/" not in status and ".codex/" not in status
               and ".agents/" not in status and ".dsh/" not in status, f"generated subagent shows in git status: {status}")
 
         check(subagents.sync("proj", root) == [f"kept {own} (not generated; rename the agent or that subagent)"], "second sync was not a no-op")
@@ -2073,7 +2085,8 @@ def test_subagents() -> None:
         pm_file.unlink()
         changes = subagents.sync("proj", root)
         check(not (root / ".claude" / "agents" / "project-manager.md").exists() and not (root / ".codex" / "agents" / "project-manager.toml").exists()
-              and not (root / ".agents" / "agents" / "project-manager").exists() and not (root / ".dsh" / "skills" / "project-manager").exists(),
+              and not (root / ".agents" / "agents" / "project-manager").exists() and not (root / ".dsh" / "skills" / "project-manager").exists()
+              and not (root / ".cursor" / "agents" / "project-manager.md").exists(),
               f"subagents of a deleted agent kept: {changes}")
         check(own.is_file(), "hand-written subagent removed")
 
