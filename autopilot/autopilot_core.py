@@ -1837,7 +1837,7 @@ def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path, it
 
 def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: str, dry_run: bool,
              items: list[str] | None = None, choice: tuple[str, str | None] | None = None,
-             role: str | None = None) -> dict:
+             role: str | None = None, meta_extra: dict | None = None) -> dict:
     engine, model = choice if choice is not None else (agent.meta.get("engine", "claude"), agent.meta.get("model"))
     if engine in CLAUDE_FAMILY and not boundaries_in_instructions(agent.root):
         raise AutopilotError(f"{agent.key}: {RULES} does not carry .ana/boundaries.md and could not be updated")
@@ -1865,7 +1865,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     if engine in ("codex", "cursor", "agy", "dsh"):
         role = f"{run_context(agent, run_dir, items, engine=engine)}\n\n# Your role\n\n{role}"
     (run_dir / "prompt.md").write_text(role)
-    meta = {**run, "engine": engine, "model": model, "command": cmd}
+    meta = {**run, "engine": engine, "model": model, "command": cmd, **(meta_extra or {})}
     save_json(run_dir / "meta.json", meta)
     # The engine starts in the project root, like `ask`: Claude Code resolves relative permission rules
     # (Edit(.ana/**), Bash(git -C repo …)) against its cwd, so starting in the run folder denied every write.
@@ -1919,7 +1919,8 @@ def dispatch_manual(config: dict, state: dict, agent: Agent, engine: str, model:
     fallback chain, no budget gating — the point is to prove this exact model works for this agent.
     """
     return dispatch(config, state, agent, now, f"manual test {engine}/{model}", dry_run,
-                    items=None, choice=(engine, model), role=manual_role(agent, prompt))
+                    items=None, choice=(engine, model), role=manual_role(agent, prompt),
+                    meta_extra={"inboxPost": "skipped: manual test dispatch"})
 
 
 # ---------- asking an agent ----------
