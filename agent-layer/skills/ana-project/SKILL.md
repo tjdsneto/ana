@@ -126,7 +126,7 @@ For **tjdsneto-setup, ana, agent-tools, goflow, tray, obra-manager and cockpit**
 
 ## Dispatching a project's agents
 
-Each agent (`.ana/agents/<name>/agent.md`) is also installed as a subagent named `<name>` in the project (by the autopilot): `.claude/agents/<name>.md` for Claude Code and Cursor, `.codex/agents/<name>.toml` for Codex. When Tiago wants work done in one of those roles (for example "have the reviewer look at 0131"), dispatch that subagent with the task rather than doing the role yourself. It reports back in its final message; relay what it says, and any question it raises for Tiago.
+Each agent (`.ana/agents/<name>/agent.md`) is also installed in the project (by the autopilot) under the name `<name>`: `.claude/agents/<name>.md` for Claude Code and Cursor, `.codex/agents/<name>.toml` for Codex, `.agents/agents/<name>/agent.md` for Antigravity (a custom subagent), and `.dsh/skills/<name>/SKILL.md` for DeepSeek Harness (a skill: load it to take the role, or hand its text to a subagent). When Tiago wants work done in one of those roles (for example "have the reviewer look at 0131"), dispatch that subagent, or load or hand over that skill, with the task rather than doing the role yourself. It reports back in its final message; relay what it says, and any question it raises for Tiago.
 
 What an agent keeps for others is in `.ana/agents/<name>/` (for example the project-manager's weekly plans in `.ana/agents/project-manager/plans/`); read those first when the answer may already be written down. To ask an agent about one of its unattended runs in that run's own session, `ana ask <project> <agent> "<question>"`.
 

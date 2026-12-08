@@ -658,14 +658,21 @@ def test_child_repo_links() -> None:
         check(link.is_symlink() and os.readlink(link) == "../../../.claude/agents/worker.md" and link.read_text() == (root / ".claude" / "agents" / "worker.md").read_text(),
               f"child link wrong: {changes}")
         check((backend / ".codex" / "agents" / "worker.toml").is_symlink(), "codex subagent not linked into a nested child repo")
+        check((backend / ".agents" / "agents" / "worker" / "agent.md").is_symlink(), "antigravity agent not linked into a nested child repo")
+        check((root / "repo" / ".dsh" / "skills" / "worker" / "SKILL.md").is_symlink(), "dsh skill not linked into a child repo")
         check(own.read_text().endswith("the repo's own\n") and not own.is_symlink(), "the child repo's own subagent was replaced")
         check(not (worktree / ".claude").exists() and not (deps / ".claude").exists(), "linked into a worktree or a dependency")
-        check("/.claude/agents/worker.md" in (root / "repo" / ".git" / "info" / "exclude").read_text().splitlines(), "child link not kept out of git")
+        exclude = (root / "repo" / ".git" / "info" / "exclude").read_text().splitlines()
+        check("/.claude/agents/worker.md" in exclude and "/.agents/agents/worker/agent.md" in exclude
+              and "/.dsh/skills/worker/SKILL.md" in exclude, f"child link not kept out of git: {exclude}")
         check(subagents.sync("proj", root) == [f"kept {own} (the repo's own; rename the agent or that subagent)"], "second sync was not a no-op")
         # A deleted agent's links go with it.
         core.agent_file(root, "worker").unlink()
         subagents.sync("proj", root)
-        check(not link.is_symlink() and not (backend / ".codex" / "agents" / "worker.toml").is_symlink(), "a deleted agent's links were left")
+        check(not link.is_symlink() and not (backend / ".codex" / "agents" / "worker.toml").is_symlink()
+              and not (backend / ".agents" / "agents" / "worker" / "agent.md").exists()
+              and not (root / "repo" / ".dsh" / "skills" / "worker" / "SKILL.md").exists(),
+              "a deleted agent's links were left")
 
 
 def test_fallback_list() -> None:
@@ -1943,15 +1950,29 @@ def test_subagents() -> None:
         codex_text = json.loads(codex.split("developer_instructions = ", 1)[1])
         check("- Never push." in codex_text and codex_text.index("Never push") < codex_text.index("do the project-manager job"), "codex subagent lacks pasted boundaries, preamble first")
         check((root / ".codex" / "agents" / "worker.toml").is_file(), "worker missing from codex")
+        agy = (root / ".agents" / "agents" / "project-manager" / "agent.md").read_text()
+        meta, body = core.ana_items.parse(agy)
+        check(meta["name"] == "project-manager" and meta["subagent"] == "true" and meta["mainAgent"] == "false",
+              f"antigravity agent frontmatter wrong: {meta}")
+        check(meta["tools"] == "[read_file, edit_file, run_command, manage_task]", f"antigravity tools wrong: {meta.get('tools')}")
+        check("- Never push." in body and ".claude/rules/ana.md" not in body and "do the project-manager job" in body,
+              "antigravity agent lacks pasted boundaries or its prompt")
+        dsh = (root / ".dsh" / "skills" / "worker" / "SKILL.md").read_text()
+        meta, body = core.ana_items.parse(dsh)
+        check(meta["name"] == "worker" and "This project's ana worker." in meta["description"], f"dsh skill frontmatter wrong: {meta}")
+        check("- Never push." in body and "Then you test it" in body, "dsh skill lacks its boundaries or role")
         check(own.read_text().endswith("mine\n") and any("kept" in c for c in changes), f"hand-written subagent touched: {changes}")
         check(not old_skill.exists() and not (root / ".claude" / "skills" / "project-manager").is_symlink()
               and not (root / ".agents" / "skills" / "project-manager").is_symlink(), f"old relay skill not removed: {changes}")
         check(hand_skill.is_file(), "a hand-written skill was removed")
         exclude = (root / ".git" / "info" / "exclude").read_text().splitlines()
-        check("/.claude/agents/project-manager.md" in exclude and "/.codex/agents/worker.toml" in exclude and "/.claude/agents/worker.md" not in exclude,
+        check("/.claude/agents/project-manager.md" in exclude and "/.codex/agents/worker.toml" in exclude
+              and "/.agents/agents/project-manager/agent.md" in exclude and "/.dsh/skills/worker/SKILL.md" in exclude
+              and "/.claude/agents/worker.md" not in exclude,
               f"generated subagents not kept out of git, or the project's own excluded: {exclude}")
         status = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=all"], capture_output=True, text=True).stdout
-        check(".claude/agents/project-manager" not in status and ".codex/" not in status, f"generated subagent shows in git status: {status}")
+        check(".claude/agents/project-manager" not in status and ".codex/" not in status
+              and ".agents/" not in status and ".dsh/" not in status, f"generated subagent shows in git status: {status}")
 
         check(subagents.sync("proj", root) == [f"kept {own} (not generated; rename the agent or that subagent)"], "second sync was not a no-op")
         # boundaries.md changes reach the subagents on the next sync.
@@ -1966,7 +1987,8 @@ def test_subagents() -> None:
         check((root / ".claude" / "agents" / "project-manager.md").is_file(), "broken agent lost its subagent")
         pm_file.unlink()
         changes = subagents.sync("proj", root)
-        check(not (root / ".claude" / "agents" / "project-manager.md").exists() and not (root / ".codex" / "agents" / "project-manager.toml").exists(),
+        check(not (root / ".claude" / "agents" / "project-manager.md").exists() and not (root / ".codex" / "agents" / "project-manager.toml").exists()
+              and not (root / ".agents" / "agents" / "project-manager").exists() and not (root / ".dsh" / "skills" / "project-manager").exists(),
               f"subagents of a deleted agent kept: {changes}")
         check(own.is_file(), "hand-written subagent removed")
 
