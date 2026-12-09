@@ -3319,6 +3319,111 @@ def test_run_pin_issue() -> None:
         check(ready == {"0001", "0002"}, f"pin mutated the ready set: {ready}")
 
 
+def test_run_goal() -> None:
+    """`ana run --goal` focuses an agent on a free-text goal; mutually exclusive with --issue."""
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {
+            "worker": {"triggerAssigned": "true", "takesUnassigned": "true"},
+            "planner": {"triggerSchedule": "0 9 * * 1"},
+            "codexer": {"engine": "codex", "model": "gpt-6.2-sol", "triggerSchedule": "0 9 * * 1"},
+        })
+        budget = tmp / "budget"
+        budget.write_text("#!/bin/sh\necho available\n")
+        budget.chmod(0o755)
+        # Even with intensity off and schedule empty, manual --goal launches.
+        config["defaultIntensity"] = "off"
+        config["schedule"] = []
+        config["budget"] = [str(budget)]
+        config["engines"]["codex"] = [config["engines"]["claude"][0], "exec"]
+        cfg = tmp / "config.json"
+        cfg.write_text(json.dumps(config))
+        state = tmp / "state.json"
+        flags = ["--config", str(cfg), "--state", str(state), "--registry", str(registry)]
+        issues = root / ".ana" / "issues"
+        one_before = core.ana_items.dump({"id": "0001", "title": "one", "state": "ready"}, "\n")
+        two_before = core.ana_items.dump({"id": "0002", "title": "two", "state": "ready", "assignee": "worker"}, "\n")
+        (issues / "0001-one.md").write_text(one_before)
+        (issues / "0002-two.md").write_text(two_before)
+
+        worker = core.find_agent(registry, "proj", "worker")
+        context = core.run_context(worker, tmp / "run", goal="audit the login flow")
+        section = context.split("## This run")[1].split("##")[0]
+        check("sole focus" in section and "audit the login flow" in section, f"goal missing from preamble: {context}")
+        check("0001" not in section and "0002" not in section, f"goal preamble leaked ready items: {section}")
+
+        for fn in (
+            lambda: core.run_context(worker, tmp / "run", items=["0001"], goal="both"),
+            lambda: core.dispatch(config, core.empty_state(), worker, datetime.now(), "manual", True,
+                                  items=["0001"], goal="both"),
+        ):
+            try:
+                fn()
+            except core.AutopilotError:
+                pass
+            else:
+                fail("accepted both items and goal")
+
+        def run_cli(entry: Path, *args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(entry), *args, *flags],
+                                  capture_output=True, text=True, timeout=20)
+
+        out = run_cli(cli, "run", "proj", "worker", "--goal", "audit the login flow", "--dry-run")
+        check(out.returncode == 0 and "DRY RUN" in out.stdout and "goal: audit the login flow" in out.stdout
+              and "items:" not in out.stdout, f"goal dry-run failed: {out.stdout}{out.stderr}")
+        out = run_cli(cli, "run", "proj", "planner", "--goal", "rebalance priorities", "--dry-run")
+        check(out.returncode == 0 and "DRY RUN" in out.stdout and "goal: rebalance priorities" in out.stdout,
+              f"goal dry-run failed for schedule-only agent: {out.stdout}{out.stderr}")
+
+        for entry in (cli, CLI):
+            both = run_cli(entry, "run", "proj", "worker", "--issue", "0001", "--goal", "audit", "--dry-run")
+            check(both.returncode != 0 and "not allowed" in both.stderr,
+                  f"--issue + --goal not refused by {entry.name}: {both.stdout}{both.stderr}")
+        blank = run_cli(cli, "run", "proj", "worker", "--goal", "   ", "--dry-run")
+        check(blank.returncode == 1 and "empty" in blank.stderr, f"blank goal not refused: {blank.stdout}{blank.stderr}")
+
+        help_out = subprocess.run([sys.executable, str(cli), "run", "--help"],
+                                  capture_output=True, text=True, timeout=20)
+        check(help_out.returncode == 0 and "--goal" in help_out.stdout and "example:" in help_out.stdout.lower(),
+              f"ana run --help missing --goal or example: {help_out.stdout}")
+        check("--goal" in (HERE / "README.md").read_text(), "autopilot/README.md missing --goal")
+
+        # Real launch on Claude path (preamble in --append-system-prompt) and Codex path (preamble in prompt.md).
+        launched = run_cli(cli, "run", "proj", "worker", "--goal", "audit the login flow")
+        check(launched.returncode == 0, f"goal run failed: {launched.stdout}{launched.stderr}")
+        run_dir = Path([line.split("run dir: ")[1] for line in launched.stdout.splitlines() if "run dir: " in line][0])
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not (run_dir / "exit_code").is_file():
+            time.sleep(0.05)
+        check((run_dir / "exit_code").is_file(), "fake engine did not finish worker goal run")
+        meta = json.loads((run_dir / "meta.json").read_text())
+        check(meta.get("goal") == "audit the login flow" and "items" not in meta, f"meta.json wrong for goal: {meta}")
+        output = json.loads((run_dir / "output.json").read_text())
+        check("audit the login flow" in output["args"] and "sole focus" in output["args"],
+              f"claude system prompt missing goal: {output['args']}")
+        check("audit the login flow" in output["env"].get("AGENT_REGISTRY_TITLE", ""),
+              f"AGENT_REGISTRY_TITLE missing goal: {output['env']}")
+
+        codex_launch = run_cli(cli, "run", "proj", "codexer", "--goal", "check codex goal")
+        check(codex_launch.returncode == 0, f"codex goal run failed: {codex_launch.stdout}{codex_launch.stderr}")
+        codex_dir = Path([line.split("run dir: ")[1] for line in codex_launch.stdout.splitlines() if "run dir: " in line][0])
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not (codex_dir / "exit_code").is_file():
+            time.sleep(0.05)
+        check((codex_dir / "exit_code").is_file(), "fake engine did not finish codexer goal run")
+        codex_meta = json.loads((codex_dir / "meta.json").read_text())
+        codex_prompt = (codex_dir / "prompt.md").read_text()
+        check(codex_meta.get("goal") == "check codex goal" and "items" not in codex_meta,
+              f"codex meta.json wrong: {codex_meta}")
+        check("check codex goal" in codex_prompt and "sole focus" in codex_prompt,
+              f"codex prompt.md missing goal preamble: {codex_prompt}")
+
+        # Ready items stay untouched.
+        check((issues / "0001-one.md").read_text() == one_before and (issues / "0002-two.md").read_text() == two_before,
+              "goal run mutated ready items")
+
+
 def test_archive_agents_window() -> None:
     """A finished ana run is archived for its own engine only. off skips every engine."""
     import sqlite3
@@ -3661,6 +3766,7 @@ def main() -> None:
     test_ana_runs_command()
     test_ana_daemon_verbs()
     test_run_pin_issue()
+    test_run_goal()
     test_diagnose_launch()
     test_dispatch_test_command()
     test_dispatch_test_catalog()

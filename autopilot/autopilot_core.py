@@ -1383,7 +1383,7 @@ def window_failure(run_dir: Path, now: datetime) -> tuple[bool, datetime | None]
 
 
 # What a run record in state["running"] carries; meta.json holds the same keys, so a lost run can be rebuilt.
-RUN_KEYS = ("project", "agent", "runDir", "sessionId", "started", "trigger", "essential", "items", "pid")
+RUN_KEYS = ("project", "agent", "runDir", "sessionId", "started", "trigger", "essential", "items", "goal", "pid")
 
 
 def adopt_orphans(state: dict, registry: Path, config: dict | None = None) -> list[dict]:
@@ -1478,6 +1478,7 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
                     "sessionId": run.get("sessionId"), "exitCode": code, "outcome": outcome,
                     "usage": usage, "inboxPost": meta.get("inboxPost"),
                     **({"items": run["items"]} if run.get("items") else {}),
+                    **({"goal": run["goal"]} if run.get("goal") else {}),
                     **({"taken": meta["taken"]} if meta.get("taken") else {}),
                     **({"limit": meta["limit"]} if meta.get("limit") else {}),
                 })
@@ -1525,7 +1526,8 @@ def boundaries_section(root: Path, paste: bool) -> str:
     return f"{head} They are already in your instructions, from the project's `{RULES}`; obey them before anything here."
 
 
-def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, engine: str | None = None) -> str:
+def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, engine: str | None = None,
+                goal: str | None = None) -> str:
     """The preamble every ana agent runs under (`preamble.md`), filled in for this run.
 
     The daemon owns what holds for all agents (boundaries, where the report goes, how to ask Tiago), so an
@@ -1534,14 +1536,19 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, eng
     """
     from string import Template
 
+    if items and goal:
+        raise AutopilotError("cannot set both items and goal on one run")
     extra = ""
     if items:
         extra += (f"\n## This run\n\nYou were started for {'item' if len(items) == 1 else 'items'} {', '.join(items)}, "
                   "waiting for you now. Your prompt says how to choose among them.\n")
+    elif goal:
+        extra += (f"\n## This run\n\nYour sole focus for this run is this goal from Tiago (not an item in `.ana/issues/`):\n\n"
+                  f"{goal}\n\nWork only on this goal; do not take or modify ready items.\n")
     if agent.flag("editClaudeFolders"):
-        extra = ("\nYou may edit a nested `.claude/skills`, `.claude/commands` or `.claude/agents` folder inside the "
-                 "repo (a craft skill), with the Edit or Write tool only. The project's own Claude, Codex and Cursor "
-                 "agents and skills stay closed, and Bash writes there are refused.\n")
+        extra += ("\nYou may edit a nested `.claude/skills`, `.claude/commands` or `.claude/agents` folder inside the "
+                  "repo (a craft skill), with the Edit or Write tool only. The project's own Claude, Codex and Cursor "
+                  "agents and skills stay closed, and Bash writes there are refused.\n")
     if agent.flag("devEnv"):
         extra += (f"\n## Claiming a runnable dir\n\nClaim a runnable dir (a main checkout) with `ana claim <dir> --task \"<what>\"` "
                   f"(add `--branch <branch>` when you test one), and free it with `ana release <dir>` as soon as you are done, "
@@ -1623,7 +1630,8 @@ def read_dotenv(path: Path) -> dict:
     return values
 
 
-def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None = None, items: list[str] | None = None) -> dict:
+def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None = None,
+              items: list[str] | None = None, goal: str | None = None) -> dict:
     """The environment of an autopilot run: names the agent for the ana plugin's agent-guard hook, passes
     the agent's opt-in to edit the project's .claude/skills|commands|agents folders, and names the run's
     session and folder for `autopilot claim`. ANA_RUN_PID is set by whoever owns the run's process.
@@ -1647,6 +1655,8 @@ def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None 
     title = agent.name
     if items:
         title = f"{agent.name} · {', '.join(items)}"
+    elif goal:
+        title = f"{agent.name} · {goal}"
     env["AGENT_REGISTRY_TITLE"] = title[:80]
     return env
 
@@ -1931,22 +1941,24 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
 
 
 def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path, items: list[str] | None = None,
-                  choice: tuple[str, str | None] | None = None) -> list[str]:
+                  choice: tuple[str, str | None] | None = None, goal: str | None = None) -> list[str]:
     which = choice[0] if choice is not None else agent.meta.get("engine", "claude")
     return launch_command(config, agent, session_id, run_dir, resume=False,
-                          context=run_context(agent, run_dir, items, engine=which), choice=choice)
+                          context=run_context(agent, run_dir, items, engine=which, goal=goal), choice=choice)
 
 
 def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: str, dry_run: bool,
              items: list[str] | None = None, choice: tuple[str, str | None] | None = None,
-             role: str | None = None, meta_extra: dict | None = None) -> dict:
+             role: str | None = None, meta_extra: dict | None = None, goal: str | None = None) -> dict:
+    if items and goal:
+        raise AutopilotError("cannot set both items and goal on one run")
     engine, model = choice if choice is not None else (agent.meta.get("engine", "claude"), agent.meta.get("model"))
     if engine in CLAUDE_FAMILY and not boundaries_in_instructions(agent.root):
         raise AutopilotError(f"{agent.key}: {RULES} does not carry .ana/boundaries.md and could not be updated")
     stamp = now.strftime("%Y%m%d-%H%M%S")
     run_dir = agent.root / ".ana" / "runs" / f"{stamp}-{agent.name}"
     session_id = str(uuid.uuid4())
-    cmd = build_command(config, agent, session_id, run_dir, items, choice=choice)
+    cmd = build_command(config, agent, session_id, run_dir, items, choice=choice, goal=goal)
     run = {
         "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
         "sessionId": session_id, "started": now.isoformat(timespec="seconds"),
@@ -1954,6 +1966,8 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     }
     if items:
         run["items"] = items
+    if goal:
+        run["goal"] = goal
     if dry_run:
         return run
     import subprocess
@@ -1965,7 +1979,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     # Codex, Cursor, Antigravity and DeepSeek Harness have no system-prompt flag, so the preamble goes in
     # front of the role. Claude gets it as a system prompt.
     if engine in ("codex", "cursor", "agy", "dsh"):
-        role = f"{run_context(agent, run_dir, items, engine=engine)}\n\n# Your role\n\n{role}"
+        role = f"{run_context(agent, run_dir, items, engine=engine, goal=goal)}\n\n# Your role\n\n{role}"
     (run_dir / "prompt.md").write_text(role)
     meta = {**run, "engine": engine, "model": model, "command": cmd, **(meta_extra or {})}
     save_json(run_dir / "meta.json", meta)
@@ -1989,7 +2003,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
         shell = 'ANA_RUN_PID=$$; export ANA_RUN_PID; "$@" < "$0/prompt.md" > "$0/output.json" 2> "$0/stderr.log"; echo $? > "$0/exit_code"'
     proc = subprocess.Popen(
         ["/bin/sh", "-c", shell, str(run_dir), *cmd],
-        cwd=agent.root, env=guard_env(agent, session_id, run_dir, items), start_new_session=True,
+        cwd=agent.root, env=guard_env(agent, session_id, run_dir, items, goal=goal), start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     run["pid"] = proc.pid
@@ -2002,6 +2016,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
         "event": "run.start", "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
         "sessionId": session_id, "trigger": trigger, "pid": proc.pid, "engine": engine, "model": model,
         **({"items": items} if items else {}),
+        **({"goal": goal} if goal else {}),
     })
     return run
 
