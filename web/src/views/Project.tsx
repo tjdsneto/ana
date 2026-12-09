@@ -50,8 +50,8 @@ function noteDateLabel(name: string): string {
 // says how it closed when that was not as completed.
 function stateBadge(meta: Record<string, string>): string {
 	const state = meta.state ?? ""
-	if ((state === "ready" && meta.assignee === "human") || state === "blocked") return "badge-failed"
-	if (state === "ready" || state === "in-progress" || state === "review") return "badge-running"
+	if (state === "ready" && meta.assignee === "human") return "badge-failed"
+	if (state === "ready" || state === "in-progress") return "badge-running"
 	if (state === "done") return "badge-finished"
 	return "badge-muted"
 }

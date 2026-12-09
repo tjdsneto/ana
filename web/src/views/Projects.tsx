@@ -1,10 +1,9 @@
 import type { AnaNode, AnaSlot, ProjectRow } from "../api"
 import { ago, href, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
 
-// The states worth a glance, in the order work moves through them, then the states from before the
-// ready + assignee model (shown until a project is migrated); done and deferred are not open.
-const OPEN_STATES = ["ready", "in-progress", "split", "backlog", "review", "blocked", "proposed"] as const
-const CLOSED_STATES = new Set(["done", "deferred"])
+// The states worth a glance, in the order work moves through them; done is not open.
+const OPEN_STATES = ["ready", "in-progress", "split", "backlog"] as const
+const CLOSED_STATES = new Set(["done"])
 
 export function anaSlotLabel(slot: Pick<AnaSlot, "name" | "kind" | "count">): string {
 	const name = slot.name.replace(/\.(json|md)$/, "")

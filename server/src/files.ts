@@ -218,14 +218,9 @@ export interface AgentInfo {
 	model: string | null
 	enabled: boolean
 	essential: boolean
-	requiresState: string | null
 	// Runs for the ready items assigned to it (and, with takesUnassigned, the unassigned ones).
 	triggerAssigned: boolean
 	takesUnassigned: boolean
-	// Routing from before the ready + assignee model, read by the daemon for one release.
-	triggerState: string | null
-	requiresMissing: string | null
-	requiresFields: string | null
 	problem: string | null
 }
 
@@ -245,6 +240,10 @@ export interface AgentDetail {
 	problem: string | null
 	files: AgentFolderFile[]
 }
+
+// The routing keys from before the ready + assignee model. The daemon holds an agent that still has one, so
+// it is listed as broken here too.
+const REMOVED_KEYS = ["triggerState", "requiresState", "requiresFields", "requiresMissing"]
 
 // Each agent lives in its own folder: .ana/agents/<name>/agent.md. A file left in an older layout
 // (.ana/agents/<name>.md, or <name>/<name>.md) is listed as broken, as the daemon reports it.
@@ -273,6 +272,7 @@ export function readAgents(project: Project): AgentInfo[] {
 			: !body.trim() ? "empty prompt"
 			: meta.name && meta.name !== folder ? `name ${meta.name} does not match its folder`
 			: !AGENT_NAME_RE.test(name) ? "bad name"
+			: REMOVED_KEYS.some((key) => key in meta) ? "routing from before the ready + assignee model; use triggerAssigned: true"
 			: null
 		return [{
 			project: project.name,
@@ -282,12 +282,8 @@ export function readAgents(project: Project): AgentInfo[] {
 			model: meta.model ?? null,
 			enabled: (meta.enabled ?? "true").toLowerCase() !== "false",
 			essential: isTrue(meta.essential),
-			requiresState: meta.requiresState ?? null,
 			triggerAssigned: isTrue(meta.triggerAssigned),
 			takesUnassigned: isTrue(meta.takesUnassigned),
-			triggerState: meta.triggerState ?? null,
-			requiresMissing: meta.requiresMissing ?? null,
-			requiresFields: meta.requiresFields ?? null,
 			problem,
 		}]
 	})
@@ -511,7 +507,7 @@ export function readProjectInfo(project: Project): ProjectInfo {
 	}
 	const agentCount = agents.length
 	const openIssues = Object.entries(items)
-		.filter(([state]) => state !== "done" && state !== "deferred")
+		.filter(([state]) => state !== "done")
 		.reduce((sum, [, n]) => sum + n, 0)
 	return {
 		present: existsSync(ana),
@@ -641,9 +637,8 @@ function readProseDir(dir: string, cap: number, newestFirst: boolean): { files: 
 	}
 }
 
-// The open states in the order work moves through them, then the states from before the ready + assignee
-// model (still read until a project is migrated), then closed.
-const STATE_ORDER = ["ready", "in-progress", "split", "backlog", "review", "blocked", "proposed", "deferred", "done"]
+// The open states in the order work moves through them, then closed.
+const STATE_ORDER = ["ready", "in-progress", "split", "backlog", "done"]
 
 function idFromIssueFile(file: string): string {
 	const base = file.replace(/^closed-|^deferred-/, "")
@@ -666,8 +661,7 @@ export function readIssueIndex(project: Project): IssueIndexEntry[] {
 	for (const file of itemFiles(issues)) {
 		const { meta } = parseFrontmatter(readText(join(issues, file)) ?? "")
 		const id = meta.id ?? idFromIssueFile(file)
-		const closed = file.startsWith("closed-") || file.startsWith("deferred-")
-			|| meta.state === "done" || meta.state === "deferred"
+		const closed = file.startsWith("closed-") || file.startsWith("deferred-") || meta.state === "done"
 		entries.push({ id, file, closed, meta })
 	}
 	for (const file of itemFiles(join(issues, "closed"))) {
@@ -701,7 +695,7 @@ export function readIssueDetail(project: Project, id: string): IssueDetail | nul
 	const text = readText(hit.path, DOC_LIMIT)
 	if (text === null) return null
 	const { meta, body } = parseFrontmatter(text)
-	const closed = hit.closed || meta.state === "done" || meta.state === "deferred"
+	const closed = hit.closed || meta.state === "done"
 	return { id: meta.id ?? id, file: hit.file, closed, meta, body }
 }
 
@@ -716,7 +710,7 @@ export function readProjectDetail(project: Project): ProjectDetail {
 		.sort((a, b) => b.count - a.count || (b.lastSeen ?? "").localeCompare(a.lastSeen ?? ""))
 	const issues = readIssueIndex(project)
 	const openItems = issues
-		.filter((item) => !item.closed && item.meta.state !== "done" && item.meta.state !== "deferred")
+		.filter((item) => !item.closed && item.meta.state !== "done")
 		.map((item) => ({
 			id: item.id,
 			title: item.meta.title ?? item.file,

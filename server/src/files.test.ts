@@ -107,20 +107,21 @@ describe("readAgents", () => {
 
 	it("reads an agent's routing: assigned items, unassigned ones, or the older trigger", () => {
 		const p = project()
-		for (const [name, meta] of [["worker", "triggerAssigned: true\ntakesUnassigned: true"], ["reviewer", "triggerAssigned: true"], ["old", "triggerState: review"]]) {
+		for (const [name, meta] of [["worker", "triggerAssigned: true\ntakesUnassigned: true"], ["reviewer", "triggerAssigned: true"], ["old", "triggerState: review"], ["gated", "triggerSchedule: \"0 9 * * 1\"\nrequiresState: ready"]]) {
 			mkdirSync(join(p.path, ".ana", "agents", name!), { recursive: true })
 			writeFileSync(join(p.path, ".ana", "agents", name!, "agent.md"), `---\nname: ${name}\n${meta}\n---\n\ndo it\n`)
 		}
 		const byName = Object.fromEntries(readAgents(p).map((a) => [a.name, a]))
-		expect(byName.worker).toMatchObject({ triggerAssigned: true, takesUnassigned: true, triggerState: null })
+		expect(byName.worker).toMatchObject({ triggerAssigned: true, takesUnassigned: true, problem: null })
 		expect(byName.reviewer).toMatchObject({ triggerAssigned: true, takesUnassigned: false })
-		expect(byName.old).toMatchObject({ triggerAssigned: false, triggerState: "review" })
+		expect(byName.old?.problem).toMatch(/triggerAssigned/)
+		expect(byName.gated?.problem).toMatch(/triggerAssigned/)
 	})
 
 	it("reads an agent's prompt and the other files in its folder", () => {
 		const p = project()
 		mkdirSync(join(p.path, ".ana", "agents", "reviewer"), { recursive: true })
-		writeFileSync(join(p.path, ".ana", "agents", "reviewer", "agent.md"), "---\nname: reviewer\ndescription: Judges\ntriggerState: review\n---\n\nReview the item.\n")
+		writeFileSync(join(p.path, ".ana", "agents", "reviewer", "agent.md"), "---\nname: reviewer\ndescription: Judges\ntriggerAssigned: true\n---\n\nReview the item.\n")
 		writeFileSync(join(p.path, ".ana", "agents", "reviewer", "notes-0001.md"), "# Notes\n\nLooked at 0001.\n")
 		writeFileSync(join(p.path, ".ana", "agents", "reviewer", "template.json"), '{"from":"reviewer"}\n')
 		mkdirSync(join(p.path, ".ana", "agents", "reviewer", "plans"))
@@ -130,7 +131,7 @@ describe("readAgents", () => {
 			name: "reviewer",
 			enabled: true,
 			problem: null,
-			meta: expect.objectContaining({ description: "Judges", triggerState: "review" }),
+			meta: expect.objectContaining({ description: "Judges", triggerAssigned: "true" }),
 		})
 		expect(detail?.body).toContain("Review the item.")
 		expect(detail?.files.map((f) => f.name)).toEqual(["notes-0001.md", "plans", "plans/2026-W48.md", "template.json"])
@@ -233,7 +234,7 @@ describe("readProjectDetail", () => {
 		const p = project()
 		mkdirSync(join(p.path, ".ana", "issues"))
 		writeFileSync(join(p.path, ".ana", "issues", "0001-open.md"), '---\nid: "0001"\ntitle: "Open"\nstate: ready\nassignee: worker\nseverity: high\n---\n\n# Body\n\nDo the thing.\n')
-		writeFileSync(join(p.path, ".ana", "issues", "deferred-0002-later.md"), '---\nid: "0002"\ntitle: "Later"\nstate: deferred\n---\n\nwait\n')
+		writeFileSync(join(p.path, ".ana", "issues", "deferred-0002-later.md"), '---\nid: "0002"\ntitle: "Later"\nstate: done\nclosedAs: deferred\n---\n\nwait\n')
 		mkdirSync(join(p.path, ".ana", "issues", "closed"))
 		writeFileSync(join(p.path, ".ana", "issues", "closed", "0003-shipped.md"), '---\nid: "0003"\ntitle: "Shipped"\nstate: done\n---\n\nDone.\n')
 		writeFileSync(join(p.path, ".ana", "issues", "closed", "0004-set-aside.md"), '---\nid: "0004"\ntitle: "Set aside"\nstate: done\nclosedAs: deferred\n---\n\nNot now.\n')
