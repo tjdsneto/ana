@@ -724,11 +724,13 @@ def test_child_repo_links() -> None:
         check((backend / ".agents" / "agents" / "worker" / "agent.md").is_symlink(), "antigravity agent not linked into a nested child repo")
         check((root / "repo" / ".dsh" / "skills" / "worker" / "SKILL.md").is_symlink(), "dsh skill not linked into a child repo")
         check((root / "repo" / ".cursor" / "agents" / "worker.md").is_symlink(), "cursor agent not linked into a child repo")
+        check((root / "repo" / ".claude" / "skills" / "worker" / "SKILL.md").is_symlink(), "slash skill not linked into a child repo")
         check(own.read_text().endswith("the repo's own\n") and not own.is_symlink(), "the child repo's own subagent was replaced")
         check(not (worktree / ".claude").exists() and not (deps / ".claude").exists(), "linked into a worktree or a dependency")
         exclude = (root / "repo" / ".git" / "info" / "exclude").read_text().splitlines()
         check("/.claude/agents/worker.md" in exclude and "/.cursor/agents/worker.md" in exclude
               and "/.agents/agents/worker/agent.md" in exclude
+              and "/.claude/skills/worker/SKILL.md" in exclude
               and "/.dsh/skills/worker/SKILL.md" in exclude, f"child link not kept out of git: {exclude}")
         check(subagents.sync("proj", root) == [f"kept {own} (the repo's own; rename the agent or that subagent)"], "second sync was not a no-op")
         # A deleted agent's links go with it.
@@ -737,7 +739,8 @@ def test_child_repo_links() -> None:
         check(not link.is_symlink() and not (backend / ".codex" / "agents" / "worker.toml").is_symlink()
               and not (backend / ".cursor" / "agents" / "worker.md").exists()
               and not (backend / ".agents" / "agents" / "worker" / "agent.md").exists()
-              and not (root / "repo" / ".dsh" / "skills" / "worker" / "SKILL.md").exists(),
+              and not (root / "repo" / ".dsh" / "skills" / "worker" / "SKILL.md").exists()
+              and not (root / "repo" / ".claude" / "skills" / "worker" / "SKILL.md").exists(),
               "a deleted agent's links were left")
 
 
@@ -2176,13 +2179,52 @@ def test_subagents() -> None:
         check((wrapper / ".claude" / "agents" / "project-manager.md").is_file() and not (wrapper / ".git").exists(), "wrapper subagent missing")
 
 
+def test_claude_slash_skills() -> None:
+    """0067: sync writes a `.claude/skills/<name>/SKILL.md` slash entry per agent, keeps a project's own skill
+    and its subagent, drops the entry when the agent is gone, and the old-relay cleanup leaves it in place."""
+    with tempfile.TemporaryDirectory() as t:
+        root, registry, _ = make_world(Path(t), {
+            "project-manager": {"description": "Argues a ranked weekly plan", "triggerSchedule": "0 9 * * 1"},
+            "worker": {"_prompt": "You take the next ready item."},
+        })
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        (root / ".ana" / "boundaries.md").write_text("# Boundaries\n\n- Never push.\n")
+        # A hand-written skill with an agent's name, without the marker, is never overwritten.
+        own = root / ".claude" / "skills" / "worker" / "SKILL.md"
+        own.parent.mkdir(parents=True)
+        own.write_text("---\nname: worker\n---\nmine\n")
+
+        subagents.sync("proj", root)
+
+        pm = root / ".claude" / "skills" / "project-manager" / "SKILL.md"
+        meta, body = core.ana_items.parse(pm.read_text())
+        check(meta["name"] == "project-manager" and "Argues a ranked weekly plan" in meta["description"], f"slash frontmatter wrong: {meta}")
+        check("tools:" not in meta and "model:" not in meta, f"slash entry carried a subagent frontmatter field: {meta}")
+        check(subagents.SKILL_MARKER.format(name="project-manager") in pm.read_text(), "slash entry lacks the marker line")
+        check("do the project-manager job" in body and "$ARGUMENTS" in body, "slash entry lacks the agent prompt or the $ARGUMENTS line")
+        check("Never push" not in body and ".claude/rules/ana.md" in body, "slash entry pasted the boundaries")
+        check(own.read_text().endswith("mine\n"), "a hand-written slash skill was touched")
+        check((root / ".claude" / "agents" / "project-manager.md").is_file(), "the subagent disappeared alongside its slash entry")
+
+        # The old-relay cleanup runs on every sync; a later sync must not remove the new slash entry.
+        subagents.sync("proj", root)
+        check(pm.is_file(), "the old-relay cleanup removed the slash entry")
+
+        # Removing an agent removes its slash entry on the next sync.
+        core.agent_file(root, "project-manager").unlink()
+        subagents.sync("proj", root)
+        check(not (root / ".claude" / "skills" / "project-manager").exists(), "slash entry of a deleted agent kept")
+        check(own.is_file(), "hand-written slash skill removed with an agent")
+
+
 def test_subagent_targets_follow_engines() -> None:
     """Only the harnesses an agent names get a project dir; changing fallbacks adds and removes copies."""
     with tempfile.TemporaryDirectory() as t:
         root, registry, _ = make_world(Path(t), {"worker": {"engine": "codex", "model": "gpt-6.2-sol"}})
         subagents.sync("proj", root)
         check((root / ".codex" / "agents" / "worker.toml").is_file(), "codex target missing for a codex-only agent")
-        for unwanted in (root / ".claude" / "agents" / "worker.md", root / ".cursor" / "agents" / "worker.md",
+        for unwanted in (root / ".claude" / "agents" / "worker.md", root / ".claude" / "skills" / "worker",
+                         root / ".cursor" / "agents" / "worker.md",
                          root / ".agents" / "agents" / "worker", root / ".dsh" / "skills" / "worker"):
             check(not unwanted.exists(), f"unused harness target written: {unwanted}")
 
@@ -2192,12 +2234,14 @@ def test_subagent_targets_follow_engines() -> None:
         path.write_text(core.ana_items.dump(meta, body))
         subagents.sync("proj", root)
         check((root / ".claude" / "agents" / "worker.md").is_file(), "claude target missing after adding a claude fallback")
+        check((root / ".claude" / "skills" / "worker" / "SKILL.md").is_file(), "claude slash entry missing after adding a claude fallback")
         check((root / ".codex" / "agents" / "worker.toml").is_file(), "codex target disappeared after adding a claude fallback")
 
         meta.pop("fallbacks", None)
         path.write_text(core.ana_items.dump(meta, body))
         subagents.sync("proj", root)
         check(not (root / ".claude" / "agents" / "worker.md").exists(), "claude target stayed after its fallback was removed")
+        check(not (root / ".claude" / "skills" / "worker").exists(), "claude slash entry stayed after its fallback was removed")
         check((root / ".codex" / "agents" / "worker.toml").is_file(), "codex target was removed with the claude fallback")
 
 
@@ -3564,6 +3608,7 @@ def main() -> None:
     test_ask_resumes_latest_session()
     test_dispatch_log()
     test_subagents()
+    test_claude_slash_skills()
     test_subagent_targets_follow_engines()
     test_install_rename()
     test_cli()
