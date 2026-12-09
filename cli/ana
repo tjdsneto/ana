@@ -8,6 +8,7 @@
   ana issue close <id>                                        close it; a split whose parts are all done closes too
   ana agent templates | ana agent add <name>                  list templates; copy one into this project, off
   ana agent drift <name> [--project P]                        read-only: template changes since the copy, and local edits
+  ana agent caught-up <name>                                  mark the copy caught up to its current template
   ana agent export <name> --baseline F [--select 1,3]         read-only: list the copy's changes; print chosen ones as a template patch
   ana agent set <name> <key> <value>                          set one frontmatter key on that agent's file
   ana issue take <id>                                         start on a ready item (in-progress, yours)
@@ -332,10 +333,24 @@ def cmd_agent_templates(args) -> int:
     return 0
 
 
+def _write_template_origin(folder: Path, template_name: str, text: str) -> str:
+    """Record which template, sha256, and date an agent copy came from or caught up to."""
+    import hashlib
+
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    origin_file = folder / "template.json"
+    temp = origin_file.with_name(origin_file.name + ".tmp")
+    temp.write_text(json.dumps({
+        "template": template_name,
+        "sha256": digest,
+        "copied": _today(),
+    }, indent=2) + "\n")
+    temp.replace(origin_file)
+    return digest
+
+
 def cmd_agent_add(args) -> int:
     """Copy a template into the project as its own agent, off until the project fills it in and turns it on."""
-    import datetime
-    import hashlib
     from string import Template
 
     source = TEMPLATES / args.name / "agent.md"
@@ -349,20 +364,15 @@ def cmd_agent_add(args) -> int:
     text = source.read_text()
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(Template(text).safe_substitute(project=args.project or root.name))
-    (target.parent / "template.json").write_text(json.dumps({
-        "template": args.name, "sha256": hashlib.sha256(text.encode()).hexdigest(),
-        "copied": datetime.date.today().isoformat(),
-    }, indent=2) + "\n")
+    _write_template_origin(target.parent, args.name, text)
     print(f"{target} (enabled: false; fill in its \"This project\" section, then turn it on)")
     return 0
 
 
-def _template_versions(source: Path):
-    """(label, text) for the template file now, then every committed revision, newest first."""
+def _committed_template_versions(source: Path):
+    """(label, text) for every committed revision of source in git history, newest first."""
     import subprocess
 
-    if source.is_file():
-        yield "the current template", source.read_text()
     git = ["git", "-C", str(source.parent)]
     top = subprocess.run([*git, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
     if top.returncode != 0:
@@ -377,6 +387,13 @@ def _template_versions(source: Path):
         shown = subprocess.run([*git, "show", f"{sha}:{lines[-1]}"], capture_output=True, text=True)
         if shown.returncode == 0:
             yield f"commit {sha[:10]} ({day})", shown.stdout
+
+
+def _template_versions(source: Path):
+    """(label, text) for the template file now, then every committed revision, newest first."""
+    if source.is_file():
+        yield "the current template", source.read_text()
+    yield from _committed_template_versions(source)
 
 
 def _diff(before: str, after: str, before_name: str, after_name: str) -> str:
@@ -432,6 +449,47 @@ def cmd_agent_drift(args) -> int:
     print(_diff(base, render(source.read_text()), f"template {name} (original)", f"template {name} (current)"), end="")
     print("\n== Project edits (original template -> project copy)")
     print(_diff(base, copy.read_text(), f"template {name} (original)", f"{args.name} (project copy)"), end="")
+    return 0
+
+
+def cmd_agent_caught_up(args) -> int:
+    """Explicitly mark an installed agent's template.json as caught up to its current committed template."""
+    import hashlib
+
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.name):
+        raise ana_items.ItemError(f"{args.name!r} is not an agent name")
+    root = project_root(args.dir)
+    folder = root / ".ana" / "agents" / args.name
+    copy = folder / "agent.md"
+    if not copy.is_file():
+        raise ana_items.ItemError(f"{copy} does not exist")
+    origin_file = folder / "template.json"
+    if not origin_file.is_file():
+        raise ana_items.ItemError(
+            f"{args.name} has no template.json; use `ana agent add` or write {origin_file} by hand")
+    try:
+        origin = json.loads(origin_file.read_text())
+        name = origin["template"]
+    except (ValueError, KeyError, TypeError):
+        raise ana_items.ItemError(f"{origin_file} does not name a template")
+    if not isinstance(name, str) or not name:
+        raise ana_items.ItemError(f"{origin_file} does not name a template")
+    templates = args.templates or TEMPLATES
+    source = templates / name / "agent.md"
+    if not source.is_file():
+        raise ana_items.ItemError(f"template {name!r} no longer exists at {source}")
+    current = source.read_text()
+    digest = hashlib.sha256(current.encode()).hexdigest()
+    committed = any(
+        hashlib.sha256(text.encode()).hexdigest() == digest
+        for _, text in _committed_template_versions(source)
+    )
+    if not committed:
+        raise ana_items.ItemError(
+            f"template {name!r} at {source} is not committed in git history; "
+            "commit it first so `ana agent drift` can find this baseline")
+    _write_template_origin(folder, name, current)
+    print(f"{origin_file}: {name} @ {digest[:10]} ({_today()})")
     return 0
 
 
@@ -1145,6 +1203,11 @@ def main() -> int:
     p.add_argument("--templates", type=Path, help="the templates folder (default: this repo's)")
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
     p.set_defaults(handler=cmd_agent_drift)
+    p = agent.add_parser("caught-up", help="mark an agent copy as caught up with its template")
+    p.add_argument("name")
+    p.add_argument("--templates", type=Path, help="the templates folder (default: this repo's)")
+    p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
+    p.set_defaults(handler=cmd_agent_caught_up)
     p = agent.add_parser("export", help="read-only: list the copy's changes, or print chosen ones as a patch for its template")
     p.add_argument("name")
     p.add_argument("--baseline", type=Path, required=True, help="the template text the copy started from")

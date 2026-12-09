@@ -2003,6 +2003,84 @@ def test_agent_drift() -> None:
         check(snapshot() == before, "drift wrote a project or template file")
 
 
+def test_agent_caught_up() -> None:
+    """`ana agent caught-up` updates template.json to the current committed template's sha256,
+    leaves drift showing only project edits, and refuses uncommitted templates or missing template.json."""
+    import hashlib
+
+    ana = HERE.parent / "agent-layer" / "bin" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        templates = tmp / "templates"
+        (templates / "worker").mkdir(parents=True)
+        git = ["git", "-C", str(templates), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        v1 = "---\nenabled: false\n---\n\nYou are the worker for $project.\n\nTake one item.\nTest it.\n"
+        (templates / "worker" / "agent.md").write_text(v1)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "v1"], check=True)
+        v2 = v1.replace("Test it.\n", "Test it.\nHand it to review.\n")
+        (templates / "worker" / "agent.md").write_text(v2)
+        subprocess.run([*git, "commit", "-q", "-am", "v2"], check=True)
+
+        root = tmp / "demo-project"
+        agents_dir = root / ".ana" / "agents"
+        for name in ("worker", "bare"):
+            (agents_dir / name).mkdir(parents=True)
+        local = (v2.replace("$project", "demo").replace("enabled: false", "enabled: true")
+                 .replace("Take one item.", "Take one item from the ana-wt worktree."))
+        (agents_dir / "worker" / "agent.md").write_text(local)
+        origin_file = agents_dir / "worker" / "template.json"
+        origin_file.write_text(json.dumps(
+            {"template": "worker", "sha256": hashlib.sha256(v1.encode()).hexdigest(), "copied": "2026-11-27"}))
+        (agents_dir / "bare" / "agent.md").write_text(local)
+
+        def snapshot() -> dict:
+            return {str(p): p.read_bytes() for p in tmp.rglob("*") if p.is_file()}
+
+        def caught_up(name: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(ana), "agent", "caught-up", name, "--dir", str(root),
+                                   "--templates", str(templates)], capture_output=True, text=True, timeout=20)
+
+        before = snapshot()
+        out = caught_up("bare")
+        check(out.returncode == 1 and not out.stdout and "no template.json" in out.stderr
+              and "ana agent add" in out.stderr and "by hand" in out.stderr,
+              f"missing template.json not refused cleanly: {out}")
+        check(snapshot() == before, "refused caught-up (no template.json) modified a file")
+
+        (templates / "worker" / "agent.md").write_text(v2 + "Uncommitted line.\n")
+        before = snapshot()
+        out = caught_up("worker")
+        check(out.returncode == 1 and not out.stdout and "not committed" in out.stderr,
+              f"uncommitted template not refused cleanly: {out}")
+        check(snapshot() == before, "refused caught-up (uncommitted template) modified a file")
+        subprocess.run([*git, "checkout", "--", "worker/agent.md"], check=True)
+
+        out = caught_up("worker")
+        check(out.returncode == 0, f"caught-up failed: {out.stderr}")
+        today = subprocess.run(["date", "+%Y-%m-%d"], capture_output=True, text=True, check=True).stdout.strip()
+        origin = json.loads(origin_file.read_text())
+        check(origin == {"template": "worker", "sha256": hashlib.sha256(v2.encode()).hexdigest(), "copied": today},
+              f"template.json wrong after caught-up: {origin}")
+
+        drift = subprocess.run([sys.executable, str(ana), "agent", "drift", "worker", "--dir", str(root),
+                                "--project", "demo", "--templates", str(templates)],
+                               capture_output=True, text=True, timeout=20)
+        check(drift.returncode == 0, f"drift after caught-up failed: {drift.stderr}")
+        _, _, rest = drift.stdout.partition("== Template changes")
+        theirs, _, ours = rest.partition("== Project edits")
+        changed = lambda text: [l for l in text.splitlines() if l and l[0] in "+-" and l[:3] not in ("+++", "---")]
+        check(changed(theirs) == [], f"template changes remained after caught-up: {changed(theirs)}")
+        check(sorted(changed(ours)) == sorted(["-enabled: false", "+enabled: true", "-Take one item.",
+                                               "+Take one item from the ana-wt worktree."]),
+              f"project edits wrong after caught-up: {changed(ours)}")
+
+        help_out = subprocess.run([sys.executable, str(ana), "agent", "--help"], capture_output=True, text=True, timeout=20)
+        check(help_out.returncode == 0 and any(line.strip().startswith("caught-up ") for line in help_out.stdout.splitlines()),
+              f"ana agent --help missing caught-up: {help_out.stdout}")
+
+
 def test_agent_export() -> None:
     """`ana agent export` lists a pre-template copy's changes against a supplied baseline, prints only the chosen
     one as a template patch with the project name turned back into $project, refuses unusable baselines, and
@@ -3560,6 +3638,7 @@ def main() -> None:
     test_answer_returns_item_to_asker()
     test_agent_templates()
     test_agent_drift()
+    test_agent_caught_up()
     test_agent_export()
     test_ask_resumes_latest_session()
     test_dispatch_log()
