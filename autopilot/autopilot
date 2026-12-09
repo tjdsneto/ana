@@ -4,7 +4,7 @@
   autopilot status                     intensity, running runs, enabled projects and agents
   autopilot tick [--dry-run]           one pass: fire every due agent that fits
   autopilot daemon [--interval 60]     tick forever
-  autopilot run PROJECT AGENT          launch one agent now, ignoring schedule and intensity
+  autopilot run PROJECT AGENT [--issue ID | --goal TEXT]  launch one agent now, ignoring schedule and intensity
   autopilot intensity LEVEL [--for 2h] manual lever; `auto` returns to the schedule
   autopilot scan [--base DIR]          discover .ana projects into the registry
   autopilot index PROJECT              regenerate .ana/issues/index.md
@@ -120,18 +120,27 @@ def cmd_daemon(args, config, state) -> int:
 
 
 def cmd_run(args, config, state) -> int:
+    raw_issue = getattr(args, "issue", None)
+    raw_goal = getattr(args, "goal", None)
+    if raw_issue is not None and raw_goal is not None:
+        raise core.AutopilotError("--issue and --goal are mutually exclusive; pass one or neither")
+    goal = None
+    if raw_goal is not None:
+        goal = raw_goal.strip()
+        if not goal:
+            raise core.AutopilotError("--goal cannot be empty")
     agent = core.find_agent(args.registry, args.project, args.agent)
     now = datetime.now()
     settings = core.project_settings(agent.root)
-    items = core.pinned_items(agent, args.issue, now) if getattr(args, "issue", None) else None
+    items = core.pinned_items(agent, raw_issue, now) if raw_issue is not None else None
     choice, picked = core.choose_launch(config, state, agent, settings, now)
     if choice is None:
         print(picked)
         return 1
-    run = core.dispatch(config, state, agent, now, "manual", dry_run=args.dry_run, items=items, choice=choice)
+    run = core.dispatch(config, state, agent, now, "manual", dry_run=args.dry_run, items=items, goal=goal, choice=choice)
     if args.dry_run:
         print("DRY RUN would launch:")
-        cmd = core.build_command(config, agent, run["sessionId"], Path(run["runDir"]), items=items, choice=choice)
+        cmd = core.build_command(config, agent, run["sessionId"], Path(run["runDir"]), items=items, goal=goal, choice=choice)
         if choice[0] == "codex":
             print("  " + shlex.join(cmd))
             print("  prompt on stdin: the run preamble, then the role")
@@ -139,6 +148,8 @@ def cmd_run(args, config, state) -> int:
             print("  " + shlex.join(cmd[:-1]) + " '<run context>'")
         if items:
             print(f"  items: {', '.join(items)}")
+        if goal:
+            print(f"  goal: {goal}")
     else:
         core.save_json(args.state, state)
         print(f"launched {agent.key} pid {run['pid']} session {run['sessionId']}")
@@ -258,10 +269,17 @@ def main() -> int:
     p.add_argument("--dry-run", action="store_true")
     p = sub.add_parser("daemon")
     p.add_argument("--interval", type=int, default=60)
-    p = sub.add_parser("run")
+    p = sub.add_parser(
+        "run",
+        help="launch one agent now, ignoring schedule and intensity",
+        epilog="example:\n  autopilot run agent-tools worker --goal \"audit the login flow\"",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     p.add_argument("project")
     p.add_argument("agent")
-    p.add_argument("--issue", help="pin this run to one issue id the agent may act on")
+    focus = p.add_mutually_exclusive_group()
+    focus.add_argument("--issue", help="pin this run to one issue id the agent may act on (e.g. 0048)")
+    focus.add_argument("--goal", help="focus this run on a free-text goal instead of ready items (e.g. \"audit the login flow\")")
     p.add_argument("--dry-run", action="store_true")
     p = sub.add_parser("ask", help="resume an agent's latest session with a question")
     p.add_argument("project")

@@ -26,7 +26,7 @@
   ana mistake add --slug <slug> --text "<sentence>"           count a mistake and append its learning
   ana runs [--poll] [--json]                                  needs a look, running, then the newest finished runs
   ana runs look [project/name | path] [--all]                 mark runs looked at, so they leave needs a look
-  ana run <project> <agent> [--issue ID] [--dry-run]           launch now; --issue pins one item
+  ana run <project> <agent> [--issue ID | --goal TEXT] [--dry-run]  launch now; pin one item or set a goal
   ana status | tick | ask | intensity | scan | service         the daemon's verbs
   ana dispatch test <project> <agent> [--probe --model E/M]    diagnose a launch, or probe via `agt models probe`
   ana dispatch run [agent] <engine/model> <prompt…>            run this project's agent under a model
@@ -1277,10 +1277,17 @@ def main() -> int:
     p.add_argument("--interval", type=int, default=60)
     add_daemon_paths(p)
     p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_daemon")
-    p = sub.add_parser("run", help="launch one agent now, ignoring schedule and intensity")
+    p = sub.add_parser(
+        "run",
+        help="launch one agent now, ignoring schedule and intensity",
+        epilog="example:\n  ana run agent-tools worker --goal \"audit the login flow\"",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     p.add_argument("project")
     p.add_argument("agent")
-    p.add_argument("--issue", help="pin this run to one issue id the agent may act on (e.g. 0048)")
+    focus = p.add_mutually_exclusive_group()
+    focus.add_argument("--issue", help="pin this run to one issue id the agent may act on (e.g. 0048)")
+    focus.add_argument("--goal", help="focus this run on a free-text goal instead of ready items (e.g. \"audit the login flow\")")
     p.add_argument("--dry-run", action="store_true")
     add_daemon_paths(p)
     p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_run")
