@@ -26,6 +26,7 @@
   ana mistake add --slug <slug> --text "<sentence>"           count a mistake and append its learning
   ana runs [--poll] [--json]                                  needs a look, running, then the newest finished runs
   ana runs look [project/name | path] [--all]                 mark runs looked at, so they leave needs a look
+  ana runs digest [--project P] [--dry-run] [--json]          post one inbox summary for new needs-a-look runs
   ana run <project> <agent> [--issue ID | --goal TEXT] [--dry-run]  launch now; pin one item or set a goal
   ana status | tick | ask | intensity | scan | service         the daemon's verbs
   ana dispatch test <project> <agent> [--probe --model E/M]    diagnose a launch, or probe via `agt models probe`
@@ -796,6 +797,40 @@ def cmd_runs_look(args) -> int:
     return 0
 
 
+def cmd_runs_digest(args) -> int:
+    """Post one inbox summary for undigested runs that currently need a look."""
+    registry = args.registry or DEFAULT_REGISTRY
+    state_path = args.state or DEFAULT_STATE
+    config = autopilot_core.load_json(args.config, {})
+    if args.inbox:
+        config = {**config, "inbox": list(args.inbox)}
+    state = autopilot_core.load_json(state_path, autopilot_core.empty_state())
+    if not isinstance(state, dict):
+        state = autopilot_core.empty_state()
+    result = autopilot_core.digest_needs_a_look(
+        config, state, registry, projects=args.projects or None, dry_run=args.dry_run,
+    )
+    if args.json:
+        print(json.dumps(result))
+        return 1 if result.get("error") else 0
+    if result.get("error"):
+        print(f"ana runs digest: {result['error']}", file=sys.stderr)
+        return 1
+    if result.get("dryRun"):
+        payload = result["entryPayload"]
+        print(payload["title"])
+        print()
+        print(payload["summary"])
+        print()
+        print(payload["detail"].rstrip())
+        return 0
+    if not result.get("posted"):
+        print("nothing new to digest")
+        return 0
+    print(f"digested {result['count']} run(s) -> {result['entry']}")
+    return 0
+
+
 def _catalog_ids(engine: str) -> set[str] | None:
     """The model ids in the `agt models` catalog for `engine`, or None when there is none cached."""
     import json as _json
@@ -1260,12 +1295,22 @@ def main() -> int:
     p.add_argument("--registry", type=Path, help="project registry (default: this repo's)")
     p.add_argument("--state", type=Path, help="daemon state (default: this repo's)")
     p.set_defaults(handler=cmd_runs)
-    look = p.add_subparsers(dest="runs_cmd").add_parser("look", help="mark runs as looked at, so they leave needs a look")
+    runs_sub = p.add_subparsers(dest="runs_cmd")
+    look = runs_sub.add_parser("look", help="mark runs as looked at, so they leave needs a look")
     look.add_argument("run", nargs="*", help="a run folder, or project/name")
     look.add_argument("--all", action="store_true", help="every run that currently needs a look")
     look.add_argument("--registry", type=Path, help="project registry (default: this repo's)")
     look.add_argument("--state", type=Path, help="daemon state, with --all (default: this repo's)")
     look.set_defaults(handler=cmd_runs_look)
+    digest = runs_sub.add_parser("digest", help="post one inbox summary for new needs-a-look runs")
+    digest.add_argument("--project", action="append", dest="projects", help="only these project names (repeat; default: all)")
+    digest.add_argument("--dry-run", action="store_true", help="print the digest without posting or marking runs digested")
+    digest.add_argument("--json", action="store_true", help="print JSON output")
+    digest.add_argument("--inbox", nargs="+", help="inbox command words (default: autopilot config, else agt inbox)")
+    digest.add_argument("--config", type=Path, default=ROOT / "autopilot" / "config.json")
+    digest.add_argument("--registry", type=Path, help="project registry (default: this repo's)")
+    digest.add_argument("--state", type=Path, help="daemon state (default: this repo's)")
+    digest.set_defaults(handler=cmd_runs_digest)
     p = sub.add_parser("status", help="intensity, running runs, enabled projects and agents")
     add_daemon_paths(p)
     p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_status")

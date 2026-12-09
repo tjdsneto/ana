@@ -897,6 +897,290 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
     return {"needsLook": needs, "running": running, "latest": finished[:limit]}
 
 
+DIGESTED_FILE = "digested"
+
+
+def _one_line(text: str, limit: int = 160) -> str:
+    collapsed = " ".join((text or "").split())
+    if not collapsed:
+        return ""
+    return collapsed if len(collapsed) <= limit else collapsed[:limit].rstrip() + "…"
+
+
+def run_cause(run_dir: Path, outcome: str | None = None, exit_code: str | None = None) -> str:
+    """One-line cause for a failed or lost run: report.md -> output.json -> stderr.log -> fallback."""
+    report_path = run_dir / "report.md"
+    if report_path.is_file():
+        try:
+            bit = _first_paragraph(report_path.read_text(errors="replace"), limit=200)
+        except OSError:
+            bit = ""
+        line = _one_line(bit)
+        if line:
+            return line
+    result = _one_line(engine_result(run_dir))
+    if result:
+        return result
+    out_path = run_dir / "output.json"
+    if out_path.is_file():
+        try:
+            raw_out = out_path.read_text(errors="replace")
+        except OSError:
+            raw_out = ""
+        errors = _json_errors(raw_out)
+        if not errors and raw_out.strip():
+            try:
+                parsed = json.loads(raw_out)
+                if isinstance(parsed, dict) and isinstance(parsed.get("errors"), list):
+                    errors = [str(e) for e in parsed["errors"] if isinstance(e, str) and e.strip()]
+            except json.JSONDecodeError:
+                pass
+        if errors:
+            line = _one_line("; ".join(errors))
+            if line:
+                return line
+    stderr_path = run_dir / "stderr.log"
+    if stderr_path.is_file():
+        try:
+            lines = [ln.strip() for ln in stderr_path.read_text(errors="replace").splitlines() if ln.strip()]
+        except OSError:
+            lines = []
+        if lines:
+            return _one_line(lines[-1])
+    if exit_code == "0":
+        return "exit 0 without report.md"
+    if exit_code is not None:
+        return f"exit {exit_code}, ended with no output"
+    if outcome == "lost":
+        return "lost (ended with no exit code)"
+    return "ended with no output"
+
+
+def read_digested(run_dir: Path) -> dict | None:
+    """Return the digest receipt recorded on `run_dir`, or None when missing/invalid."""
+    path = Path(run_dir) / DIGESTED_FILE
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    entry = data.get("entry")
+    if not isinstance(entry, str) or not entry.strip() or entry.startswith("error:"):
+        return None
+    return data
+
+
+def mark_digested(
+    run_dir: Path, entry_id: str, outcome: str, exit_code: str | None, now: datetime | None = None,
+) -> dict:
+    """Record the digest inbox entry id on `run_dir` (sibling of meta.json and looked)."""
+    run_dir = Path(run_dir)
+    if not (run_dir / "meta.json").is_file():
+        raise AutopilotError(f"no run at {run_dir}")
+    record = {
+        "entry": entry_id,
+        "at": (now or datetime.now()).isoformat(timespec="seconds"),
+        "outcome": outcome,
+        "exitCode": exit_code,
+    }
+    (run_dir / DIGESTED_FILE).write_text(json.dumps(record, indent=2) + "\n")
+    return record
+
+
+def is_run_digested(run_dir: Path, outcome: str, exit_code: str | None) -> bool:
+    """True when this run already has a recorded digest entry for the same outcome and exit code."""
+    rec = read_digested(run_dir)
+    if rec is None:
+        return False
+    return rec.get("outcome") == outcome and rec.get("exitCode") == exit_code
+
+
+def _run_exit_code(run_dir: Path) -> str | None:
+    exit_file = run_dir / "exit_code"
+    if not exit_file.is_file():
+        return None
+    try:
+        return exit_file.read_text().strip()
+    except OSError:
+        return None
+
+
+def needs_a_look_undigested(
+    registry: Path, state: dict, now: datetime | None = None, *, projects: list[str] | None = None,
+) -> list[dict]:
+    """Current needs-a-look runs (failed or lost, <24h, not marked looked) that have not been digested."""
+    snapshot = list_runs(registry, state, now=now)
+    allowed = set(projects) if projects else None
+    pending: list[dict] = []
+    for row in snapshot.get("needsLook") or []:
+        if allowed is not None and row.get("project") not in allowed:
+            continue
+        run_dir = Path(row["runDir"])
+        exit_code = _run_exit_code(run_dir)
+        if is_run_digested(run_dir, row["outcome"], exit_code):
+            continue
+        pending.append({
+            **row,
+            "exitCode": exit_code,
+            "cause": run_cause(run_dir, outcome=row["outcome"], exit_code=exit_code),
+        })
+    return pending
+
+
+def _format_run_window(started: str | None, ended: str | None) -> str:
+    if not started:
+        return "time unknown"
+    start_short = started.replace("T", " ")[:16]
+    if not ended:
+        return start_short
+    end_short = ended.replace("T", " ")[11:16] if ended[:10] == started[:10] else ended.replace("T", " ")[:16]
+    return f"{start_short}–{end_short}"
+
+
+def _format_issue_ids(run: dict) -> str:
+    taken = run.get("taken") or []
+    if taken:
+        noun = "issue" if len(taken) == 1 else "issues"
+        return f"{noun} {', '.join(taken)}"
+    items = run.get("items") or []
+    if items:
+        return f"handed {', '.join(items)} (not taken)"
+    return ""
+
+
+def build_needs_a_look_digest(runs: list[dict]) -> dict:
+    """Build one readable inbox entry summarizing undigested needs-a-look runs."""
+    projects = list(dict.fromkeys(str(r.get("project") or "unknown") for r in runs))
+    noun = "run" if len(runs) == 1 else "runs"
+    proj_label = ", ".join(projects[:3]) + ("…" if len(projects) > 3 else "")
+    title = f"Needs a look: {len(runs)} {noun} ({proj_label})"
+
+    summary_lines = [f"{len(runs)} failed or lost {noun} needing a look:"]
+    for row in runs[:15]:
+        issue_text = _format_issue_ids(row)
+        parts = [row["outcome"]]
+        if issue_text:
+            parts.append(issue_text)
+        parts.append(_format_run_window(row.get("started"), row.get("ended")))
+        summary_lines.append(f"- {row['project']}/{row['agent']} ({', '.join(parts)}) — {row['cause']}")
+    if len(runs) > 15:
+        summary_lines.append(f"- … and {len(runs) - 15} more (see detail)")
+
+    detail_lines = [
+        "Runs in `needs a look` stay there until marked looked (`ana runs look <project>/<name>` or the Now page).",
+        "",
+    ]
+    look_refs = []
+    for row in runs:
+        issue_text = _format_issue_ids(row) or "none"
+        exit_part = f" (exit {row['exitCode']})" if row.get("exitCode") is not None else ""
+        when = _format_run_window(row.get("started"), row.get("ended"))
+        detail_lines.append(f"- **{row['project']}/{row['agent']}** — `{row['outcome']}`{exit_part} · {issue_text} · {when}")
+        detail_lines.append(f"  - Cause: {row['cause']}")
+        detail_lines.append(f"  - Run: `{row['runDir']}`")
+        look_refs.append(f"{row['project']}/{row['name']}")
+    detail_lines.extend(["", "Mark looked after checking:", f"`ana runs look {' '.join(look_refs)}`"])
+
+    entry: dict = {
+        "title": title,
+        "summary": "\n".join(summary_lines),
+        "detail": "\n".join(detail_lines) + "\n",
+        "priority": "normal",
+    }
+    if len(runs) == 1:
+        entry["source"] = {"kind": "file", "ref": runs[0]["runDir"]}
+    return entry
+
+
+def digest_needs_a_look(
+    config: dict,
+    state: dict,
+    registry: Path,
+    now: datetime | None = None,
+    *,
+    projects: list[str] | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Summarize undigested needs-a-look runs into one inbox post and record the entry id on each run.
+
+    Preserves manual `looked` status. If posting fails, no run is marked digested so a later pass retries.
+    """
+    moment = now or datetime.now()
+    pending = needs_a_look_undigested(registry, state, moment, projects=projects)
+    if not pending:
+        return {"posted": False, "reason": "nothing new", "count": 0, "runs": [], "projects": list(projects or [])}
+
+    entry = build_needs_a_look_digest(pending)
+    run_dirs = [r["runDir"] for r in pending]
+    if dry_run:
+        return {"posted": False, "dryRun": True, "count": len(pending), "runs": run_dirs, "entryPayload": entry}
+
+    if not config.get("inbox"):
+        return {"posted": False, "error": "no inbox command configured", "count": len(pending), "runs": run_dirs}
+
+    first_dir = Path(pending[0]["runDir"])
+    cwd = first_dir.parents[2] if len(first_dir.parents) > 2 else HERE.parent
+    posted = post_entry(config, cwd, entry)
+    if posted.startswith("error:"):
+        log_event(config, {"event": "runs.digest.error", "count": len(pending), "runs": run_dirs, "error": posted})
+        return {"posted": False, "error": posted, "count": len(pending), "runs": run_dirs}
+
+    for row in pending:
+        mark_digested(Path(row["runDir"]), posted, row["outcome"], row.get("exitCode"), now=moment)
+    log_event(config, {"event": "runs.digest", "entry": posted, "count": len(pending), "runs": run_dirs})
+    return {"posted": True, "entry": posted, "count": len(pending), "runs": run_dirs, "title": entry["title"]}
+
+
+def scheduled_digest(
+    config: dict, state: dict, registry: Path, now: datetime, dry_run: bool = False,
+) -> dict | None:
+    """Run the scheduled needs-a-look inbox digest when configured and due."""
+    digest_cfg = config.get("digest")
+    if not isinstance(digest_cfg, dict) or digest_cfg.get("enabled") is False:
+        return None
+    schedule = digest_cfg.get("schedule")
+    if not schedule:
+        return None
+    try:
+        cron = Cron(expand_schedule(str(schedule)))
+    except CronError as err:
+        if not dry_run:
+            log_event(config, {"event": "runs.digest.error", "error": f"bad schedule: {err.message}"})
+        return {"posted": False, "error": f"bad schedule: {err.message}"}
+
+    previous = state.get("lastDigest")
+    if previous is None:
+        if not dry_run:
+            state["lastDigest"] = now.isoformat(timespec="seconds")
+        return None
+
+    retry_at = state.get("digestRetryAt")
+    if retry_at:
+        try:
+            if now < datetime.fromisoformat(retry_at):
+                return None
+        except ValueError:
+            pass
+    else:
+        due = cron.last_at_or_before(now, datetime.fromisoformat(previous))
+        if due is None:
+            return None
+
+    raw_projects = digest_cfg.get("projects")
+    projects = [str(p) for p in raw_projects] if isinstance(raw_projects, list) and raw_projects else None
+    result = digest_needs_a_look(config, state, registry, now, projects=projects, dry_run=dry_run)
+    if not dry_run:
+        if result.get("error"):
+            state["digestRetryAt"] = (now + timedelta(minutes=15)).isoformat(timespec="seconds")
+        else:
+            state.pop("digestRetryAt", None)
+            state["lastDigest"] = now.isoformat(timespec="seconds")
+    return result
+
+
 def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sleep, emit, rounds: int | None = None) -> None:
     """Emit a snapshot now, then again whenever the list changes. `rounds` stops a test."""
     previous = None
@@ -2160,6 +2444,7 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
     if not dry_run:
         adopt_orphans(state, registry, config)
         reap(state, config)
+    scheduled_digest(config, state, registry, now, dry_run=dry_run)
     intensity, _ = current_intensity(config, state, now)
     capacity = max_agents(config, intensity) - sum(1 for r in state.get("running", []) if not r.get("essential"))
     decisions: list[Decision] = []
