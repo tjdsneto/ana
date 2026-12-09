@@ -5,6 +5,7 @@ import os
 import plistlib
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 LABEL = "com.tjdsneto.autopilot"
@@ -109,6 +110,23 @@ def loaded() -> bool:
     return _launchctl("print", f"{domain()}/{LABEL}").returncode == 0
 
 
+def bootstrap(attempts: int = 10, pause: float = 1.0) -> subprocess.CompletedProcess[str]:
+    """launchctl bootout returns before launchd has let the job go, and a bootstrap in that window
+    fails with "5: Input/output error", leaving no daemon at all (2026-12-09). Wait for the old job
+    to be gone, and retry the bootstrap while it fails."""
+    for _ in range(attempts):
+        if not loaded():
+            break
+        time.sleep(pause)
+    result = _launchctl("bootstrap", domain(), str(PLIST))
+    for _ in range(attempts - 1):
+        if result.returncode == 0 or loaded():
+            break
+        time.sleep(pause)
+        result = _launchctl("bootstrap", domain(), str(PLIST))
+    return result
+
+
 def install(interval: int) -> str:
     import autopilot_core as core
 
@@ -122,7 +140,7 @@ def install(interval: int) -> str:
     if loaded():
         _launchctl("bootout", f"{domain()}/{LABEL}")
     PLIST.write_bytes(plistlib.dumps(data))
-    result = _launchctl("bootstrap", domain(), str(PLIST))
+    result = bootstrap()
     if result.returncode != 0:
         raise RuntimeError(f"launchctl bootstrap failed: {result.stderr.strip() or result.stdout.strip()}")
     return f"installed {PLIST}; log {LOG}"

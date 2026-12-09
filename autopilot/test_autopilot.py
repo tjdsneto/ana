@@ -2877,6 +2877,21 @@ def test_service_python() -> None:
         check(path[2] == python_dir, f"the daemon's Python is not right after autopilot and ana on the run's PATH: {path[:4]}")
         check(path.count(python_dir) == 1, "the daemon's Python folder is on the run's PATH twice")
 
+    # A bootstrap right after bootout fails while launchd still holds the old job: wait, then retry.
+    calls = []
+    states = iter([True, True, False])  # still loaded twice after the bootout, then gone
+    saved = service._launchctl, service.loaded, service.time.sleep
+    service.loaded = lambda: next(states, False)
+    service.time.sleep = lambda seconds: None
+    attempts = iter([5, 0])
+    service._launchctl = lambda *args: (calls.append(args), subprocess.CompletedProcess(args, next(attempts), "", "Bootstrap failed: 5: Input/output error"))[1]
+    try:
+        result = service.bootstrap()
+    finally:
+        service._launchctl, service.loaded, service.time.sleep = saved
+    check(result.returncode == 0 and [c[0] for c in calls] == ["bootstrap", "bootstrap"],
+          f"bootstrap did not wait for the old job and retry the I/O error: {calls}")
+
     for name in ("cli/ana", "autopilot/autopilot"):
         script = HERE.parent / name
         check("sys.version_info < (3, 11)" in script.read_text(), f"{name} lost its Python version guard")
