@@ -39,7 +39,7 @@ async function main(): Promise<void> {
 		if (busy) return
 		busy = true
 		try {
-			await ingestOnce(db, config.dispatchLog, config.registry, pass % FULL_SCAN_EVERY === 0)
+			await ingestOnce(db, config.dispatchLog, config.registry, pass % FULL_SCAN_EVERY === 0, config.validateFile)
 		} catch (err) {
 			console.error(`ingest: ${(err as Error).message}`)
 		} finally {

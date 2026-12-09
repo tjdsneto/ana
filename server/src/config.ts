@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 
 export interface Config {
 	databaseUrl: string
@@ -9,6 +9,7 @@ export interface Config {
 	state: string
 	autopilotConfig: string
 	dispatchLog: string
+	validateFile: string
 	staticDir: string
 }
 
@@ -17,9 +18,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 	const anaHome = resolve(env.ANA_HOME ?? process.cwd())
 	const autopilotConfig = join(anaHome, "autopilot", "config.json")
 	let dispatchLog = join(anaHome, "autopilot", "state", "dispatch.jsonl")
+	let validateFile = join(anaHome, "autopilot", "state", "validate.json")
 	try {
-		const named = (JSON.parse(readFileSync(autopilotConfig, "utf8")) as { dispatchLog?: string }).dispatchLog
-		if (named) dispatchLog = resolve(join(anaHome, "autopilot"), named)
+		const named = JSON.parse(readFileSync(autopilotConfig, "utf8")) as { dispatchLog?: string; validateFile?: string }
+		if (named.dispatchLog) dispatchLog = resolve(join(anaHome, "autopilot"), named.dispatchLog)
+		if (named.validateFile) validateFile = resolve(join(anaHome, "autopilot"), named.validateFile)
+		else if (named.dispatchLog) validateFile = join(dirname(dispatchLog), "validate.json")
 	} catch {
 		// no config yet: the default path
 	}
@@ -31,6 +35,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 		state: join(anaHome, "autopilot", "state", "state.json"),
 		autopilotConfig,
 		dispatchLog,
+		validateFile,
 		staticDir: env.STATIC_DIR ?? resolve(import.meta.dirname, "..", "..", "web", "dist"),
 	}
 }

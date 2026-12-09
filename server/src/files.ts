@@ -34,6 +34,62 @@ export function readRegistry(path: string): Project[] {
 	return (data.projects ?? []).map((p) => ({ name: p.name, path: p.path }))
 }
 
+export interface ValidationProblem {
+	area: string
+	message: string
+	ref: string | null
+}
+
+export interface ProjectValidation {
+	ok: boolean
+	problems: ValidationProblem[]
+	error: string | null
+	checkedAt: string | null
+}
+
+export interface ValidateEntry extends ProjectValidation {
+	project: string
+	root: string
+}
+
+// Parse `autopilot/state/validate.json`. Returns null when the file is missing or not a valid report,
+// so a missing file before the first daemon tick leaves existing rows alone.
+export function readValidateFile(path: string): ValidateEntry[] | null {
+	const raw = readJson<Record<string, unknown> | null>(path, null)
+	if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.projects == null) return null
+	const topCheckedAt = typeof raw.checkedAt === "string" ? raw.checkedAt : null
+	const rawList: [string, unknown][] = Array.isArray(raw.projects)
+		? raw.projects.map((item, i) => [String((item as { project?: unknown })?.project ?? i), item])
+		: typeof raw.projects === "object"
+			? Object.entries(raw.projects as Record<string, unknown>)
+			: []
+	if (!Array.isArray(raw.projects) && typeof raw.projects !== "object") return null
+	const entries: ValidateEntry[] = []
+	for (const [key, value] of rawList) {
+		if (!value || typeof value !== "object") continue
+		const row = value as Record<string, unknown>
+		const project = Array.isArray(raw.projects)
+			? (typeof row.project === "string" && row.project ? row.project : key)
+			: key
+		if (!project) continue
+		const root = typeof row.root === "string" ? row.root : ""
+		const error = typeof row.error === "string" && row.error ? row.error : null
+		const problems: ValidationProblem[] = Array.isArray(row.problems)
+			? row.problems
+				.filter((p): p is Record<string, unknown> => Boolean(p && typeof p === "object"))
+				.map((p) => ({
+					area: typeof p.area === "string" ? p.area : "",
+					message: typeof p.message === "string" ? p.message : "",
+					ref: typeof p.ref === "string" && p.ref ? p.ref : null,
+				}))
+			: []
+		const ok = error === null && row.ok === true && problems.length === 0
+		const checkedAt = typeof row.checkedAt === "string" ? row.checkedAt : topCheckedAt
+		entries.push({ project, root, ok, problems, error, checkedAt })
+	}
+	return entries
+}
+
 const unquote = (v: string): string => {
 	if (v.length >= 2 && v[0] === v.at(-1) && (v[0] === '"' || v[0] === "'")) {
 		const inner = v.slice(1, -1)

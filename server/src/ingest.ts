@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { closeSync, openSync, readSync, statSync } from "node:fs"
 import { notify, type Db } from "./db.js"
-import { listRunNames, readRegistry, readRun, type Project, type RunRecord } from "./files.js"
+import { listRunNames, readRegistry, readRun, readValidateFile, type Project, type RunRecord } from "./files.js"
 
 // Keeps Postgres in step with the files the daemon writes: the dispatch log (append-only lines) and
 // each project's run folders. The files stay the source of truth; the tables are what the app queries.
@@ -125,9 +125,44 @@ export async function scanRuns(db: Db, projects: Project[]): Promise<number> {
 	return changed
 }
 
-// One pass: the log, then the runs it named, then (when asked) every run folder. Notifies listeners
-// once when anything changed.
-export async function ingestOnce(db: Db, logPath: string, registryPath: string, fullScan: boolean): Promise<boolean> {
+// Sync `project_validation` with `autopilot/state/validate.json`. Returns the number of rows changed.
+export async function ingestValidate(db: Db, validatePath: string): Promise<number> {
+	const entries = readValidateFile(validatePath)
+	if (entries === null) return 0
+	let changed = 0
+	for (const entry of entries) {
+		const res = await db.query(
+			`INSERT INTO project_validation (project, root, ok, problems, error, checked_at)
+			 VALUES ($1, $2, $3, $4::jsonb, $5, $6)
+			 ON CONFLICT (project) DO UPDATE SET
+				root = EXCLUDED.root,
+				ok = EXCLUDED.ok,
+				problems = EXCLUDED.problems,
+				error = EXCLUDED.error,
+				checked_at = EXCLUDED.checked_at
+			 WHERE (project_validation.root, project_validation.ok, project_validation.problems, project_validation.error, project_validation.checked_at)
+				IS DISTINCT FROM (EXCLUDED.root, EXCLUDED.ok, EXCLUDED.problems, EXCLUDED.error, EXCLUDED.checked_at)`,
+			[entry.project, entry.root, entry.ok, JSON.stringify(entry.problems), entry.error, entry.checkedAt],
+		)
+		changed += res.rowCount ?? 0
+	}
+	const names = entries.map((e) => e.project)
+	const del = names.length > 0
+		? await db.query("DELETE FROM project_validation WHERE project != ALL($1::text[])", [names])
+		: await db.query("DELETE FROM project_validation")
+	changed += del.rowCount ?? 0
+	return changed
+}
+
+// One pass: the log, then the runs it named, then (when asked) every run folder, then validation
+// observations. Notifies listeners once when anything changed.
+export async function ingestOnce(
+	db: Db,
+	logPath: string,
+	registryPath: string,
+	fullScan: boolean,
+	validatePath?: string,
+): Promise<boolean> {
 	const projects = readRegistry(registryPath)
 	const { inserted, runDirs } = await ingestLog(db, logPath)
 	let changed = inserted
@@ -137,6 +172,7 @@ export async function ingestOnce(db: Db, logPath: string, registryPath: string, 
 		if (run && (await upsertRun(db, run))) changed++
 	}
 	if (fullScan) changed += await scanRuns(db, projects)
+	if (validatePath) changed += await ingestValidate(db, validatePath)
 	if (changed > 0) await notify(db, "changed")
 	return changed > 0
 }

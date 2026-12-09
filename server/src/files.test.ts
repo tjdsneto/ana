@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { hasRules, markLooked, parseFrontmatter, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readProjectDetail, readProjectInfo, readRun, readRunDetail, resolveRunDir, runOutcome } from "./files.js"
+import { hasRules, markLooked, parseFrontmatter, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readProjectDetail, readProjectInfo, readRun, readRunDetail, readValidateFile, resolveRunDir, runOutcome } from "./files.js"
 
 function project(): { name: string; path: string } {
 	const path = mkdtempSync(join(tmpdir(), "ana-files-"))
@@ -294,5 +294,38 @@ describe("readProjectDetail", () => {
 	it("tells a rule from the starter's comments and headings", () => {
 		expect(hasRules("# Boundaries\n\n<!-- - not yet -->\n")).toBe(false)
 		expect(hasRules("# Boundaries\n\n- Never push.\n")).toBe(true)
+	})
+})
+
+describe("readValidateFile", () => {
+	it("parses clean, problem, and failed-check entries, and returns null when missing", () => {
+		const dir = mkdtempSync(join(tmpdir(), "ana-validate-"))
+		const file = join(dir, "validate.json")
+		expect(readValidateFile(file)).toBeNull()
+		writeFileSync(file, JSON.stringify({
+			checkedAt: "2026-12-09T18:55:00",
+			projects: {
+				clean: { project: "clean", root: "/clean", ok: true, problems: [] },
+				broken: {
+					project: "broken",
+					root: "/broken",
+					ok: false,
+					problems: [{ area: "issues", ref: "0082", message: "assignee 'lead' is not an agent here" }],
+				},
+				errored: { project: "errored", root: "/errored", ok: false, problems: [], error: "validate exited 2" },
+			},
+		}))
+		expect(readValidateFile(file)).toEqual([
+			{ project: "clean", root: "/clean", ok: true, problems: [], error: null, checkedAt: "2026-12-09T18:55:00" },
+			{
+				project: "broken",
+				root: "/broken",
+				ok: false,
+				problems: [{ area: "issues", ref: "0082", message: "assignee 'lead' is not an agent here" }],
+				error: null,
+				checkedAt: "2026-12-09T18:55:00",
+			},
+			{ project: "errored", root: "/errored", ok: false, problems: [], error: "validate exited 2", checkedAt: "2026-12-09T18:55:00" },
+		])
 	})
 })
