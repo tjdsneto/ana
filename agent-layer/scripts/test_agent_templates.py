@@ -29,12 +29,13 @@ def test_shipper_conflict_is_origin_analysis_not_ship_blocked() -> None:
 	check("shipBlocked: merge conflict" not in text, "shipper template still sets shipBlocked: merge conflict")
 	check(not re.search(r"[Oo]n a conflict, undo it", text), "shipper template still undoes a conflict first")
 	hard = next((line for line in text.splitlines() if line.startswith("- **Hard stop:**")), "")
-	check(hard and "re-test failure only" in hard, f"hard stop is not the re-test failure alone: {hard!r}")
+	check(hard and "baseline failure" in hard and "re-test failure" in hard,
+		  f"hard stop must cover baseline and post-merge re-test: {hard!r}")
 	check("merge conflict is never a hard stop" in hard, f"hard stop does not rule a conflict out: {hard!r}")
 	soft = next((line for line in text.splitlines() if line.startswith("- **Soft stop")), "")
 	check("conflict" not in soft, f"soft stop lists a conflict: {soft!r}")
 
-	ship = text[text.index("3. **Ship it**"):text.index("4. **Re-test**")]
+	ship = text[text.index("4. **Ship it**"):text.index("5. **Re-test**")]
 	order = ["Leave the conflicted merge in place", "Find the origin of each side", "Resolve only when the sides are compatible",
 			 "Then re-test", "Otherwise hand it to the worker"]
 	at = [ship.find(step) for step in order]
@@ -43,9 +44,34 @@ def test_shipper_conflict_is_origin_analysis_not_ship_blocked() -> None:
 				   "## Hand-over to worker (YYYY-MM-DD)", "ana issue hand-over <id> --to worker",
 				   "Do not set `shipBlocked` for a merge conflict"):
 		check(needle in ship, f"shipper conflict path lost {needle!r}")
-	check("shipBlocked: tests failed" in text, "a failed re-test no longer sets shipBlocked: tests failed")
-	record = text[text.index("7. **Record it:**"):]
+	check("shipBlocked: tests failed (introduced by this branch)" in text,
+		  "a failed post-merge re-test no longer sets shipBlocked: tests failed (introduced by this branch)")
+	record = text[text.index("8. **Record it:**"):]
 	check("resolved conflicts in" in record and "origins you used" in record, "ship record does not name the origins it used")
+
+
+def test_shipper_baselines_before_merge_and_does_not_false_revert() -> None:
+	"""Red default branch must not merge-then-revert a clean branch as a false regression."""
+	text = (TEMPLATES / "shipper" / "agent.md").read_text()
+	baseline = text[text.index("3. **Baseline the suite**"):text.index("4. **Ship it**")]
+	for needle in (
+		"before merging",
+		"## Ship baseline (YYYY-MM-DD)",
+		"do **not** merge",
+		"not introduced by this branch",
+		"shipBlocked: master already failing",
+		"## Ship blocked (YYYY-MM-DD)",
+	):
+		check(needle in baseline, f"shipper baseline step lost {needle!r}")
+	check("Only after a passing baseline" in text[text.index("4. **Ship it**"):text.index("5. **Re-test**")],
+		  "ship step does not require a passing baseline")
+	retest = text[text.index("5. **Re-test**"):text.index("6. **Reload")]
+	check("introduced by this branch" in retest, "post-merge re-test does not label the failure as introduced")
+	check("Never blame the merge for a failure that was already on the default branch" in retest,
+		  "post-merge re-test lost the pre-existing-failure guard")
+	# Manual repro the instructions encode: red master + clean branch ⇒ no merge, no false revert.
+	check("leaves the item branch untouched" in baseline,
+		  "baseline hard stop no longer leaves the item branch untouched")
 
 
 def test_templates_omit_allowed_tools() -> None:
@@ -85,6 +111,7 @@ def test_temporary_blocker_rule_shared() -> None:
 
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
+	test_shipper_baselines_before_merge_and_does_not_false_revert()
 	test_templates_omit_allowed_tools()
 	test_worker_finishes_a_shipper_conflict_back_in_review()
 	test_temporary_blocker_rule_shared()
