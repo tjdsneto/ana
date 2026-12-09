@@ -80,6 +80,9 @@ def convert(path: Path) -> tuple[str, dict[str, str], list[str]]:
         severity = next((s for s in SEVERITIES if re.match(rf"\W*{s}\b", lowered)), "")
 
     meta = {"id": number, "title": heading.group(2).strip(), "state": state}
+    if state == "deferred":
+        # Set aside: closed as deferred in the current model; update-ana-projects moves the file into closed/.
+        meta.update(state="done", closedAs="deferred")
     if severity:
         meta["severity"] = severity
     body = re.sub(r"^\*\*Status:\*\*", "**Status history:**", text, count=1, flags=re.M)

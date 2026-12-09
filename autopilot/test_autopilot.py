@@ -196,7 +196,7 @@ def test_routes_by_assignee() -> None:
             "worker": {"triggerAssigned": "true", "takesUnassigned": "true"},
             "reviewer": {"triggerAssigned": "true"},
             "shipper": {"triggerAssigned": "true"},
-            "old-reviewer": {"triggerState": "review", "requiresMissing": "reviewVerdict"},
+            "old-reviewer": {"triggerState": "ready", "requiresMissing": "reviewVerdict"},
         })
         issues = root / ".ana" / "issues"
 
@@ -215,21 +215,24 @@ def test_routes_by_assignee() -> None:
         item("0005", assignee="human", inbox="ib-1")
         item("0006", state="in-progress", assignee="interactive-session", takenBy="sess")
         item("0007", assignee="interactive-session")
-        item("0008", state="review")
         item("0009", state="backlog")
         item("0010", assignee="old-reviewer")
         check(waiting("worker") == ["0001", "0002"], f"worker: {waiting('worker')}")
         check(waiting("reviewer") == ["0003"], f"reviewer: {waiting('reviewer')}")
         check(waiting("shipper") == ["0004"], f"shipper: {waiting('shipper')}")
-        check(waiting("old-reviewer") == ["0008", "0010"], f"old reviewer missed new or legacy items: {waiting('old-reviewer')}")
 
-        got = actions(core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True))
-        check(all(got.get(f"proj/{n}") in ("fire", "wait") for n in ("worker", "reviewer", "shipper", "old-reviewer")),
+        got = core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True)
+        check(all(actions(got).get(f"proj/{n}") in ("fire", "wait") for n in ("worker", "reviewer", "shipper")),
               f"an agent with an item was skipped: {got}")
-        for number in ("0001", "0002", "0003", "0004", "0008", "0010"):
+        # An agent file with the old keys is held, with a problem that names what replaces them.
+        old = [d for d in got if d.agent == "proj/old-reviewer"]
+        check(old and old[0].action == "skip" and "triggerState, requiresMissing" in old[0].reason
+              and "triggerAssigned" in old[0].reason and "unknown" not in old[0].reason, f"old keys not refused: {old}")
+        for number in ("0001", "0002", "0003", "0004", "0010"):
             (issues / f"{number}-x.md").unlink()
         got = core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True)
         check(all(d.action == "skip" for d in got), f"an agent fired for Tiago's or a session's item: {got}")
+        check(core.find_agent(registry, "proj", "worker").problems == [], "a problem for the new routing")
         check(any("or unassigned" in d.reason for d in got if d.agent == "proj/worker"), f"worker skip reason: {got}")
 
         worker = core.find_agent(registry, "proj", "worker")
@@ -238,46 +241,32 @@ def test_routes_by_assignee() -> None:
             fail("a pin on Tiago's item was accepted")
         except core.AutopilotError as err:
             check("for human" in err.message and "assigned to worker or unassigned" in err.message, err.message)
-        check(core.routing_warnings(worker) == [], "a warning for the new routing")
-        warned = core.routing_warnings(core.find_agent(registry, "proj", "old-reviewer"))
-        check(warned and "triggerState, requiresMissing" in warned[0], f"old keys not warned: {warned}")
 
 
-def test_requires_ready_and_broken_agent() -> None:
+def test_broken_agent() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {
-            "worker": {"triggerSchedule": "*/20 * * * *", "requiresState": "ready"},
-            "reviewer": {"triggerSchedule": "*/20 * * * *", "requiresState": "review", "requiresMissing": "reviewVerdict"},
             "broken": {"triggerSchedule": "nope"},
-            "typo": {"triggerSchedule": "0 * * * *", "requiresState": "redy"},
-            "newer": {"triggerState": "review", "requiresApproval": "yes"},
+            "gated": {"triggerSchedule": "*/20 * * * *", "requiresState": "ready"},
+            "newer": {"triggerAssigned": "true", "requiresApproval": "yes"},
         })
         state = core.empty_state()
-        state["lastFired"] = {"proj/worker": at(-1, "20:00").isoformat(), "proj/reviewer": at(-1, "20:00").isoformat()}
-        got = actions(core.tick(config, state, registry, at(-1, "21:00"), dry_run=True))
-        check(got.get("proj/worker") == "skip", f"worker ran with no ready item: {got}")
-        check(got.get("proj/broken") == "skip" and got.get("proj/typo") == "skip", f"broken agents not reported: {got}")
-        check(got.get("proj/newer") == "skip", f"an agent with an unknown key was not held: {got}")
-        issues = root / ".ana" / "issues"
-        (issues / "0001-x.md").write_text(core.ana_items.dump({"id": "0001", "title": "x", "state": "ready"}, "\n"))
-        (issues / "0002-y.md").write_text(core.ana_items.dump({"id": "0002", "title": "y", "state": "review", "reviewVerdict": "pass"}, "\n"))
-        got = actions(core.tick(config, state, registry, at(-1, "21:20"), dry_run=True))
-        check(got.get("proj/worker") == "fire", f"worker did not fire with a ready item: {got}")
-        check(got.get("proj/reviewer") == "skip", f"reviewer fired on an already-reviewed item: {got}")
-        (issues / "0002-y.md").write_text(core.ana_items.dump({"id": "0002", "title": "y", "state": "review"}, "\n"))
-        got = actions(core.tick(config, state, registry, at(-1, "21:40"), dry_run=True))
-        check(got.get("proj/reviewer") == "fire", f"reviewer did not fire on an unreviewed item: {got}")
+        got = {d.agent: d for d in core.tick(config, state, registry, at(-1, "21:00"), dry_run=True)}
+        check(got["proj/broken"].action == "skip", f"broken schedule not reported: {got}")
+        check(got["proj/gated"].action == "skip" and "requiresState" in got["proj/gated"].reason
+              and "triggerAssigned" in got["proj/gated"].reason, f"requiresState not refused: {got}")
+        check(got["proj/newer"].action == "skip" and "unknown key requiresApproval" in got["proj/newer"].reason,
+              f"an agent with an unknown key was not held: {got}")
 
 
 def test_item_trigger() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {
-            "worker": {"triggerState": "ready"},
-            "reviewer": {"triggerState": "review", "requiresMissing": "reviewVerdict"},
-            "off": {"triggerState": "ready", "enabled": "false"},
-            "retrier": {"triggerState": "blocked", "triggerSchedule": "0 * * * *"},
+            "worker": {"triggerAssigned": "true", "takesUnassigned": "true"},
+            "reviewer": {"triggerAssigned": "true"},
+            "off": {"triggerAssigned": "true", "takesUnassigned": "true", "enabled": "false"},
         }, settings={"enabled": True, "maxAgents": 3})
         issues = root / ".ana" / "issues"
 
@@ -314,37 +303,17 @@ def test_item_trigger() -> None:
         got = actions(core.tick(config, state, registry, at(-1, "21:04"), dry_run=True))
         check(got.get("proj/worker") == "fire", f"an edited ready item did not refire the worker: {got}")
 
-        # The reviewer fires on an unreviewed item only.
-        item("y", id="0002", state="review", reviewVerdict="pass")
+        # The reviewer fires on an item handed to it only, not on one that went on to Tiago.
+        item("y", id="0002", state="ready", assignee="human", reviewVerdict="pass")
         got = actions(core.tick(config, state, registry, at(-1, "21:05"), dry_run=True))
         check(got.get("proj/reviewer") == "skip", f"reviewer fired on a reviewed item: {got}")
-        item("z", id="0003", state="review")
+        item("z", id="0003", state="ready", assignee="reviewer")
         got = actions(core.tick(config, state, registry, at(-1, "21:06"), dry_run=True))
-        check(got.get("proj/reviewer") == "fire", f"reviewer did not fire on an unreviewed item: {got}")
-
-        # With a schedule as well, an unchanged item is retried when the schedule comes due.
-        blocked = item("b", id="0004", state="blocked")
-        state["lastItems"]["proj/retrier"] = core.items_fingerprint([blocked])
-        state["lastFired"]["proj/retrier"] = at(-1, "21:00").isoformat()
-        got = actions(core.tick(config, state, registry, at(-1, "21:30"), dry_run=True))
-        check(got.get("proj/retrier") == "wait", f"retried before its schedule: {got}")
-        got = core.tick(config, state, registry, at(-1, "22:00"), dry_run=True)
-        fired = [d for d in got if d.agent == "proj/retrier"]
-        check(fired and fired[0].action == "fire" and fired[0].reason.startswith("retry"), f"schedule did not retry: {got}")
+        check(got.get("proj/reviewer") == "fire", f"reviewer did not fire on an item in review: {got}")
 
         # No free slot: it waits, and fires once one frees.
         low = core.tick(config, state, registry, at(0, "10:00"), dry_run=True)
         check(actions(low).get("proj/reviewer") == "wait", f"fired with no free slot: {low}")
-
-
-def test_item_field_checks() -> None:
-    m = {"state": "review", "reviewVerdict": "pass", "approved": "2026-11-25"}
-    check(core.item_matches(m, "review", present="reviewVerdict=pass, approved"), "approved passing item not matched")
-    check(not core.item_matches({**m, "reviewVerdict": "fail"}, "review", present="reviewVerdict=pass, approved"), "a failed verdict matched =pass")
-    check(not core.item_matches({**m, "approved": ""}, "review", present="reviewVerdict=pass, approved"), "an empty approval matched")
-    check(not core.item_matches({**m, "shippedAs": "abc"}, "review", "shippedAs, shipBlocked", "approved"), "a shipped item matched")
-    check(not core.item_matches({**m, "shipBlocked": "conflict"}, "review", "shippedAs, shipBlocked"), "the second missing field was ignored")
-    check(not core.item_matches(m, "ready", present="approved"), "the state was ignored")
 
 
 def test_dispatch_after_waiting() -> None:
@@ -352,29 +321,22 @@ def test_dispatch_after_waiting() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"shipper": {
-            "triggerState": "review",
-            "requiresFields": "reviewVerdict=pass, approved, approvedBy",
-            "requiresMissing": "shippedAs, shipBlocked",
+            "triggerAssigned": "true",
         }})
         issues = root / ".ana" / "issues"
         future = (datetime.now() + timedelta(hours=1)).isoformat(timespec="seconds")
         past = (datetime.now() - timedelta(minutes=1)).isoformat(timespec="seconds")
         (issues / "0001-a.md").write_text(core.ana_items.dump({
-            "id": "0001", "title": "a", "state": "review",
+            "id": "0001", "title": "a", "state": "ready", "assignee": "shipper",
             "reviewVerdict": "pass", "approved": "2026-11-30", "approvedBy": "human",
             "dispatchAfter": future, "dispatchAttempts": "1", "dispatchDeferReason": "dirty",
         }, "\n"))
         (issues / "0002-b.md").write_text(core.ana_items.dump({
-            "id": "0002", "title": "b", "state": "review",
+            "id": "0002", "title": "b", "state": "ready", "assignee": "shipper",
             "reviewVerdict": "pass", "approved": "2026-11-30", "approvedBy": "human",
             "dispatchAfter": past, "dispatchAttempts": "1", "dispatchDeferReason": "dirty",
         }, "\n"))
-        waiting = core.waiting_items(
-            root, "review",
-            missing="shippedAs, shipBlocked",
-            present="reviewVerdict=pass, approved, approvedBy",
-            agent="shipper",
-        )
+        waiting = core.waiting_items(root, "shipper")
         ids = sorted(core.item_id(p) for p in waiting)
         check(ids == ["0002"], f"future defer should be skipped: {ids}")
 
@@ -388,7 +350,7 @@ def test_ship_queue_is_ready_for_shipper() -> None:
 
         def routing(name: str) -> dict:
             meta = core.ana_items.parse((templates / name / "agent.md").read_text())[0]
-            check(not any(meta.get(key) for key in core.ROUTING_COMPAT_KEYS), f"{name} template keeps old routing: {meta}")
+            check(not any(key in meta for key in core.REMOVED_KEYS), f"{name} template keeps old routing: {meta}")
             return {key: meta[key] for key in ("triggerAssigned", "takesUnassigned") if key in meta}
         root, registry, config = make_world(tmp, {"shipper": routing("shipper"), "worker": routing("worker"),
                                                   "reviewer": routing("reviewer")})
@@ -416,7 +378,7 @@ def test_answer_restores_ship_queue() -> None:
     """A shipper soft stop handed to Tiago comes back ready for the shipper, and its held fingerprint is dropped."""
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        root, registry, config = make_world(tmp, {"shipper": {"triggerState": "ready"}})
+        root, registry, config = make_world(tmp, {"shipper": {"triggerAssigned": "true"}})
         issues = root / ".ana" / "issues"
         answer = tmp / "answer.json"
         answer.write_text(json.dumps({"id": "ib-7", "answer": {"value": "committed", "via": "web"}}))
@@ -442,9 +404,7 @@ def test_dispatch_after_clears_unchanged() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"shipper": {
-            "triggerState": "review",
-            "requiresFields": "reviewVerdict=pass, approved, approvedBy",
-            "requiresMissing": "shippedAs, shipBlocked",
+            "triggerAssigned": "true",
             "engine": "claude", "model": "claude-sonnet-5-5",
         }})
         config["engines"]["claude"] = [str(tmp / "fake-engine")]
@@ -453,7 +413,7 @@ def test_dispatch_after_clears_unchanged() -> None:
         due = (when - timedelta(seconds=5)).isoformat(timespec="seconds")
         path = issues / "0001-a.md"
         path.write_text(core.ana_items.dump({
-            "id": "0001", "title": "a", "state": "review",
+            "id": "0001", "title": "a", "state": "ready", "assignee": "shipper",
             "reviewVerdict": "pass", "approved": "2026-11-30", "approvedBy": "human",
             "dispatchAfter": due, "dispatchAttempts": "1", "dispatchDeferReason": "dirty",
         }, "\n"))
@@ -469,14 +429,12 @@ def test_dispatch_after_fires_once_when_due() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"shipper": {
-            "triggerState": "review",
-            "requiresFields": "reviewVerdict=pass, approved, approvedBy",
-            "requiresMissing": "shippedAs, shipBlocked",
+            "triggerAssigned": "true",
             "retries": "2",
         }})
         when = at(6, "10:00")  # Saturday → high intensity
         (root / ".ana" / "issues" / "0001-a.md").write_text(core.ana_items.dump({
-            "id": "0001", "title": "a", "state": "review",
+            "id": "0001", "title": "a", "state": "ready", "assignee": "shipper",
             "reviewVerdict": "pass", "approved": "2026-11-30", "approvedBy": "human",
             "dispatchAfter": (when - timedelta(seconds=5)).isoformat(timespec="seconds"),
             "dispatchAttempts": "1", "dispatchDeferReason": "dirty",
@@ -509,8 +467,8 @@ def test_item_project_cap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {
-            "a": {"triggerState": "ready"}, "b": {"triggerState": "ready"}, "c": {"triggerState": "ready"},
-            "digest": {"triggerState": "ready", "essential": "true"},
+            "a": {"triggerAssigned": "true", "takesUnassigned": "true"}, "b": {"triggerAssigned": "true", "takesUnassigned": "true"}, "c": {"triggerAssigned": "true", "takesUnassigned": "true"},
+            "digest": {"triggerAssigned": "true", "takesUnassigned": "true", "essential": "true"},
         }, settings={"enabled": True, "maxAgents": 2})
         config["presets"] = {**config["presets"], "high": {"maxAgents": 5}}  # the project cap is the limit here
         (root / ".ana" / "issues" / "0001-x.md").write_text(core.ana_items.dump({"id": "0001", "title": "x", "state": "ready"}, "\n"))
@@ -538,10 +496,10 @@ def test_busy_claim_retries() -> None:
     its items did not change, without counting as a failure; a run that got its claim clears it."""
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        root, registry, config = make_world(tmp, {"shipper": {"triggerState": "review", "devEnv": "true"}})
+        root, registry, config = make_world(tmp, {"shipper": {"triggerAssigned": "true", "devEnv": "true"}})
         config["busyRetryMinutes"] = 10
         item = root / ".ana" / "issues" / "0001-x.md"
-        item.write_text(core.ana_items.dump({"id": "0001", "title": "x", "state": "review"}, "\n"))
+        item.write_text(core.ana_items.dump({"id": "0001", "title": "x", "state": "ready", "assignee": "shipper"}, "\n"))
         state = core.empty_state()
         state["lastItems"] = {"proj/shipper": core.items_fingerprint([item])}
 
@@ -582,7 +540,7 @@ def test_busy_claim_retries() -> None:
 def test_item_retries() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        root, registry, config = make_world(tmp, {"worker": {"triggerState": "ready", "retries": "2"}})
+        root, registry, config = make_world(tmp, {"worker": {"triggerAssigned": "true", "takesUnassigned": "true", "retries": "2"}})
         config["retryAfterMinutes"] = 10
         item = root / ".ana" / "issues" / "0001-x.md"
         item.write_text(core.ana_items.dump({"id": "0001", "title": "x", "state": "ready"}, "\n"))
@@ -842,7 +800,7 @@ def test_dispatch_uses_fallback() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"worker": {
-            "triggerState": "ready", "engine": "claude", "model": "claude-opus-5-5",
+            "triggerAssigned": "true", "takesUnassigned": "true", "engine": "claude", "model": "claude-opus-5-5",
             "fallbacks": "codex/gpt-6-astra",
         }})
         (root / ".ana" / "issues" / "0001-one.md").write_text(
@@ -907,7 +865,7 @@ def test_window_failure_tries_the_next_model() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"worker": {
-            "triggerState": "ready", "model": "claude-opus-5-5",
+            "triggerAssigned": "true", "takesUnassigned": "true", "model": "claude-opus-5-5",
             "fallbacks": "claude/claude-sonnet-5-5",
         }})
         (root / ".ana" / "issues" / "0001-one.md").write_text(
@@ -947,7 +905,7 @@ def test_window_failure_tries_the_next_model() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"worker": {
-            "triggerState": "ready", "model": "claude-opus-5-5",
+            "triggerAssigned": "true", "takesUnassigned": "true", "model": "claude-opus-5-5",
             "fallbacks": "claude/claude-sonnet-5-5",
         }})
         (root / ".ana" / "issues" / "0001-one.md").write_text(
@@ -982,7 +940,7 @@ def test_exhausted_mark() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         _, registry, config = make_world(tmp, {"worker": {
-            "triggerState": "ready", "model": "claude-opus-5-5",
+            "triggerAssigned": "true", "takesUnassigned": "true", "model": "claude-opus-5-5",
             "fallbacks": "claude/claude-sonnet-5-5",
         }})
         script = tmp / "budget"
@@ -1732,7 +1690,7 @@ def test_assignment_and_hand_over() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {
-            "worker": {"triggerState": "ready"},
+            "worker": {"triggerAssigned": "true", "takesUnassigned": "true"},
             "project-manager": {"triggerAssigned": "true", "triggerSchedule": "0 20 * * 0"},
         }, settings={"enabled": True, "maxAgents": 3})
         issues = root / ".ana" / "issues"
@@ -1773,7 +1731,7 @@ def test_assignment_and_hand_over() -> None:
         state["lastFired"]["proj/project-manager"] = at(-1, "20:00").isoformat()
         got = decide(at(-1, "20:30"))
         check(got["proj/worker"].action == "fire" and got["proj/project-manager"].action == "skip", f"unassigned item misrouted: {got}")
-        check(core.has_waiting_item(root, "ready", agent="worker"), "the schedule path does not see the worker's item")
+        check(core.waiting_items(root, "worker", assigned_only=False), "the worker does not see its unassigned item")
 
         # A run that ends with its item still in progress has it put back, counted, and Tiago told.
         inbox_log = tmp / "inbox.log"
@@ -1842,7 +1800,7 @@ def test_answer_returns_item_to_asker() -> None:
     """A shipper that asked Tiago gets the item back ready when he answers; no state to resume."""
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        root, registry, config = make_world(tmp, {"shipper": {"triggerState": "review"}})
+        root, registry, config = make_world(tmp, {"shipper": {"triggerAssigned": "true"}})
         issues = root / ".ana" / "issues"
         answer = tmp / "answer.json"
         inbox = tmp / "fake-inbox"
@@ -1858,7 +1816,7 @@ else:
         config["inbox"] = [str(inbox)]
         config["engines"] = {}
         (issues / "0012-x.md").write_text(core.ana_items.dump({
-            "id": "0012", "title": "x", "state": "review",
+            "id": "0012", "title": "x", "state": "ready", "assignee": "shipper",
             "reviewVerdict": "pass", "approved": "2026-11-30", "approvedBy": "human",
             "dispatchAttempts": "3", "dispatchDeferReason": "dirty master",
             "dispatchAfter": "2099-01-01T00:00:00",
@@ -1926,7 +1884,7 @@ def test_agent_templates() -> None:
                 check("ana issue review <id>" in agent.prompt and "allowedTools" not in agent.meta,
                       "template worker missing review handoff or still lists allowedTools")
                 check("and set `state: review`" not in agent.prompt, "template worker still sets state review by hand")
-            check(core.routing_warnings(agent) == [], f"template {agent.name} keeps the old routing keys")
+            check(agent.problems == [], f"template {agent.name} has problems: {agent.problems}")
             if agent.name == "worker":
                 check(agent.flag("triggerAssigned") and agent.flag("takesUnassigned"), f"template worker routing: {agent.meta}")
             if agent.name == "shipper":
@@ -2340,7 +2298,7 @@ def test_run_list() -> None:
 def test_dispatch_log_names_items() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        root, registry, config = make_world(tmp, {"worker": {"triggerState": "ready"}})
+        root, registry, config = make_world(tmp, {"worker": {"triggerAssigned": "true", "takesUnassigned": "true"}})
         log = tmp / "dispatch.jsonl"
         config = {**config, "dispatchLog": str(log)}
         (root / ".ana" / "issues" / "0007-thing.md").write_text(
@@ -2370,7 +2328,7 @@ def test_take_records_the_issue() -> None:
         issues = root / ".ana" / "issues"
         (issues / "0008-do.md").write_text(core.ana_items.dump({"id": "0008", "title": "do", "state": "ready"}, "\n"))
         (issues / "0003-see.md").write_text(core.ana_items.dump(
-            {"id": "0003", "title": "see", "state": "review"}, "\n"))
+            {"id": "0003", "title": "see", "state": "ready", "assignee": "reviewer"}, "\n"))
         run_dir = root / ".ana" / "runs" / "20261127-004000-worker"
         run_dir.mkdir(parents=True)
         (run_dir / "meta.json").write_text(json.dumps({"project": "proj", "agent": "worker"}))
@@ -2858,8 +2816,8 @@ def test_run_pin_issue() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {
-            "worker": {"triggerState": "ready"},
-            "reviewer": {"triggerState": "review", "requiresMissing": "reviewVerdict"},
+            "worker": {"triggerAssigned": "true", "takesUnassigned": "true"},
+            "reviewer": {"triggerAssigned": "true"},
             "planner": {"triggerSchedule": "0 9 * * 1"},
         })
         cfg = tmp / "config.json"
@@ -2872,7 +2830,7 @@ def test_run_pin_issue() -> None:
         (issues / "0002-two.md").write_text(core.ana_items.dump(
             {"id": "0002", "title": "two", "state": "ready", "priority": "1"}, "\n"))
         (issues / "0003-review.md").write_text(core.ana_items.dump(
-            {"id": "0003", "title": "review me", "state": "review"}, "\n"))
+            {"id": "0003", "title": "review me", "state": "ready", "assignee": "reviewer"}, "\n"))
         (issues / "0004-theirs.md").write_text(core.ana_items.dump(
             {"id": "0004", "title": "theirs", "state": "ready", "assignee": "other"}, "\n"))
 
@@ -2926,7 +2884,7 @@ def test_run_pin_issue() -> None:
         check(meta["items"] == ["0002"] and "0002" in core.run_context(worker, Path(run_rec["runDir"]), items=meta["items"]),
               "pinned dispatch did not record the singleton")
         # Sibling ready items stay ready; pin did not mutate them.
-        ready = {core.item_id(p) for p in core.waiting_items(root, "ready", agent="worker")}
+        ready = {core.item_id(p) for p in core.waiting_items(root, "worker", assigned_only=False)}
         check(ready == {"0001", "0002"}, f"pin mutated the ready set: {ready}")
 
 
@@ -3183,7 +3141,7 @@ def test_validate_command() -> None:
     cli = HERE.parent / "cli" / "ana"
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        root, registry, config = make_world(tmp, {"worker": {"triggerState": "ready"}})
+        root, registry, config = make_world(tmp, {"worker": {"triggerAssigned": "true", "takesUnassigned": "true"}})
         core.ana_rules.ensure_boundaries(root)
         core.ana_rules.ensure(root)
         out = subprocess.run([sys.executable, str(cli), "validate", "--dir", str(root),
@@ -3212,10 +3170,9 @@ def main() -> None:
     test_intensity()
     test_tick_schedule_and_capacity()
     test_project_cap_and_disabled()
-    test_requires_ready_and_broken_agent()
+    test_broken_agent()
     test_routes_by_assignee()
     test_item_trigger()
-    test_item_field_checks()
     test_dispatch_after_waiting()
     test_ship_queue_is_ready_for_shipper()
     test_answer_restores_ship_queue()

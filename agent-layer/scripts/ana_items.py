@@ -12,9 +12,9 @@ from pathlib import Path
 # Tiago, none for the worker) or in-progress (its assignee is on it), or is a split parent; a closed one is
 # done, in closed/, with `closedAs` saying how.
 STATES = ("backlog", "ready", "in-progress", "split", "done")
-# The states before 0052. They are still read, so a project not yet migrated keeps working;
-# `migrate_states` (run by apply-ana-project) moves them to the states above, and the index flags them.
-LEGACY_STATES = ("proposed", "review", "blocked", "deferred")
+# The states before 0052. Only the migration reads them (`migrate_states`, run by apply-ana-project):
+# anywhere else an item in one is invalid, with a message that says to run the migration.
+OLD_STATES = ("proposed", "review", "blocked", "deferred")
 CLOSED_AS = ("completed", "discarded", "deferred")
 # Frontmatter keys in the order they are written. Unknown keys are kept after these.
 KEY_ORDER = ("id", "title", "state", "severity", "tags", "priority", "permission")
@@ -165,20 +165,25 @@ def migrate_item_ship_mode(meta: dict[str, str]) -> dict[str, str]:
     return out
 
 
-def invalid_reason(meta: dict[str, str]) -> str | None:
+def invalid_reason(meta: dict[str, str], old_ok: bool = False) -> str | None:
+    """Why the frontmatter is not a valid item, or None. With `old_ok` (the migration only) a state from
+    before 0052 is accepted."""
     for key in ("id", "title", "state"):
         if not meta.get(key):
             return f"missing {key}"
     if not re.fullmatch(r"\d{4}", meta["id"]):
         return "id is not four digits"
-    if meta["state"] not in STATES + LEGACY_STATES:
+    if meta["state"] in OLD_STATES and not old_ok:
+        return (f"state {meta['state']!r} is from before the ready + assignee model; "
+                "run update-ana-projects --apply to migrate it")
+    if meta["state"] not in STATES + (OLD_STATES if old_ok else ()):
         return f"state {meta['state']!r} is not one of {', '.join(STATES)}"
     return None
 
 
-def read(path: Path) -> dict[str, str]:
+def read(path: Path, old_ok: bool = False) -> dict[str, str]:
     meta, _ = parse(path.read_text())
-    reason = invalid_reason(meta)
+    reason = invalid_reason(meta, old_ok)
     if reason:
         raise ItemError(f"{path.name}: {reason}")
     return meta
@@ -191,8 +196,8 @@ def item_paths(issues_dir: Path) -> list[Path]:
     return sorted(p for p in paths if FILE_RE.match(p.name))
 
 
-def items(issues_dir: Path) -> list[tuple[Path, dict[str, str]]]:
-    return [(path, read(path)) for path in item_paths(issues_dir)]
+def items(issues_dir: Path, old_ok: bool = False) -> list[tuple[Path, dict[str, str]]]:
+    return [(path, read(path, old_ok)) for path in item_paths(issues_dir)]
 
 
 def _link(path: Path) -> str:
@@ -214,8 +219,8 @@ def _state_cell(meta: dict[str, str]) -> str:
 
 def index_tables(entries: list[tuple[Path, dict[str, str]]]) -> str:
     groups = (
-        ("Open", lambda s: s not in ("deferred", "done")),
-        ("Closed", lambda s: s in ("deferred", "done")),
+        ("Open", lambda s: s != "done"),
+        ("Closed", lambda s: s == "done"),
     )
     out = []
     for heading, belongs in groups:
@@ -299,7 +304,7 @@ def new_item(issues_dir: Path, slug: str, title: str, state: str = "backlog", se
         if parent:
             parent_path = find(issues_dir, parent)
             parent_meta, parent_body = parse(parent_path.read_text())
-            if parent_meta.get("state") in ("done", "deferred"):
+            if parent_meta.get("state") == "done":
                 raise ItemError(f"item {parent_meta.get('id')} is {parent_meta.get('state')}; a part needs an open parent")
             meta["parent"] = parent_meta["id"]
         taken = [int(FILE_RE.match(p.name).group(2)) for p in item_paths(issues_dir)]
@@ -389,8 +394,8 @@ def migrated_state(meta: dict[str, str]) -> dict[str, str | None] | None:
 def legacy_problems(issues_dir: Path) -> list[str]:
     """What the index flags: an item still in a state from before 0052, or a deferred- file still open."""
     problems = []
-    for path, meta in items(issues_dir):
-        if meta["state"] in LEGACY_STATES:
+    for path, meta in items(issues_dir, old_ok=True):
+        if meta["state"] in OLD_STATES:
             problems.append(f"{meta['id']}: state {meta['state']} is from before the ready + assignee model; "
                             "run update-ana-projects --apply")
         elif path.parent != issues_dir / CLOSED_DIR and path.name.startswith("deferred-"):
@@ -405,7 +410,7 @@ def migrate_states(issues_dir: Path, dry: bool = False) -> list[str]:
     if not issues_dir.is_dir():
         return []
     try:
-        entries = items(issues_dir)
+        entries = items(issues_dir, old_ok=True)
     except ItemError as err:
         return [f"WARNING: {issues_dir} not migrated: {err.message}"]
     planned = []
@@ -538,12 +543,12 @@ INTERACTIVE = "interactive-session"
 
 def start(issues_dir: Path, item_id: str, session: str) -> dict[str, str]:
     """An interactive session starts on an item now: in-progress, assigned to `interactive-session`, taken by
-    `session`. Unlike `take`, the item need not be ready, since Tiago picked it. It refuses a closed, deferred
-    or split item, and one another run or session is working on. A blocked item's open question is dropped:
-    Tiago is now working on it himself."""
+    `session`. Unlike `take`, the item need not be ready, since Tiago picked it. It refuses a closed or split
+    item, and one another run or session is working on. An open question to Tiago is dropped: he is now
+    working on it himself."""
     def change(meta: dict) -> None:
         state, taken_by = meta.get("state"), meta.get("takenBy")
-        if state in ("done", "deferred", "split"):
+        if state in ("done", "split"):
             raise ItemError(f"item {meta.get('id')} is {state}; reopen it (or work on its parts) first")
         if state == "in-progress" and taken_by not in (None, "", session):
             raise ItemError(f"item {meta.get('id')} is in progress, taken by {taken_by}")
@@ -616,9 +621,7 @@ def to_review(issues_dir: Path, item_id: str, by: str) -> dict[str, str]:
 
 
 def in_review(meta: dict) -> bool:
-    """The item waits for a verdict: ready for (or taken by) the reviewer, or in the legacy `review` state."""
-    if meta.get("state") == "review":
-        return True
+    """The item waits for a verdict: ready for (or taken by) the reviewer."""
     return meta.get("state") in ("ready", "in-progress") and meta.get("assignee") == REVIEWER
 
 
@@ -626,7 +629,7 @@ def waits_for_approval(meta: dict) -> bool:
     """The item passed review and waits for Tiago to approve it."""
     if meta.get("reviewVerdict") != "pass" or meta.get("approvedBy"):
         return False
-    return meta.get("state") == "review" or (meta.get("state") == "ready" and meta.get("assignee") == HUMAN)
+    return meta.get("state") == "ready" and meta.get("assignee") == HUMAN
 
 
 def _to_shipper(meta: dict, by: str, approved_by: str, today: str) -> None:
@@ -688,12 +691,12 @@ def defer(
     minutes: int | None = None,
     after: str | None = None,
     attempts: int | None = None,
-    allowed_states: tuple[str, ...] = ("ready", "review"),
+    allowed_states: tuple[str, ...] = ("ready",),
 ) -> dict[str, str]:
     """Arm a later re-dispatch: set dispatchAfter, bump dispatchAttempts, set dispatchDeferReason.
 
     Exactly one of `minutes` or `after` (ISO datetime string) is required. `attempts` overrides the bump
-    (for tests). Only `allowed_states` (default ready, and the legacy review) may be deferred.
+    (for tests). Only `allowed_states` (default ready) may be deferred.
     """
     if (minutes is None) == (after is None):
         raise ItemError("defer needs exactly one of minutes= or after=")

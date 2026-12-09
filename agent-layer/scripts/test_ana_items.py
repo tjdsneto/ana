@@ -315,10 +315,10 @@ def test_interactive_start() -> None:
         except ana_items.ItemError as err:
             check("not ready" in err.message, f"take refusal wrong: {err.message}")
 
-        (d / "0004-x.md").write_text(ana_items.dump({"id": "0004", "title": "X", "state": "blocked", "assignee": "human",
-                                                     "inbox": "ib-1", "resumeState": "ready"}, "\n"))
+        (d / "0004-x.md").write_text(ana_items.dump({"id": "0004", "title": "X", "state": "ready", "assignee": "human",
+                                                     "inbox": "ib-1", "handedBy": "worker"}, "\n"))
         meta = ana_items.start(d, "4", "sess-a")
-        check("inbox" not in meta and "resumeState" not in meta, f"blocked question kept after start: {meta}")
+        check("inbox" not in meta and meta["assignee"] == "interactive-session", f"open question kept after start: {meta}")
 
         # Through the command line: refused inside an autopilot run, session from the environment otherwise.
         base = {k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_AGENT", "CLAUDE_CODE_SESSION_ID", "ANA_SESSION_ID")}
@@ -352,7 +352,13 @@ def test_migrate_states() -> None:
                                                   "title": "X", **meta}, "\nbody kept\n"))
         (d / "closed").mkdir()
         (d / "closed" / "0009-old.md").write_text(ana_items.dump({"id": "0009", "title": "X", "state": "review"}, "\n"))
-        ana_items.write_index(d)
+        # Outside the migration an old state is invalid, and the message says how to migrate it.
+        try:
+            ana_items.write_index(d)
+            fail("an index was written over items in old states")
+        except ana_items.ItemError as err:
+            check("update-ana-projects --apply" in err.message, f"no migration pointer: {err.message}")
+        (d / "index.md").write_text("# Issues\n")
         check(len(ana_items.legacy_problems(d)) == 8, f"legacy problems: {ana_items.legacy_problems(d)}")
         before = {p.name: p.read_text() for p in d.glob("*.md")}
         preview = ana_items.migrate_states(d, dry=True)
@@ -438,17 +444,17 @@ def test_review_and_ship_path() -> None:
 
         # Pass in ship mode: agent approval, ready for the shipper.
         settings.write_text('{"shipMode": "ship"}')
-        item("0002", state="review")
+        item("0002", assignee="reviewer")
         meta = ana_items.verdict(d, "0002", "reviewer", "pass", approve=True, today="2026-11-30")
         check((meta["state"], meta["assignee"], meta["approved"], meta["approvedBy"], meta["handedBy"])
               == ("ready", "shipper", "2026-11-30", "agent", "reviewer"), f"pass, ship: {meta}")
         # The item itself can keep Tiago in.
-        item("0003", state="review", shipMode="human")
+        item("0003", assignee="reviewer", shipMode="human")
         check("human mode" in refused(ana_items.verdict, "0003", "reviewer", "pass", approve=True), "item shipMode human ignored")
-        item("0004", state="review")
+        item("0004", assignee="reviewer")
         check("only a pass" in refused(ana_items.verdict, "0004", "reviewer", "fail", approve=True), "a fail approved")
         check("pass or fail" in refused(ana_items.verdict, "0004", "reviewer", "maybe"), "an unknown verdict")
-        item("0005", state="review")
+        item("0005", assignee="reviewer")
         check("no verdict" in refused(ana_items.approve, "0005"), "an unreviewed item approved")
 
         # The shipper's queue may be deferred on a soft stop; closing clears the assignee.
@@ -468,7 +474,7 @@ def test_review_and_ship_path() -> None:
         check(out.returncode == 0 and "waiting for reviewer" in out.stdout, f"cli review: {out}")
         out = cli("verdict", "6", "pass", "--approve", who="reviewer")
         check(out.returncode == 0 and "waiting for shipper" in out.stdout, f"cli verdict: {out}")
-        item("0007", state="review", reviewVerdict="pass", assignee="human")
+        item("0007", reviewVerdict="pass", assignee="human")
         out = cli("approve", "7", who="")
         check(out.returncode == 0 and "by human" in out.stdout and "waiting for shipper" in out.stdout, f"cli approve: {out}")
 
@@ -477,7 +483,7 @@ def test_defer() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
         (d / "0001-x.md").write_text(ana_items.dump({
-            "id": "0001", "title": "X", "state": "review",
+            "id": "0001", "title": "X", "state": "ready", "assignee": "shipper",
             "reviewVerdict": "pass", "approved": "2026-11-30", "approvedBy": "human",
         }, "\nbody\n"))
 
@@ -488,13 +494,13 @@ def test_defer() -> None:
                 return err.message
             fail(f"{fn.__name__} was not refused")
 
-        check("not ready" in refused(ana_items.defer, "0001", minutes=15, reason="dirty",
-                                      allowed_states=("ready",)), "wrong state accepted")
+        check("not in-progress" in refused(ana_items.defer, "0001", minutes=15, reason="dirty",
+                                            allowed_states=("in-progress",)), "wrong state accepted")
         meta = ana_items.defer(d, "0001", minutes=15, reason="dirty master")
         check(meta["dispatchAttempts"] == "1", f"attempts: {meta}")
         check(meta["dispatchDeferReason"] == "dirty master", f"reason: {meta}")
         check(meta.get("dispatchAfter"), "dispatchAfter missing")
-        check(meta["state"] == "review", "state changed on defer")
+        check(meta["state"] == "ready", "state changed on defer")
         check("body" in (d / "0001-x.md").read_text(), "body lost")
 
         meta = ana_items.defer(d, "0001", minutes=30, reason="dirty master")
@@ -503,7 +509,7 @@ def test_defer() -> None:
         meta = ana_items.defer(d, "0001", minutes=15, reason="x", attempts=5)
         check(meta["dispatchAttempts"] == "5", f"--attempts override: {meta}")
 
-        meta["resumeState"] = "review"
+        meta["resumeState"] = "ready"
         (d / "0001-x.md").write_text(ana_items.dump(meta, "\nbody\n"))
         path = ana_items.close_item(d, "0001")
         closed_meta = ana_items.read(path)
@@ -512,7 +518,7 @@ def test_defer() -> None:
 
         env = {**os.environ, "ANA_AGENT": "shipper", "ANA_RUN_DIR": "/x/runs/20261130-1200-shipper"}
         (d / "0002-y.md").write_text(ana_items.dump({
-            "id": "0002", "title": "Y", "state": "review",
+            "id": "0002", "title": "Y", "state": "ready", "assignee": "shipper",
         }, "\n"))
         out = subprocess.run(
             [sys.executable, str(BIN / "ana"), "issue", "defer", "2",
@@ -563,7 +569,7 @@ def test_split_and_close() -> None:
 def test_close_moves_into_closed_dir() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
-        (d / "0004-thing.md").write_text(ana_items.dump({"id": "0004", "title": "Thing", "state": "review",
+        (d / "0004-thing.md").write_text(ana_items.dump({"id": "0004", "title": "Thing", "state": "ready",
                                                           "assignee": "reviewer", "branch": "b"}, "\nbody kept\n"))
         path = ana_items.close_item(d, "4")
         check(path == d / "closed" / "0004-thing.md", f"closed to the wrong path: {path}")
@@ -598,7 +604,8 @@ def test_move_closed() -> None:
         (d / "0003-open.md").write_text(ana_items.dump({"id": "0003", "title": "Open", "state": "ready"}, "\n"))
         (d / "closed-0001-old.md").write_text(ana_items.dump({"id": "0001", "title": "Old", "state": "done"}, "\nold body\n"))
         (d / "closed-0002-clash.md").write_text(ana_items.dump({"id": "0002", "title": "Clash", "state": "done"}, "\n"))
-        (d / "deferred-0004-later.md").write_text(ana_items.dump({"id": "0004", "title": "Later", "state": "deferred"}, "\n"))
+        (d / "deferred-0004-later.md").write_text(ana_items.dump({"id": "0004", "title": "Later", "state": "done",
+                                                                "closedAs": "deferred"}, "\n"))
         (d / "closed").mkdir()
         clash = ana_items.dump({"id": "0002", "title": "Already closed", "state": "done"}, "\nsomeone else's\n")
         (d / "closed" / "0002-clash.md").write_text(clash)
@@ -672,7 +679,7 @@ def test_migrate_apply() -> None:
 
         states = {p.name: m["state"] for p, m in ana_items.items(dest)}
         check(states == {
-            "0003-open.md": "backlog", "closed-0001-done.md": "done", "deferred-0002-later.md": "deferred",
+            "0003-open.md": "backlog", "closed-0001-done.md": "done", "deferred-0002-later.md": "done",
             "0004-wip.md": "in-progress", "0005-fixed.md": "done", "0006-closed.md": "done",
         }, f"states wrong: {states}")
         sev = {p.name: m.get("severity", "") for p, m in ana_items.items(dest)}

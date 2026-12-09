@@ -96,9 +96,9 @@ def _issue_line(meta: dict) -> str:
 
 
 def cmd_issues(args) -> int:
-    """List this project's issues. With no --state, the open ones (not done, not deferred)."""
+    """List this project's issues. With no --state, the open ones (not done)."""
     states = [part.strip() for part in _flag_pieces(args.state) if part.strip()]
-    unknown = [state for state in states if state not in ana_items.STATES + ana_items.LEGACY_STATES]
+    unknown = [state for state in states if state not in ana_items.STATES]
     if unknown:
         raise ana_items.ItemError(f"state {unknown[0]!r} is not one of {', '.join(ana_items.STATES)}")
     raw_tags = _flag_pieces(args.tag)
@@ -113,14 +113,14 @@ def cmd_issues(args) -> int:
     if folder.is_dir():
         for _path, meta in ana_items.items(folder):
             state = meta["state"]
-            if wanted is None and state in ("done", "deferred"):
+            if wanted is None and state == "done":
                 continue
             if wanted is not None and state not in wanted:
                 continue
             if wanted_tags and not any(tag in ana_items.tag_list(meta.get("tags")) for tag in wanted_tags):
                 continue
             rows.append(meta)
-    order = ("ready", "in-progress", "review", "blocked", "split", "backlog", "proposed")  # legacy states sort in between until migrated
+    order = ("ready", "in-progress", "split", "backlog")
     rows.sort(key=lambda meta: (
         order.index(meta["state"]) if meta["state"] in order else len(order),
         int(meta["priority"]) if str(meta.get("priority") or "").isdigit() else 99,
@@ -828,14 +828,13 @@ def cmd_dispatch_test(args) -> int:
     settings = autopilot_core.project_settings(agent.root)
     rows = autopilot_core.diagnose_launch(config, state, agent, settings, datetime.now())
     _annotate_catalog(rows)
-    warnings = autopilot_core.routing_warnings(agent)
     if args.json:
-        print(json.dumps({"project": args.project, "agent": args.agent, "candidates": rows, "warnings": warnings},
+        print(json.dumps({"project": args.project, "agent": args.agent, "candidates": rows, "problems": agent.problems},
                          ensure_ascii=False, indent=2))
     else:
         print(_format_diagnosis(agent, rows))
-        for warning in warnings:
-            print(f"warning: {warning}")
+        for problem in agent.problems:
+            print(f"problem: {problem}")
     return 0
 
 

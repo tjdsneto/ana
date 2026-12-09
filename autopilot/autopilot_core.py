@@ -158,9 +158,12 @@ def registry_projects(registry: Path) -> list[tuple[str, Path]]:
 # written for a newer daemon (say, a gate this one does not know) must not run with the gate dropped.
 AGENT_KEYS = {
     "name", "description", "enabled", "essential", "engine", "model", "fallbacks", "allowedTools", "editClaudeFolders",
-    "devEnv", "mayMerge", "triggerSchedule", "triggerState", "triggerAssigned", "takesUnassigned", "requiresState",
-    "requiresMissing", "requiresFields", "retries",
+    "devEnv", "mayMerge", "triggerSchedule", "triggerAssigned", "takesUnassigned", "retries",
 }
+
+# The routing keys from before the ready + assignee model (0052), no longer read (0058). An agent file that
+# still has one is held with a problem that says what replaces it, rather than run with its routing dropped.
+REMOVED_KEYS = ("triggerState", "requiresState", "requiresFields", "requiresMissing")
 
 
 def agent_file(root: Path, name: str) -> Path:
@@ -184,14 +187,15 @@ def load_agents(project: str, root: Path) -> list[Agent]:
             agents.append(Agent(project, root, name, path, {}, "", problems=[str(err)]))
             continue
         agent = Agent(project, root, name, path, meta, body.strip())
-        unknown = sorted(set(meta) - AGENT_KEYS)
+        removed = [key for key in REMOVED_KEYS if key in meta]
+        if removed:
+            agent.problems.append(f"{', '.join(removed)}: routing from before the ready + assignee model, no longer read; "
+                                  "use triggerAssigned: true (with takesUnassigned: true on the worker)")
+        unknown = sorted(set(meta) - AGENT_KEYS - set(REMOVED_KEYS))
         if unknown:
             agent.problems.append(f"unknown {'key' if len(unknown) == 1 else 'keys'} {', '.join(unknown)}; the daemon may be older than this file")
         if meta.get("name") and meta["name"] != name:
             agent.problems.append(f"name {meta['name']!r} does not match its folder {name!r}")
-        for key in ("requiresState", "triggerState"):
-            if meta.get(key) and meta[key] not in ana_items.STATES + ana_items.LEGACY_STATES:
-                agent.problems.append(f"{key} {meta[key]!r} is not an item state")
         if meta.get("triggerSchedule"):
             try:
                 agent.cron = Cron(expand_schedule(meta["triggerSchedule"]))
@@ -422,75 +426,27 @@ def dispatch_deferred(meta: dict, now: datetime | None = None) -> bool:
     return when > (now or datetime.now())
 
 
-def item_matches(meta: dict, state: str, missing: str | None = None, present: str | None = None,
-                 agent: str | None = None, assigned_only: bool = False) -> bool:
-    """`missing`: fields that must be empty. `present`: fields that must be set, or `field=value` to equal.
-
-    A ready item waits for its `assignee`: with `agent`, one assigned to someone else does not match, and with
-    `assigned_only` neither does an unassigned one. Other states are not routed by assignee."""
-    if meta["state"] != state or any(meta.get(f) for f in _fields(missing)):
-        return False
-    if agent and state == "ready" and meta.get("assignee") not in ((agent,) if assigned_only else (None, "", agent)):
-        return False
-    for cond in _fields(present):
-        key, eq, value = (part.strip() for part in cond.partition("="))
-        if not meta.get(key) or (eq and meta[key] != value):
-            return False
-    return True
-
-
-def waiting_items(root: Path, state: str, missing: str | None = None, present: str | None = None,
-                  agent: str | None = None, assigned_only: bool = False,
-                  now: datetime | None = None) -> list[Path]:
-    """The items in `state` that pass the `missing` and `present` field checks, and wait for `agent`."""
+def waiting_items(root: Path, agent: str, assigned_only: bool = True, now: datetime | None = None) -> list[Path]:
+    """The ready items waiting for `agent`: assigned to it, and unless `assigned_only` the unassigned ones too.
+    An item held back by `dispatchAfter` is left out until then."""
     issues = root / ".ana" / "issues"
     if not issues.is_dir():
         return []
+    accepted = (agent,) if assigned_only else (None, "", agent)
     try:
         return [
             path for path, meta in ana_items.items(issues)
-            if item_matches(meta, state, missing, present, agent, assigned_only)
-            and not dispatch_deferred(meta, now)
+            if meta["state"] == "ready" and meta.get("assignee") in accepted and not dispatch_deferred(meta, now)
         ]
     except ana_items.ItemError:
         return []
 
 
-# The routing keys from before the ready + assignee model (0052). An agent that still has one is routed
-# through the compatibility path in `agent_waiting` for one release, and `ana dispatch test` warns.
-ROUTING_COMPAT_KEYS = ("triggerState", "requiresFields", "requiresMissing")
-
-
-def routing_warnings(agent: "Agent") -> list[str]:
-    keys = [key for key in ROUTING_COMPAT_KEYS if agent.meta.get(key)]
-    if not keys:
-        return []
-    return [f"{', '.join(keys)}: routing from before the ready + assignee model, read for one release only; "
-            "use triggerAssigned: true (with takesUnassigned: true on the worker)"]
-
-
 def agent_waiting(agent: "Agent", now: datetime | None = None) -> list[Path]:
     """The items an item-triggered agent is started for: the ready ones assigned to it, and with
     `takesUnassigned` the unassigned ones too. No agent is started for an item assigned to `human` or
-    `interactive-session`.
-
-    Compatibility path, for an agent file that still has `triggerState`: the items its old filters match
-    (`requiresFields`, `requiresMissing`; a legacy state such as `review` in a project not yet migrated),
-    plus the ready ones assigned to it that pass the same filters, which is where the reviewer's and the
-    shipper's items are now."""
-    root, name = agent.root, agent.name
-    wanted = agent.meta.get("triggerState")
-    if wanted:
-        missing, present = agent.meta.get("requiresMissing"), agent.meta.get("requiresFields")
-        old = waiting_items(root, wanted, missing, present, name, now=now)
-        new = [] if wanted == "ready" else waiting_items(root, "ready", missing, present, name, assigned_only=True, now=now)
-        return sorted(set(old) | set(new))
-    return waiting_items(root, "ready", agent=name, assigned_only=not agent.flag("takesUnassigned"), now=now)
-
-
-def has_waiting_item(root: Path, state: str, missing: str | None = None, present: str | None = None,
-                     agent: str | None = None, now: datetime | None = None) -> bool:
-    return bool(waiting_items(root, state, missing, present, agent, now=now))
+    `interactive-session`."""
+    return waiting_items(agent.root, agent.name, assigned_only=not agent.flag("takesUnassigned"), now=now)
 
 
 def item_id(path: Path) -> str:
@@ -514,8 +470,8 @@ def pinned_items(agent: Agent, issue_id: str, now: datetime | None = None) -> li
     """Resolve `ana run --issue`: the id must be one this agent would normally wait on.
 
     Returns a singleton list for dispatch / meta / the preamble. Refuses when the agent is not
-    item-triggered, the file is missing, or the item fails the same triggerState / assignee /
-    requires* / dispatchAfter checks as a normal fire.
+    item-triggered, the file is missing, or the item fails the same state / assignee / dispatchAfter
+    checks as a normal fire.
     """
     issues = agent.root / ".ana" / "issues"
     try:
@@ -524,10 +480,8 @@ def pinned_items(agent: Agent, issue_id: str, now: datetime | None = None) -> li
         raise AutopilotError(err.message) from err
     meta = ana_items.read(path)
     iid = item_id(path)
-    if not (agent.meta.get("triggerState") or agent.flag("triggerAssigned")):
-        raise AutopilotError(
-            f"{agent.key} is not item-triggered; --issue needs triggerAssigned (or the older triggerState)"
-        )
+    if not agent.flag("triggerAssigned"):
+        raise AutopilotError(f"{agent.key} is not item-triggered; --issue needs triggerAssigned")
     if dispatch_deferred(meta, now):
         raise AutopilotError(f"--issue {iid}: dispatchAfter is still in the future")
     if path not in agent_waiting(agent, now):
@@ -703,7 +657,7 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
             def to_human(m: dict, who=who, asked=asked) -> None:
                 m.update(state="ready", assignee=ana_items.HUMAN, handedBy=who, inbox=asked, takenBy=None)
             _item_change(config, root, item["id"], to_human, {**event, "event": "item.limit", "inbox": asked})
-        elif (item["state"] in ("ready", "blocked") and who == ana_items.HUMAN and item.get("inbox")
+        elif (item["state"] == "ready" and who == ana_items.HUMAN and item.get("inbox")
               and config.get("inbox")):
             if inbox_answer(config, item["inbox"]) is None:
                 continue
@@ -2084,16 +2038,10 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
             if agent.meta.get("engine", "claude") in CLAUDE_FAMILY and not boundaries_in_instructions(root):
                 decisions.append(Decision(agent.key, "skip", f"{RULES} does not carry .ana/boundaries.md and could not be updated"))
                 continue
-            if agent.meta.get("triggerState"):
-                decision = item_trigger(config, state, agent, settings, intensity, capacity, now, dry_run)
-                if decision.action == "fire" and not agent.flag("essential"):
-                    capacity -= 1
-                decisions.append(decision)
-                continue
             assigned = None
             if agent.flag("triggerAssigned"):
                 # Items handed to it fire it at once; its schedule, if it has one, still runs on its own.
-                assigned = item_trigger(config, state, agent, settings, intensity, capacity, now, dry_run, assigned=True)
+                assigned = item_trigger(config, state, agent, settings, intensity, capacity, now, dry_run)
                 busy = any(r["project"] == project and r["agent"] == agent.name for r in state.get("running", []))
                 if assigned.action == "fire" and not agent.flag("essential"):
                     capacity -= 1
@@ -2115,11 +2063,6 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
                 continue
             essential = agent.flag("essential")
             in_project = sum(1 for r in state.get("running", []) if r["project"] == project and not r.get("essential"))
-            wanted = agent.meta.get("requiresState")
-            if wanted and not has_waiting_item(root, wanted, agent.meta.get("requiresMissing"), agent.meta.get("requiresFields"), agent.name, now):
-                last_fired[agent.key] = now.isoformat(timespec="seconds")
-                decisions.append(Decision(agent.key, "skip", f"no item in state {wanted}"))
-                continue
             if not essential and capacity <= 0:
                 decisions.append(Decision(agent.key, "wait", f"intensity {intensity} has no free agent slot"))
                 continue
@@ -2143,28 +2086,17 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
 
 
 def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intensity: str, capacity: int,
-                 now: datetime, dry_run: bool, assigned: bool = False) -> Decision:
-    """Decide an agent that runs when an item is waiting for it (`triggerState`).
+                 now: datetime, dry_run: bool) -> Decision:
+    """Decide an agent that runs when an item is waiting for it (`triggerAssigned`): a ready item assigned to
+    it, or with `takesUnassigned` one with no assignee.
 
-    It fires as soon as an item is in that state, one run at a time, and again after each run while
-    items are still waiting. If a run leaves the waiting items exactly as it found them, it would only
-    repeat itself, so it waits until one of them changes, with two exceptions. A failed run is retried
-    up to `retries` times (default 3), after `retryAfterMinutes` (config, default 15) and twice as long
-    each time after that. And its `triggerSchedule`, if it has one, retries when it comes due.
-
-    With `assigned` (an agent with `triggerAssigned`), the items are the ready ones assigned to it, and its
-    schedule is its own, not a retry: it is left to the caller.
+    It fires as soon as such an item is there, one run at a time, and again after each run while items are
+    still waiting. If a run leaves the waiting items exactly as it found them, it would only repeat itself, so
+    it waits until one of them changes, except that a failed run is retried up to `retries` times (default 3),
+    after `retryAfterMinutes` (config, default 15) and twice as long each time after that. Its
+    `triggerSchedule`, if it has one, is its own and is left to the caller.
     """
-    wanted = "ready" if assigned else agent.meta["triggerState"]
     waiting = agent_waiting(agent, now)
-    last_fired = state.setdefault("lastFired", {})
-    retry_due = None
-    if agent.cron is not None and not assigned:
-        previous = last_fired.get(agent.key)
-        if previous is None:
-            last_fired[agent.key] = now.isoformat(timespec="seconds")
-        else:
-            retry_due = agent.cron.last_at_or_before(now, datetime.fromisoformat(previous))
     seen = state.setdefault("lastItems", {})
     running = any(r["project"] == agent.project and r["agent"] == agent.name for r in state.get("running", []))
     if not waiting:
@@ -2172,13 +2104,9 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
         # as new. Not during a run: a run that moves its item out and back must not refire itself.
         if not running and not dry_run:
             seen.pop(agent.key, None)
-        conditions = [f"with {agent.meta['requiresFields']}"] if agent.meta.get("requiresFields") else []
-        conditions += [f"without {agent.meta['requiresMissing']}"] if agent.meta.get("requiresMissing") else []
-        if assigned:
-            unassigned = " or unassigned" if agent.flag("takesUnassigned") else ""
-            return Decision(agent.key, "skip", f"no ready item assigned to it{unassigned}")
-        return Decision(agent.key, "skip", " ".join([f"no item in state {wanted}", *conditions]))
-    count = f"{len(waiting)} {wanted} {'item' if len(waiting) == 1 else 'items'}" + (" assigned to it" if assigned else "")
+        unassigned = " or unassigned" if agent.flag("takesUnassigned") else ""
+        return Decision(agent.key, "skip", f"no ready item assigned to it{unassigned}")
+    count = f"{len(waiting)} ready {'item' if len(waiting) == 1 else 'items'} assigned to it"
     if running:
         return Decision(agent.key, "wait", "its previous run is still going")
     fingerprint = items_fingerprint(waiting)
@@ -2194,9 +2122,7 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
         failed = state.get("failures", {}).get(agent.key)
         tries = int(agent.meta.get("retries", 3))
         busy = state.get("busy", {}).get(agent.key)
-        if retry_due is not None:
-            reason = f"retry {agent.cron.expr} due {retry_due:%Y-%m-%d %H:%M}"
-        elif busy:
+        if busy:
             # 10, 20, 40 minutes, then hourly, until a run gets the checkout it needs.
             wait = timedelta(minutes=min(int(config.get("busyRetryMinutes", 10)) * 2 ** (busy["count"] - 1), 60))
             at = datetime.fromisoformat(busy["at"]) + wait
@@ -2232,8 +2158,6 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
             state.setdefault("failures", {}).pop(agent.key, None)
         seen[agent.key] = fingerprint
         state["lastItemsAt"][agent.key] = now.isoformat(timespec="seconds")
-        if not assigned:  # an assigned run must not push back the agent's own schedule
-            last_fired[agent.key] = now.isoformat(timespec="seconds")
     return Decision(agent.key, "fire", fire_reason)
 
 
