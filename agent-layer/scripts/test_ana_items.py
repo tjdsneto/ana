@@ -730,6 +730,30 @@ def test_migrate_in_place_plain_heading() -> None:
         check(len(list((root / "tmp").glob("issues-backup-*"))) == 1, "in-place run made no backup")
 
 
+def test_dependencies() -> None:
+    by_id = {
+        "0001": {"id": "0001", "state": "in-progress"},
+        "0002": {"id": "0002", "state": "ready", "reviewVerdict": "fail"},
+        "0003": {"id": "0003", "state": "ready", "reviewVerdict": "pass"},
+        "0004": {"id": "0004", "state": "done", "closedAs": "completed"},
+        "0005": {"id": "0005", "state": "done", "closedAs": "discarded", "reviewVerdict": "pass"},
+    }
+    held_ship = ana_items.unshipped_dependencies({"dependsOn": "0001, 0003, 0004"}, by_id)
+    check(held_ship == [("0001", "open"), ("0003", "open")], f"ship dep check wrong: {held_ship}")
+    check(ana_items.dependency_reason("0010", held_ship) == "0010 waits on 0001, 0003", "ship reason wrong")
+
+    held_work = ana_items.unshipped_dependencies({"dependsOn": "0001, 0002, 0003, 0004"}, by_id, past_review=True)
+    check(held_work == [("0001", "unreviewed"), ("0002", "unreviewed")], f"past-review dep check wrong: {held_work}")
+    check(ana_items.dependency_reason("0010", held_work) == "0010 waits on 0001, 0002 (not yet past review)",
+          f"past-review reason wrong: {ana_items.dependency_reason('0010', held_work)}")
+
+    held_dead = ana_items.unshipped_dependencies({"dependsOn": "0005, 0099"}, by_id, past_review=True)
+    check(held_dead == [("0005", "discarded"), ("0099", "missing")], f"dead dep check wrong: {held_dead}")
+    reason = ana_items.dependency_reason("0010", held_dead)
+    check("0005 (closed as discarded)" in reason and "0099 (has no file)" in reason and "which will not ship" in reason,
+          f"dead reason wrong: {reason}")
+
+
 def main() -> None:
     test_ship_mode()
     test_review_mode()
@@ -752,6 +776,7 @@ def main() -> None:
     test_move_closed()
     test_migrate_apply()
     test_migrate_in_place_plain_heading()
+    test_dependencies()
     print("ok: ana items")
 
 

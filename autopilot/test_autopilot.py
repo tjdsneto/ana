@@ -2965,15 +2965,21 @@ def test_unreadable_item_is_skipped_and_reported() -> None:
 
 
 def test_dependency_gate() -> None:
-    """An agent with waitsForDependencies (the shipper) is not started for an item whose dependsOn has not
-    shipped, and is on the first tick after it has; other agents are not held; a dependency that will never
-    ship is named in the skip reason and by `ana validate`."""
+    """Every item-triggered agent is held on incomplete `dependsOn` items with no agent key needed:
+    non-shippers wait until each dependency has passed review or closed as completed, the shipper waits
+    until each dependency ships, and a discarded/deferred/missing dependency holds for good. Legacy
+    `waitsForDependencies` still parses with no error and is ignored."""
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {
-            "shipper": {"triggerAssigned": "true", "waitsForDependencies": "true"},
-            "worker": {"triggerAssigned": "true"},
+            "shipper": {"triggerAssigned": "true"},
+            "worker": {"triggerAssigned": "true", "waitsForDependencies": "true"},
+            "reviewer": {"triggerAssigned": "true"},
         }, settings={"enabled": True, "maxAgents": 3})
+        budget = tmp / "budget"
+        budget.write_text("#!/bin/sh\necho available\n")
+        budget.chmod(0o755)
+        config["budget"] = [str(budget)]
         issues = root / ".ana" / "issues"
 
         def item(slug: str, **meta) -> Path:
@@ -2984,11 +2990,15 @@ def test_dependency_gate() -> None:
         def decide() -> dict:
             return {d.agent: d for d in core.tick(config, core.empty_state(), registry, at(-1, "21:05"), dry_run=True)}
 
-        check(not core.find_agent(registry, "proj", "shipper").problems, "waitsForDependencies is an unknown agent key")
-        base = item("base", id="0070", state="in-progress", assignee="worker")
+        check(not core.find_agent(registry, "proj", "worker").problems, "retired waitsForDependencies produced a loader problem")
+        check(not core.find_agent(registry, "proj", "shipper").problems, "shipper without waitsForDependencies has a problem")
+
+        # Shipper waits until the dependency ships, even after it passes review (with no key needed).
+        item("base", id="0070", state="ready", assignee="human", reviewVerdict="pass")
         item("top", id="0071", state="ready", assignee="shipper", dependsOn="0070")
         got = decide()
-        check(got["proj/shipper"].action == "skip" and "0071 waits on 0070" in got["proj/shipper"].reason,
+        check(got["proj/shipper"].action == "skip" and "0071 waits on 0070" in got["proj/shipper"].reason
+              and "not yet past review" not in got["proj/shipper"].reason,
               f"the shipper was not held on an unshipped dependency: {got['proj/shipper']}")
         try:
             core.pinned_items(core.find_agent(registry, "proj", "shipper"), "0071")
@@ -2999,24 +3009,47 @@ def test_dependency_gate() -> None:
         core.ana_items.close_item(issues, "0070")
         got = decide()
         check(got["proj/shipper"].action == "fire", f"the shipper did not fire once the dependency shipped: {got['proj/shipper']}")
+        (issues / "0071-top.md").unlink()
 
-        # Not every agent waits: the worker is started for an item on top of an unshipped dependency.
-        item("other-base", id="0080", state="ready", assignee="worker")
+        # Worker and reviewer wait while the dependency is in progress (or failed review), and fire once it passes review.
+        item("other-base", id="0080", state="in-progress", assignee="worker")
         item("other-top", id="0081", state="ready", assignee="worker", dependsOn="0080")
+        item("other-rev", id="0082", state="ready", assignee="reviewer", dependsOn="0080")
         got = decide()
-        check(got["proj/worker"].action == "fire" and "2 ready items" in got["proj/worker"].reason,
-              f"an agent without the flag was held by dependsOn: {got['proj/worker']}")
+        check(got["proj/worker"].action == "skip" and "0081 waits on 0080 (not yet past review)" in got["proj/worker"].reason,
+              f"worker was not held on in-progress dependency: {got['proj/worker']}")
+        check(got["proj/reviewer"].action == "skip" and "0082 waits on 0080 (not yet past review)" in got["proj/reviewer"].reason,
+              f"reviewer was not held on in-progress dependency: {got['proj/reviewer']}")
+        try:
+            core.pinned_items(core.find_agent(registry, "proj", "worker"), "0081")
+            fail("ana run --issue pinned worker item held on unreviewed dependency")
+        except core.AutopilotError as error:
+            check("0081 waits on 0080 (not yet past review)" in str(error), f"worker --issue refusal wrong: {error}")
 
-        # A dependency that will never ship: discarded, or no such item.
-        item("dead", id="0090", state="ready", assignee="worker")
+        # Once 0080 passes review, worker (even if it still has waitsForDependencies) and reviewer are released.
+        item("other-base", id="0080", state="ready", assignee="human", reviewVerdict="pass")
+        got = decide()
+        check(got["proj/worker"].action == "fire", f"worker was still held after dependency passed review: {got['proj/worker']}")
+        check(got["proj/reviewer"].action == "fire", f"reviewer was still held after dependency passed review: {got['proj/reviewer']}")
+        (issues / "0080-other-base.md").unlink()
+        (issues / "0081-other-top.md").unlink()
+        (issues / "0082-other-rev.md").unlink()
+
+        # A dependency that will never complete (discarded, even if once reviewed, or missing) holds for good.
+        item("dead", id="0090", state="ready", assignee="worker", reviewVerdict="pass")
         core.ana_items.close_item(issues, "0090", closed_as="discarded")
         item("on-dead", id="0091", state="ready", assignee="shipper", dependsOn="0090")
         item("on-missing", id="0092", state="ready", assignee="shipper", dependsOn="0099")
+        item("worker-dead", id="0093", state="ready", assignee="worker", dependsOn="0090")
         held = {}
         core.agent_waiting(core.find_agent(registry, "proj", "shipper"), held=held)
         reasons = sorted(held.values())
         check(any("0090 (closed as discarded), which will not ship" in r for r in reasons), f"a discarded dependency is not named: {reasons}")
         check(any("0099 (has no file), which will not ship" in r for r in reasons), f"a missing dependency is not named: {reasons}")
+        worker_held = {}
+        core.agent_waiting(core.find_agent(registry, "proj", "worker"), held=worker_held)
+        check(any("0090 (closed as discarded), which will not ship" in r for r in worker_held.values()),
+              f"worker did not hold on a discarded dependency: {worker_held}")
         out = subprocess.run([sys.executable, str(HERE.parent / "cli" / "ana"), "validate", "--json", "--dir", str(root)],
                              capture_output=True, text=True, timeout=30)
         problems = [p["message"] for p in json.loads(out.stdout)["problems"]]

@@ -156,6 +156,7 @@ def registry_projects(registry: Path) -> list[tuple[str, Path]]:
 
 # Every key an agent file may carry. A key outside this set is reported rather than ignored: an agent
 # written for a newer daemon (say, a gate this one does not know) must not run with the gate dropped.
+# `allowedTools` and `waitsForDependencies` are retired and ignored (kept so older agent files parse).
 AGENT_KEYS = {
     "name", "description", "enabled", "essential", "engine", "model", "fallbacks", "allowedTools", "editClaudeFolders",
     "devEnv", "mayMerge", "triggerSchedule", "triggerAssigned", "takesUnassigned", "waitsForDependencies", "retries",
@@ -440,15 +441,15 @@ def waiting_items(root: Path, agent: str, assigned_only: bool = True, now: datet
     ]
 
 
-def dependency_held(root: Path, paths: list[Path]) -> dict[Path, str]:
-    """The items among `paths` whose `dependsOn` has not shipped, each with the reason for the log."""
+def dependency_held(root: Path, paths: list[Path], *, past_review: bool = False) -> dict[Path, str]:
+    """The items among `paths` whose `dependsOn` is not complete yet, each with the reason for the log."""
     readable, _ = ana_items.readable_items(root / ".ana" / "issues")
     by_id = {meta["id"]: meta for _, meta in readable}
     metas = dict(readable)
     held = {}
     for path in paths:
         meta = metas.get(path)
-        deps = ana_items.unshipped_dependencies(meta, by_id) if meta else []
+        deps = ana_items.unshipped_dependencies(meta, by_id, past_review=past_review) if meta else []
         if deps:
             held[path] = ana_items.dependency_reason(meta["id"], deps)
     return held
@@ -457,16 +458,16 @@ def dependency_held(root: Path, paths: list[Path]) -> dict[Path, str]:
 def agent_waiting(agent: "Agent", now: datetime | None = None, held: dict | None = None) -> list[Path]:
     """The items an item-triggered agent is started for: the ready ones assigned to it, and with
     `takesUnassigned` the unassigned ones too. No agent is started for an item assigned to `human` or
-    `interactive-session`. With `waitsForDependencies` (the shipper), an item whose `dependsOn` has not
-    all shipped is left out until it has: the daemon holds that wait, so no run is spent finding it out.
-    Those left out are added to `held` with the reason."""
+    `interactive-session`. An item whose `dependsOn` is not complete is left out until it is: for the
+    shipper (`shipper` or `mayMerge`), every dependency must be closed as completed; for every other
+    agent, every dependency must have passed review (`reviewVerdict: pass`) or closed as completed. The
+    daemon holds that wait with no agent key needed, and adds those left out to `held` with the reason."""
     waiting = waiting_items(agent.root, agent.name, assigned_only=not agent.flag("takesUnassigned"), now=now)
-    if agent.flag("waitsForDependencies"):
-        blocked = dependency_held(agent.root, waiting)
-        if held is not None:
-            held.update(blocked)
-        waiting = [path for path in waiting if path not in blocked]
-    return waiting
+    past_review = agent.name != ana_items.SHIPPER and not agent.flag("mayMerge")
+    blocked = dependency_held(agent.root, waiting, past_review=past_review)
+    if held is not None:
+        held.update(blocked)
+    return [path for path in waiting if path not in blocked]
 
 
 def item_id(path: Path) -> str:
