@@ -66,10 +66,28 @@ def test_worker_finishes_a_shipper_conflict_back_in_review() -> None:
 	check("ana issue review <id>" in step, "worker conflict hand-over does not return via ana issue review")
 
 
+def test_temporary_blocker_rule_shared() -> None:
+	"""Shipper, worker and reviewer each carry one temporary-blocker rule: a refused claim is listed, and
+	it defers 15/30/60 by attempt, then hands to Tiago at the cap."""
+	for name in ("shipper", "worker", "reviewer"):
+		text = (TEMPLATES / name / "agent.md").read_text()
+		check("Temporary blockers" in text, f"template {name} has no Temporary blockers rule")
+		check("refused claim" in text and "busy" in text, f"template {name} does not list a refused (busy) claim")
+		check("ana issue defer <id> --minutes <n> --reason" in text, f"template {name} lacks the defer command")
+		for minutes in ("15", "30", "60"):
+			check(f"`{minutes}`" in text, f"template {name} lacks the {minutes}-minute backoff")
+		check("ana issue hand-over <id> --to human --inbox" in text, f"template {name} lacks the cap hand-over to Tiago")
+	# The shipper claims before it commits to the item.
+	shipper = (TEMPLATES / "shipper" / "agent.md").read_text()
+	check("Claim the main checkout now" in shipper and "before `ana issue working`" in shipper,
+		  "the shipper does not claim before it commits")
+
+
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
 	test_templates_omit_allowed_tools()
 	test_worker_finishes_a_shipper_conflict_back_in_review()
+	test_temporary_blocker_rule_shared()
 	if FAILURES:
 		for f in FAILURES:
 			print(f"FAIL: {f}", file=sys.stderr)

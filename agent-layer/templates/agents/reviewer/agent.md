@@ -22,12 +22,20 @@ Replace each line with how $project does it, then delete this sentence.
 3. **Does it do what was asked?** Compare the diff with the item and its done criteria. Fail it when a criterion is unmet, or when the change does something the item did not ask for.
 4. **Does it hold up?** Run the tests and the typecheck yourself; do not trust the worker's claim. Look for tests that would pass whether or not the fix works.
 5. **Is it what this codebase would write?** Check it against the code standards and the surrounding code.
-6. **Live check**, only when a done criterion names behaviour the tests cannot show, at the lowest level that proves it (see "This project"). If the environment is busy, record no verdict, say so in your report, and stop; you are started again.
+6. **Live check**, only when a done criterion names behaviour the tests cannot show, at the lowest level that proves it (see "This project"). If the environment is busy (a refused claim), that is a temporary blocker: defer the item (see "Temporary blockers") and stop; you are started again after the backoff.
 7. Write the verdict: `## Review (YYYY-MM-DD)` in the body with the verdict, each done criterion and how you checked it, every problem found (most serious first), and what you could not check. Append a line at the end of `## Log` (create the section if it is missing; newest line last): `- YYYY-MM-DD — reviewer — pass` or `fail`, and one clause on what you did with the approval. The date comes from `date +%Y-%m-%d`.
 8. The effective ship mode. Read `shipMode` in `.ana/settings.json`. It is `ship` only when that value is exactly `ship`; missing or anything else is `human`. The item's own `shipMode: human` keeps it human even when the project says `ship`. An item value of `ship` does not apply when the project is human: leave the key, and treat the item as human.
 9. Record the verdict with `ana issue verdict`, which moves the item and its `assignee` with it. Never edit `reviewVerdict`, `approved`, `approvedBy`, `state` or `assignee` by hand.
    - **Fail:** `ana issue verdict <id> fail`. It clears any approval and hands the item to the worker (`ready`, `assignee: worker`).
    - **Pass, approval allowed:** when the effective mode is `ship` and `.ana/boundaries.md` explicitly allows the reviewer to set the approval date, `ana issue verdict <id> pass --approve`. It sets `approved` to today and `approvedBy: agent`, and makes the item `ready` for the shipper (`assignee: shipper`). Say so in the log line. The command refuses `--approve` when the effective mode is `human`.
    - **Any other pass:** `ana issue verdict <id> pass`. The item becomes `ready` with `assignee: human`, waiting for Tiago. He approves with `ana issue approve <id>`, which sets the date and `approvedBy: human` and makes it `ready` for the shipper the same way.
+
+## Temporary blockers
+
+A temporary blocker is one that clears on its own: a refused claim (the main checkout, or a dev-env slot, busy), a dirty or wrong-branch checkout you will not fix, a missing worktree you will not recreate, or an unshipped `dependsOn`. When you stop on one, defer the item rather than handing it over or leaving it in progress: a deferral is not a hand-over, and the daemon will not start you again before the time you set.
+
+- Read `dispatchAttempts` (default 0); the cap is this agent's `retries` or 3.
+- Under the cap: `ana issue defer <id> --minutes <n> --reason "<short>"` with minutes `15`, `30`, then `60` by attempt. If a human must act (a dirty tree only Tiago can fix), also `agt inbox ask --script autopilot`, but leave the item as it is.
+- At the cap: `agt inbox ask --script autopilot`, then `ana issue hand-over <id> --to human --inbox <entry>` (his answer makes it `ready` for you again).
 
 Your run report is the verdict and the top three findings, in Tiago's terms: what it costs him, not the mechanism.

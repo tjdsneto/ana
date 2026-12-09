@@ -529,6 +529,16 @@ def test_defer() -> None:
         meta = ana_items.read(d / "0002-y.md")
         check(meta["dispatchAttempts"] == "1" and meta.get("dispatchAfter"), f"cli defer meta: {meta}")
 
+        # A taken (in-progress) item may be deferred too: an agent takes it, then hits a temporary blocker.
+        (d / "0003-z.md").write_text(ana_items.dump({
+            "id": "0003", "title": "Z", "state": "ready", "assignee": "worker",
+        }, "\n"))
+        ana_items.take(d, "0003", "worker", "run-1")
+        meta = ana_items.defer(d, "0003", minutes=15, reason="dev slot busy")
+        check(meta["state"] == "in-progress" and meta["dispatchAttempts"] == "1" and meta.get("dispatchAfter"),
+              f"defer on a taken item: {meta}")
+        check(meta["dispatchDeferReason"] == "dev slot busy", f"defer reason: {meta}")
+
 
 def test_split_and_close() -> None:
     with tempfile.TemporaryDirectory() as tmp:

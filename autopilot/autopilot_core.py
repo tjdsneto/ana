@@ -603,26 +603,35 @@ def _open_items(root: Path) -> list[tuple[Path, dict]]:
 
 
 def settle_items(config: dict, run: dict, meta: dict) -> None:
-    """An item this run took (`takenBy`) and left in progress goes back to ready, counted as a hand-over,
-    and Tiago is told: the run ended without finishing it or handing it on."""
+    """An item this run took (`takenBy`) and left in progress goes back to ready. A run that stopped on a
+    temporary blocker defers the item first (`dispatchAfter`), so putting it back is not a hand-over: it is
+    released without counting, and Tiago is not told. Any other in-progress item is a hand-over: counted,
+    and Tiago is told."""
     if meta.get("itemsSettled"):
         return
     run_dir = Path(run["runDir"])
     root = run_dir.parents[2]
-    reset = []
+    reset = []       # left in progress, neither finished nor handed on: a hand-over
+    deferred = []    # deferred by the run: released without counting a hand-over
     for _, item in _open_items(root):
         if item["state"] != "in-progress" or item.get("takenBy") != run_dir.name:
             continue
-
-        def change(m: dict) -> None:
-            m.update(state="ready", takenBy=None, handoffs=str(ana_items.handoffs(m) + 1))
-        if _item_change(config, root, item["id"], change, {"event": "item.reset", "project": run["project"],
-                                                            "agent": run["agent"], "item": item["id"], "runDir": str(run_dir)}):
+        if item.get("dispatchAfter"):
+            if _item_change(config, root, item["id"],
+                            lambda m: m.update(state="ready", takenBy=None),
+                            {"event": "item.deferred", "project": run["project"], "agent": run["agent"],
+                             "item": item["id"], "runDir": str(run_dir)}):
+                deferred.append(item["id"])
+        elif _item_change(config, root, item["id"],
+                          lambda m: m.update(state="ready", takenBy=None,
+                                             handoffs=str(ana_items.handoffs(m) + 1)),
+                          {"event": "item.reset", "project": run["project"], "agent": run["agent"],
+                           "item": item["id"], "runDir": str(run_dir)}):
             reset.append(item["id"])
     meta["itemsSettled"] = True
+    meta["itemsReset"] = reset + deferred
     if not reset:
         return
-    meta["itemsReset"] = reset
     if config.get("inbox"):
         ids = ", ".join(reset)
         post_entry(config, root, {
@@ -1451,8 +1460,9 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, eng
         extra += (f"\n## Claiming a runnable dir\n\nClaim a runnable dir (a main checkout) with `ana claim <dir> --task \"<what>\"` "
                   f"(add `--branch <branch>` when you test one), and free it with `ana release <dir>` as soon as you are done, "
                   "also when you stop early. The command names this run's session and process for you; never call `dev-env` "
-                  "yourself. A refused claim means the dir is busy: do not wait or force it; say so in your report, and a "
-                  "later run tries again. Whatever you leave claimed is released when this run ends.\n"
+                  "yourself. A refused claim means the dir is busy: that is a temporary blocker — defer the item (see your "
+                  "role's \"Temporary blockers\" rule) and stop, rather than waiting or forcing it. Whatever you leave "
+                  "claimed is released when this run ends.\n"
                   "\n### Testing a branch on a claimed dir\n\n"
                   "When your prompt has you check a branch live on a claimed checkout, do all of it, in this order:\n\n"
                   "1. Preflight, and release and report instead if any of it fails: the checkout is on its default branch and "
