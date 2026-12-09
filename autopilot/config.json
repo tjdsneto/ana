@@ -63,5 +63,11 @@
     "agt",
     "inbox"
   ],
+  "digest": {
+    "schedule": "0 8,20 * * *",
+    "projects": [
+      "ana"
+    ]
+  },
   "dispatchLog": "state/dispatch.jsonl"
 }

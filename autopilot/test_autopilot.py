@@ -3700,6 +3700,204 @@ def test_validate_command() -> None:
         check(any("bogusKey" in m for m in messages), f"unknown agent key not reported: {messages}")
 
 
+def test_digest_needs_a_look_idempotency_and_retry() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {}})
+        other = tmp / "other"
+        (other / ".ana" / "runs").mkdir(parents=True)
+        (other / ".ana" / "settings.json").write_text(json.dumps({"version": 1, "autopilot": {"enabled": True}}))
+        reg_data = json.loads(registry.read_text())
+        reg_data["projects"].append({
+            "path": str(other), "name": "other", "layout": "local", "appliedVersion": 1, "appliedAt": "2026-11-23",
+        })
+        registry.write_text(json.dumps(reg_data))
+
+        when = datetime(2026, 12, 9, 20, 0, 0)
+        # 1. Failed run with stderr cause and taken issue
+        r1 = write_run(root, "20261209-140000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-12-09T14:00:00",
+            "ended": "2026-12-09T14:03:00", "items": ["0012"], "taken": ["0012"],
+        }, exit_code="1")
+        (r1 / "stderr.log").write_text("line 1\nAPI key missing in .env\n")
+        # 2. Lost run with output.json result and handed (not taken) issue
+        r2 = write_run(root, "20261209-150000-reviewer", {
+            "project": "proj", "agent": "reviewer", "started": "2026-12-09T15:00:00",
+            "ended": "2026-12-09T15:02:00", "items": ["0015"],
+        })
+        (r2 / "output.json").write_text(json.dumps({"result": "process terminated by signal"}))
+        # 3. Looked failed run -> must be excluded
+        r_looked = write_run(root, "20261209-130000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-12-09T13:00:00",
+            "ended": "2026-12-09T13:01:00",
+        }, exit_code="1")
+        core.mark_looked(r_looked, when)
+        # 4. Clean finished run -> must be excluded
+        write_run(root, "20261209-120000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-12-09T12:00:00",
+            "ended": "2026-12-09T12:05:00",
+        }, exit_code="0", report="done\n")
+        # 5. Stale failed run (> 1 day) -> must be excluded
+        write_run(root, "20261208-100000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-12-08T10:00:00",
+            "ended": "2026-12-08T10:02:00",
+        }, exit_code="1")
+        # 6. Other project failed run -> excluded when projects=["proj"]
+        r_other = write_run(other, "20261209-160000-shipper", {
+            "project": "other", "agent": "shipper", "started": "2026-12-09T16:00:00",
+            "ended": "2026-12-09T16:01:00",
+        }, exit_code="2")
+        (r_other / "stderr.log").write_text("merge failed\n")
+
+        inbox_log = tmp / "inbox.log"
+        fail_flag = tmp / "fail_inbox"
+        fail_flag.write_text("1")
+        inbox = tmp / "fake-inbox"
+        inbox.write_text(f"""#!{sys.executable}
+import json, pathlib, sys
+if pathlib.Path({str(fail_flag)!r}).exists():
+    sys.stderr.write("inbox unreachable\\n")
+    sys.exit(1)
+data = json.loads(sys.stdin.read())
+log = pathlib.Path({str(inbox_log)!r})
+n = len(log.read_text().splitlines()) + 1 if log.exists() else 1
+open(log, "a").write(json.dumps(data) + "\\n")
+print(json.dumps({{"entry": f"ib-dig-{{n}}"}}))
+""")
+        inbox.chmod(0o755)
+        cfg = {**config, "inbox": [str(inbox)]}
+        state = core.empty_state()
+
+        # Pass 1: failed inbox post is retryable and marks nothing digested.
+        first = core.digest_needs_a_look(cfg, state, registry, when, projects=["proj"])
+        check(not first["posted"] and "error" in first, f"failed post did not return error: {first}")
+        check(not (r1 / core.DIGESTED_FILE).exists() and not (r2 / core.DIGESTED_FILE).exists(),
+              "failed post marked runs digested")
+        check(not inbox_log.exists(), "failed post wrote to inbox log")
+
+        # Pass 2: inbox recovers; both proj runs are summarized in one post, looked stays unset.
+        fail_flag.unlink()
+        second = core.digest_needs_a_look(cfg, state, registry, when, projects=["proj"])
+        check(second.get("posted") is True and second.get("entry") == "ib-dig-1" and second.get("count") == 2,
+              f"second pass did not post both runs: {second}")
+        posts = [json.loads(line) for line in inbox_log.read_text().splitlines()]
+        check(len(posts) == 1, f"expected 1 post, got {len(posts)}")
+        post = posts[0]
+        check("proj/worker" in post["summary"] and "issue 0012" in post["summary"]
+              and "API key missing in .env" in post["summary"], f"missing r1 details: {post['summary']}")
+        check("proj/reviewer" in post["summary"] and "0015" in post["summary"]
+              and "process terminated by signal" in post["summary"], f"missing r2 details: {post['summary']}")
+        check("20261209-130000-worker" not in post["detail"] and "20261208-100000-worker" not in post["detail"]
+              and "other/shipper" not in post["detail"], f"unexpected run in detail: {post['detail']}")
+        check(not (r1 / "looked").exists() and not (r2 / "looked").exists(),
+              "digest marked runs looked instead of preserving manual looked status")
+        check([r["name"] for r in core.list_runs(registry, state, now=when)["needsLook"]]
+              == ["20261209-160000-shipper", "20261209-150000-reviewer", "20261209-140000-worker"],
+              "digested runs disappeared from needsLook")
+
+        # Pass 3: unchanged pile posts nothing.
+        third = core.digest_needs_a_look(cfg, state, registry, when, projects=["proj"])
+        check(third.get("posted") is False and third.get("reason") == "nothing new",
+              f"unchanged pile posted again: {third}")
+        check(len(inbox_log.read_text().splitlines()) == 1, "unchanged pile created a duplicate post")
+
+        # Pass 4: a new failed run appears once, without repeating r1/r2.
+        r3 = write_run(root, "20261209-170000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-12-09T17:00:00",
+            "ended": "2026-12-09T17:04:00", "taken": ["0019"],
+        }, exit_code="1")
+        fourth = core.digest_needs_a_look(cfg, state, registry, when, projects=["proj"])
+        check(fourth.get("posted") is True and fourth.get("entry") == "ib-dig-2" and fourth.get("count") == 1,
+              f"new run pass wrong: {fourth}")
+        posts = [json.loads(line) for line in inbox_log.read_text().splitlines()]
+        check(len(posts) == 2 and "0019" in posts[1]["summary"] and "0012" not in posts[1]["detail"],
+              f"new post repeated old runs or omitted 0019: {posts[1]}")
+        check(core.read_digested(r3)["entry"] == "ib-dig-2", "new run missing digested receipt")
+
+
+def test_scheduled_digest_and_cli() -> None:
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {}})
+        inbox_log = tmp / "inbox.log"
+        fail_flag = tmp / "fail_inbox"
+        inbox = tmp / "fake-inbox"
+        inbox.write_text(f"""#!{sys.executable}
+import json, pathlib, sys
+if pathlib.Path({str(fail_flag)!r}).exists():
+    sys.exit(1)
+data = json.loads(sys.stdin.read())
+open({str(inbox_log)!r}, "a").write(json.dumps(data) + "\\n")
+print(json.dumps({{"entry": "ib-sched"}}))
+""")
+        inbox.chmod(0o755)
+        cfg = {**config, "inbox": [str(inbox)], "digest": {"schedule": "0 8,20 * * *", "projects": ["proj"]}}
+        state = core.empty_state()
+
+        write_run(root, "20261209-073000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-12-09T07:30:00",
+            "ended": "2026-12-09T07:32:00", "taken": ["0021"],
+        }, exit_code="1")
+
+        # First tick baselines the digest clock.
+        core.tick(cfg, state, registry, datetime(2026, 12, 9, 7, 45, 0))
+        check(state.get("lastDigest") == "2026-12-09T07:45:00" and not inbox_log.exists(),
+              f"first tick did not baseline digest: {state}")
+
+        # Dry run at 08:05 does not post or mutate state.
+        core.tick(cfg, state, registry, datetime(2026, 12, 9, 8, 5, 0), dry_run=True)
+        check(not inbox_log.exists() and state.get("lastDigest") == "2026-12-09T07:45:00",
+              "dry-run tick mutated digest state or posted")
+
+        # Failed scheduled post sets 15m retry and leaves lastDigest behind.
+        fail_flag.write_text("1")
+        core.tick(cfg, state, registry, datetime(2026, 12, 9, 8, 5, 0))
+        check(state.get("digestRetryAt") == "2026-12-09T08:20:00" and state.get("lastDigest") == "2026-12-09T07:45:00",
+              f"failed scheduled digest did not set retry backoff: {state}")
+
+        # Before retryAt, tick waits; at retryAt with recovered inbox, it posts once.
+        fail_flag.unlink()
+        core.tick(cfg, state, registry, datetime(2026, 12, 9, 8, 10, 0))
+        check(not inbox_log.exists(), "scheduled digest ignored retry backoff")
+        core.tick(cfg, state, registry, datetime(2026, 12, 9, 8, 20, 0))
+        check(len(inbox_log.read_text().splitlines()) == 1 and "digestRetryAt" not in state,
+              f"scheduled retry did not succeed cleanly: {state}")
+
+        # Next cron window (20:05) with unchanged pile adds no duplicate post.
+        core.tick(cfg, state, registry, datetime(2026, 12, 9, 20, 5, 0))
+        check(len(inbox_log.read_text().splitlines()) == 1, "20:05 cron duplicated an already-digested run")
+
+        # CLI dry-run + live run on a fresh failed run (started in the past 24h relative to wall clock).
+        recent = (datetime.now() - timedelta(minutes=30)).replace(microsecond=0)
+        write_run(root, f"{recent:%Y%m%d-%H%M%S}-worker", {
+            "project": "proj", "agent": "worker", "started": recent.isoformat(),
+            "ended": (recent + timedelta(minutes=1)).isoformat(), "taken": ["0022"],
+        }, exit_code="1")
+        cfg_file = tmp / "config.json"
+        cfg_file.write_text(json.dumps(cfg))
+        state_file = tmp / "state.json"
+        state_file.write_text(json.dumps(state))
+        dry = subprocess.run([
+            sys.executable, str(cli), "runs", "digest", "--dry-run", "--json",
+            "--config", str(cfg_file), "--registry", str(registry), "--state", str(state_file),
+        ], capture_output=True, text=True, timeout=20)
+        check(dry.returncode == 0 and json.loads(dry.stdout)["dryRun"] is True
+              and json.loads(dry.stdout)["count"] == 1, f"CLI dry-run failed: {dry.stdout}{dry.stderr}")
+        live = subprocess.run([
+            sys.executable, str(cli), "runs", "digest", "--json",
+            "--config", str(cfg_file), "--registry", str(registry), "--state", str(state_file),
+        ], capture_output=True, text=True, timeout=20)
+        check(live.returncode == 0 and json.loads(live.stdout)["posted"] is True,
+              f"CLI digest failed: {live.stdout}{live.stderr}")
+        again = subprocess.run([
+            sys.executable, str(cli), "runs", "digest", "--json",
+            "--config", str(cfg_file), "--registry", str(registry), "--state", str(state_file),
+        ], capture_output=True, text=True, timeout=20)
+        check(again.returncode == 0 and json.loads(again.stdout)["posted"] is False,
+              f"CLI second digest posted duplicate: {again.stdout}{again.stderr}")
+
+
 def main() -> None:
     test_cron()
     test_trigger_schedule_aliases_load()
@@ -3779,6 +3977,8 @@ def main() -> None:
     test_run_saved_at_launch_and_orphans_adopted()
     test_service_python()
     test_run_env_dotenv()
+    test_digest_needs_a_look_idempotency_and_retry()
+    test_scheduled_digest_and_cli()
     print("ok: autopilot")
 
 
