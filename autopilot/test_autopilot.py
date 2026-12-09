@@ -2206,9 +2206,20 @@ def test_claude_slash_skills() -> None:
         check(own.read_text().endswith("mine\n"), "a hand-written slash skill was touched")
         check((root / ".claude" / "agents" / "project-manager.md").is_file(), "the subagent disappeared alongside its slash entry")
 
-        # The old-relay cleanup runs on every sync; a later sync must not remove the new slash entry.
-        subagents.sync("proj", root)
-        check(pm.is_file(), "the old-relay cleanup removed the slash entry")
+        # The old-relay cleanup runs on every sync; a later sync must not remove or rewrite the new slash entry,
+        # while a non-symlink old relay directory (without the slash marker) is removed on migration.
+        check(subagents._remove_old_skills(root) == [], "old-relay cleanup removed a generated slash entry")
+        changes = subagents.sync("proj", root)
+        check(changes == [f"kept {own} (not generated; rename the agent or that subagent)"],
+              f"later sync rewrote or removed the slash entry: {changes}")
+        old_dir = root / ".claude" / "skills" / "old-relay"
+        old_dir.mkdir(parents=True)
+        (old_dir / "SKILL.md").write_text(f"---\nname: old-relay\n---\n\n<!-- {subagents.MARKER.format(name='old-relay')} -->\n")
+        removed = subagents._remove_old_skills(root)
+        check(removed == [f"removed {old_dir} (relay skill replaced by a subagent)"],
+              f"non-symlink old relay directory not removed: {removed}")
+        check(not old_dir.exists() and pm.is_file() and own.is_file(),
+              "old-relay cleanup removed the wrong skill directory")
 
         # Removing an agent removes its slash entry on the next sync.
         core.agent_file(root, "project-manager").unlink()
