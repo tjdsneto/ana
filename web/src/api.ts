@@ -134,6 +134,29 @@ export interface IssueDetail {
 	body: string
 }
 
+export interface ChangelogEntry {
+	date: string
+	text: string
+	itemId: string
+}
+
+export interface ChangelogWeek {
+	week: string
+	entries: ChangelogEntry[]
+}
+
+export interface ChangelogProblem {
+	line: number
+	text: string
+	reason: string
+}
+
+export interface ProjectChangelog {
+	present: boolean
+	weeks: ChangelogWeek[]
+	problems: ChangelogProblem[]
+}
+
 export interface AgentDetail {
 	name: string
 	meta: Record<string, string>
@@ -173,7 +196,7 @@ export interface LogEvent {
 }
 
 // On the tailnet the inbox is served on port 8444 of the same host (`tailscale serve`, set up in agent-tools).
-export const INBOX_URL = location.hostname.endsWith(".ts.net") ? `https://${location.hostname}:8444` : "http://127.0.0.1:8797"
+export const INBOX_URL = typeof location !== "undefined" && location.hostname.endsWith(".ts.net") ? `https://${location.hostname}:8444` : "http://127.0.0.1:8797"
 
 export async function get<T>(path: string): Promise<T> {
 	const res = await fetch(path, { headers: { accept: "application/json" } })

@@ -861,6 +861,21 @@ details[open] > summary {
 	color: var(--text);
 	border: 1px solid color-mix(in oklch, var(--bad) 30%, transparent);
 }
+.notice-warn {
+	padding: 12px 16px;
+	border-radius: var(--r);
+	background: var(--warn-soft);
+	color: var(--text);
+	border: 1px solid color-mix(in oklch, var(--warn) 35%, transparent);
+	font-size: 0.875rem;
+}
+.notice-list {
+	margin: 6px 0 0;
+	padding-left: 1.25rem;
+}
+.notice-list li + li {
+	margin-top: 4px;
+}
 .skeleton {
 	display: flex;
 	flex-direction: column;

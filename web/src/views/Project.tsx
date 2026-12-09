@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react"
 import type { AgentDetail, AnaSlot, IssueDetail, ProjectDetail } from "../api"
 import { ago, href, Markdown, Problem, Skeleton, useData } from "../lib"
+import { ChangelogPane } from "./Changelog"
 import { RunList } from "./Now"
 import { STATUS, anaExtraLabel } from "./Projects"
 
@@ -13,6 +14,7 @@ const SECTION_LABEL: Record<string, string> = {
 	learnings: "Learnings",
 	boundaries: "Boundaries",
 	issues: "Issues",
+	changelog: "Changelog",
 	notes: "Daily notes",
 	agents: "Agents",
 	runs: "Runs",
@@ -527,6 +529,7 @@ function Pane({ project, name, section, focusId }: { project: ProjectDetail; nam
 		case "settings": return <SettingsPane project={project} />
 		case "agents": return <AgentsPane project={project} name={name} focusId={focusId} />
 		case "issues": return <IssuesPane project={project} name={name} focusId={focusId} />
+		case "changelog": return <ChangelogPane name={name} />
 		case "memory": return <MemoryPane project={project} />
 		case "notes": return <NotesPane project={project} />
 		case "runs": return project.recentRuns.length === 0 ? (
