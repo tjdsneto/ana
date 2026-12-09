@@ -51,6 +51,10 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+if sys.version_info < (3, 11):  # tomllib, imported below, is in the standard library from 3.11
+    sys.exit(f"{Path(sys.argv[0]).name} needs Python 3.11 or later; this is {sys.version.split()[0]} at {sys.executable}. "
+             "Run it with /opt/homebrew/bin/python3, or put /opt/homebrew/bin before /usr/bin on PATH.")
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "agent-layer" / "scripts"))
 sys.path.insert(0, str(ROOT / "autopilot"))

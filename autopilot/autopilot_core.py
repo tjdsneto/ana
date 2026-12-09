@@ -1510,7 +1510,6 @@ def guard_rules(agent: Agent) -> list[str]:
 
 RUN_ENV = ("ANA_SESSION_ID", "ANA_RUN_DIR", "ANA_RUN_PID")
 
-
 def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None = None, items: list[str] | None = None) -> dict:
     """The environment of an autopilot run: names the agent for the ana plugin's agent-guard hook, passes
     the agent's opt-in to edit the project's .claude/skills|commands|agents folders, and names the run's
@@ -1523,8 +1522,11 @@ def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None 
         env["ANA_EDIT_CLAUDE_FOLDERS"] = "1"
     # `autopilot claim` / `release` by their bare name, as an agent's prompt may write them.
     # `ana issue take` / `hand-over` by their bare name too.
-    path = [p for p in env.get("PATH", "").split(os.pathsep) if p and p not in (str(HERE), str(ANA_BIN))]
-    env["PATH"] = os.pathsep.join([str(HERE), str(ANA_BIN), *path])
+    # The daemon's own Python next, so `python3` (and the `#!/usr/bin/env python3` of ana and autopilot)
+    # resolves to an interpreter that can import them, not an older one earlier on PATH.
+    python_dir = str(Path(sys.executable).parent)
+    path = [p for p in env.get("PATH", "").split(os.pathsep) if p and p not in (str(HERE), str(ANA_BIN), python_dir)]
+    env["PATH"] = os.pathsep.join([str(HERE), str(ANA_BIN), python_dir, *path])
     if session_id:
         env["ANA_SESSION_ID"] = session_id
     if run_dir:

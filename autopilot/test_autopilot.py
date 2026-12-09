@@ -2825,6 +2825,63 @@ def test_ana_daemon_verbs() -> None:
         check("--allowedTools" not in core.engine_options(shipper), "devEnv Claude still got a positive allow-list")
 
 
+def test_service_python() -> None:
+    """The login service runs on a Python 3.11+ (tomllib): an older one first on PATH is passed over,
+    none at all refuses the install, and the plist's PATH starts at the chosen Python's folder."""
+    import service
+
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        old, new = tmp / "old", tmp / "new"
+        for folder, code in ((old, 1), (new, 0)):
+            folder.mkdir()
+            fake = folder / "python3"
+            fake.write_text(f"#!/bin/sh\nexit {code}\n")  # exits as the version check would
+            fake.chmod(0o755)
+        saved = service.PREFERRED_PYTHONS, sys.executable
+        service.PREFERRED_PYTHONS = []
+        sys.executable = str(old / "python3")
+        try:
+            chosen = service.choose_python(os.pathsep.join([str(old), str(new)]))
+            check(chosen == str(new / "python3"), f"a 3.9 first on PATH was chosen over the 3.11+ after it: {chosen}")
+            try:
+                service.choose_python(str(old))
+                fail("an install with only a too-old Python did not refuse")
+            except RuntimeError as error:
+                check("3.11" in str(error) and str(old / "python3") in str(error), f"refusal does not name the version and what it tried: {error}")
+        finally:
+            service.PREFERRED_PYTHONS, sys.executable = saved
+        check(service.python_ok(sys.executable), "the Python running these tests did not pass the version check")
+        check(service.PREFERRED_PYTHONS[0] == "/opt/homebrew/bin/python3", "Homebrew's unversioned python3 is not preferred")
+
+        data = service.plist_data(60, python=str(new / "python3"))
+        check(data["ProgramArguments"][0] == str(new / "python3"), "the plist does not run the chosen Python")
+        path = data["EnvironmentVariables"]["PATH"].split(":")
+        check(path[0] == str(new), f"the chosen Python's folder is not first on the plist PATH: {path}")
+        check(path.index(str(new)) < path.index("/usr/bin"), "/usr/bin comes before the chosen Python on the plist PATH")
+
+        broken = tmp / "broken"
+        broken.write_text("#!/bin/sh\necho \"ModuleNotFoundError: No module named 'tomllib'\" >&2\nexit 1\n")
+        broken.chmod(0o755)
+        try:
+            service.check_start({**data, "ProgramArguments": [str(broken), *data["ProgramArguments"][1:]]})
+            fail("the install check passed an interpreter the daemon cannot start on")
+        except RuntimeError as error:
+            check("tomllib" in str(error) and "left as it was" in str(error), f"install check error does not say why: {error}")
+        service.check_start(service.plist_data(60, python=sys.executable))  # the real daemon starts on this one
+
+    with tempfile.TemporaryDirectory() as t:
+        _, registry, _ = make_world(Path(t), {"worker": {}})
+        path = core.guard_env(core.find_agent(registry, "proj", "worker"))["PATH"].split(os.pathsep)
+        python_dir = str(Path(sys.executable).parent)
+        check(path[2] == python_dir, f"the daemon's Python is not right after autopilot and ana on the run's PATH: {path[:4]}")
+        check(path.count(python_dir) == 1, "the daemon's Python folder is on the run's PATH twice")
+
+    for name in ("cli/ana", "autopilot/autopilot"):
+        script = HERE.parent / name
+        check("sys.version_info < (3, 11)" in script.read_text(), f"{name} lost its Python version guard")
+
+
 def test_cli() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -3273,6 +3330,7 @@ def main() -> None:
     test_dispatch_manual()
     test_dispatch_run_command()
     test_validate_command()
+    test_service_python()
     print("ok: autopilot")
 
 

@@ -144,6 +144,8 @@ Budget logic that reads live token usage, file watching (each tick rescans inste
 
 `autopilot service install` writes the LaunchAgent and starts it; `uninstall` stops and removes it; `print` shows the plist. launchd starts jobs with a minimal PATH, so install records the directories of `claude`, `git`, `docker` and `agt` found at install time. Re-run `install` after `claude` moves (for example a new nvm Node version). The log is `state/daemon.log`.
 
+The daemon and `ana` need Python 3.11 or later (`tomllib`). Install writes the first Python that passes that check, preferring `/opt/homebrew/bin/python3`, and puts its folder first on the plist PATH, so a run's `python3` is the same interpreter. It refuses when it finds none, and it starts the daemon's program once on that interpreter before touching the running service, so a broken install fails at install time. On an older Python, `ana` and `autopilot` exit with one line naming the version found.
+
 ## Test
 
 ```bash
