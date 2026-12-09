@@ -1662,6 +1662,43 @@ def test_dispatch_log() -> None:
         check(usage == {"inputTokens": 10, "cacheCreationTokens": 0, "cacheReadTokens": 30, "outputTokens": 20,
                         "costUsd": 1.5, "turns": 3, "durationMs": 900}, f"usage not read: {usage}")
 
+        # Cursor camelCase tokens, agy cache_read_tokens, modelUsage cost fallback, and dsh NDJSON.
+        (run_dir / "output.json").write_text(json.dumps({
+            "type": "result", "duration_ms": 1200,
+            "usage": {"inputTokens": 500, "outputTokens": 40, "cacheReadTokens": 1000, "cacheWriteTokens": 25},
+        }))
+        check(core.run_usage(run_dir) == {
+            "inputTokens": 500, "cacheCreationTokens": 25, "cacheReadTokens": 1000, "outputTokens": 40,
+            "costUsd": None, "turns": None, "durationMs": 1200,
+        }, f"cursor camelCase usage wrong: {core.run_usage(run_dir)}")
+
+        (run_dir / "output.json").write_text(json.dumps({
+            "duration_seconds": 2.5, "num_turns": 1,
+            "usage": {"input_tokens": 100, "output_tokens": 10, "cache_read_tokens": 80},
+        }))
+        check(core.run_usage(run_dir) == {
+            "inputTokens": 100, "cacheCreationTokens": 0, "cacheReadTokens": 80, "outputTokens": 10,
+            "costUsd": None, "turns": 1, "durationMs": 2500,
+        }, f"agy cache_read_tokens usage wrong: {core.run_usage(run_dir)}")
+
+        (run_dir / "output.json").write_text(json.dumps({
+            "total_cost_usd": None,
+            "modelUsage": {"a": {"costUSD": 0.25}, "b": {"costUSD": 0.5}},
+            "usage": {"output_tokens": 5},
+        }))
+        check(core.run_usage(run_dir)["costUsd"] == 0.75, f"modelUsage cost fallback failed: {core.run_usage(run_dir)}")
+
+        (run_dir / "output.json").write_text("\n".join([
+            json.dumps({"type": "session", "sessionId": "s-1"}),
+            json.dumps({"type": "status", "phase": "step_end", "usage": {"inputTokens": 60, "outputTokens": 7, "cacheReadTokens": 40, "cacheWriteTokens": 3}}),
+            json.dumps({"type": "status", "phase": "turn_end"}),
+            json.dumps({"type": "final", "costUsd": 0.02}),
+        ]) + "\n")
+        check(core.run_usage(run_dir) == {
+            "inputTokens": 60, "cacheCreationTokens": 3, "cacheReadTokens": 40, "outputTokens": 7,
+            "costUsd": 0.02, "turns": 1, "durationMs": None,
+        }, f"dsh usage wrong: {core.run_usage(run_dir)}")
+
 
 def finished_run(tmp: Path, name: str, code: str, report: str | None) -> dict:
     run_dir = tmp / "proj" / ".ana" / "runs" / name

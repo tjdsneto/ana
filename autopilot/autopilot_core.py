@@ -1200,24 +1200,68 @@ def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sle
         sleep(interval)
 
 
+def _num(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _extract_cost(out: dict, usage: dict):
+    for candidate in (
+        out.get("total_cost_usd"),
+        out.get("totalCostUsd"),
+        out.get("cost_usd"),
+        out.get("costUsd"),
+        usage.get("total_cost_usd"),
+        usage.get("cost_usd"),
+        usage.get("costUsd"),
+    ):
+        n = _num(candidate)
+        if n is not None:
+            return n
+    model_usage = out.get("modelUsage")
+    if isinstance(model_usage, dict):
+        total, found = 0.0, False
+        for entry in model_usage.values():
+            if not isinstance(entry, dict):
+                continue
+            c = _num(entry.get("costUSD"))
+            if c is None:
+                c = _num(entry.get("costUsd"))
+            if c is None:
+                c = _num(entry.get("cost_usd"))
+            if c is not None:
+                total += c
+                found = True
+        if found:
+            return round(total, 9)
+    return None
+
+
 def _usage_dict(usage: dict, out: dict, turns, duration) -> dict:
-    duration_ms = out.get("duration_ms")
-    if duration_ms is None and out.get("duration_seconds") is not None:
+    duration_ms = _num(out.get("duration_ms"))
+    if duration_ms is None and _num(out.get("duration_seconds")) is not None:
         duration_ms = round(float(out["duration_seconds"]) * 1000)
+
+    def pick(mapping: dict, *keys: str, default=0):
+        for key in keys:
+            n = _num(mapping.get(key))
+            if n is not None:
+                return n
+        return default
+
     return {
-        "inputTokens": usage.get("input_tokens", 0),
-        "cacheCreationTokens": usage.get("cache_creation_input_tokens", usage.get("cache_write_input_tokens", 0)),
-        "cacheReadTokens": usage.get("cache_read_input_tokens", usage.get("cached_input_tokens", 0)),
-        "outputTokens": usage.get("output_tokens", 0),
-        "costUsd": out.get("total_cost_usd", usage.get("cost_usd")),
-        "turns": out.get("num_turns") if turns is None else turns,
+        "inputTokens": pick(usage, "input_tokens", "inputTokens"),
+        "cacheCreationTokens": pick(usage, "cache_creation_input_tokens", "cache_write_input_tokens", "cacheWriteTokens"),
+        "cacheReadTokens": pick(usage, "cache_read_input_tokens", "cached_input_tokens", "cache_read_tokens", "cacheReadTokens"),
+        "outputTokens": pick(usage, "output_tokens", "outputTokens"),
+        "costUsd": _extract_cost(out, usage),
+        "turns": out.get("num_turns", out.get("turns")) if turns is None else turns,
         "durationMs": duration_ms if duration is None else duration,
     }
 
 
 def _dsh_usage(text: str) -> dict | None:
     """DeepSeek Harness writes newline-delimited events; the last step carries camelCase usage."""
-    usage, turns = None, 0
+    last_row, turns, cost = None, 0, None
     for line in text.splitlines():
         try:
             row = json.loads(line)
@@ -1228,18 +1272,23 @@ def _dsh_usage(text: str) -> dict | None:
         if row.get("phase") == "turn_end":
             turns += 1
         if isinstance(row.get("usage"), dict):
-            usage = row["usage"]
-    if usage is None:
+            last_row = row
+        row_cost = _extract_cost(row, row.get("usage") if isinstance(row.get("usage"), dict) else {})
+        if row_cost is not None:
+            cost = row_cost
+    if last_row is None and cost is None:
         return None
-    return {"inputTokens": usage.get("inputTokens", 0), "cacheCreationTokens": usage.get("cacheWriteTokens", 0),
-            "cacheReadTokens": usage.get("cacheReadTokens", 0), "outputTokens": usage.get("outputTokens", 0),
-            "costUsd": None, "turns": turns or None, "durationMs": None}
+    usage = last_row["usage"] if last_row is not None else {}
+    result = _usage_dict(usage, last_row or {}, turns or None, None)
+    if cost is not None and result["costUsd"] is None:
+        result["costUsd"] = cost
+    return result
 
 
 def run_usage(run_dir: Path) -> dict | None:
     """Tokens, cost, turns and duration from the engine's JSON result, when it wrote one.
 
-    Claude writes one JSON object. Codex writes one JSON object per line; the last completed turn carries the usage.
+    Claude, Cursor and Antigravity write one JSON object. Codex and DeepSeek Harness write one JSON object per line.
     """
     try:
         text = (run_dir / "output.json").read_text()
@@ -1249,8 +1298,10 @@ def run_usage(run_dir: Path) -> dict | None:
         out = json.loads(text)
     except json.JSONDecodeError:
         out = None
-    if isinstance(out, dict) and isinstance(out.get("usage"), dict):
-        return _usage_dict(out["usage"], out, None, None)
+    if isinstance(out, dict):
+        u = out.get("usage")
+        if isinstance(u, dict) or _extract_cost(out, {}) is not None:
+            return _usage_dict(u if isinstance(u, dict) else {}, out, None, None)
     if '"type":"session"' in text.replace(" ", "") or "\"type\": \"session\"" in text:
         dsh = _dsh_usage(text)
         if dsh is not None:
