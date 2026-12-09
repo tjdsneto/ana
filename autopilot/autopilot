@@ -78,8 +78,23 @@ def cmd_tick(args, config, state) -> int:
 
 
 def cmd_daemon(args, config, state) -> int:
+    """Tick forever. SIGTERM or SIGINT (launchd's stop, a reinstall, Ctrl-C) never cuts a tick short: the
+    tick finishes and its state is saved, then the daemon exits 0. Agent runs live in their own sessions and
+    keep going; the next daemon reaps them from the state, or adopts them from their run folders."""
+    import signal
+    import threading
+
+    stop = threading.Event()
+
+    def on_signal(signum, _frame) -> None:
+        stop.set()
+        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} STOP {signal.Signals(signum).name}: finishing the tick", flush=True)
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    core.persist_state = lambda current: core.save_json(args.state, current)
     print(f"autopilot daemon: tick every {args.interval}s", flush=True)
-    while True:
+    while not stop.is_set():
         try:
             config = core.load_json(args.config, {})
             state = core.load_json(args.state, core.empty_state())
@@ -98,7 +113,10 @@ def cmd_daemon(args, config, state) -> int:
                 print(f"{datetime.now():%Y-%m-%d %H:%M:%S} SUBAGENT {change}", flush=True)
         except Exception as err:
             print(f"{datetime.now():%Y-%m-%d %H:%M:%S} ERROR subagents: {err}", flush=True)
-        time.sleep(args.interval)
+        stop.wait(args.interval)  # a signal ends the wait at once
+    core.log_event(core.load_json(args.config, {}), {"event": "daemon.stop", "pid": os.getpid()})
+    print(f"{datetime.now():%Y-%m-%d %H:%M:%S} STOPPED", flush=True)
+    return 0
 
 
 def cmd_run(args, config, state) -> int:

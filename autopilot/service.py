@@ -76,6 +76,9 @@ def plist_data(interval: int, python: str | None = None) -> dict:
         "RunAtLoad": True,
         "KeepAlive": True,
         "ThrottleInterval": 30,
+        # On a stop the daemon finishes its tick before exiting (inbox posts can take 30s each); launchd's
+        # default 20s would SIGKILL it mid-tick, the very cut the signal handling avoids.
+        "ExitTimeOut": 120,
         "WorkingDirectory": str(HERE),
         "EnvironmentVariables": {"PATH": ":".join(path), "HOME": str(Path.home())},
         "StandardOutPath": str(LOG),

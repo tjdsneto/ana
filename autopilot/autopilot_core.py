@@ -1382,6 +1382,39 @@ def window_failure(run_dir: Path, now: datetime) -> tuple[bool, datetime | None]
     return True, reset_from(text, now)
 
 
+# What a run record in state["running"] carries; meta.json holds the same keys, so a lost run can be rebuilt.
+RUN_KEYS = ("project", "agent", "runDir", "sessionId", "started", "trigger", "essential", "items", "pid")
+
+
+def adopt_orphans(state: dict, registry: Path, config: dict | None = None) -> list[dict]:
+    """Track again a run the state lost: one launched (its meta.json has a pid) and never reaped (no `ended`),
+    with no entry in state["running"]. A daemon stopped between a launch and its save, or a manual run whose
+    save lost a race with the daemon's, leaves one; unadopted, its item stays in progress for good. Reaping
+    an adopted run then settles it like any other: items put back, inbox post, run.end."""
+    known = {r.get("runDir") for r in state.get("running", [])}
+    adopted = []
+    for project, root in registry_projects(registry):
+        for meta_path in sorted((root / ".ana" / "runs").glob("*/meta.json")):
+            run_dir = str(meta_path.parent)
+            if run_dir in known:
+                continue
+            meta = load_json(meta_path, {})
+            if not isinstance(meta, dict) or "ended" in meta or not meta.get("pid"):
+                continue
+            run = {key: meta[key] for key in RUN_KEYS if key in meta}
+            run.update(runDir=run_dir, project=meta.get("project", project), agent=meta.get("agent", meta_path.parent.name.split("-", 2)[-1]))
+            state.setdefault("running", []).append(run)
+            known.add(run_dir)
+            adopted.append(run)
+            log_event(config, {"event": "run.adopted", "project": run["project"], "agent": run["agent"], "runDir": run_dir,
+                               "pid": run["pid"], "alive": pid_alive(int(run["pid"]))})
+    return adopted
+
+
+# Set by the daemon: saves the state at once, so a run is on disk from its launch, not only at the tick's end.
+persist_state = None
+
+
 def reap(state: dict, config: dict | None = None) -> list[dict]:
     """Drop finished runs from state and stamp their meta.json. Returns the finished ones.
 
@@ -1963,6 +1996,8 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     meta["pid"] = proc.pid
     save_json(run_dir / "meta.json", meta)
     state.setdefault("running", []).append(run)
+    if persist_state is not None:
+        persist_state(state)
     log_event(config, {
         "event": "run.start", "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
         "sessionId": session_id, "trigger": trigger, "pid": proc.pid, "engine": engine, "model": model,
@@ -2106,8 +2141,9 @@ class Decision:
 
 
 def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool = False) -> list[Decision]:
-    """One pass: reap, work out capacity, fire each due agent that fits. Mutates state."""
+    """One pass: adopt lost runs, reap, work out capacity, fire each due agent that fits. Mutates state."""
     if not dry_run:
+        adopt_orphans(state, registry, config)
         reap(state, config)
     intensity, _ = current_intensity(config, state, now)
     capacity = max_agents(config, intensity) - sum(1 for r in state.get("running", []) if not r.get("essential"))

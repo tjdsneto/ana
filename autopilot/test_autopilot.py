@@ -2947,6 +2947,103 @@ def test_dependency_gate() -> None:
         check(any("dependsOn 0099 has no file" in m for m in problems), f"ana validate does not report the missing dependency: {problems}")
 
 
+def test_daemon_stops_cleanly() -> None:
+    """SIGTERM during a tick lets the tick finish and save before the daemon exits 0; SIGTERM during the
+    sleep between ticks exits at once."""
+    import signal
+
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        _, registry, config = make_world(tmp, {"project-manager": {}})
+        posts = tmp / "posts.jsonl"
+        inbox = tmp / "slow-inbox"
+        inbox.write_text(  # slow enough that the signal lands while the tick is posting
+            f"#!{sys.executable}\nimport json, sys, time\ntime.sleep(3)\n"
+            f"open({str(posts)!r}, 'a').write(json.dumps(json.loads(sys.stdin.read())) + '\\n')\n"
+            "print(json.dumps({'entry': 'ib-slow', 'state': 'open'}))\n"
+        )
+        inbox.chmod(0o755)
+        log = tmp / "dispatch.jsonl"
+        quiet = {**config, "presets": {"off": {"maxAgents": 0}}, "schedule": [], "defaultIntensity": "off",
+                 "inbox": [str(inbox)], "dispatchLog": str(log)}
+        cfg = tmp / "config.json"
+        cfg.write_text(json.dumps(quiet))
+        run = finished_run(tmp, "a-done", "0", "# Report\n\nDone.\n")
+        state_path = tmp / "state.json"
+        state_path.write_text(json.dumps({**core.empty_state(), "running": [run]}))
+        cmd = [sys.executable, str(CLI), "--config", str(cfg), "--state", str(state_path), "--registry", str(registry),
+               "daemon", "--interval", "60"]
+
+        daemon = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        time.sleep(1.5)  # inside the tick: reaping the finished run, its inbox post still sleeping
+        daemon.send_signal(signal.SIGTERM)
+        out, _ = daemon.communicate(timeout=30)
+        check(daemon.returncode == 0, f"the daemon did not exit 0 on SIGTERM: {daemon.returncode} {out}")
+        check(posts.is_file() and len(posts.read_text().splitlines()) == 1, f"the tick was cut short: no inbox post. {out}")
+        saved = json.loads(state_path.read_text())
+        check(saved["running"] == [], f"the finished tick's state was not saved: {saved['running']}")
+        check(json.loads((Path(run["runDir"]) / "meta.json").read_text()).get("inboxPost") == "ib-slow", "the reaped run's post was not recorded")
+        check(any(json.loads(line).get("event") == "daemon.stop" for line in log.read_text().splitlines()), "no daemon.stop in the log")
+
+        daemon = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        time.sleep(3)  # nothing to post now: the tick is over and it sleeps out its 60s interval
+        started = time.monotonic()
+        daemon.send_signal(signal.SIGTERM)
+        out, _ = daemon.communicate(timeout=30)
+        check(daemon.returncode == 0 and time.monotonic() - started < 10,
+              f"a signal during the sleep did not exit at once: {daemon.returncode} after {time.monotonic() - started:.1f}s {out}")
+
+
+def test_run_saved_at_launch_and_orphans_adopted() -> None:
+    """A run is saved the moment it is launched. A run the state lost is adopted: a dead one is reaped and
+    its in-progress item put back to ready; a live one is tracked, not reaped."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {"triggerAssigned": "true"}})
+        saves = []
+        core.persist_state = lambda current: saves.append([r["runDir"] for r in current.get("running", [])])
+        try:
+            run = core.dispatch(config, core.empty_state(), core.find_agent(registry, "proj", "worker"), at(-1, "21:05"), "x", False)
+        finally:
+            core.persist_state = None
+        check(saves and run["runDir"] in saves[-1], f"the run was not saved at launch: {saves}")
+        for _ in range(50):
+            if (Path(run["runDir"]) / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+
+        issues = root / ".ana" / "issues"
+        runs = root / ".ana" / "runs"
+        dead_dir = runs / "20261123-090000-worker"
+        dead_dir.mkdir(parents=True)
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        (dead_dir / "meta.json").write_text(json.dumps({"project": "proj", "agent": "worker", "runDir": str(dead_dir),
+                                                         "pid": gone.pid, "started": "2026-11-23T09:00:00", "trigger": "x"}))
+        (dead_dir / "exit_code").write_text("0\n")
+        (issues / "0001-stuck.md").write_text(core.ana_items.dump(
+            {"id": "0001", "title": "stuck", "state": "in-progress", "assignee": "worker", "takenBy": dead_dir.name}, "\nnotes\n"))
+        live_dir = runs / "20261123-091000-worker"
+        live_dir.mkdir()
+        alive = subprocess.Popen(["sleep", "30"])
+        try:
+            (live_dir / "meta.json").write_text(json.dumps({"project": "proj", "agent": "worker", "runDir": str(live_dir),
+                                                             "pid": alive.pid, "started": "2026-11-23T09:10:00", "trigger": "x"}))
+            state = {**core.empty_state(), "running": []}
+            quiet = {**config, "presets": {"off": {"maxAgents": 0}}, "schedule": [], "defaultIntensity": "off"}
+            core.tick(quiet, state, registry, at(-1, "21:05"))
+            meta = core.ana_items.read(issues / "0001-stuck.md")
+            check(meta["state"] == "ready" and not meta.get("takenBy"), f"a lost run's in-progress item was not put back: {meta}")
+            check("ended" in json.loads((dead_dir / "meta.json").read_text()), "the adopted dead run was not reaped")
+            tracked = [r["runDir"] for r in state["running"]]
+            check(tracked == [str(live_dir)], f"the live lost run is not tracked (and only it): {tracked}")
+            core.tick(quiet, state, registry, at(-1, "21:06"))
+            check([r["runDir"] for r in state["running"]] == [str(live_dir)], "a run was adopted twice")
+        finally:
+            alive.kill()
+            alive.wait()
+
+
 def test_service_python() -> None:
     """The login service runs on a Python 3.11+ (tomllib): an older one first on PATH is passed over,
     none at all refuses the install, and the plist's PATH starts at the chosen Python's folder."""
@@ -2978,6 +3075,7 @@ def test_service_python() -> None:
 
         data = service.plist_data(60, python=str(new / "python3"))
         check(data["ProgramArguments"][0] == str(new / "python3"), "the plist does not run the chosen Python")
+        check(data.get("ExitTimeOut") == 120, "launchd would SIGKILL the daemon before its tick finishes")
         path = data["EnvironmentVariables"]["PATH"].split(":")
         check(path[0] == str(new), f"the chosen Python's folder is not first on the plist PATH: {path}")
         check(path.index(str(new)) < path.index("/usr/bin"), "/usr/bin comes before the chosen Python on the plist PATH")
@@ -3492,6 +3590,8 @@ def main() -> None:
     test_validate_command()
     test_unreadable_item_is_skipped_and_reported()
     test_dependency_gate()
+    test_daemon_stops_cleanly()
+    test_run_saved_at_launch_and_orphans_adopted()
     test_service_python()
     test_run_env_dotenv()
     print("ok: autopilot")
