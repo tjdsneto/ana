@@ -691,12 +691,14 @@ def defer(
     minutes: int | None = None,
     after: str | None = None,
     attempts: int | None = None,
-    allowed_states: tuple[str, ...] = ("ready",),
+    allowed_states: tuple[str, ...] = ("ready", "in-progress"),
 ) -> dict[str, str]:
     """Arm a later re-dispatch: set dispatchAfter, bump dispatchAttempts, set dispatchDeferReason.
 
     Exactly one of `minutes` or `after` (ISO datetime string) is required. `attempts` overrides the bump
-    (for tests). Only `allowed_states` (default ready) may be deferred.
+    (for tests). Only `allowed_states` (default ready or in-progress) may be deferred: an agent that takes
+    an item and then stops on a temporary blocker defers while it is in-progress, and the run end releases
+    it without counting a hand-over.
     """
     if (minutes is None) == (after is None):
         raise ItemError("defer needs exactly one of minutes= or after=")

@@ -463,6 +463,44 @@ def test_dispatch_after_fires_once_when_due() -> None:
         check(d.action == "fire" and d.reason.startswith("retry 1 of 2"), f"failed run was not retried: {d}")
 
 
+def test_deferred_taken_item_released_without_handoff() -> None:
+    """A taken item deferred and released by the run end: `handoffs` unchanged, no dispatch before the
+    time, one dispatch after."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {"triggerAssigned": "true", "takesUnassigned": "true"}})
+        issues = root / ".ana" / "issues"
+        (issues / "0001-x.md").write_text(core.ana_items.dump(
+            {"id": "0001", "title": "x", "state": "ready", "assignee": "worker"}, "\n"))
+        # The worker takes the item, then hits a busy claim and defers while it is in progress.
+        core.ana_items.take(issues, "0001", "worker", "20261122-2100-worker")
+        due = at(-1, "21:15").isoformat(timespec="seconds")
+        core.ana_items.defer(issues, "0001", after=due, reason="main checkout busy")
+        check(core.ana_items.read(issues / "0001-x.md")["state"] == "in-progress", "defer changed the taken state")
+
+        run_dir = root / ".ana" / "runs" / "20261122-2100-worker"
+        run_dir.mkdir(parents=True)
+        (run_dir / "exit_code").write_text("0\n")
+        (run_dir / "report.md").write_text("main checkout busy; deferred\n")
+        core.save_json(run_dir / "meta.json", {})
+        state = core.empty_state()
+        state["running"] = [{"project": "proj", "agent": "worker", "runDir": str(run_dir), "pid": 1}]
+        core.reap(state, config)
+
+        meta = core.ana_items.read(issues / "0001-x.md")
+        check((meta["state"], meta["assignee"], meta.get("handoffs"), meta.get("takenBy"))
+              == ("ready", "worker", None, None), f"a deferred item was not released without a hand-over: {meta}")
+        check(json.loads((run_dir / "meta.json").read_text()).get("itemsReset") == ["0001"],
+              "the deferred release is not in the run record")
+        # Before dispatchAfter it is not waiting (no dispatch); after, it is (one dispatch). Sunday night is
+        # high intensity, so the only thing that can hold the worker is the deferral itself.
+        check(core.waiting_items(root, "worker", now=at(-1, "21:00")) == [], "deferred item waited before its time")
+        check([core.item_id(p) for p in core.waiting_items(root, "worker", now=at(-1, "21:16"))] == ["0001"],
+              "deferred item did not return once due")
+        got = actions(core.tick(config, state, registry, at(-1, "21:16"), dry_run=True))
+        check(got.get("proj/worker") == "fire", f"the worker did not fire once the defer elapsed: {got}")
+
+
 def test_item_project_cap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -3178,6 +3216,7 @@ def main() -> None:
     test_answer_restores_ship_queue()
     test_dispatch_after_clears_unchanged()
     test_dispatch_after_fires_once_when_due()
+    test_deferred_taken_item_released_without_handoff()
     test_item_project_cap()
     test_item_retries()
     test_busy_claim_retries()
