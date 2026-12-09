@@ -33,11 +33,30 @@ export const STATUS = {
 	missing: { label: "Missing", badge: "badge-failed", hint: "The folder or its .ana/ is gone; prune it from the registry" },
 } as const
 
+function ValidationBadge({ project }: { project: ProjectRow }) {
+	const v = project.validation
+	if (!v) return null
+	const target = href("projects", project.name, "validate")
+	if (v.error) {
+		return <a className="badge badge-lost" href={target} title={v.error}>could not check</a>
+	}
+	const count = v.problems.length
+	if (count === 0) return null
+	return (
+		<a className="badge badge-failed" href={target} title="ana validate problems">
+			{count} {count === 1 ? "problem" : "problems"}
+		</a>
+	)
+}
+
 export function Projects() {
 	const projects = useData<ProjectRow[]>("/api/projects")
 	if (projects.error) return <Problem error={projects.error} />
 	if (!projects.data) return <Skeleton rows={8} />
-	const rows = projects.data
+	return <ProjectsList rows={projects.data} />
+}
+
+export function ProjectsList({ rows }: { rows: ProjectRow[] }) {
 	const protocol = rows[0]?.protocolVersion
 	const autopilotOn = rows.filter((p) => p.autopilot.enabled).length
 
@@ -60,6 +79,7 @@ export function Projects() {
 							<th scope="col">Autopilot</th>
 							<th scope="col">Agents</th>
 							<th scope="col">Open items</th>
+							<th scope="col">Problems</th>
 							<th scope="col">.ana</th>
 							<th scope="col">Last run</th>
 						</tr>
@@ -115,6 +135,7 @@ export function Projects() {
 											</div>
 										)}
 									</td>
+									<td data-label="Problems"><ValidationBadge project={p} /></td>
 									<td data-label=".ana">
 										<span className="muted small">{anaGlance(p)}</span>
 									</td>

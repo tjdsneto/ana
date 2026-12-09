@@ -927,6 +927,9 @@ details[open] > summary {
 		gap: 12px;
 		text-align: right;
 	}
+	.table td:empty {
+		display: none;
+	}
 	.table td::before {
 		content: attr(data-label);
 		font-family: var(--font);

@@ -100,6 +100,19 @@ export interface AnaSlot extends AnaNode {
 	present: boolean
 }
 
+export interface ValidationProblem {
+	area: string
+	message: string
+	ref: string | null
+}
+
+export interface ProjectValidation {
+	ok: boolean
+	problems: ValidationProblem[]
+	error: string | null
+	checkedAt: string | null
+}
+
 export interface ProjectRow {
 	name: string
 	path: string
@@ -117,6 +130,7 @@ export interface ProjectRow {
 	rulesFile: boolean
 	layer: { slots: AnaSlot[]; extra: AnaNode[] }
 	lastRun: { agent: string; name: string; started: string | null; outcome: Outcome } | null
+	validation: ProjectValidation | null
 }
 
 export interface IssueIndexEntry {
@@ -173,7 +187,9 @@ export interface LogEvent {
 }
 
 // On the tailnet the inbox is served on port 8444 of the same host (`tailscale serve`, set up in agent-tools).
-export const INBOX_URL = location.hostname.endsWith(".ts.net") ? `https://${location.hostname}:8444` : "http://127.0.0.1:8797"
+export const INBOX_URL = typeof location !== "undefined" && location.hostname.endsWith(".ts.net")
+	? `https://${location.hostname}:8444`
+	: "http://127.0.0.1:8797"
 
 export async function get<T>(path: string): Promise<T> {
 	const res = await fetch(path, { headers: { accept: "application/json" } })

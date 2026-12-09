@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react"
-import type { AgentDetail, AnaSlot, IssueDetail, ProjectDetail } from "../api"
-import { ago, href, Markdown, Problem, Skeleton, useData } from "../lib"
+import type { AgentDetail, AnaSlot, IssueDetail, ProjectDetail, ValidationProblem } from "../api"
+import { ago, clock, href, Markdown, Problem, Skeleton, useData } from "../lib"
 import { RunList } from "./Now"
 import { STATUS, anaExtraLabel } from "./Projects"
 
@@ -16,6 +16,7 @@ const SECTION_LABEL: Record<string, string> = {
 	notes: "Daily notes",
 	agents: "Agents",
 	runs: "Runs",
+	validate: "Validation",
 	also: "Also",
 }
 
@@ -522,6 +523,74 @@ function AlsoPane({ project }: { project: ProjectDetail }) {
 	)
 }
 
+function problemRefHref(project: ProjectDetail, name: string, prob: ValidationProblem): string | null {
+	if (!prob.ref) return null
+	if (prob.area === "issues") {
+		if (/^\d{4}$/.test(prob.ref)) return href("projects", name, "issues", prob.ref)
+		const match = prob.ref.match(/^(?:closed-|deferred-)?(\d{4})-.+\.md$/)
+		if (match && project.issues.some((i) => i.id === match[1])) return href("projects", name, "issues", match[1]!)
+	}
+	if (prob.area === "agents" && project.agentList.some((a) => a.name === prob.ref)) {
+		return href("projects", name, "agents", prob.ref)
+	}
+	return null
+}
+
+function ValidationProblemList({ project, name, problems }: { project: ProjectDetail; name: string; problems: ValidationProblem[] }) {
+	return (
+		<ul className="list">
+			{problems.map((prob, index) => {
+				const target = problemRefHref(project, name, prob)
+				return (
+					<li key={`${prob.area}:${prob.ref ?? ""}:${index}`} className="row-static">
+						<span className="row-main">
+							<span>{prob.message}</span>
+							<span className="row-sub">
+								{prob.area}
+								{prob.ref && (
+									<>
+										{" · "}
+										{target ? <a className="mono" href={target}>{prob.ref}</a> : <code className="mono">{prob.ref}</code>}
+									</>
+								)}
+							</span>
+						</span>
+						<span className="row-side">
+							<span className="badge badge-muted">{prob.area}</span>
+						</span>
+					</li>
+				)
+			})}
+		</ul>
+	)
+}
+
+function ValidationPane({ project, name }: { project: ProjectDetail; name: string }) {
+	const v = project.validation
+	if (!v) {
+		return (
+			<p className="empty">
+				Not checked yet. The autopilot daemon runs <code>ana validate --json</code> on its tick.
+			</p>
+		)
+	}
+	const checked = v.checkedAt ? `Checked ${ago(v.checkedAt)} (${clock(v.checkedAt)})` : "Check time unknown"
+	return (
+		<div className="stack-tight">
+			<p className="muted small">{checked}</p>
+			{v.error ? (
+				<div className="problem" role="alert">
+					<strong>Could not check this project.</strong> {v.error}
+				</div>
+			) : v.problems.length === 0 ? (
+				<p className="empty">No problems found by <code>ana validate</code>.</p>
+			) : (
+				<ValidationProblemList project={project} name={name} problems={v.problems} />
+			)}
+		</div>
+	)
+}
+
 function Pane({ project, name, section, focusId }: { project: ProjectDetail; name: string; section: string; focusId?: string }) {
 	switch (section) {
 		case "settings": return <SettingsPane project={project} />
@@ -542,6 +611,7 @@ function Pane({ project, name, section, focusId }: { project: ProjectDetail; nam
 		case "boundaries": return <BoundariesPane project={project} />
 		case "mistakes": return <MistakesPane project={project} />
 		case "learnings": return <LearningsPane project={project} />
+		case "validate": return <ValidationPane project={project} name={name} />
 		case "also": return <AlsoPane project={project} />
 		default: return <p className="empty">Unknown section.</p>
 	}
@@ -558,19 +628,33 @@ function sectionHref(name: string, id: string): string {
 	return href("projects", name, id)
 }
 
+function validationNavLabel(project: ProjectDetail): string {
+	const v = project.validation
+	if (!v) return SECTION_LABEL.validate!
+	if (v.error) return `${SECTION_LABEL.validate} (error)`
+	if (v.problems.length > 0) return `${SECTION_LABEL.validate} ${v.problems.length}`
+	return SECTION_LABEL.validate!
+}
+
 export function Project({ name, section, focusId }: { name: string; section?: string; focusId?: string }) {
 	const project = useData<ProjectDetail>(`/api/projects/${encodeURIComponent(name)}`)
 	if (project.error) return <Problem error={project.error} />
 	if (!project.data) return <Skeleton rows={8} />
-	const p = project.data
+	return <ProjectView project={project.data} section={section} focusId={focusId} />
+}
+
+export function ProjectView({ project: p, section, focusId }: { project: ProjectDetail; section?: string; focusId?: string }) {
 	const status = STATUS[p.status]
 	const active = section && (SECTION_LABEL[section] || section === "also") ? section : DEFAULT_SECTION
 	const title = SECTION_LABEL[active] ?? active
 	const navIds = [
 		...p.layer.slots.map((s) => s.id),
+		"validate",
 		...(p.layer.extra.length > 0 ? ["also"] : []),
 	]
 	const focusParent = active === "issues" || active === "agents" ? active : null
+	const v = p.validation
+	const showValidationBanner = active !== "validate" && v != null && (Boolean(v.error) || v.problems.length > 0)
 
 	return (
 		<article className="stack">
@@ -599,8 +683,49 @@ export function Project({ name, section, focusId }: { name: string; section?: st
 				<div><dt>Autopilot</dt><dd>{p.autopilot.enabled ? `On, ${p.autopilot.maxAgents ?? 1} at a time` : "Off"}</dd></div>
 				<div><dt>Agents</dt><dd className="num">{p.agents.total ? `${p.agents.on} of ${p.agents.total} on` : "none"}</dd></div>
 				<div><dt>Open items</dt><dd className="num">{p.openItems.length || "none"}</dd></div>
+				<div>
+					<dt>Validation</dt>
+					<dd>
+						{!v ? (
+							<a href={sectionHref(p.name, "validate")}>Not checked yet</a>
+						) : v.error ? (
+							<>
+								<a href={sectionHref(p.name, "validate")} className="badge badge-lost">Could not check</a>
+								{v.checkedAt && <span className="muted small"> · {ago(v.checkedAt)}</span>}
+							</>
+						) : v.problems.length > 0 ? (
+							<>
+								<a href={sectionHref(p.name, "validate")} className="badge badge-failed">
+									{v.problems.length} {v.problems.length === 1 ? "problem" : "problems"}
+								</a>
+								{v.checkedAt && <span className="muted small"> · {ago(v.checkedAt)}</span>}
+							</>
+						) : (
+							<>
+								<a href={sectionHref(p.name, "validate")}>No problems</a>
+								{v.checkedAt && <span className="muted small"> · {ago(v.checkedAt)}</span>}
+							</>
+						)}
+					</dd>
+				</div>
 				<div><dt>Last run</dt><dd>{p.lastRun ? <a href={href("runs", p.name, p.lastRun.name)}>{ago(p.lastRun.started)}, {p.lastRun.agent}</a> : "never"}</dd></div>
 			</dl>
+
+			{showValidationBanner && v && (
+				<section className="stack-tight" aria-label="Validation problems">
+					<div className="section-head">
+						<h2>{v.error ? "Validation check failed" : `Validation problems (${v.problems.length})`}</h2>
+						{v.checkedAt && <span className="muted small">checked {ago(v.checkedAt)} ({clock(v.checkedAt)})</span>}
+					</div>
+					{v.error ? (
+						<div className="problem" role="alert">
+							<strong>Could not check this project.</strong> {v.error}
+						</div>
+					) : (
+						<ValidationProblemList project={p} name={p.name} problems={v.problems} />
+					)}
+				</section>
+			)}
 
 			<div className="project-layout">
 				<nav className="project-side" aria-label=".ana sections">
@@ -617,6 +742,7 @@ export function Project({ name, section, focusId }: { name: string; section?: st
 									{navLabel(slot)}{slot.present ? "" : " (missing)"}
 								</option>
 							))}
+							<option value="validate">{validationNavLabel(p)}</option>
 							{p.layer.extra.length > 0 && <option value="also">Also {p.layer.extra.length}</option>}
 						</select>
 					</label>
@@ -632,6 +758,11 @@ export function Project({ name, section, focusId }: { name: string; section?: st
 								</a>
 							</li>
 						))}
+						<li>
+							<a href={sectionHref(p.name, "validate")} aria-current={active === "validate" ? "page" : undefined}>
+								{validationNavLabel(p)}
+							</a>
+						</li>
 						{p.layer.extra.length > 0 && (
 							<li>
 								<a href={sectionHref(p.name, "also")} aria-current={active === "also" ? "page" : undefined}>
