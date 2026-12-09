@@ -433,13 +433,11 @@ def waiting_items(root: Path, agent: str, assigned_only: bool = True, now: datet
     if not issues.is_dir():
         return []
     accepted = (agent,) if assigned_only else (None, "", agent)
-    try:
-        return [
-            path for path, meta in ana_items.items(issues)
-            if meta["state"] == "ready" and meta.get("assignee") in accepted and not dispatch_deferred(meta, now)
-        ]
-    except ana_items.ItemError:
-        return []
+    readable, _ = ana_items.readable_items(issues)  # an unreadable file is reported, not routed (report_unreadable_items)
+    return [
+        path for path, meta in readable
+        if meta["state"] == "ready" and meta.get("assignee") in accepted and not dispatch_deferred(meta, now)
+    ]
 
 
 def agent_waiting(agent: "Agent", now: datetime | None = None) -> list[Path]:
@@ -596,10 +594,40 @@ def _item_change(config: dict, root: Path, item: str, change, event: dict) -> bo
 
 def _open_items(root: Path) -> list[tuple[Path, dict]]:
     issues = root / ".ana" / "issues"
-    try:
-        return ana_items.items(issues) if issues.is_dir() else []
-    except ana_items.ItemError:
-        return []
+    return ana_items.readable_items(issues)[0] if issues.is_dir() else []
+
+
+def unreadable_items(root: Path) -> list[tuple[Path, str]]:
+    issues = root / ".ana" / "issues"
+    return ana_items.readable_items(issues)[1] if issues.is_dir() else []
+
+
+def report_unreadable_items(config: dict, project: str, root: Path, state: dict) -> list[tuple[Path, str]]:
+    """An item file that cannot be read is skipped, so it does not stop the project's other items. Each
+    one is logged and posted to the inbox once per file and error: again only when its error changes, or
+    after it was fixed and broke again. Returns the unreadable files."""
+    bad = unreadable_items(root)
+    known = state.setdefault("unreadableItems", {})
+    seen = known.get(project, {})
+    now_bad = {path.name: error for path, error in bad}
+    for path, error in bad:
+        if seen.get(path.name) == error:
+            continue
+        event = {"event": "item.unreadable", "project": project, "file": path.name, "error": error}
+        if config.get("inbox"):
+            event["inbox"] = post_entry(config, root, {
+                "title": f"{project}: item file {path.name} cannot be read; the autopilot skips it",
+                "summary": (f"{error}. The other items of {project} are still routed; this one is not, so no agent "
+                            f"works on it until the file is fixed."),
+                "detail": f"Item file: `{path}`\n\nCheck the project with `ana validate` in `{root}` after the fix.",
+                "priority": "normal", "source": {"kind": "file", "ref": str(path)},
+            })
+        log_event(config, event)
+    if now_bad:
+        known[project] = now_bad
+    else:
+        known.pop(project, None)
+    return bad
 
 
 def settle_items(config: dict, run: dict, meta: dict) -> None:
@@ -2067,6 +2095,7 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
             continue
         project_cap = int(settings.get("maxAgents", 1))
         if not dry_run:
+            report_unreadable_items(config, project, root, state)
             route_items(config, project, root, state)
         for agent in load_agents(project, root):
             if agent.problems:
@@ -2144,8 +2173,16 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
         if not running and not dry_run:
             seen.pop(agent.key, None)
         unassigned = " or unassigned" if agent.flag("takesUnassigned") else ""
-        return Decision(agent.key, "skip", f"no ready item assigned to it{unassigned}")
-    count = f"{len(waiting)} ready {'item' if len(waiting) == 1 else 'items'} assigned to it"
+        reason = f"no ready item assigned to it{unassigned}"
+        bad = unreadable_items(agent.root)
+        if bad:
+            reason += f"; skipped unreadable {', '.join(path.name for path, _ in bad)}"
+        return Decision(agent.key, "skip", reason)
+    noun = "item" if len(waiting) == 1 else "items"
+    if agent.flag("takesUnassigned"):
+        count = f"{len(waiting)} ready {noun} (assigned to it or unassigned)"
+    else:
+        count = f"{len(waiting)} ready {noun} assigned to it"
     if running:
         return Decision(agent.key, "wait", "its previous run is still going")
     fingerprint = items_fingerprint(waiting)

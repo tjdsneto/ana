@@ -200,6 +200,21 @@ def items(issues_dir: Path, old_ok: bool = False) -> list[tuple[Path, dict[str, 
     return [(path, read(path, old_ok)) for path in item_paths(issues_dir)]
 
 
+def readable_items(issues_dir: Path, old_ok: bool = False) -> tuple[list[tuple[Path, dict[str, str]]], list[tuple[Path, str]]]:
+    """Like `items`, but one file that cannot be read does not stop the rest: it is returned with the
+    reason in the second list. The daemon routes the readable ones and reports the others."""
+    good: list[tuple[Path, dict[str, str]]] = []
+    bad: list[tuple[Path, str]] = []
+    for path in item_paths(issues_dir):
+        try:
+            good.append((path, read(path, old_ok)))
+        except ItemError as err:
+            bad.append((path, err.message))
+        except (OSError, UnicodeDecodeError) as err:
+            bad.append((path, f"{path.name}: {err}"))
+    return good, bad
+
+
 def _link(path: Path) -> str:
     """The item's path as index.md links it."""
     return f"{CLOSED_DIR}/{path.name}" if path.parent.name == CLOSED_DIR else path.name

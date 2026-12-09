@@ -2825,6 +2825,67 @@ def test_ana_daemon_verbs() -> None:
         check("--allowedTools" not in core.engine_options(shipper), "devEnv Claude still got a positive allow-list")
 
 
+def test_unreadable_item_is_skipped_and_reported() -> None:
+    """One item file that cannot be read no longer stops its project: the other items still fire their
+    agent, the skipped file is named in the log, and the inbox hears about it once per file and error."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {
+            "worker": {"triggerAssigned": "true", "takesUnassigned": "true"},
+            "reviewer": {"triggerAssigned": "true"},
+        }, settings={"enabled": True, "maxAgents": 3})
+        issues = root / ".ana" / "issues"
+        (issues / "0001-good.md").write_text(core.ana_items.dump({"id": "0001", "title": "good", "state": "ready", "assignee": "worker"}, "\nnotes\n"))
+        (issues / "0002-unassigned.md").write_text(core.ana_items.dump({"id": "0002", "title": "free", "state": "ready"}, "\nnotes\n"))
+        bad = issues / "0003-broken.md"
+        bad.write_text(core.ana_items.dump({"id": "0003", "title": "broken", "state": "nonsense", "assignee": "worker"}, "\nnotes\n"))
+        posts = tmp / "posts.jsonl"
+        inbox = tmp / "fake-inbox"
+        inbox.write_text(
+            f"#!{sys.executable}\nimport json, sys\n"
+            f"open({str(posts)!r}, 'a').write(json.dumps({{'args': sys.argv[1:], 'request': json.loads(sys.stdin.read())}}) + '\\n')\n"
+            "print(json.dumps({'entry': 'ib-bad', 'state': 'open'}))\n"
+        )
+        inbox.chmod(0o755)
+        config = {**config, "inbox": [str(inbox)], "dispatchLog": str(tmp / "dispatch.jsonl")}
+
+        got = {d.agent: d for d in core.tick(config, core.empty_state(), registry, at(-1, "21:05"), dry_run=True)}
+        worker = got["proj/worker"]
+        check(worker.action == "fire", f"one unreadable file stopped the worker: {worker}")
+        check("2 ready items (assigned to it or unassigned)" in worker.reason, f"an unassigned-taking worker's reason is wrong: {worker.reason}")
+        reviewer = got["proj/reviewer"]
+        check(reviewer.action == "skip" and "skipped unreadable 0003-broken.md" in reviewer.reason,
+              f"the skip reason does not name the unreadable file: {reviewer.reason}")
+
+        state = core.empty_state()
+        for _ in range(3):
+            core.report_unreadable_items(config, "proj", root, state)
+        sent = [json.loads(line)["request"] for line in posts.read_text().splitlines()]
+        check(len(sent) == 1, f"the same bad file was posted more than once: {len(sent)}")
+        check("0003-broken.md" in sent[0]["title"] and "nonsense" in sent[0]["summary"] and "ana validate" in sent[0]["detail"],
+              f"the inbox post does not name the file, the error and the fix: {sent[0]}")
+        logged = [json.loads(line) for line in Path(config["dispatchLog"]).read_text().splitlines()]
+        events = [e for e in logged if e.get("event") == "item.unreadable"]
+        check(len(events) == 1 and events[0]["file"] == "0003-broken.md" and "nonsense" in events[0]["error"]
+              and events[0]["inbox"] == "ib-bad", f"the dispatch log does not name the skipped file once: {events}")
+
+        bad.write_text(core.ana_items.dump({"id": "0003", "title": "broken", "state": "other", "assignee": "worker"}, "\nnotes\n"))
+        core.report_unreadable_items(config, "proj", root, state)
+        check(len(posts.read_text().splitlines()) == 2, "a changed error was not posted again")
+
+        bad.write_text(core.ana_items.dump({"id": "0003", "title": "fixed", "state": "ready", "assignee": "worker"}, "\nnotes\n"))
+        core.report_unreadable_items(config, "proj", root, state)
+        check("proj" not in state["unreadableItems"], "a fixed file is still remembered as unreadable")
+        bad.write_text(core.ana_items.dump({"id": "0003", "title": "broken", "state": "other", "assignee": "worker"}, "\nnotes\n"))
+        core.report_unreadable_items(config, "proj", root, state)
+        check(len(posts.read_text().splitlines()) == 3, "a file that broke again after a fix was not posted again")
+
+        # The daemon's own tick does the reporting (not a dry run).
+        live = core.empty_state()
+        core.tick({**config, "defaultIntensity": "off", "schedule": []}, live, registry, at(0, "10:00"))
+        check(live.get("unreadableItems", {}).get("proj", {}).get("0003-broken.md"), "a live tick did not report the unreadable file")
+
+
 def test_service_python() -> None:
     """The login service runs on a Python 3.11+ (tomllib): an older one first on PATH is passed over,
     none at all refuses the install, and the plist's PATH starts at the chosen Python's folder."""
@@ -3368,6 +3429,7 @@ def main() -> None:
     test_dispatch_manual()
     test_dispatch_run_command()
     test_validate_command()
+    test_unreadable_item_is_skipped_and_reported()
     test_service_python()
     test_run_env_dotenv()
     print("ok: autopilot")
