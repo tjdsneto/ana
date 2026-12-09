@@ -94,20 +94,139 @@ export interface RunRecord {
 	lookedAt: string | null
 }
 
-// Usage from the engine's JSON result, as the daemon reads it at reap (autopilot_core.run_usage). Runs
-// reaped before the daemon recorded usage still carry it in output.json.
-export function usageFromOutput(runDir: string): Record<string, unknown> | null {
-	const out = readJson<Record<string, unknown> | null>(join(runDir, "output.json"), null)
-	if (!out || typeof out !== "object" || !out.usage) return null
-	const u = out.usage as Record<string, number | undefined>
+const isRecord = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === "object" && !Array.isArray(v))
+const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null)
+
+function extractCost(out: Record<string, unknown>, usage: Record<string, unknown>): number | null {
+	for (const candidate of [
+		out.total_cost_usd,
+		out.totalCostUsd,
+		out.cost_usd,
+		out.costUsd,
+		usage.total_cost_usd,
+		usage.cost_usd,
+		usage.costUsd,
+	]) {
+		const n = num(candidate)
+		if (n !== null) return n
+	}
+	if (isRecord(out.modelUsage)) {
+		let sum = 0
+		let found = false
+		for (const entry of Object.values(out.modelUsage)) {
+			if (!isRecord(entry)) continue
+			const c = num(entry.costUSD) ?? num(entry.costUsd) ?? num(entry.cost_usd)
+			if (c !== null) {
+				sum += c
+				found = true
+			}
+		}
+		if (found) return Math.round(sum * 1e9) / 1e9
+	}
+	return null
+}
+
+function usageDict(
+	usage: Record<string, unknown>,
+	out: Record<string, unknown>,
+	turns: number | null,
+	durationMs: number | null,
+): Record<string, unknown> {
+	const rawDuration =
+		num(out.duration_ms) ?? (num(out.duration_seconds) !== null ? Math.round(num(out.duration_seconds)! * 1000) : null)
 	return {
-		inputTokens: u.input_tokens ?? 0,
-		cacheCreationTokens: u.cache_creation_input_tokens ?? 0,
-		cacheReadTokens: u.cache_read_input_tokens ?? 0,
-		outputTokens: u.output_tokens ?? 0,
-		costUsd: out.total_cost_usd ?? null,
-		turns: out.num_turns ?? null,
-		durationMs: out.duration_ms ?? null,
+		inputTokens: num(usage.input_tokens) ?? num(usage.inputTokens) ?? 0,
+		cacheCreationTokens:
+			num(usage.cache_creation_input_tokens) ??
+			num(usage.cache_write_input_tokens) ??
+			num(usage.cacheWriteTokens) ??
+			0,
+		cacheReadTokens:
+			num(usage.cache_read_input_tokens) ??
+			num(usage.cached_input_tokens) ??
+			num(usage.cache_read_tokens) ??
+			num(usage.cacheReadTokens) ??
+			0,
+		outputTokens: num(usage.output_tokens) ?? num(usage.outputTokens) ?? 0,
+		costUsd: extractCost(out, usage),
+		turns: turns ?? num(out.num_turns) ?? num(out.turns) ?? null,
+		durationMs: durationMs ?? rawDuration,
+	}
+}
+
+function parseNdjsonUsage(text: string): Record<string, unknown> | null {
+	const rows: Record<string, unknown>[] = []
+	for (const line of text.split("\n")) {
+		const trimmed = line.trim()
+		if (!trimmed) continue
+		try {
+			const parsed = JSON.parse(trimmed) as unknown
+			if (isRecord(parsed)) rows.push(parsed)
+		} catch {
+			// skip non-JSON lines
+		}
+	}
+	if (rows.length === 0) return null
+
+	const isDsh = rows.some((r) => r.type === "session" || r.phase === "step_end" || r.phase === "turn_end")
+	if (isDsh) {
+		let dshTurns = 0
+		let lastRow: Record<string, unknown> | null = null
+		let dshCost: number | null = null
+		for (const row of rows) {
+			if (row.phase === "turn_end") dshTurns++
+			if (isRecord(row.usage)) lastRow = row
+			const c = extractCost(row, isRecord(row.usage) ? row.usage : {})
+			if (c !== null) dshCost = c
+		}
+		if (!lastRow && dshCost === null) return null
+		const u = lastRow && isRecord(lastRow.usage) ? lastRow.usage : {}
+		const result = usageDict(u, lastRow ?? {}, dshTurns || null, null)
+		if (dshCost !== null && result.costUsd == null) result.costUsd = dshCost
+		return result
+	}
+
+	let codexTurns = 0
+	let lastTurn: Record<string, unknown> | null = null
+	let resultRow: Record<string, unknown> | null = null
+	for (const row of rows) {
+		if (row.type === "turn.completed" && isRecord(row.usage)) {
+			codexTurns++
+			lastTurn = row
+		}
+		if (row.type === "result" && (isRecord(row.usage) || extractCost(row, {}) !== null)) {
+			resultRow = row
+		}
+	}
+	if (lastTurn && isRecord(lastTurn.usage)) return usageDict(lastTurn.usage, lastTurn, codexTurns, null)
+	if (resultRow) return usageDict(isRecord(resultRow.usage) ? resultRow.usage : {}, resultRow, null, null)
+	return null
+}
+
+function resumedBaselineCost(resumedDir: string): number | null {
+	const prior = readJson<RunMeta | null>(join(resumedDir, "meta.json"), null)
+	if (!prior?.usage) return null
+	return num(prior.usage.sessionCostUsd) ?? num(prior.usage.costUsd)
+}
+
+// Usage from the engine's JSON result, as the daemon reads it at reap (autopilot_core.run_usage). Runs
+// reaped before the daemon recorded usage, or with null costUsd / zeroed camelCase tokens, still carry it in output.json.
+export function usageFromOutput(runDir: string): Record<string, unknown> | null {
+	let text: string
+	try {
+		text = readFileSync(join(runDir, "output.json"), "utf8")
+	} catch {
+		return null
+	}
+	if (!text.trim()) return null
+	try {
+		const out = JSON.parse(text) as unknown
+		if (isRecord(out) && (isRecord(out.usage) || extractCost(out, {}) !== null)) {
+			return usageDict(isRecord(out.usage) ? out.usage : {}, out, null, null)
+		}
+		return null
+	} catch {
+		return parseNdjsonUsage(text)
 	}
 }
 
@@ -116,13 +235,42 @@ export function readRun(project: Project, name: string): RunRecord | null {
 	const runDir = join(project.path, ".ana", "runs", name)
 	const meta = readJson<RunMeta | null>(join(runDir, "meta.json"), null)
 	if (!meta) return null
-	if (!meta.usage) meta.usage = usageFromOutput(runDir)
+	const fromOut = usageFromOutput(runDir)
+	if (!meta.usage) {
+		meta.usage = fromOut
+	} else if (fromOut) {
+		const merged: Record<string, unknown> = { ...meta.usage }
+		if (num(merged.costUsd) === null && num(fromOut.costUsd) !== null) {
+			merged.costUsd = fromOut.costUsd
+		}
+		// Earlier Cursor runs recorded 0 for every token field because output.json uses camelCase keys.
+		const metaTokens =
+			(num(merged.inputTokens) ?? 0) +
+			(num(merged.cacheCreationTokens) ?? 0) +
+			(num(merged.cacheReadTokens) ?? 0) +
+			(num(merged.outputTokens) ?? 0)
+		const outTokens =
+			(num(fromOut.inputTokens) ?? 0) +
+			(num(fromOut.cacheCreationTokens) ?? 0) +
+			(num(fromOut.cacheReadTokens) ?? 0) +
+			(num(fromOut.outputTokens) ?? 0)
+		if (metaTokens === 0 && outTokens > 0) {
+			merged.inputTokens = fromOut.inputTokens
+			merged.cacheCreationTokens = fromOut.cacheCreationTokens
+			merged.cacheReadTokens = fromOut.cacheReadTokens
+			merged.outputTokens = fromOut.outputTokens
+		}
+		if (merged.turns == null && fromOut.turns != null) merged.turns = fromOut.turns
+		if (merged.durationMs == null && fromOut.durationMs != null) merged.durationMs = fromOut.durationMs
+		meta.usage = merged
+	}
 	// A question resumes the agent's session, whose reported cost is the session's running total; this run
 	// cost the difference from the run it resumed. Computed from both outputs, so older records are right too.
 	if (meta.resumedFrom && RUN_NAME_RE.test(meta.resumedFrom) && meta.usage) {
-		const total = usageFromOutput(runDir)?.costUsd
-		const before = usageFromOutput(join(project.path, ".ana", "runs", meta.resumedFrom))?.costUsd
-		if (typeof total === "number" && typeof before === "number") {
+		const total = num(fromOut?.costUsd) ?? num(meta.usage.sessionCostUsd)
+		const resumedDir = join(project.path, ".ana", "runs", meta.resumedFrom)
+		const before = num(usageFromOutput(resumedDir)?.costUsd) ?? resumedBaselineCost(resumedDir)
+		if (total !== null && before !== null) {
 			meta.usage = { ...meta.usage, costUsd: Math.round((total - before) * 1e6) / 1e6, sessionCostUsd: total }
 		}
 	}

@@ -82,6 +82,117 @@ describe("readRun", () => {
 		)
 		expect(resolveRunDir([p], join(p.path, ".ana"))).toBeNull()
 	})
+
+	it("backfills null costUsd and zeroed tokens from output.json across engines and resumed sessions", () => {
+		const p = project()
+		// 1. Null costUsd in meta.usage is filled from output.json total_cost_usd.
+		runDir(p, "20261201-100000-worker", {
+			"meta.json": JSON.stringify({
+				agent: "worker",
+				usage: { inputTokens: 10, outputTokens: 20, cacheReadTokens: 30, cacheCreationTokens: 0, costUsd: null, turns: 2 },
+			}),
+			exit_code: "0\n",
+			"report.md": "# Done\n",
+			"output.json": JSON.stringify({
+				result: "ok",
+				total_cost_usd: 1.42,
+				duration_ms: 4200,
+				usage: { input_tokens: 10, output_tokens: 20 },
+			}),
+		})
+		const backfilled = readRun(p, "20261201-100000-worker")
+		expect(backfilled?.outcome).toBe("finished")
+		expect(backfilled?.meta.usage).toMatchObject({ costUsd: 1.42, outputTokens: 20, turns: 2, durationMs: 4200 })
+
+		// 2. modelUsage sum fills costUsd when total_cost_usd is absent/null.
+		runDir(p, "20261201-110000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker", usage: { outputTokens: 50, costUsd: null } }),
+			exit_code: "0\n",
+			"report.md": "# Done\n",
+			"output.json": JSON.stringify({
+				result: "ok",
+				total_cost_usd: null,
+				modelUsage: { a: { costUSD: 0.25 }, b: { costUSD: 0.5 } },
+				usage: { output_tokens: 50 },
+			}),
+		})
+		expect(readRun(p, "20261201-110000-worker")?.meta.usage?.costUsd).toBe(0.75)
+
+		// 3. Cursor camelCase output: zeroed tokens in meta.json are backfilled, costUsd stays null.
+		runDir(p, "20261204-180714-worker", {
+			"meta.json": JSON.stringify({
+				agent: "worker",
+				engine: "cursor",
+				usage: { inputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0, outputTokens: 0, costUsd: null, turns: null, durationMs: 197200 },
+			}),
+			exit_code: "0\n",
+			"report.md": "# Done\n",
+			"output.json": JSON.stringify({
+				type: "result",
+				duration_ms: 197200,
+				usage: { inputTokens: 135748, outputTokens: 18307, cacheReadTokens: 3159552, cacheWriteTokens: 0 },
+			}),
+		})
+		expect(readRun(p, "20261204-180714-worker")?.meta.usage).toEqual({
+			inputTokens: 135748,
+			cacheCreationTokens: 0,
+			cacheReadTokens: 3159552,
+			outputTokens: 18307,
+			costUsd: null,
+			turns: null,
+			durationMs: 197200,
+		})
+
+		// 4. Codex NDJSON without dollar cost leaves costUsd null even when usage is absent from meta.json.
+		runDir(p, "20261204-190000-reviewer", {
+			"meta.json": JSON.stringify({ agent: "reviewer", engine: "codex" }),
+			exit_code: "0\n",
+			"report.md": "# Pass\n",
+			"output.json": [
+				JSON.stringify({ type: "thread.started", thread_id: "t1" }),
+				JSON.stringify({ type: "turn.completed", usage: { input_tokens: 300, cached_input_tokens: 100, output_tokens: 45 } }),
+			].join("\n"),
+		})
+		expect(readRun(p, "20261204-190000-reviewer")?.meta.usage).toEqual({
+			inputTokens: 300,
+			cacheCreationTokens: 0,
+			cacheReadTokens: 100,
+			outputTokens: 45,
+			costUsd: null,
+			turns: 1,
+			durationMs: null,
+		})
+
+		// 5. Resumed session with null costUsd in meta.usage computes delta when output.json records dollars,
+		//    and leaves costUsd null when dollars are missing.
+		runDir(p, "20261204-200000-project-manager", {
+			"meta.json": JSON.stringify({
+				agent: "project-manager",
+				trigger: "question from Tiago",
+				resumedFrom: "20261201-100000-worker",
+				usage: { outputTokens: 12, costUsd: null },
+			}),
+			exit_code: "0\n",
+			"output.json": JSON.stringify({ result: "ok", total_cost_usd: 1.95, usage: { output_tokens: 12 } }),
+		})
+		expect(readRun(p, "20261204-200000-project-manager")?.meta.usage).toMatchObject({
+			costUsd: 0.53,
+			sessionCostUsd: 1.95,
+			outputTokens: 12,
+		})
+
+		runDir(p, "20261204-201000-project-manager", {
+			"meta.json": JSON.stringify({
+				agent: "project-manager",
+				trigger: "question from Tiago",
+				resumedFrom: "20261204-190000-reviewer",
+				usage: { outputTokens: 8, costUsd: null },
+			}),
+			exit_code: "0\n",
+			"output.json": JSON.stringify({ result: "ok", usage: { output_tokens: 8 } }),
+		})
+		expect(readRun(p, "20261204-201000-project-manager")?.meta.usage?.costUsd).toBeNull()
+	})
 })
 
 describe("readAgents", () => {
