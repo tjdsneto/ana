@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { query, type LogEvent } from "../api"
-import { ActionBadge, clock, cost, href, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
+import { ActionBadge, clock, cost, costTitle, href, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
 import type { Outcome } from "../api"
 
 const EVENTS = ["decision", "run.start", "run.end", "intensity"]
@@ -23,7 +23,7 @@ function Describe({ e }: { e: LogEvent }) {
 			return <span>Started {link} <span className="muted">{String(d.trigger ?? "")}</span></span>
 		case "run.end": {
 			const usage = (e.runUsage ?? d.usage) as { costUsd?: number } | null
-			return <span><OutcomeBadge outcome={String(d.outcome) as Outcome} /> {link} <span className="muted num">exit {String(d.exitCode ?? "—")} · {cost(usage?.costUsd)}</span></span>
+			return <span><OutcomeBadge outcome={String(d.outcome) as Outcome} /> {link} <span className="muted num" title={costTitle(usage?.costUsd)}>exit {String(d.exitCode ?? "—")} · {cost(usage?.costUsd)}</span></span>
 		}
 		default:
 			return <span>{e.event}</span>

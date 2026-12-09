@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { query, type Outcome, type RunRow } from "../api"
-import { clock, cost, duration, href, OutcomeBadge, Problem, Skeleton, tokens, useData } from "../lib"
+import { clock, cost, costTitle, duration, href, OutcomeBadge, Problem, Skeleton, tokens, useData } from "../lib"
 
 const OUTCOMES: Outcome[] = ["running", "finished", "failed", "lost"]
 
@@ -81,7 +81,7 @@ export function Runs() {
 								<td data-label="Outcome"><OutcomeBadge outcome={r.outcome} /></td>
 								<td className="num right nowrap" data-label="Duration">{duration(r.started, r.ended)}</td>
 								<td className="num right" data-label="Tokens out">{tokens(r.usage?.outputTokens)}</td>
-								<td className="num right" data-label="Cost">{cost(r.usage?.costUsd)}</td>
+								<td className="num right" data-label="Cost" title={costTitle(r.usage?.costUsd)}>{cost(r.usage?.costUsd)}</td>
 							</tr>
 						))}
 					</tbody>

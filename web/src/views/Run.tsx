@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { INBOX_URL, type RunDetail } from "../api"
-import { clock, cost, duration, href, Markdown, OutcomeBadge, Problem, Skeleton, tokens, useData } from "../lib"
+import { clock, cost, costTitle, duration, href, Markdown, OutcomeBadge, Problem, Skeleton, tokens, useData } from "../lib"
 
 function Copy({ text, label }: { text: string; label: string }) {
 	const [done, setDone] = useState(false)
@@ -47,7 +47,13 @@ export function Run({ project, name }: { project: string; name: string }) {
 
 			<dl className="facts facts-wide">
 				<div><dt>Duration</dt><dd className="num">{duration(m.started, m.ended)}</dd></div>
-				<div><dt>Cost</dt><dd className="num">{cost(u?.costUsd)}</dd></div>
+				<div>
+					<dt>Cost</dt>
+					<dd className="num" title={costTitle(u?.costUsd)}>
+						{cost(u?.costUsd)}
+						{u && u.costUsd == null && <span className="muted"> (not reported)</span>}
+					</dd>
+				</div>
 				<div><dt>Turns</dt><dd className="num">{u?.turns ?? "—"}</dd></div>
 				<div><dt>Tokens</dt><dd className="num">{u ? `${tokens(u.outputTokens)} out · ${tokens(u.cacheReadTokens)} cached in` : "—"}</dd></div>
 				<div><dt>Model</dt><dd className="mono">{m.model ?? "default"}</dd></div>

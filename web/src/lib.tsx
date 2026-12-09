@@ -108,6 +108,8 @@ export function duration(start: string | null | undefined, end: string | null | 
 }
 
 export const cost = (usd: number | null | undefined): string => (usd == null ? "—" : `$${usd.toFixed(2)}`)
+export const costTitle = (usd: number | null | undefined): string | undefined =>
+	usd == null ? "Cost not reported by this engine (unknown, not free)" : undefined
 
 export function tokens(n: number | undefined): string {
 	if (n == null) return "—"

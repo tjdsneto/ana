@@ -1,6 +1,6 @@
 import type { Now as NowData, RunRow } from "../api"
 import { post } from "../api"
-import { ago, clock, cost, duration, href, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
+import { ago, clock, cost, costTitle, duration, href, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
 import { useState } from "react"
 
 const DAY_LABELS: Record<string, string> = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sun: "Sun" }
@@ -139,7 +139,7 @@ export function LookList({ runs, onLook }: { runs: RunRow[]; onLook: (run: RunRo
 						</span>
 						<span className="row-side">
 							<OutcomeBadge outcome={r.outcome} />
-							<span className="num muted">{cost(r.usage?.costUsd)}</span>
+							<span className="num muted" title={costTitle(r.usage?.costUsd)}>{cost(r.usage?.costUsd)}</span>
 						</span>
 					</a>
 					<button type="button" className="button-quiet" onClick={() => onLook(r)}>
@@ -165,7 +165,7 @@ export function RunList({ runs }: { runs: RunRow[] }) {
 						</span>
 						<span className="row-side">
 							<OutcomeBadge outcome={r.outcome} />
-							<span className="num muted">{cost(r.usage?.costUsd)}</span>
+							<span className="num muted" title={costTitle(r.usage?.costUsd)}>{cost(r.usage?.costUsd)}</span>
 						</span>
 					</a>
 				</li>

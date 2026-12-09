@@ -152,7 +152,13 @@ This setup needs a web app of its own: the place to see what the daemon is doing
 
 - **The dispatch log** (`autopilot/state/dispatch.jsonl`, owned by the daemon): one line per tick decision and per run start and end, with time, project, agent, action, reason, trigger, and the run folder. It replaces reading `daemon.log`, which is text and leaves out `wait` decisions.
 - **The run record** stays in the project (`.ana/runs/<stamp>-<agent>/`), as the project owns its state: prompt, meta (engine, model, session id, pid, trigger, start, end, exit code, inbox entry), output, stderr and the agent's report. The dispatch log points at it; it does not copy it.
-- **Usage per run** comes from the engine's output (Claude's JSON result carries tokens, cost and turns). Recording it in `meta.json` at reap is what later feeds the budget (O4).
+- **Usage per run** comes from the engine's output and is recorded in `meta.json` at reap (later feeding the budget, O4). Which engines report dollar cost vs tokens only:
+  - **`claude` and `deepseek`** (`claude -p --output-format json`): report session `total_cost_usd` (and per-model `modelUsage.*.costUSD`), tokens, turns, and duration.
+  - **`cursor`** (`agent --print --output-format json`): reports camelCase token counts (`inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`) and `duration_ms`, with no dollar cost (`costUsd` stays `null`).
+  - **`codex`** (`codex exec --json` NDJSON): reports `turn.completed` token counts (`input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`), with no dollar cost (`costUsd` stays `null`).
+  - **`agy`** (`agy --output-format json --print`): reports token counts (`input_tokens`, `output_tokens`, `cache_read_tokens`), `num_turns`, and `duration_seconds`, with no dollar cost (`costUsd` stays `null`).
+  - **`dsh`** (`dsh --profile headless --json` NDJSON): reports `step_end` camelCase token counts and `turn_end` counts, with no dollar cost (`costUsd` stays `null`).
+  - When `meta.usage` has `costUsd: null` (or zeroed camelCase tokens from older reaps) while `output.json` contains a recorded dollar amount or tokens, `readRun` fills them from `output.json`. When no engine-recorded cost exists (non-Claude engines, or runs killed/failed before writing output), `costUsd` stays `null` and the UI displays `—` (meaning unknown, not free).
 
 **What it shows:**
 
