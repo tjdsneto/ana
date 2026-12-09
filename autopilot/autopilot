@@ -70,7 +70,8 @@ def print_decisions(decisions) -> None:
 
 
 def cmd_tick(args, config, state) -> int:
-    decisions = core.tick(config, state, args.registry, datetime.now(), dry_run=args.dry_run)
+    validate_out = None if core.validate_path(config) else args.state.parent / "validate.json"
+    decisions = core.tick(config, state, args.registry, datetime.now(), dry_run=args.dry_run, validate_out=validate_out)
     print_decisions(decisions)
     if not args.dry_run:
         core.save_json(args.state, state)
@@ -98,7 +99,8 @@ def cmd_daemon(args, config, state) -> int:
         try:
             config = core.load_json(args.config, {})
             state = core.load_json(args.state, core.empty_state())
-            decisions = core.tick(config, state, args.registry, datetime.now())
+            validate_out = None if core.validate_path(config) else args.state.parent / "validate.json"
+            decisions = core.tick(config, state, args.registry, datetime.now(), validate_out=validate_out)
             core.save_json(args.state, state)
             for d in decisions:
                 if d.action != "wait":

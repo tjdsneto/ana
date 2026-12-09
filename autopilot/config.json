@@ -63,5 +63,6 @@
     "agt",
     "inbox"
   ],
-  "dispatchLog": "state/dispatch.jsonl"
+  "dispatchLog": "state/dispatch.jsonl",
+  "validateFile": "state/validate.json"
 }
