@@ -3,19 +3,33 @@ import { post } from "../api"
 import { ago, clock, cost, duration, href, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
 import { useState } from "react"
 
-const DAY_MS = 86_400_000
+const DAY_LABELS: Record<string, string> = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sun: "Sun" }
+
+function formatIntensityReason(reason: string | null): string {
+	if (!reason) return "schedule"
+	if (reason === "schedule default") return reason
+	const match = /^schedule (\S+) (\d{2}:\d{2})-(\d{2}:\d{2})$/.exec(reason)
+	if (!match) return reason
+	const [, daysSpec, from, to] = match
+	const days =
+		daysSpec === "*"
+			? "daily"
+			: daysSpec!
+					.split(",")
+					.map((part) => part.split("-").map((d) => DAY_LABELS[d.toLowerCase()] ?? d).join("–"))
+					.join(", ")
+	return `schedule ${days} ${from}–${to}`
+}
 
 export function Now() {
 	const now = useData<NowData>("/api/now")
-	const runs = useData<RunRow[]>("/api/runs?limit=100")
+	const runs = useData<RunRow[]>("/api/runs?limit=8")
 	const [hidden, setHidden] = useState<string[]>([])
 	const [lookError, setLookError] = useState<string | null>(null)
-	if (now.error) return <Problem error={now.error} />
+	if (now.error || runs.error) return <Problem error={now.error ?? runs.error ?? "unknown error"} />
 	if (!now.data || !runs.data) return <Skeleton rows={6} />
 
-	const recent = runs.data.filter((r) => r.started && Date.now() - new Date(r.started).getTime() < DAY_MS)
-	const spent = recent.reduce((sum, r) => sum + (r.usage?.costUsd ?? 0), 0)
-	const { intensity, override, slots, slotsUsed, running, needsLook } = now.data
+	const { intensity, intensityReason, override, slots, slotsUsed, last24h, running, needsLook } = now.data
 	const bad = needsLook.filter((r) => !hidden.includes(r.run_dir))
 
 	async function look(dirs: string[]): Promise<void> {
@@ -34,9 +48,9 @@ export function Now() {
 			<section className={`verdict ${bad.length ? "verdict-bad" : "verdict-ok"}`} aria-live="polite">
 				<h1>{bad.length ? `${bad.length} ${bad.length === 1 ? "run needs" : "runs need"} a look` : "All clear"}</h1>
 				<p>
-					{recent.length === 0
+					{last24h.runs === 0
 						? "Nothing ran in the last 24 hours."
-						: `${recent.length} ${recent.length === 1 ? "run" : "runs"} in the last 24 hours, ${cost(spent)} spent.`}{" "}
+						: `${last24h.runs} ${last24h.runs === 1 ? "run" : "runs"} in the last 24 hours, ${cost(last24h.costUsd)} spent.`}{" "}
 					{running.length ? `${running.length} running now.` : "Nothing running now."}
 				</p>
 			</section>
@@ -46,7 +60,11 @@ export function Now() {
 					<dt>Intensity</dt>
 					<dd>
 						<span className={`intensity intensity-${intensity ?? "unknown"}`}>{intensity ?? "unknown"}</span>
-						{override ? <span className="muted"> · manual{override.until ? ` until ${clock(override.until)}` : ""}</span> : <span className="muted"> · schedule</span>}
+						{override ? (
+							<span className="muted"> · manual{override.until ? ` until ${clock(override.until)}` : ""}</span>
+						) : (
+							<span className="muted"> · {formatIntensityReason(intensityReason)}</span>
+						)}
 					</dd>
 				</div>
 				<div>
