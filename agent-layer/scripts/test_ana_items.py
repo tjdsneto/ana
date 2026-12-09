@@ -730,6 +730,65 @@ def test_migrate_in_place_plain_heading() -> None:
         check(len(list((root / "tmp").glob("issues-backup-*"))) == 1, "in-place run made no backup")
 
 
+def test_close_changelog_reminder() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        changelog = root / ".ana" / "changelog.md"
+
+        def close_cli(item_id: str, *extra: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, str(BIN / "ana"), "issue", "close", item_id, *extra, "--dir", str(root)],
+                capture_output=True, text=True,
+            )
+
+        # 1. Completed item with ## Changelog and no changelog.md yet -> prints reminder.
+        (issues / "0001-one.md").write_text(ana_items.dump(
+            {"id": "0001", "title": "One", "state": "ready"},
+            "\n# One\n\n## Changelog\n\nPlain summary for Tiago.\n\n## Log\n\n- 2026-12-09 — x\n",
+        ))
+        out = close_cli("0001")
+        check(out.returncode == 0, f"cli close failed: {out.stderr}")
+        check("0001" in out.stderr and "changelog.md" in out.stderr and "Plain summary for Tiago." in out.stderr,
+              f"missing changelog reminder on stderr: {out.stderr!r}")
+
+        # 2. Completed item with ## Changelog when changelog.md exists without it -> prints reminder.
+        changelog.write_text("## 2026-W50\n\n- **2026-12-09** — Already listed. (0099)\n")
+        (issues / "0002-two.md").write_text(ana_items.dump(
+            {"id": "0002", "title": "Two", "state": "ready"},
+            "\n## Changelog\n\nSecond change.\n",
+        ))
+        out = close_cli("0002")
+        check(out.returncode == 0 and "0002" in out.stderr and "Second change." in out.stderr,
+              f"missing reminder when item absent from changelog.md: {out.stderr!r}")
+
+        # 3. Completed item already listed in changelog.md -> no reminder.
+        changelog.write_text("## 2026-W50\n\n- **2026-12-09** — Already there. (0003)\n")
+        (issues / "0003-three.md").write_text(ana_items.dump(
+            {"id": "0003", "title": "Three", "state": "ready"},
+            "\n## Changelog\n\nAlready there.\n",
+        ))
+        out = close_cli("0003")
+        check(out.returncode == 0 and out.stderr == "", f"unexpected reminder when listed: {out.stderr!r}")
+
+        # 4. Completed item without ## Changelog -> no reminder.
+        (issues / "0004-four.md").write_text(ana_items.dump(
+            {"id": "0004", "title": "Four", "state": "ready"},
+            "\nNo changelog section.\n",
+        ))
+        out = close_cli("0004")
+        check(out.returncode == 0 and out.stderr == "", f"unexpected reminder without section: {out.stderr!r}")
+
+        # 5. Discarded or deferred item with ## Changelog -> no reminder.
+        (issues / "0005-five.md").write_text(ana_items.dump(
+            {"id": "0005", "title": "Five", "state": "ready"},
+            "\n## Changelog\n\nNever shipped.\n",
+        ))
+        out = close_cli("0005", "--as", "discarded")
+        check(out.returncode == 0 and out.stderr == "", f"unexpected reminder on discarded close: {out.stderr!r}")
+
+
 def main() -> None:
     test_ship_mode()
     test_review_mode()
@@ -752,6 +811,7 @@ def main() -> None:
     test_move_closed()
     test_migrate_apply()
     test_migrate_in_place_plain_heading()
+    test_close_changelog_reminder()
     print("ok: ana items")
 
 

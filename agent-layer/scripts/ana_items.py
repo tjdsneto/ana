@@ -398,6 +398,45 @@ def close_item(issues_dir: Path, item_id: str, closed_as: str = "completed") -> 
     return closed
 
 
+CHANGELOG_HEADING_RE = re.compile(r"^##\s+Changelog\s*$", re.MULTILINE)
+
+
+def changelog_entry(body: str) -> str | None:
+    """The item's `## Changelog` text as a single line, or None when absent or empty."""
+    match = CHANGELOG_HEADING_RE.search(body or "")
+    if not match:
+        return None
+    rest = (body or "")[match.end():]
+    cut = re.search(r"^##\s+(?!#)", rest, re.MULTILINE)
+    section = rest[:cut.start()] if cut else rest
+    section = re.sub(r"<!--.*?-->", "", section, flags=re.DOTALL)
+    lines = [line.strip() for line in section.splitlines() if line.strip()]
+    return " ".join(lines) if lines else None
+
+
+def changelog_lists_item(changelog_text: str, item_id: str) -> bool:
+    """True when `.ana/changelog.md` already has a bullet ending with `(<item_id>)`."""
+    return bool(re.search(rf"^\s*-\s+.*\({re.escape(item_id)}\)\s*$", changelog_text, re.MULTILINE))
+
+
+def changelog_reminder(issues_dir: Path, closed_path: Path, closed_as: str = "completed") -> str | None:
+    """Reminder when a completed item carries `## Changelog` that `.ana/changelog.md` does not list yet."""
+    if closed_as != "completed":
+        return None
+    meta, body = parse(closed_path.read_text())
+    entry = changelog_entry(body)
+    if not entry:
+        return None
+    item_id = meta.get("id") or FILE_PREFIX_RE.sub("", closed_path.name)[:4]
+    changelog_path = issues_dir.parent / "changelog.md"
+    if changelog_path.is_file() and changelog_lists_item(changelog_path.read_text(), item_id):
+        return None
+    return (
+        f"reminder: {item_id} has a ## Changelog section not yet in {changelog_path.name}; "
+        f"append `- **YYYY-MM-DD** — {entry} ({item_id})` under its ISO week (## YYYY-Www)"
+    )
+
+
 def move_closed(issues_dir: Path, dry: bool = False) -> list[str]:
     """Move each `closed-NNNN-….md` left in the issues folder to `closed/NNNN-….md`, then regenerate an
     existing index so its links follow. Returns what it did, or with `dry` what it would do. A file whose
