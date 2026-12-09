@@ -2886,6 +2886,67 @@ def test_unreadable_item_is_skipped_and_reported() -> None:
         check(live.get("unreadableItems", {}).get("proj", {}).get("0003-broken.md"), "a live tick did not report the unreadable file")
 
 
+def test_dependency_gate() -> None:
+    """An agent with waitsForDependencies (the shipper) is not started for an item whose dependsOn has not
+    shipped, and is on the first tick after it has; other agents are not held; a dependency that will never
+    ship is named in the skip reason and by `ana validate`."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {
+            "shipper": {"triggerAssigned": "true", "waitsForDependencies": "true"},
+            "worker": {"triggerAssigned": "true"},
+        }, settings={"enabled": True, "maxAgents": 3})
+        issues = root / ".ana" / "issues"
+
+        def item(slug: str, **meta) -> Path:
+            path = issues / f"{meta['id']}-{slug}.md"
+            path.write_text(core.ana_items.dump({"title": slug, **meta}, "\nnotes\n"))
+            return path
+
+        def decide() -> dict:
+            return {d.agent: d for d in core.tick(config, core.empty_state(), registry, at(-1, "21:05"), dry_run=True)}
+
+        check(not core.find_agent(registry, "proj", "shipper").problems, "waitsForDependencies is an unknown agent key")
+        base = item("base", id="0070", state="in-progress", assignee="worker")
+        item("top", id="0071", state="ready", assignee="shipper", dependsOn="0070")
+        got = decide()
+        check(got["proj/shipper"].action == "skip" and "0071 waits on 0070" in got["proj/shipper"].reason,
+              f"the shipper was not held on an unshipped dependency: {got['proj/shipper']}")
+        try:
+            core.pinned_items(core.find_agent(registry, "proj", "shipper"), "0071")
+            fail("ana run --issue pinned an item held on its dependency")
+        except core.AutopilotError as error:
+            check("0071 waits on 0070" in str(error), f"--issue refusal does not name the dependency: {error}")
+
+        core.ana_items.close_item(issues, "0070")
+        got = decide()
+        check(got["proj/shipper"].action == "fire", f"the shipper did not fire once the dependency shipped: {got['proj/shipper']}")
+
+        # Not every agent waits: the worker is started for an item on top of an unshipped dependency.
+        item("other-base", id="0080", state="ready", assignee="worker")
+        item("other-top", id="0081", state="ready", assignee="worker", dependsOn="0080")
+        got = decide()
+        check(got["proj/worker"].action == "fire" and "2 ready items" in got["proj/worker"].reason,
+              f"an agent without the flag was held by dependsOn: {got['proj/worker']}")
+
+        # A dependency that will never ship: discarded, or no such item.
+        item("dead", id="0090", state="ready", assignee="worker")
+        core.ana_items.close_item(issues, "0090", closed_as="discarded")
+        item("on-dead", id="0091", state="ready", assignee="shipper", dependsOn="0090")
+        item("on-missing", id="0092", state="ready", assignee="shipper", dependsOn="0099")
+        held = {}
+        core.agent_waiting(core.find_agent(registry, "proj", "shipper"), held=held)
+        reasons = sorted(held.values())
+        check(any("0090 (closed as discarded), which will not ship" in r for r in reasons), f"a discarded dependency is not named: {reasons}")
+        check(any("0099 (has no file), which will not ship" in r for r in reasons), f"a missing dependency is not named: {reasons}")
+        out = subprocess.run([sys.executable, str(HERE.parent / "cli" / "ana"), "validate", "--json", "--dir", str(root)],
+                             capture_output=True, text=True, timeout=30)
+        problems = [p["message"] for p in json.loads(out.stdout)["problems"]]
+        check(any("0091 depends on 0090 (closed as discarded), which will not ship" in m for m in problems),
+              f"ana validate does not report the discarded dependency: {problems}")
+        check(any("dependsOn 0099 has no file" in m for m in problems), f"ana validate does not report the missing dependency: {problems}")
+
+
 def test_service_python() -> None:
     """The login service runs on a Python 3.11+ (tomllib): an older one first on PATH is passed over,
     none at all refuses the install, and the plist's PATH starts at the chosen Python's folder."""
@@ -3430,6 +3491,7 @@ def main() -> None:
     test_dispatch_run_command()
     test_validate_command()
     test_unreadable_item_is_skipped_and_reported()
+    test_dependency_gate()
     test_service_python()
     test_run_env_dotenv()
     print("ok: autopilot")

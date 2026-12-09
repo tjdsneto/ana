@@ -898,18 +898,7 @@ def cmd_dispatch_run(args) -> int:
 
 
 def _id_list(value: str | None) -> list[str]:
-    """The ids a reference field names, whether comma-separated or a JSON array (`["0207", "0211"]`)."""
-    raw = (value or "").strip()
-    if not raw:
-        return []
-    if raw.startswith("[") and raw.endswith("]"):
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            data = None
-        if isinstance(data, list):
-            return [str(item).strip() for item in data if str(item).strip()]
-    return [part.strip() for part in raw.split(",") if part.strip()]
+    return ana_items.id_list(value)
 
 
 def _validate_settings(root: Path, problems: list) -> None:
@@ -973,6 +962,7 @@ def _validate_issues(root: Path, agent_names: set[str], problems: list) -> None:
         ids.add(meta["id"])
     for item_id, names in ana_items.duplicate_ids(issues).items():
         problems.append({"area": "issues", "ref": item_id, "message": f"duplicate id used by {', '.join(names)}"})
+    by_id = {meta["id"]: meta for _, meta, err in entries if err is None and meta is not None}
     parts: dict[str, list[dict]] = {}
     for path, meta, err in entries:
         if err is not None or meta is None:
@@ -984,6 +974,11 @@ def _validate_issues(root: Path, agent_names: set[str], problems: list) -> None:
             for dep in _id_list(meta.get(ref_key)):
                 if dep not in ids:
                     problems.append({"area": "issues", "ref": meta["id"], "message": f"{ref_key} {dep} has no file"})
+        if meta["state"] != "done":
+            # A dependency that closed other than completed never ships: the shipper would wait on it forever.
+            never = [(dep, why) for dep, why in ana_items.unshipped_dependencies(meta, by_id) if why not in ("open", "missing")]
+            if never:
+                problems.append({"area": "issues", "ref": meta["id"], "message": ana_items.dependency_reason(meta["id"], never)})
         if meta.get("assignee") and meta["assignee"] not in agent_names and meta["assignee"] != ana_items.HUMAN:
             problems.append({"area": "issues", "ref": meta["id"],
                              "message": f"assignee {meta['assignee']!r} is not an agent here"})

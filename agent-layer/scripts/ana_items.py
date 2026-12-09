@@ -200,6 +200,49 @@ def items(issues_dir: Path, old_ok: bool = False) -> list[tuple[Path, dict[str, 
     return [(path, read(path, old_ok)) for path in item_paths(issues_dir)]
 
 
+def id_list(value: str | None) -> list[str]:
+    """The ids a reference field names, whether comma-separated or a JSON array (`["0207", "0211"]`)."""
+    raw = (value or "").strip()
+    if not raw:
+        return []
+    if raw.startswith("[") and raw.endswith("]"):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+        if isinstance(data, list):
+            return [str(item).strip() for item in data if str(item).strip()]
+    return [part.strip().strip("\"'") for part in raw.split(",") if part.strip().strip("\"'")]
+
+
+def unshipped_dependencies(meta: dict[str, str], by_id: dict[str, dict[str, str]]) -> list[tuple[str, str]]:
+    """The items named in `dependsOn` that have not shipped, each with why: `open` (it may still ship),
+    `missing` (no such item), or how it closed when that was not as completed (it never will). `by_id`
+    holds every item, closed ones included."""
+    held = []
+    for dep in id_list(meta.get("dependsOn")):
+        other = by_id.get(dep)
+        if other is None:
+            held.append((dep, "missing"))
+        elif other.get("state") != "done":
+            held.append((dep, "open"))
+        elif (other.get("closedAs") or "completed") != "completed":
+            held.append((dep, other["closedAs"]))
+    return held
+
+
+def dependency_reason(item: str, held: list[tuple[str, str]]) -> str:
+    """One line for the log or a problem list: what an item waits on, and what will never ship."""
+    waits = [dep for dep, why in held if why == "open"]
+    never = [f"{dep} ({'has no file' if why == 'missing' else 'closed as ' + why})" for dep, why in held if why != "open"]
+    parts = []
+    if waits:
+        parts.append(f"{item} waits on {', '.join(waits)}")
+    if never:
+        parts.append(f"{item} depends on {', '.join(never)}, which will not ship")
+    return "; ".join(parts)
+
+
 def readable_items(issues_dir: Path, old_ok: bool = False) -> tuple[list[tuple[Path, dict[str, str]]], list[tuple[Path, str]]]:
     """Like `items`, but one file that cannot be read does not stop the rest: it is returned with the
     reason in the second list. The daemon routes the readable ones and reports the others."""

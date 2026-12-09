@@ -158,7 +158,7 @@ def registry_projects(registry: Path) -> list[tuple[str, Path]]:
 # written for a newer daemon (say, a gate this one does not know) must not run with the gate dropped.
 AGENT_KEYS = {
     "name", "description", "enabled", "essential", "engine", "model", "fallbacks", "allowedTools", "editClaudeFolders",
-    "devEnv", "mayMerge", "triggerSchedule", "triggerAssigned", "takesUnassigned", "retries",
+    "devEnv", "mayMerge", "triggerSchedule", "triggerAssigned", "takesUnassigned", "waitsForDependencies", "retries",
 }
 
 # The routing keys from before the ready + assignee model (0052), no longer read (0058). An agent file that
@@ -440,11 +440,33 @@ def waiting_items(root: Path, agent: str, assigned_only: bool = True, now: datet
     ]
 
 
-def agent_waiting(agent: "Agent", now: datetime | None = None) -> list[Path]:
+def dependency_held(root: Path, paths: list[Path]) -> dict[Path, str]:
+    """The items among `paths` whose `dependsOn` has not shipped, each with the reason for the log."""
+    readable, _ = ana_items.readable_items(root / ".ana" / "issues")
+    by_id = {meta["id"]: meta for _, meta in readable}
+    metas = dict(readable)
+    held = {}
+    for path in paths:
+        meta = metas.get(path)
+        deps = ana_items.unshipped_dependencies(meta, by_id) if meta else []
+        if deps:
+            held[path] = ana_items.dependency_reason(meta["id"], deps)
+    return held
+
+
+def agent_waiting(agent: "Agent", now: datetime | None = None, held: dict | None = None) -> list[Path]:
     """The items an item-triggered agent is started for: the ready ones assigned to it, and with
     `takesUnassigned` the unassigned ones too. No agent is started for an item assigned to `human` or
-    `interactive-session`."""
-    return waiting_items(agent.root, agent.name, assigned_only=not agent.flag("takesUnassigned"), now=now)
+    `interactive-session`. With `waitsForDependencies` (the shipper), an item whose `dependsOn` has not
+    all shipped is left out until it has: the daemon holds that wait, so no run is spent finding it out.
+    Those left out are added to `held` with the reason."""
+    waiting = waiting_items(agent.root, agent.name, assigned_only=not agent.flag("takesUnassigned"), now=now)
+    if agent.flag("waitsForDependencies"):
+        blocked = dependency_held(agent.root, waiting)
+        if held is not None:
+            held.update(blocked)
+        waiting = [path for path in waiting if path not in blocked]
+    return waiting
 
 
 def item_id(path: Path) -> str:
@@ -482,7 +504,10 @@ def pinned_items(agent: Agent, issue_id: str, now: datetime | None = None) -> li
         raise AutopilotError(f"{agent.key} is not item-triggered; --issue needs triggerAssigned")
     if dispatch_deferred(meta, now):
         raise AutopilotError(f"--issue {iid}: dispatchAfter is still in the future")
-    if path not in agent_waiting(agent, now):
+    held: dict = {}
+    if path not in agent_waiting(agent, now, held):
+        if path in held:
+            raise AutopilotError(f"--issue {iid}: {held[path]}")
         whose = f"assigned to {agent.name}" + (" or unassigned" if agent.flag("takesUnassigned") else "")
         raise AutopilotError(f"--issue {iid}: not waiting for {agent.name} (it is {meta['state']} for "
                              f"{meta.get('assignee') or 'nobody'}; it needs to be ready, {whose})")
@@ -2164,7 +2189,8 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
     after `retryAfterMinutes` (config, default 15) and twice as long each time after that. Its
     `triggerSchedule`, if it has one, is its own and is left to the caller.
     """
-    waiting = agent_waiting(agent, now)
+    held: dict = {}
+    waiting = agent_waiting(agent, now, held)
     seen = state.setdefault("lastItems", {})
     running = any(r["project"] == agent.project and r["agent"] == agent.name for r in state.get("running", []))
     if not waiting:
@@ -2174,6 +2200,8 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
             seen.pop(agent.key, None)
         unassigned = " or unassigned" if agent.flag("takesUnassigned") else ""
         reason = f"no ready item assigned to it{unassigned}"
+        if held:
+            reason = f"no ready item it can take: {'; '.join(held[p] for p in sorted(held))}"
         bad = unreadable_items(agent.root)
         if bad:
             reason += f"; skipped unreadable {', '.join(path.name for path, _ in bad)}"
