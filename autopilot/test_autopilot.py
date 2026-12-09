@@ -2882,6 +2882,29 @@ def test_service_python() -> None:
         check("sys.version_info < (3, 11)" in script.read_text(), f"{name} lost its Python version guard")
 
 
+def test_run_env_dotenv() -> None:
+    """A run's environment carries ana's .env; the daemon's own environment wins."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        _, registry, _ = make_world(tmp, {"worker": {}})
+        worker = core.find_agent(registry, "proj", "worker")
+        dotenv = tmp / ".env"
+        dotenv.write_text("# secrets\nDEEPSEEK_API_KEY=sk-from-file\nexport QUOTED='a b'\nANA_TEST_SET=file\nnot a line\n")
+        check(core.read_dotenv(dotenv) == {"DEEPSEEK_API_KEY": "sk-from-file", "QUOTED": "a b", "ANA_TEST_SET": "file"},
+              f"read_dotenv: {core.read_dotenv(dotenv)}")
+        check(core.read_dotenv(tmp / "missing") == {}, "a missing .env is not empty")
+        saved = core.DOTENV
+        core.DOTENV = dotenv
+        os.environ["ANA_TEST_SET"] = "daemon"
+        try:
+            env = core.guard_env(worker)
+        finally:
+            core.DOTENV = saved
+            os.environ.pop("ANA_TEST_SET", None)
+        check(env.get("DEEPSEEK_API_KEY") == "sk-from-file", "the run did not get the .env key")
+        check(env.get("ANA_TEST_SET") == "daemon", "the .env overrode the daemon's own environment")
+
+
 def test_cli() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -3331,6 +3354,7 @@ def main() -> None:
     test_dispatch_run_command()
     test_validate_command()
     test_service_python()
+    test_run_env_dotenv()
     print("ok: autopilot")
 
 

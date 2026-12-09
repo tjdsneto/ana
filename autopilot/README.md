@@ -146,6 +146,8 @@ Budget logic that reads live token usage, file watching (each tick rescans inste
 
 The daemon and `ana` need Python 3.11 or later (`tomllib`). Install writes the first Python that passes that check, preferring `/opt/homebrew/bin/python3`, and puts its folder first on the plist PATH, so a run's `python3` is the same interpreter. It refuses when it finds none, and it starts the daemon's program once on that interpreter before touching the running service, so a broken install fails at install time. On an older Python, `ana` and `autopilot` exit with one line naming the version found.
 
+Every run's environment also carries the `KEY=VALUE` lines of the repo's `.env` (gitignored; a variable already set in the daemon's environment wins). It holds `DEEPSEEK_API_KEY`, which `claude-deepseek` uses before falling back to 1Password, whose authorization can time out on an unattended run. Edits apply at the next launch, with no restart.
+
 ## Test
 
 ```bash

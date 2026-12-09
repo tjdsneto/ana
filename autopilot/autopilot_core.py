@@ -1510,12 +1510,39 @@ def guard_rules(agent: Agent) -> list[str]:
 
 RUN_ENV = ("ANA_SESSION_ID", "ANA_RUN_DIR", "ANA_RUN_PID")
 
+# Secrets every run gets (API keys the engine wrappers would otherwise read from 1Password, whose
+# authorization can time out on an unattended run). Gitignored; read at each launch, so an edit needs
+# no restart. A variable already set in the daemon's environment wins.
+DOTENV = HERE.parent / ".env"
+
+
+def read_dotenv(path: Path) -> dict:
+    """KEY=VALUE lines; blank lines and # comments skipped, `export ` and surrounding quotes dropped."""
+    values: dict = {}
+    try:
+        text = path.read_text()
+    except OSError:
+        return values
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip().removeprefix("export ").strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            values[key] = value
+    return values
+
+
 def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None = None, items: list[str] | None = None) -> dict:
     """The environment of an autopilot run: names the agent for the ana plugin's agent-guard hook, passes
     the agent's opt-in to edit the project's .claude/skills|commands|agents folders, and names the run's
     session and folder for `autopilot claim`. ANA_RUN_PID is set by whoever owns the run's process.
     AGENT_REGISTRY_TITLE is the board name, since a headless run has no session title of its own."""
-    env = {**os.environ, "ANA_AGENT": agent.name, "ANA_PROJECT": agent.project, "ANA_ROOT": str(agent.root)}
+    env = {**read_dotenv(DOTENV), **os.environ, "ANA_AGENT": agent.name, "ANA_PROJECT": agent.project, "ANA_ROOT": str(agent.root)}
     for key in ("ANA_EDIT_CLAUDE_FOLDERS", "ANA_NO_MERGE", *RUN_ENV):
         env.pop(key, None)  # never inherited from whoever started the daemon
     if agent.flag("editClaudeFolders"):
