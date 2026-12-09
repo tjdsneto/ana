@@ -40,10 +40,12 @@ export interface RunningRun {
 
 export interface Now {
 	intensity: string | null
+	intensityReason: string | null
 	intensitySince: string | null
 	override: { intensity: string; until: string | null } | null
 	slots: number | null
 	slotsUsed: number
+	last24h: { runs: number; costUsd: number }
 	running: RunningRun[]
 	needsLook: RunRow[]
 }

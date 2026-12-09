@@ -14,31 +14,139 @@ interface DaemonState {
 	running?: { project: string; agent: string; runDir: string; started: string; trigger?: string; essential?: boolean }[]
 }
 
+interface ScheduleRule {
+	days: string
+	from: string
+	to: string
+	intensity: string
+}
+
+interface AutopilotConfig {
+	presets?: Record<string, { maxAgents?: number }>
+	schedule?: ScheduleRule[]
+	defaultIntensity?: string
+}
+
 type Json = Record<string, unknown> | unknown[]
 
 const OUTCOMES = new Set(["running", "finished", "failed", "lost"])
+const DAY_NAMES = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const
 
 function limitOf(url: URL, fallback: number, max: number): number {
 	const n = Number(url.searchParams.get("limit") ?? fallback)
 	return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), max) : fallback
 }
 
-export async function now(config: Config, db: Db): Promise<Json> {
+// Parse `to_char($1::timestamptz, 'YYYY MM DD HH24 MI SS MS ID')` (host-local wall clock in Postgres's TimeZone).
+function parseLocalNow(text: string): { wallMs: number; weekday: number; minute: number } {
+	const [y = 0, m = 1, d = 1, hh = 0, mm = 0, ss = 0, ms = 0, isoDow = 1] = text.split(" ").map(Number)
+	return {
+		wallMs: Date.UTC(y, m - 1, d, hh, mm, ss, ms),
+		weekday: isoDow - 1,
+		minute: hh * 60 + mm,
+	}
+}
+
+// Matches `autopilot_core.current_intensity`: `until` without an offset is host-local wall time.
+function isOverrideActive(override: DaemonState["override"], at: Date, localWallMs: number): boolean {
+	if (!override?.intensity) return false
+	if (override.until == null) return true
+	if (/[zZ]|[+-]\d{2}:?\d{2}$/.test(override.until)) {
+		const t = Date.parse(override.until)
+		return Number.isFinite(t) && t > at.getTime()
+	}
+	const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?$/.exec(override.until)
+	if (!m) return false
+	const ms = Number((m[7] ?? "").padEnd(3, "0").slice(0, 3))
+	const untilWallMs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] ?? 0), ms)
+	return untilWallMs > localWallMs
+}
+
+function parseDays(spec: string): Set<number> {
+	if (spec.trim() === "*") return new Set([0, 1, 2, 3, 4, 5, 6])
+	const days = new Set<number>()
+	for (const raw of spec.toLowerCase().split(",")) {
+		const part = raw.trim()
+		const [a = "", b = ""] = part.split("-", 2)
+		if (part.includes("-") && !b) return new Set()
+		const start = DAY_NAMES.indexOf(a as (typeof DAY_NAMES)[number])
+		const end = b ? DAY_NAMES.indexOf(b as (typeof DAY_NAMES)[number]) : start
+		if (start === -1 || end === -1) return new Set()
+		if (start <= end) {
+			for (let d = start; d <= end; d++) days.add(d)
+		} else {
+			for (let d = start; d < 7; d++) days.add(d)
+			for (let d = 0; d <= end; d++) days.add(d)
+		}
+	}
+	return days
+}
+
+function parseMinutes(hhmm: string): number | null {
+	const m = /^(\d{2}):(\d{2})$/.exec(hhmm)
+	return m ? Number(m[1]) * 60 + Number(m[2]) : null
+}
+
+// Mirrors `autopilot_core.scheduled_intensity`: first matching rule wins; windows may wrap past midnight.
+function scheduledIntensity(cfg: AutopilotConfig, weekday: number, minute: number): { intensity: string; reason: string } {
+	for (const rule of cfg.schedule ?? []) {
+		const start = parseMinutes(rule.from)
+		const end = parseMinutes(rule.to)
+		if (start === null || end === null) continue
+		const inside = start <= end ? minute >= start && minute < end : minute >= start || minute < end
+		const day = start <= end ? weekday : minute >= start ? weekday : (weekday + 6) % 7
+		if (inside && parseDays(rule.days).has(day)) {
+			return { intensity: rule.intensity, reason: `schedule ${rule.days} ${rule.from}-${rule.to}` }
+		}
+	}
+	return { intensity: cfg.defaultIntensity ?? "off", reason: "schedule default" }
+}
+
+export async function now(config: Config, db: Db, at: Date = new Date()): Promise<Json> {
 	const state = readJson<DaemonState>(config.state, {})
-	const presets = readJson<{ presets?: Record<string, { maxAgents?: number }> }>(config.autopilotConfig, {}).presets ?? {}
+	const autopilotCfg = readJson<AutopilotConfig>(config.autopilotConfig, {})
+	const presets = autopilotCfg.presets ?? {}
 	const last = (await db.query<{ ts: Date; data: { intensity?: string } }>(
 		"SELECT ts, data FROM events WHERE event = 'intensity' ORDER BY ts DESC, id DESC LIMIT 1",
 	)).rows[0]
-	const intensity = state.override?.intensity ?? last?.data.intensity ?? null
+	const stats = (await db.query<{ local_now: string; runs_24h: number; cost_24h: number }>(
+		`SELECT
+			to_char($1::timestamptz, 'YYYY MM DD HH24 MI SS MS ID') AS local_now,
+			COUNT(*)::int AS runs_24h,
+			COALESCE(SUM(CASE WHEN jsonb_typeof(usage->'costUsd') = 'number' THEN (usage->>'costUsd')::double precision END), 0) AS cost_24h
+		FROM runs
+		WHERE started <= $1 AND started > $1::timestamptz - interval '1 day'`,
+		[at],
+	)).rows[0]!
+	const local = parseLocalNow(stats.local_now)
+	const override = isOverrideActive(state.override, at, local.wallMs)
+		? { intensity: state.override!.intensity, until: state.override!.until ?? null }
+		: null
+	const hasScheduleConfig = autopilotCfg.defaultIntensity !== undefined || (autopilotCfg.schedule?.length ?? 0) > 0
+	let intensity: string | null
+	let intensityReason: string | null
+	if (override) {
+		intensity = override.intensity
+		intensityReason = override.until ? `manual until ${override.until}` : "manual"
+	} else if (hasScheduleConfig) {
+		const scheduled = scheduledIntensity(autopilotCfg, local.weekday, local.minute)
+		intensity = scheduled.intensity
+		intensityReason = scheduled.reason
+	} else {
+		intensity = last?.data.intensity ?? null
+		intensityReason = null
+	}
 	const running = state.running ?? []
 	return {
 		intensity,
+		intensityReason,
 		intensitySince: last?.ts ?? null,
-		override: state.override ?? null,
+		override,
 		slots: intensity ? presets[intensity]?.maxAgents ?? null : null,
 		slotsUsed: running.filter((r) => !r.essential).length,
+		last24h: { runs: stats.runs_24h, costUsd: stats.cost_24h },
 		running: running.map((r) => ({ ...r, name: r.runDir.split("/").at(-1) })),
-		needsLook: await needsLook(db),
+		needsLook: await needsLook(db, at),
 	}
 }
 
