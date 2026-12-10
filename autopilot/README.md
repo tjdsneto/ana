@@ -15,7 +15,7 @@ Dependency-free Python, like `agent-layer/`. Item files are read with `agent-lay
 | `subagents.py`, `preamble-chat.md` | each agent as a subagent a chat session can dispatch, in every enabled harness whose engine any agent names (Claude, Cursor, Codex, Antigravity, DSH) |
 | `preamble.md` | what every ana agent is told at dispatch, filled in per run: that its boundaries are in its instructions (see Boundaries), where mistakes and learnings are (read when they bear on a step, not loaded), where the report and documents go, and how to ask Tiago (the `agent-inbox` skill's "Unattended agents" rules). An agent's own `agent.md` says only its role in its project. Claude-family runs get no positive tool allow-list; `ana` and `agt inbox` are on PATH |
 | `config.json` | intensity presets, the schedule, how each engine is launched, and the `inbox` command runs are posted to |
-| `state/` | gitignored: manual override, when each agent last fired, running runs |
+| `state/` | gitignored: manual override, when each agent and each project last fired, running runs |
 | `test_autopilot.py` | contract tests; the engine is a fake script |
 
 ## A project opts in
@@ -27,6 +27,8 @@ Dependency-free Python, like `agent-layer/`. Item files are read with `agent-lay
 ```
 
 Nothing runs for a project without `"enabled": true`.
+
+`maxAgents` (default 1) is how many of the project's non-essential agents may run at once. `maxAgentsWhenContended` (optional, default `maxAgents`, never above it) is a lower cap the project keeps while another project waits for a slot, so a project with a long queue can burst when it is alone without starving the others: `{"maxAgents": 3, "maxAgentsWhenContended": 2}` runs up to 2 while another project waits for a slot and up to 3 when none does. "Rules" below says the order slots are given out in.
 
 A project may also set `shipMode` to `ship`. Absent, or any other value, the mode is `human`: the reviewer records a pass and Tiago sets `approved` and `approvedBy: human` before the shipper runs. `ship` lets the reviewer set that date and `approvedBy: agent` on a pass, and only when the project's boundaries say the reviewer may. An item with `shipMode: human` still waits for Tiago. An item cannot set `ship` to skip him while the project is `human`. The shipper does not run unless `approvedBy` is `agent` or `human`. Either approval goes through a command (`ana issue verdict <id> pass --approve` for the reviewer, `ana issue approve <id>` for Tiago) that makes the item `ready` with `assignee: shipper`, which is what the shipper waits on.
 
@@ -91,6 +93,7 @@ The daemon writes definitions itself (`autopilot agent install|rename`, `subagen
 ## Rules
 
 - **Intensity:** a manual override (`autopilot intensity high --for 2h`; `auto` clears it) wins over the schedule in `config.json`. The first matching schedule rule wins, and a window may wrap past midnight. Each preset sets how many non-essential agents may run at once.
+- **Slots are shared across projects.** The intensity preset sets the slots for the whole system. Each tick first collects every agent that is due, then gives out the free slots one at a time: the next slot goes to the waiting project that holds the fewest slots (running ones count), then to the one whose last start by the daemon is oldest (`projectFiredAt` in `state/`; a project with no start yet goes first), then in registry order. Within a project, agents go in the order they are listed. Slots go first to projects under their `maxAgentsWhenContended`; a slot still free after that goes to a project under its `maxAgents`, which happens only when no other project can use it. A held agent's wait names what held it: `intensity <name> has no free agent slot`, `project at its cap of N`, or `project at its cap of N while other projects wait for a slot`. A run already going is never stopped to free a slot. Essential agents start outside the count, as soon as they are due.
 - **A held run fires once later.** A due agent held back by intensity or a cap stays due, and fires once when a slot frees. Missed slots never replay one by one.
 - **First sight starts the clock.** A newly seen agent does not replay its history; its schedule counts from that tick.
 - **Runs** land in `<project>/.ana/runs/<stamp>-<agent>/`: `prompt.md`, `meta.json` (engine, model, session id, pid, trigger, start and end), `output.json`, `stderr.log`, `exit_code`, and the agent's `report.md`. The session id is chosen before launch (`--session-id` for Claude; Cursor and Codex assign their own and ana records that as `engineSessionId` when it differs). When a run ends, **only that run's own session** is archived — Claude in Cursor's Agents window, Cursor via the Agents composer list (or chat meta when headless), Codex via `codex archive`. Other chats in the same project are left alone. The transcript stays, and `autopilot ask` still resumes it.

@@ -146,7 +146,7 @@ def test_tick_schedule_and_capacity() -> None:
             "project-manager": {"triggerSchedule": "0 * * * *"},
             "digest": {"triggerSchedule": "30 7 * * *", "essential": "true"},
             "nightly": {"triggerSchedule": "0 4 * * *"},
-        })
+        }, settings={"enabled": True, "maxAgents": 2})  # room for both held agents; a dry run counts the cap too
         state = core.empty_state()
         first = core.tick(config, state, registry, at(-1, "20:00"), dry_run=True)
         check(set(actions(first).values()) == {"baseline"}, f"first sight did not baseline: {first}")
@@ -527,6 +527,102 @@ def test_item_project_cap() -> None:
             time.sleep(0.1)
         got = actions(core.tick(config, state, registry, at(-1, "21:02")))
         check(got.get("proj/c") == "fire", f"held agent did not fire once a slot freed: {got}")
+
+
+def make_projects(tmp: Path, projects: dict[str, tuple[dict, int, bool]], slots: int) -> tuple[Path, dict]:
+    """Projects in registry order, each `name: (autopilot settings, worker-like agents, has a ready item)`."""
+    entries = []
+    for name, (settings, agents, ready) in projects.items():
+        root, _, config = make_world(tmp / name, {
+            f"w{i}": {"triggerAssigned": "true", "takesUnassigned": "true"} for i in range(agents)
+        }, settings={"enabled": True, **settings})
+        if ready:
+            (root / ".ana" / "issues" / "0001-x.md").write_text(
+                core.ana_items.dump({"id": "0001", "title": "x", "state": "ready"}, "\n"))
+        entries.append({"path": str(root), "name": name, "layout": "local", "appliedVersion": 1, "appliedAt": "2026-11-23"})
+    registry = tmp / "registry.json"
+    registry.write_text(json.dumps({"protocolVersion": 1, "projects": entries}))
+    config["presets"] = {**config["presets"], "high": {"maxAgents": slots}}
+    return registry, config
+
+
+def fired_per_project(decisions) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for d in decisions:
+        if d.action == "fire":
+            project = d.agent.partition("/")[0]
+            counts[project] = counts.get(project, 0) + 1
+    return counts
+
+
+def test_fair_slots() -> None:
+    """Slots are shared across projects, not handed out in registry order (0085)."""
+    contended = {"maxAgents": 3, "maxAgentsWhenContended": 2}
+    one = {"maxAgents": 1}
+    with tempfile.TemporaryDirectory() as t:
+        # Four slots, three projects with work: A keeps to its contended cap of 2, B and C get one each.
+        registry, config = make_projects(Path(t), {"a": (contended, 3, True), "b": (one, 2, True), "c": (one, 2, True)}, 4)
+        got = core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True)
+        check(fired_per_project(got) == {"a": 2, "b": 1, "c": 1}, f"slots not shared 2/1/1: {got}")
+        held = {d.agent: d.reason for d in got if d.action == "wait"}
+        # B and C are at their own caps, so nobody else waits: the slot count is what holds A's third.
+        check(held.get("a/w2") == "intensity high has no free agent slot", f"A's third agent: {held}")
+        check(held.get("b/w1") == "project at its cap of 1", f"B's second agent: {held}")
+    with tempfile.TemporaryDirectory() as t:
+        # The same with only A waiting: A may use its full cap of 3.
+        registry, config = make_projects(Path(t), {"a": (contended, 3, True), "b": (one, 2, False), "c": (one, 2, False)}, 4)
+        got = core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True)
+        check(fired_per_project(got) == {"a": 3}, f"an uncontended A did not get 3: {got}")
+    with tempfile.TemporaryDirectory() as t:
+        # A waiting project that holds no slot goes before one that holds two, whatever the registry order.
+        registry, config = make_projects(Path(t), {"a": (contended, 3, True), "b": (one, 2, True), "c": (one, 2, True)}, 4)
+        state = core.empty_state()
+        state["running"] = [{"project": "a", "agent": f"x{i}", "pid": 1, "runDir": t, "essential": False} for i in range(2)]
+        got = core.tick(config, state, registry, at(-1, "21:00"), dry_run=True)
+        check(fired_per_project(got) == {"b": 1, "c": 1}, f"A took a slot while B or C waited: {got}")
+        held = {d.agent: d.reason for d in got if d.action == "wait"}
+        check(held.get("a/w0") == "intensity high has no free agent slot", f"A: {held}")
+    with tempfile.TemporaryDirectory() as t:
+        # Slots run out while B still waits: A's wait names its contended cap, B's the slot count.
+        registry, config = make_projects(Path(t), {"a": (contended, 3, True), "b": ({"maxAgents": 3}, 3, True)}, 3)
+        state = core.empty_state()
+        state["running"] = [{"project": "a", "agent": f"x{i}", "pid": 1, "runDir": t, "essential": False} for i in range(2)]
+        got = core.tick(config, state, registry, at(-1, "21:00"), dry_run=True)
+        check(fired_per_project(got) == {"b": 1}, f"B did not get the free slot: {got}")
+        held = {d.agent: d.reason for d in got if d.action == "wait"}
+        check(held.get("a/w0") == "project at its cap of 2 while other projects wait for a slot", f"A: {held}")
+        check(held.get("b/w1") == "intensity high has no free agent slot", f"B: {held}")
+    with tempfile.TemporaryDirectory() as t:
+        # Two projects both at their contended cap and one slot left: it is not left idle.
+        registry, config = make_projects(Path(t), {"a": (contended, 2, True), "b": (contended, 2, True)}, 5)
+        state = core.empty_state()
+        state["running"] = [{"project": p, "agent": f"x{i}", "pid": 1, "runDir": t, "essential": False}
+                            for p in ("a", "b") for i in range(2)]
+        got = core.tick(config, state, registry, at(-1, "21:00"), dry_run=True)
+        check(sum(fired_per_project(got).values()) == 1, f"the last slot was left idle or overused: {got}")
+    with tempfile.TemporaryDirectory() as t:
+        # One slot: the last project in registry order, which waited longest, goes before one that just ran.
+        registry, config = make_projects(Path(t), {"a": (one, 1, True), "b": (one, 1, True), "c": (one, 1, True)}, 1)
+        state = core.empty_state()
+        state["projectFiredAt"] = {"a": at(-1, "20:59").isoformat(), "b": at(-1, "20:30").isoformat(),
+                                   "c": at(-1, "09:00").isoformat()}
+        got = core.tick(config, state, registry, at(-1, "21:00"), dry_run=True)
+        check(fired_per_project(got) == {"c": 1}, f"the longest-waiting project was not first: {got}")
+        check({d.agent: d.reason for d in got}.get("a/w0") == "intensity high has no free agent slot", f"A: {got}")
+        # No record yet: the time an item agent last fired stands in, so a project that never fired goes first.
+        state["projectFiredAt"] = {}
+        state["lastItemsAt"] = {"a/w0": at(-1, "20:59").isoformat(), "c/w0": at(-1, "20:00").isoformat()}
+        got = core.tick(config, state, registry, at(-1, "21:00"), dry_run=True)
+        check(fired_per_project(got) == {"b": 1}, f"a project that never fired did not go first: {got}")
+        # A real tick records when the project got its slot.
+        got = core.tick(config, state, registry, at(-1, "21:01"))
+        check(state.get("projectFiredAt", {}).get("b") == at(-1, "21:01").isoformat(),
+              f"projectFiredAt not recorded: {state.get('projectFiredAt')}")
+        for _ in range(50):
+            core.reap(state)
+            if not state["running"]:
+                break
+            time.sleep(0.1)
 
 
 def test_busy_claim_retries() -> None:
@@ -3764,6 +3860,8 @@ def test_validate_command() -> None:
         bad = root / ".ana" / "agents" / "ghost2" / "agent.md"
         bad.parent.mkdir(parents=True, exist_ok=True)
         bad.write_text("---\nname: ghost2\nbogusKey: x\n---\n\n")
+        (root / ".ana" / "settings.json").write_text(json.dumps(
+            {"version": 1, "autopilot": {"enabled": True, "maxAgents": 3, "maxAgentsWhenContended": -1}}))
         out = subprocess.run([sys.executable, str(cli), "validate", "--dir", str(root),
                               "--registry", str(registry), "--json"], capture_output=True, text=True, timeout=20)
         check(out.returncode == 1, f"broken validate did not exit 1: {out.stdout}{out.stderr}")
@@ -3772,6 +3870,9 @@ def test_validate_command() -> None:
         check(any("notastate" in m for m in messages), f"bad state not reported: {messages}")
         check(any("ghost" in m for m in messages), f"dangling assignee not reported: {messages}")
         check(any("bogusKey" in m for m in messages), f"unknown agent key not reported: {messages}")
+        refs = [p.get("ref") for p in data["problems"]]
+        check("autopilot.maxAgentsWhenContended" in refs, f"a bad maxAgentsWhenContended not reported: {refs}")
+        check("autopilot.maxAgents" not in refs, f"a good maxAgents reported: {refs}")
 
 
 def test_digest_needs_a_look_idempotency_and_retry() -> None:
@@ -4038,6 +4139,7 @@ def main() -> None:
     test_dispatch_after_fires_once_when_due()
     test_deferred_taken_item_released_without_handoff()
     test_item_project_cap()
+    test_fair_slots()
     test_item_retries()
     test_busy_claim_retries()
     test_preamble()
