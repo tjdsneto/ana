@@ -193,7 +193,7 @@ def priority_sort_key(meta: dict[str, str]) -> tuple[int, int]:
     """Sort lower numeric priority first, and unset (or non-numeric) priority last."""
     raw = meta.get("priority")
     text = str(raw).strip() if raw is not None else ""
-    if text.isdigit():
+    if text.isascii() and text.isdigit():
         return (0, int(text))
     return (1, 0)
 
@@ -213,6 +213,12 @@ def invalid_reason(meta: dict[str, str], old_ok: bool = False) -> str | None:
         return f"state {meta['state']!r} is not one of {', '.join(STATES)}"
     for key, allowed, allow_int in _OPTIONAL_ENUMS:
         if key in meta:
+            if old_ok and key == "priority":
+                raw = meta[key]
+                if not isinstance(raw, bool):
+                    text = str(raw).strip()
+                    if text.isascii() and text.isdigit():
+                        continue
             problem = _optional_enum_problem(key, meta[key], allowed, allow_int)
             if problem:
                 return problem
@@ -499,6 +505,43 @@ def move_closed(issues_dir: Path, dry: bool = False) -> list[str]:
     return actions
 
 
+def migrate_priorities(issues_dir: Path, dry: bool = False) -> list[str]:
+    """Clamp legacy numeric `priority` values above 4 to `4` across open and closed items."""
+    if not issues_dir.is_dir():
+        return []
+    actions: list[str] = []
+    targets: list[tuple[Path, str]] = []
+    for path in item_paths(issues_dir):
+        try:
+            meta, _ = parse(path.read_text())
+        except (OSError, ItemError) as err:
+            actions.append(f"WARNING: {path} not migrated: {err}")
+            continue
+        raw = meta.get("priority")
+        text = str(raw).strip() if raw is not None else ""
+        if text.isascii() and text.isdigit() and int(text) > 4:
+            actions.append(f"clamp {path} priority {text!r} -> '4'")
+            targets.append((path, text))
+    if dry or not targets:
+        return actions
+    with _locked(issues_dir):
+        for path, _ in targets:
+            if not path.is_file():
+                continue
+            meta, body = parse(path.read_text())
+            raw = meta.get("priority")
+            text = str(raw).strip() if raw is not None else ""
+            if text.isascii() and text.isdigit() and int(text) > 4:
+                meta["priority"] = "4"
+                path.write_text(dump(meta, body))
+    if (issues_dir / "index.md").is_file():
+        try:
+            write_index(issues_dir)
+        except ItemError as err:
+            actions.append(f"WARNING: {issues_dir / 'index.md'} not regenerated: {err.message}")
+    return actions
+
+
 def migrated_state(meta: dict[str, str]) -> dict[str, str | None] | None:
     """The change that moves an item in a legacy state to the 0052 model, or None when it needs none.
     `review` becomes ready for the reviewer, or for Tiago when it passed and waits for his approval, or for
@@ -575,6 +618,43 @@ def migrate_states(issues_dir: Path, dry: bool = False) -> list[str]:
             target.write_text(dump(meta, body))
             if target != path:
                 path.unlink()
+    if (issues_dir / "index.md").is_file():
+        try:
+            write_index(issues_dir)
+        except ItemError as err:
+            actions.append(f"WARNING: {issues_dir / 'index.md'} not regenerated: {err.message}")
+    return actions
+
+
+def migrate_priorities(issues_dir: Path, dry: bool = False) -> list[str]:
+    """Clamp legacy numeric `priority` values above 4 to `4` across open and closed items."""
+    if not issues_dir.is_dir():
+        return []
+    actions: list[str] = []
+    targets: list[tuple[Path, str]] = []
+    for path in item_paths(issues_dir):
+        try:
+            meta, _ = parse(path.read_text())
+        except (OSError, ItemError) as err:
+            actions.append(f"WARNING: {path} not migrated: {err}")
+            continue
+        raw = meta.get("priority")
+        text = str(raw).strip() if raw is not None else ""
+        if text.isascii() and text.isdigit() and int(text) > 4:
+            actions.append(f"clamp {path} priority {text!r} -> '4'")
+            targets.append((path, text))
+    if dry or not targets:
+        return actions
+    with _locked(issues_dir):
+        for path, _ in targets:
+            if not path.is_file():
+                continue
+            meta, body = parse(path.read_text())
+            raw = meta.get("priority")
+            text = str(raw).strip() if raw is not None else ""
+            if text.isascii() and text.isdigit() and int(text) > 4:
+                meta["priority"] = "4"
+                path.write_text(dump(meta, body))
     if (issues_dir / "index.md").is_file():
         try:
             write_index(issues_dir)

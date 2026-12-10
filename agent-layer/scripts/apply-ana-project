@@ -299,6 +299,7 @@ def main() -> int:
     ensure_tmp(root, actions, args.dry_run)
     actions += ana_rules.ensure_boundaries(root, args.dry_run)
     actions += ana_rules.ensure(root, args.dry_run)
+    actions += ana_items.migrate_priorities(ana_dir / "issues", args.dry_run)
     actions += ana_items.move_closed(ana_dir / "issues", args.dry_run)
     actions += ana_items.migrate_states(ana_dir / "issues", args.dry_run)
     if layout in ("wrapper", "wrapper-git"):

@@ -1175,6 +1175,50 @@ def test_priority_sorting_and_cli_help() -> None:
         for item_type in ana_items.TYPES:
             check(item_type in help_text, f"help missing type {item_type}: {help_proc.stdout}")
 
+    check(ana_items.priority_sort_key({"priority": "²"}) == (1, 0),
+          "priority_sort_key did not treat non-ASCII digit as unset")
+
+
+def test_migrate_priorities() -> None:
+    with tempfile.TemporaryDirectory() as tmp_str:
+        root = Path(tmp_str) / "proj"
+        issues = root / ".ana" / "issues"
+        closed = issues / "closed"
+        closed.mkdir(parents=True)
+        (root / ".ana" / "settings.json").write_text(json.dumps({"version": 1}))
+
+        (issues / "0001-open-legacy.md").write_text(ana_items.dump(
+            {"id": "0001", "title": "Open legacy", "state": "backlog", "priority": "5"},
+            "\n# 0001 — Open legacy\n",
+        ))
+        (closed / "0002-closed-legacy.md").write_text(ana_items.dump(
+            {"id": "0002", "title": "Closed legacy", "state": "done", "priority": "7"},
+            "\n# 0002 — Closed legacy\n",
+        ))
+        (issues / "0003-valid.md").write_text(ana_items.dump(
+            {"id": "0003", "title": "Valid", "state": "ready", "assignee": "worker", "priority": "4"},
+            "\n# 0003 — Valid\n",
+        ))
+
+        preview = ana_items.migrate_priorities(issues, dry=True)
+        check(len(preview) == 2 and all("-> '4'" in line for line in preview),
+              f"migrate_priorities dry-run unexpected: {preview}")
+        check(ana_items.parse((issues / "0001-open-legacy.md").read_text())[0]["priority"] == "5",
+              "dry-run modified file")
+
+        registry = Path(tmp_str) / "registry.json"
+        registry.write_text(json.dumps({"protocolVersion": 1, "projects": []}))
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS / "apply-ana-project"),
+             "--root", str(root), "--layout", "local", "--registry", str(registry)],
+            capture_output=True, text=True,
+        )
+        check(proc.returncode == 0, f"apply-ana-project failed: {proc.stdout}{proc.stderr}")
+        check(ana_items.read(issues / "0001-open-legacy.md")["priority"] == "4", "open legacy not clamped")
+        check(ana_items.read(closed / "0002-closed-legacy.md")["priority"] == "4", "closed legacy not clamped")
+        check(ana_items.read(issues / "0003-valid.md")["priority"] == "4", "valid priority altered")
+        check(ana_items.migrate_priorities(issues, dry=True) == [], "migrate_priorities not idempotent")
+
 
 def main() -> None:
     test_ship_mode()
@@ -1204,6 +1248,7 @@ def main() -> None:
     test_dependencies()
     test_metadata_cli_and_validation()
     test_priority_sorting_and_cli_help()
+    test_migrate_priorities()
     print("ok: ana items")
 
 
