@@ -568,6 +568,9 @@ code,
 	margin: 0;
 	font-size: 0.9375rem;
 }
+.waiting-group-description {
+	margin: 0 0 8px;
+}
 .look-group-head .button-quiet {
 	margin-left: auto;
 }
@@ -1357,6 +1360,10 @@ details[open] > summary {
 	}
 	.row-with-action .row-side {
 		align-self: start;
+	}
+	.waiting-group .row-main > .row-sub {
+		white-space: normal;
+		overflow-wrap: anywhere;
 	}
 	.row-with-action .row-sub {
 		grid-column: 1;

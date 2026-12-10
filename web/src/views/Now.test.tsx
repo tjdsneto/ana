@@ -47,7 +47,7 @@ describe("Now waiting-on-you view", () => {
 		expect(verdictSummary(0, 3)).toEqual({ tone: "warn", headline: "3 items wait on you" })
 	})
 
-	it("groups waiting issues into Questions, Approvals, and Other, ignoring non-waiting items", () => {
+	it("groups waiting issues by the action they need, ignoring non-waiting items", () => {
 		const fixture: IssueRow[] = [
 			makeIssue({
 				id: "0014",
@@ -102,7 +102,7 @@ describe("Now waiting-on-you view", () => {
 		expect(groups[2]?.items.map((i) => `${i.project}/${i.id}`)).toEqual(["ana/0099"])
 	})
 
-	it("renders Waiting on you above Needs a look with grouped links and verdict counts", () => {
+	it("renders issues by the action they need and identifies shared questions", () => {
 		const now = makeNow({
 			needsLook: [
 				{
@@ -127,7 +127,12 @@ describe("Now waiting-on-you view", () => {
 			makeIssue({
 				id: "0014",
 				project: "agent-tools",
-				meta: { id: "0014", title: "Group skills", state: "ready", assignee: "human", severity: "medium", inbox: "ib-uw6y" },
+				meta: { id: "0014", title: "Group skills", state: "ready", assignee: "human", severity: "medium", priority: "1", handedBy: "worker" },
+				inbox: "ib-uw6y",
+			}),
+			makeIssue({
+				id: "0025",
+				project: "agent-tools",
 				inbox: "ib-uw6y",
 			}),
 			makeIssue({
@@ -143,12 +148,19 @@ describe("Now waiting-on-you view", () => {
 		]
 
 		const html = renderToStaticMarkup(<NowView now={now} runs={[]} issues={issues} />)
-		expect(html).toContain("1 run needs a look · 3 items wait on you")
+		expect(html).toContain("1 run needs a look · 4 items wait on you")
 		expect(html).toContain("verdict-bad")
-		expect(html.indexOf("Waiting on you")).toBeLessThan(html.indexOf("Needs a look"))
-		expect(html).toContain("Questions")
-		expect(html).toContain("Approvals")
-		expect(html).toContain("Other")
+		expect(html.indexOf("Issues waiting on you")).toBeLessThan(html.indexOf("Needs a look"))
+		expect(html).toContain("Waiting on your answer")
+		expect(html).toContain("Answer the inbox question to unblock the issue.")
+		expect(html).toContain("Waiting on your approval")
+		expect(html).toContain("These issues passed review and need approval to ship.")
+		expect(html).toContain("Waiting on you to do")
+		expect(html).toContain("These issues need you to take action directly.")
+		expect(html).toContain("agent-tools · asked by worker · same question as 0025")
+		expect(html).toContain("agent-tools · awaiting your inbox answer · same question as 0014")
+		expect(html).toContain(">Answer in inbox</a>")
+		expect(html).toContain(">P1</span>")
 		expect(html).toContain('href="#/issues/agent-tools/0014"')
 		expect(html).toContain(`href="${INBOX_URL}/e/ib-uw6y"`)
 		expect(html).toContain('href="#/issues/ana/0084"')
@@ -159,7 +171,7 @@ describe("Now waiting-on-you view", () => {
 		const html = renderToStaticMarkup(<NowView now={makeNow()} runs={[]} issues={[]} />)
 		expect(html).toContain("verdict-ok")
 		expect(html).toContain("All clear")
-		expect(html).toContain("Nothing waits on you right now.")
+		expect(html).toContain("No issues need your attention right now.")
 		expect(html).not.toContain("Needs a look")
 	})
 })

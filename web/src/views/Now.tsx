@@ -8,6 +8,7 @@ const DAY_LABELS: Record<string, string> = { mon: "Mon", tue: "Tue", wed: "Wed",
 export interface WaitingGroup {
 	id: "questions" | "approvals" | "other"
 	label: string
+	description: string
 	items: IssueRow[]
 }
 
@@ -25,11 +26,12 @@ export function groupWaitingIssues(issues: IssueRow[]): WaitingGroup[] {
 			other.push(item)
 		}
 	}
-	const groups: WaitingGroup[] = []
-	if (questions.length > 0) groups.push({ id: "questions", label: "Questions", items: questions })
-	if (approvals.length > 0) groups.push({ id: "approvals", label: "Approvals", items: approvals })
-	if (other.length > 0) groups.push({ id: "other", label: "Other", items: other })
-	return groups
+	const groups: WaitingGroup[] = [
+		{ id: "questions", label: "Waiting on your answer", description: "Answer the inbox question to unblock the issue.", items: questions },
+		{ id: "approvals", label: "Waiting on your approval", description: "These issues passed review and need approval to ship.", items: approvals },
+		{ id: "other", label: "Waiting on you to do", description: "These issues need you to take action directly.", items: other },
+	]
+	return groups.filter((group) => group.items.length > 0)
 }
 
 export function verdictSummary(badCount: number, waitingCount: number): { tone: "ok" | "warn" | "bad"; headline: string } {
@@ -40,24 +42,33 @@ export function verdictSummary(badCount: number, waitingCount: number): { tone: 
 	return { tone: badCount > 0 ? "bad" : "warn", headline: parts.join(" · ") }
 }
 
-function waitingSubtitle(item: IssueRow, groupId: WaitingGroup["id"]): string {
+function waitingSubtitle(item: IssueRow, groupId: WaitingGroup["id"], sharedWith?: IssueRow): string {
 	const parts = [item.project]
+	if (groupId === "questions") {
+		parts.push(item.meta.handedBy ? `asked by ${item.meta.handedBy}` : "awaiting your inbox answer")
+		if (sharedWith) {
+			const issue = sharedWith.project === item.project ? sharedWith.id : `${sharedWith.project} ${sharedWith.id}`
+			parts.push(`same question as ${issue}`)
+		}
+	} else if (groupId === "approvals") {
+		parts.push("passed review")
+	} else if (item.meta.handedBy) {
+		parts.push(`handed to you by ${item.meta.handedBy}`)
+	} else {
+		parts.push("assigned to you")
+	}
 	if (item.meta.shipBlocked) {
 		parts.push(item.meta.shipBlocked)
 	} else if (item.blocked) {
 		const blocking = item.dependencies.filter((d) => !d.complete).map((d) => d.id)
 		if (blocking.length > 0) parts.push(`blocked on ${blocking.join(", ")}`)
-	} else if (groupId === "approvals") {
-		parts.push("passed review")
-	} else if (item.meta.handedBy) {
-		parts.push(`from ${item.meta.handedBy}`)
 	}
 	return parts.join(" · ")
 }
 
-function WaitingIssueRow({ item, groupId }: { item: IssueRow; groupId: WaitingGroup["id"] }) {
+function WaitingIssueRow({ item, groupId, sharedWith }: { item: IssueRow; groupId: WaitingGroup["id"]; sharedWith?: IssueRow }) {
 	const issueHref = href("issues", item.project, item.id)
-	const sub = waitingSubtitle(item, groupId)
+	const sub = waitingSubtitle(item, groupId, sharedWith)
 	const side =
 		item.meta.severity || item.meta.priority ? (
 			<span className="row-side">
@@ -83,9 +94,10 @@ function WaitingIssueRow({ item, groupId }: { item: IssueRow; groupId: WaitingGr
 					href={`${INBOX_URL}/e/${item.inbox}`}
 					target="_blank"
 					rel="noreferrer"
-					aria-label={`Open inbox ${item.inbox} for ${item.project} ${item.id}`}
+					aria-label={`Answer in inbox for ${item.project} issue ${item.id}`}
+					title={item.inbox}
 				>
-					inbox {item.inbox}
+					Answer in inbox
 				</a>
 			</li>
 		)
@@ -155,6 +167,13 @@ export function NowView({
 	const badCount = visibleGroups.reduce((n, g) => n + g.rows.length, 0)
 
 	const waitingGroups = groupWaitingIssues(issues)
+	const issuesByQuestion = new Map<string, IssueRow[]>()
+	for (const item of waitingGroups.find((group) => group.id === "questions")?.items ?? []) {
+		if (!item.inbox) continue
+		const sameQuestion = issuesByQuestion.get(item.inbox) ?? []
+		sameQuestion.push(item)
+		issuesByQuestion.set(item.inbox, sameQuestion)
+	}
 	const waitingCount = waitingGroups.reduce((n, g) => n + g.items.length, 0)
 	const verdict = verdictSummary(badCount, waitingCount)
 
@@ -208,23 +227,29 @@ export function NowView({
 
 			<section aria-labelledby="waiting-heading">
 				<div className="section-head">
-					<h2 id="waiting-heading">Waiting on you</h2>
+					<h2 id="waiting-heading">Issues waiting on you</h2>
 					<a href={hrefQuery(["issues"], { quick: "for-me" })}>
 						{waitingCount > 0 ? `All ${waitingCount} in Issues` : "Issues"}
 					</a>
 				</div>
 				{waitingCount === 0 ? (
-					<p className="empty">Nothing waits on you right now. Questions, approvals, and items assigned to you appear here.</p>
+					<p className="empty">No issues need your attention right now.</p>
 				) : (
 					waitingGroups.map((g) => (
-						<div key={g.id} className="look-group">
+						<div key={g.id} className="look-group waiting-group">
 							<div className="look-group-head">
 								<h3>{g.label}</h3>
 								<span className="muted num">{g.items.length}</span>
 							</div>
+							<p className="waiting-group-description muted small">{g.description}</p>
 							<ul className="list">
 								{g.items.map((item) => (
-									<WaitingIssueRow key={`${item.project}/${item.id}`} item={item} groupId={g.id} />
+									<WaitingIssueRow
+										key={`${item.project}/${item.id}`}
+										item={item}
+										groupId={g.id}
+										sharedWith={item.inbox ? issuesByQuestion.get(item.inbox)?.find((other) => other !== item) : undefined}
+									/>
 								))}
 							</ul>
 						</div>
