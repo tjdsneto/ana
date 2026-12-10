@@ -37,6 +37,8 @@ SKILL_NEEDLES = [
     "- Deferred: item",
     "Personal notes stay in `.ana/`.",
     "Do not invent keys.",
+    "ana issue log <id>",
+    "Do not write Log lines by hand.",
 ]
 
 README_NEEDLES = [
