@@ -193,6 +193,36 @@ describe("readRun", () => {
 		})
 		expect(readRun(p, "20261204-201000-project-manager")?.meta.usage?.costUsd).toBeNull()
 	})
+
+	it("says why a failed or lost run ended (cause), mirroring the daemon", () => {
+		const p = project()
+		runDir(p, "20261209-000000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "0\n",
+		})
+		expect(readRun(p, "20261209-000000-worker")?.cause).toBe("exit 0 without report.md")
+		runDir(p, "20261209-010000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "1\n",
+		})
+		expect(readRun(p, "20261209-010000-worker")?.cause).toBe("exit 1, ended with no output")
+		runDir(p, "20261209-020000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker", ended: "2026-12-09T02:00:00" }),
+		})
+		expect(readRun(p, "20261209-020000-worker")?.cause).toBe("lost (ended with no exit code)")
+		runDir(p, "20261209-030000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "0\n",
+			"stderr.log": "noise\nAPI Error: 402 Insufficient Balance\n",
+		})
+		expect(readRun(p, "20261209-030000-worker")?.cause).toBe("API Error: 402 Insufficient Balance")
+		runDir(p, "20261209-040000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "0\n",
+			"report.md": "# Done\n",
+		})
+		expect(readRun(p, "20261209-040000-worker")?.cause).toBeNull()
+	})
 })
 
 describe("readAgents", () => {

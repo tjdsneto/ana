@@ -83,6 +83,38 @@ export function runOutcome(meta: RunMeta, exitCode: string | null, hasReport: bo
 	return hasReport || meta.trigger === "question from Tiago" ? "finished" : "failed"
 }
 
+function oneLine(text: string, limit = 200): string {
+	const flat = text.replace(/\s+/g, " ").trim()
+	return flat.length > limit ? flat.slice(0, limit) + "…" : flat
+}
+
+// Why a failed or lost run ended, mirroring the daemon's `run_cause` so the web and the daemon say the
+// same thing: report → output result/error → the last stderr line → an exit-code fallback. `failed` is
+// still `failed` — this only says why, so a zero-exit run with no report reads "exit 0 without report.md".
+function runCause(runDir: string, outcome: Outcome, exitCode: string | null): string | null {
+	if (outcome !== "failed" && outcome !== "lost") return null
+	const report = readText(join(runDir, "report.md"))
+	if (report) {
+		const line = report.replace(/<!--[\s\S]*?-->/g, "").split("\n").find((l) => l.trim() && !l.trimStart().startsWith("#"))
+		if (line) return oneLine(line)
+	}
+	const output = readJson<unknown>(join(runDir, "output.json"), null)
+	if (output && typeof output === "object") {
+		const rec = output as Record<string, unknown>
+		const result = rec.result ?? rec.error
+		if (typeof result === "string" && result.trim()) return oneLine(result)
+	}
+	const stderr = readText(join(runDir, "stderr.log"))
+	if (stderr) {
+		const lines = stderr.split("\n").map((l) => l.trim()).filter(Boolean)
+		if (lines.length) return oneLine(lines[lines.length - 1] ?? "")
+	}
+	if (exitCode === "0") return "exit 0 without report.md"
+	if (exitCode !== null) return `exit ${exitCode}, ended with no output`
+	if (outcome === "lost") return "lost (ended with no exit code)"
+	return "ended with no output"
+}
+
 export interface RunRecord {
 	runDir: string
 	project: string
@@ -91,6 +123,7 @@ export interface RunRecord {
 	meta: RunMeta
 	exitCode: string | null
 	outcome: Outcome
+	cause: string | null
 	lookedAt: string | null
 }
 
@@ -277,6 +310,7 @@ export function readRun(project: Project, name: string): RunRecord | null {
 	const exitText = readText(join(runDir, "exit_code"))
 	const exitCode = exitText === null ? null : exitText.trim()
 	const looked = readText(join(runDir, "looked"))
+	const outcome = runOutcome(meta, exitCode, existsSync(join(runDir, "report.md")))
 	return {
 		runDir,
 		project: project.name,
@@ -284,7 +318,8 @@ export function readRun(project: Project, name: string): RunRecord | null {
 		name,
 		meta,
 		exitCode,
-		outcome: runOutcome(meta, exitCode, existsSync(join(runDir, "report.md"))),
+		outcome,
+		cause: runCause(runDir, outcome, exitCode),
 		lookedAt: looked?.trim() || null,
 	}
 }
