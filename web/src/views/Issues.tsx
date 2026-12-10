@@ -7,6 +7,7 @@ export type QuickFilter = "" | "for-me" | "blocked" | "parked" | "in-review"
 export interface IssueFilters {
 	quick: QuickFilter
 	project: string
+	openOnly: boolean
 	state: string
 	assignee: string
 	severity: string
@@ -86,13 +87,17 @@ export function sortIssues(issues: IssueRow[]): IssueRow[] {
 	})
 }
 
+function isOpenIssue(item: IssueRow): boolean {
+	return !item.closed && item.meta.state !== "done"
+}
+
 export function filterIssues(issues: IssueRow[], filters: IssueFilters): IssueRow[] {
 	const needle = filters.q.trim().toLowerCase()
 	return issues.filter((item) => {
 		if (filters.quick && !matchesQuickFilter(item, filters.quick)) return false
 		if (filters.project && item.project !== filters.project) return false
-		if (filters.state === "open" && (item.closed || item.meta.state === "done")) return false
-		if (filters.state && filters.state !== "open" && filters.state !== "all" && (item.meta.state ?? "") !== filters.state) return false
+		if (filters.openOnly && !isOpenIssue(item)) return false
+		if (filters.state && (item.meta.state ?? "") !== filters.state) return false
 		if (filters.assignee && (item.meta.assignee ?? "") !== filters.assignee) return false
 		if (filters.severity && (item.meta.severity ?? "").toLowerCase() !== filters.severity) return false
 		if (!needle) return true
@@ -101,33 +106,39 @@ export function filterIssues(issues: IssueRow[], filters: IssueFilters): IssueRo
 	})
 }
 
-export function parseIssueFilters(hash: string, defaultState: string, fixedProject?: string): IssueFilters {
+export function parseIssueFilters(hash: string, defaultOpenOnly: boolean, fixedProject?: string): IssueFilters {
 	const params = readHashQuery(hash)
 	const rawQuick = params.get("quick") ?? ""
 	const quick: QuickFilter = VALID_QUICK.has(rawQuick) ? (rawQuick as QuickFilter) : ""
+	const legacyState = params.get("state")
 	return {
 		quick,
 		project: fixedProject ? "" : (params.get("project") ?? ""),
-		state: params.get("state") ?? defaultState,
+		// Older links encoded the scope in State. Explicit open= wins on new links.
+		openOnly: params.has("open") ? params.get("open") === "1" : legacyState === "open" || (legacyState === null && defaultOpenOnly),
+		state: legacyState === "open" || legacyState === "all" ? "" : legacyState ?? "",
 		assignee: params.get("assignee") ?? "",
 		severity: params.get("severity") ?? "",
 		q: params.get("q") ?? "",
 	}
 }
 
-export function buildFilterParams(filters: IssueFilters, defaultState: string, fixedProject?: string): URLSearchParams {
+export function buildFilterParams(filters: IssueFilters, defaultOpenOnly: boolean, fixedProject?: string): URLSearchParams {
 	const params = new URLSearchParams()
 	if (filters.quick) params.set("quick", filters.quick)
 	if (!fixedProject && filters.project) params.set("project", filters.project)
-	if (filters.state !== defaultState) params.set("state", filters.state)
+	if (filters.state) params.set("state", filters.state)
+	if (filters.openOnly !== (filters.state ? false : defaultOpenOnly)) {
+		params.set("open", filters.openOnly ? "1" : "0")
+	}
 	if (filters.assignee) params.set("assignee", filters.assignee)
 	if (filters.severity) params.set("severity", filters.severity)
 	if (filters.q) params.set("q", filters.q)
 	return params
 }
 
-export function formatIssueHash(baseHash: string, filters: IssueFilters, defaultState: string, fixedProject?: string): string {
-	return formatHashWithQuery(baseHash, buildFilterParams(filters, defaultState, fixedProject))
+export function formatIssueHash(baseHash: string, filters: IssueFilters, defaultOpenOnly: boolean, fixedProject?: string): string {
+	return formatHashWithQuery(baseHash, buildFilterParams(filters, defaultOpenOnly, fixedProject))
 }
 
 export function severityClass(severity: string | undefined): string {
@@ -145,36 +156,35 @@ export function IssueList({
 	fixedProject?: string
 	initialFilters?: IssueFilters
 }) {
-	const hasClosed = issues.some((i) => i.closed)
-	const defaultState = hasClosed ? "open" : ""
+	const hasClosed = issues.some((i) => !isOpenIssue(i))
 
 	const [filters, setFilters] = useState<IssueFilters>(() => {
 		if (initialFilters) return initialFilters
 		const hash = typeof window !== "undefined" ? window.location.hash : ""
-		return parseIssueFilters(hash, defaultState, fixedProject)
+		return parseIssueFilters(hash, hasClosed, fixedProject)
 	})
 
 	useEffect(() => {
 		if (typeof window === "undefined") return
 		const onHashChange = (): void => {
-			setFilters(parseIssueFilters(window.location.hash, defaultState, fixedProject))
+			setFilters(parseIssueFilters(window.location.hash, hasClosed, fixedProject))
 		}
 		window.addEventListener("hashchange", onHashChange)
 		return () => window.removeEventListener("hashchange", onHashChange)
-	}, [defaultState, fixedProject])
+	}, [hasClosed, fixedProject])
 
 	function updateFilters(patch: Partial<IssueFilters>): void {
 		setFilters((prev) => {
 			const next = { ...prev, ...patch }
-			replaceHashQuery(buildFilterParams(next, defaultState, fixedProject))
+			replaceHashQuery(buildFilterParams(next, hasClosed, fixedProject))
 			return next
 		})
 	}
 
 	function clearFilters(): void {
-		const next: IssueFilters = { quick: "", project: "", state: defaultState, assignee: "", severity: "", q: "" }
+		const next: IssueFilters = { quick: "", project: "", openOnly: hasClosed, state: "", assignee: "", severity: "", q: "" }
 		setFilters(next)
-		replaceHashQuery(buildFilterParams(next, defaultState, fixedProject))
+		replaceHashQuery(buildFilterParams(next, hasClosed, fixedProject))
 	}
 
 	const sorted = useMemo(() => sortIssues(issues), [issues])
@@ -197,8 +207,8 @@ export function IssueList({
 	}, [issues])
 
 	const quickScope = useMemo(
-		() => (hasClosed ? sorted.filter((i) => !i.closed && i.meta.state !== "done") : sorted),
-		[sorted, hasClosed],
+		() => sorted.filter(isOpenIssue),
+		[sorted],
 	)
 	const quickCounts = useMemo(() => {
 		const counts: Record<Exclude<QuickFilter, "">, number> = {
@@ -220,19 +230,24 @@ export function IssueList({
 	const hasActiveFilters = Boolean(
 		filters.quick ||
 			(!fixedProject && filters.project) ||
-			filters.state !== defaultState ||
+			filters.openOnly !== hasClosed ||
+			filters.state ||
 			filters.assignee ||
 			filters.severity ||
 			filters.q,
 	)
 
 	const openCount = quickScope.length
+	const openStates = new Set(quickScope.map((item) => item.meta.state))
+	function isClosedState(state: string): boolean {
+		return states.includes(state) && !openStates.has(state)
+	}
 	const emptyText =
 		issues.length === 0
 			? fixedProject
 				? <>No issues yet. Items live in <code>.ana/issues/</code>.</>
 				: "No open issues across registered projects."
-			: "No issues match. Items live in .ana/issues/."
+			: "No issues match."
 
 	return (
 		<div className="stack">
@@ -268,17 +283,26 @@ export function IssueList({
 							</select>
 						</label>
 					)}
+					{hasClosed && (
+						<label className="filter-check">
+							<input
+								type="checkbox"
+								checked={filters.openOnly}
+								onChange={(e) => {
+									const openOnly = e.target.checked
+									updateFilters({ openOnly, state: openOnly && isClosedState(filters.state) ? "" : filters.state })
+								}}
+							/>
+							<span>Open only</span>
+						</label>
+					)}
 					<label>
 						<span className="muted small">State</span>
-						<select value={filters.state} onChange={(e) => updateFilters({ state: e.target.value })}>
-							{hasClosed ? (
-								<>
-									<option value="open">Open</option>
-									<option value="all">All</option>
-								</>
-							) : (
-								<option value="">All</option>
-							)}
+						<select value={filters.state} onChange={(e) => {
+							const state = e.target.value
+							updateFilters({ state, openOnly: filters.openOnly && !isClosedState(state) })
+						}}>
+							<option value="">All</option>
 							{states.map((s) => (
 								<option key={s} value={s}>{s}</option>
 							))}

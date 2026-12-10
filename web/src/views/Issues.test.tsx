@@ -33,6 +33,7 @@ function row(overrides: Partial<IssueRow> & { id: string; project?: string; meta
 const emptyFilters = (overrides: Partial<IssueFilters> = {}): IssueFilters => ({
 	quick: "",
 	project: "",
+	openOnly: false,
 	state: "",
 	assignee: "",
 	severity: "",
@@ -98,27 +99,51 @@ describe("Issues list logic and rendering", () => {
 	})
 
 	it("round-trips filters in the URL hash across navigation and reload", () => {
-		const saved = formatIssueHash("#/issues", emptyFilters({ quick: "for-me", project: "agent-tools", q: "a/b" }), "")
+		const saved = formatIssueHash("#/issues", emptyFilters({ quick: "for-me", project: "agent-tools", q: "a/b" }), false)
 		expect(saved).toBe("#/issues?quick=for-me&project=agent-tools&q=a%2Fb")
-		expect(parseIssueFilters(saved, "")).toEqual({
+		expect(parseIssueFilters(saved, false)).toEqual({
 			quick: "for-me",
 			project: "agent-tools",
+			openOnly: false,
 			state: "",
 			assignee: "",
 			severity: "",
 			q: "a/b",
 		})
 
-		const projectHash = formatIssueHash("#/projects/ana/issues", emptyFilters({ quick: "blocked", state: "all", project: "ignored" }), "open", "ana")
-		expect(projectHash).toBe("#/projects/ana/issues?quick=blocked&state=all")
-		expect(parseIssueFilters(projectHash, "open", "ana")).toEqual({
+		const projectHash = formatIssueHash("#/projects/ana/issues", emptyFilters({ quick: "blocked", state: "", project: "ignored" }), true, "ana")
+		expect(projectHash).toBe("#/projects/ana/issues?quick=blocked&open=0")
+		expect(parseIssueFilters(projectHash, true, "ana")).toEqual({
 			quick: "blocked",
 			project: "",
-			state: "all",
+			openOnly: false,
+			state: "",
 			assignee: "",
 			severity: "",
 			q: "",
 		})
+	})
+
+	it("preserves old scope links and combines Open only with a real state", () => {
+		expect(parseIssueFilters("#/issues?state=open", false)).toMatchObject({ openOnly: true, state: "" })
+		expect(parseIssueFilters("#/issues?state=all", true)).toMatchObject({ openOnly: false, state: "" })
+		expect(parseIssueFilters("#/issues?state=done", true)).toMatchObject({ openOnly: false, state: "done" })
+		const filters = emptyFilters({ openOnly: true, state: "ready" })
+		const hash = formatIssueHash("#/issues", filters, true)
+		expect(hash).toBe("#/issues?state=ready&open=1")
+		expect(parseIssueFilters(hash, true)).toEqual(filters)
+		const issues = [fixture[0]!, row({ id: "0006", closed: true })]
+		expect(filterIssues(issues, filters).map((item) => item.id)).toEqual(["0001"])
+		const html = renderToStaticMarkup(<IssueList issues={issues} fixedProject="ana" initialFilters={filters} />)
+		expect(html).toContain("Open only")
+		expect(html).not.toContain('value="open"')
+	})
+
+	it("distinguishes an empty project from an unmatched filter", () => {
+		const empty = renderToStaticMarkup(<IssueList issues={[]} fixedProject="ana" />)
+		expect(empty).toContain("No issues yet.")
+		const unmatched = renderToStaticMarkup(<IssueList issues={fixture} initialFilters={emptyFilters({ q: "absent" })} />)
+		expect(unmatched).toContain("No issues match.</p>")
 	})
 
 	it("renders rows with Tiago first, severity, inbox/deps/parked/lastRun, and drops repeated filenames", () => {
