@@ -98,11 +98,19 @@ class LeverHandler(BaseHTTPRequestHandler):
         try:
             payload = self.read_payload()
             args, root = command(action, payload, self.server.registry, event)
-            result = subprocess.run(args, cwd=root, capture_output=True, text=True, errors="replace", timeout=30)
-            event["exitCode"] = result.returncode
-            if result.returncode:
-                status = 422
-            response = {"stdout": result.stdout, "stderr": result.stderr, "exitCode": result.returncode}
+            try:
+                # Refuse the command if the destination cannot even be opened for append.
+                with core.open_dispatch_log(self.server.config):
+                    pass
+            except OSError as error:
+                status = 500
+                response = {"exitCode": None, "auditError": str(error)}
+            else:
+                result = subprocess.run(args, cwd=root, capture_output=True, text=True, errors="replace", timeout=30)
+                event["exitCode"] = result.returncode
+                if result.returncode:
+                    status = 422
+                response = {"stdout": result.stdout, "stderr": result.stderr, "exitCode": result.returncode}
         except (ValueError, TimeoutError) as error:
             status = 400
             response = {"error": str(error), "exitCode": None}
@@ -112,7 +120,11 @@ class LeverHandler(BaseHTTPRequestHandler):
         except (OSError, core.ana_registry.RegistryError) as error:
             status = 500
             response = {"error": str(error), "exitCode": None}
-        core.log_event(self.server.config, event)
+        try:
+            core.log_event(self.server.config, event)
+        except OSError as error:
+            status = 500
+            response["auditError"] = str(error)
         body = json.dumps(response).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")

@@ -1635,15 +1635,20 @@ def engine_session_id(run_dir: Path, engine: str) -> str | None:
     return None
 
 
+def open_dispatch_log(config: dict):
+    """Open the configured dispatch log for append, relative to this folder."""
+    path = Path(config["dispatchLog"])
+    path = path if path.is_absolute() else HERE / path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path.open("a")
+
+
 def log_event(config: dict | None, event: dict) -> None:
     """Append one event to the dispatch log named by `dispatchLog` (relative to this folder)."""
     if not config or not config.get("dispatchLog"):
         return
-    path = Path(config["dispatchLog"])
-    path = path if path.is_absolute() else HERE / path
-    path.parent.mkdir(parents=True, exist_ok=True)
     line = {"ts": datetime.now().isoformat(timespec="seconds"), **event}
-    with path.open("a") as fh:
+    with open_dispatch_log(config) as fh:
         fh.write(json.dumps(line) + "\n")
 
 

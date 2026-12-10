@@ -3295,6 +3295,7 @@ def test_run_saved_at_launch_and_orphans_adopted() -> None:
 def test_lever_helper() -> None:
     import http.client
     import threading
+    from unittest.mock import patch
 
     import helper
 
@@ -3354,6 +3355,7 @@ def test_lever_helper() -> None:
 
                 initial = agent.read_text()
                 expected = direct("agent", "set", "worker", "enabled", "false", "--dir", str(root))
+                agent_result = expected
                 expected_text = agent.read_text()
                 agent.write_text(initial)
                 status, actual = post("agent.set", agent="worker", key="enabled", value="false")
@@ -3389,6 +3391,20 @@ def test_lever_helper() -> None:
                 status, actual = post("agent.set", agent="worker", key="enabled", value="true")
                 check(status == 400 and actual.get("error") == "localhost peers only" and agent.read_text() == expected_text,
                       f"non-local request reached CLI: {status} {actual}")
+
+                server.peer_override = None
+                with patch.dict(server.config, dispatchLog=str(tmp)):
+                    status, actual = post("agent.set", agent="worker", key="enabled", value="true")
+                check(status == 500 and actual["exitCode"] is None and actual.get("auditError")
+                      and agent.read_text() == expected_text, f"unavailable log allowed a mutation: {status} {actual}")
+
+                agent.write_text(initial)
+                with patch.object(core, "log_event", side_effect=OSError("fixture append failed")):
+                    status, actual = post("agent.set", agent="worker", key="enabled", value="false")
+                check(status == 500 and actual == {
+                    "stdout": agent_result.stdout, "stderr": agent_result.stderr, "exitCode": 0,
+                    "auditError": "fixture append failed",
+                } and agent.read_text() == expected_text, f"append failure hid the CLI result: {status} {actual}")
             finally:
                 server.shutdown()
                 thread.join()
