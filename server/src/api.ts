@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http"
 import type { Config } from "./config.js"
 import type { Db } from "./db.js"
 import { notify } from "./db.js"
-import { AGENT_NAME_RE, ISSUE_ID_RE, markLooked, projectEnabled, readAgentDetail, readAgents, readIssueDetail, readJson, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRunDetail, resolveRunDir, RUN_NAME_RE } from "./files.js"
+import { AGENT_NAME_RE, compareIssues, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, markLooked, type Outcome, projectEnabled, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readJson, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRunDetail, resolveRunDir, RUN_NAME_RE } from "./files.js"
 
 // The read API, plus one write: marking a run looked at. That write records the same `looked` file as
 // `ana runs look`, under a registered project's run folder. Other levers stay on the CLI.
@@ -52,15 +52,17 @@ function parseLocalNow(text: string): { wallMs: number; weekday: number; minute:
 function isOverrideActive(override: DaemonState["override"], at: Date, localWallMs: number): boolean {
 	if (!override?.intensity) return false
 	if (override.until == null) return true
-	if (/[zZ]|[+-]\d{2}:?\d{2}$/.test(override.until)) {
-		const t = Date.parse(override.until)
-		return Number.isFinite(t) && t > at.getTime()
-	}
-	const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?$/.exec(override.until)
-	if (!m) return false
-	const ms = Number((m[7] ?? "").padEnd(3, "0").slice(0, 3))
-	const untilWallMs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] ?? 0), ms)
-	return untilWallMs > localWallMs
+	return isTimestampFuture(override.until, at, localWallMs)
+}
+
+async function localNow(db: Db, at: Date): Promise<{ wallMs: number; weekday: number; minute: number }> {
+	const row = (
+		await db.query<{ local_now: string }>(
+			"SELECT to_char($1::timestamptz, 'YYYY MM DD HH24 MI SS MS ID') AS local_now",
+			[at],
+		)
+	).rows[0]!
+	return parseLocalNow(row.local_now)
 }
 
 function parseDays(spec: string): Set<number> {
@@ -288,19 +290,75 @@ export async function projects(config: Config, db: Db): Promise<Json> {
 	})
 }
 
-export async function project(config: Config, db: Db, name: string): Promise<Json | null> {
+async function lastRunsByIssue(db: Db, projectName?: string): Promise<Map<string, Map<string, IssueLastRun>>> {
+	const where = projectName ? "WHERE r.project = $1 AND r.items IS NOT NULL" : "WHERE r.items IS NOT NULL"
+	const args = projectName ? [projectName] : []
+	const rows = (
+		await db.query<{
+			project: string
+			item_id: string
+			agent: string
+			name: string
+			started: Date | string | null
+			outcome: Outcome
+		}>(
+			`SELECT DISTINCT ON (r.project, item_id) r.project, item_id, r.agent, r.name, r.started, r.outcome
+			 FROM runs r, jsonb_array_elements_text(r.items) AS item_id
+			 ${where}
+			 ORDER BY r.project, item_id, r.started DESC NULLS LAST, r.name DESC`,
+			args,
+		)
+	).rows
+	const byProject = new Map<string, Map<string, IssueLastRun>>()
+	for (const r of rows) {
+		const started = r.started instanceof Date ? r.started.toISOString() : r.started
+		let map = byProject.get(r.project)
+		if (!map) {
+			map = new Map()
+			byProject.set(r.project, map)
+		}
+		map.set(r.item_id, {
+			agent: r.agent,
+			name: r.name,
+			started: started ?? null,
+			outcome: r.outcome,
+		})
+	}
+	return byProject
+}
+
+export async function issues(config: Config, db: Db, at: Date = new Date()): Promise<EnrichedIssue[]> {
+	const [local, byProject] = await Promise.all([localNow(db, at), lastRunsByIssue(db)])
+	const all: EnrichedIssue[] = []
+	for (const entry of readRegistry(config.registry)) {
+		const index = readIssueIndex(entry)
+		const lastRuns = byProject.get(entry.name)
+		for (const item of enrichIssues(entry.name, index, { at, localWallMs: local.wallMs, lastRuns })) {
+			if (!item.closed && item.meta.state !== "done") all.push(item)
+		}
+	}
+	return all.sort(compareIssues)
+}
+
+export async function project(config: Config, db: Db, name: string, at: Date = new Date()): Promise<Json | null> {
 	const { protocolVersion, projects: entries } = readRegistryFull(config.registry)
 	const entry = entries.find((p) => p.name === name)
 	if (!entry) return null
 	const info = readProjectInfo(entry)
 	const status = !info.present ? "missing" : protocolVersion !== null && entry.appliedVersion < protocolVersion ? "behind" : "current"
-	const runs = (await db.query(
-		`SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post
-		FROM runs WHERE project = $1 ORDER BY started DESC NULLS LAST, name DESC LIMIT 10`,
-		[name],
-	)).rows
+	const [local, byProject, runsRes] = await Promise.all([
+		localNow(db, at),
+		lastRunsByIssue(db, name),
+		db.query(
+			`SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post
+			FROM runs WHERE project = $1 ORDER BY started DESC NULLS LAST, name DESC LIMIT 10`,
+			[name],
+		),
+	])
+	const lastRuns = byProject.get(name)
+	const runs = runsRes.rows
 	return {
-		...entry, protocolVersion, status, ...info, ...readProjectDetail(entry),
+		...entry, protocolVersion, status, ...info, ...readProjectDetail(entry, { at, localWallMs: local.wallMs, lastRuns }),
 		agentList: readAgents(entry).map((a) => ({ name: a.name, description: a.description, enabled: a.enabled, problem: a.problem })),
 		recentRuns: runs,
 		lastRun: runs[0] ? { agent: runs[0].agent, name: runs[0].name, started: runs[0].started, outcome: runs[0].outcome } : null,
@@ -392,6 +450,7 @@ export async function handle(config: Config, db: Db, req: IncomingMessage, res: 
 			const detail = run(config, parts[2]!, parts[3]!)
 			send(res, detail ? 200 : 404, detail ?? { error: "no such run" })
 		} else if (url.pathname === "/api/agents") send(res, 200, await agents(config, db))
+		else if (url.pathname === "/api/issues") send(res, 200, await issues(config, db))
 		else if (url.pathname === "/api/projects") send(res, 200, await projects(config, db))
 		else if (parts.length === 5 && parts[1] === "projects" && parts[3] === "issues") {
 			const entry = readRegistry(config.registry).find((p) => p.name === parts[2])

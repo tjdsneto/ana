@@ -677,6 +677,98 @@ select:hover {
 	transform: translateY(1px);
 }
 
+/* ---------- issues ---------- */
+
+.issue-controls {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+}
+.issue-controls .filters {
+	margin-bottom: 0;
+}
+.quick-filters {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+.chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	font: inherit;
+	font-size: 0.8125rem;
+	font-weight: 500;
+	color: var(--text-2);
+	background: var(--surface);
+	border: 1px solid var(--line-strong);
+	border-radius: 999px;
+	padding: 5px 11px;
+	cursor: pointer;
+	transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out;
+}
+.chip:hover {
+	color: var(--text);
+	border-color: var(--text-2);
+}
+.chip-active {
+	color: var(--accent);
+	background: var(--accent-soft);
+	border-color: color-mix(in oklch, var(--accent) 45%, transparent);
+	font-weight: 600;
+}
+.chip-count {
+	font-size: 0.75rem;
+	opacity: 0.85;
+}
+.issue-row {
+	align-items: flex-start;
+}
+.issue-title-link {
+	color: var(--text);
+}
+.issue-title-link:hover {
+	color: var(--accent);
+}
+.issue-sub {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px 12px;
+	margin-top: 2px;
+}
+.issue-project {
+	color: var(--text-2);
+	font-weight: 500;
+}
+.issue-flag-odd {
+	color: var(--warn);
+}
+.issue-side {
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	gap: 8px;
+}
+.sev {
+	font-size: 0.75rem;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.03em;
+	color: var(--text-2);
+}
+.sev-critical {
+	color: var(--bad);
+}
+.sev-high {
+	color: var(--warn);
+}
+.sev-medium {
+	color: var(--text-2);
+}
+.sev-low {
+	color: var(--text-2);
+	opacity: 0.75;
+}
+
 /* ---------- tables ---------- */
 
 .table {
@@ -979,5 +1071,12 @@ details[open] > summary {
 	}
 	select {
 		width: 100%;
+	}
+	.issue-row {
+		flex-direction: column;
+		gap: 8px;
+	}
+	.issue-side {
+		justify-content: flex-start;
 	}
 }

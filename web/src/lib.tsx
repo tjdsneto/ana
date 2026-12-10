@@ -3,10 +3,13 @@ import { marked } from "marked"
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react"
 import { get, type Outcome } from "./api"
 
-// ---------- routing: #/now, #/runs/…, #/agents, #/projects/:name/:section, #/projects/:name/issues/:id, #/log ----------
+// ---------- routing: #/now, #/issues, #/runs/…, #/agents, #/projects/:name/:section, #/projects/:name/issues/:id, #/log ----------
 
 export function useRoute(): string[] {
-	const read = (): string[] => (window.location.hash.replace(/^#\/?/, "") || "now").split("/").map((s) => decodeURIComponent(s.split("?")[0] ?? ""))
+	const read = (): string[] => {
+		const pathOnly = (window.location.hash.replace(/^#\/?/, "").split("?")[0] ?? "") || "now"
+		return pathOnly.split("/").map((s) => decodeURIComponent(s))
+	}
 	const [route, setRoute] = useState(read)
 	useEffect(() => {
 		const onChange = (): void => setRoute(read())
@@ -14,6 +17,25 @@ export function useRoute(): string[] {
 		return () => window.removeEventListener("hashchange", onChange)
 	}, [])
 	return route
+}
+
+export function readHashQuery(hash = typeof window !== "undefined" ? window.location.hash : ""): URLSearchParams {
+	const qIndex = hash.indexOf("?")
+	return new URLSearchParams(qIndex === -1 ? "" : hash.slice(qIndex + 1))
+}
+
+export function formatHashWithQuery(hash: string, params: URLSearchParams): string {
+	const base = hash.split("?")[0] || "#/now"
+	const query = params.toString()
+	return query ? `${base}?${query}` : base
+}
+
+export function replaceHashQuery(params: URLSearchParams): void {
+	if (typeof window === "undefined") return
+	const next = formatHashWithQuery(window.location.hash || "#/now", params)
+	if (window.location.hash !== next) {
+		window.history.replaceState(null, "", next)
+	}
 }
 
 export const href = (...parts: string[]): string => `#/${parts.map(encodeURIComponent).join("/")}`

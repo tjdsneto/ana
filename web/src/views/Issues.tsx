@@ -1,0 +1,442 @@
+import { useEffect, useMemo, useState } from "react"
+import { INBOX_URL, type IssueRow } from "../api"
+import { ago, clock, formatHashWithQuery, href, Problem, readHashQuery, replaceHashQuery, Skeleton, useData } from "../lib"
+
+export type QuickFilter = "" | "for-me" | "blocked" | "parked" | "in-review"
+
+export interface IssueFilters {
+	quick: QuickFilter
+	project: string
+	state: string
+	assignee: string
+	severity: string
+	q: string
+}
+
+const QUICK_OPTIONS: { id: Exclude<QuickFilter, "">; label: string }[] = [
+	{ id: "for-me", label: "For me" },
+	{ id: "blocked", label: "Blocked" },
+	{ id: "parked", label: "Parked" },
+	{ id: "in-review", label: "In review" },
+]
+
+const VALID_QUICK = new Set<string>(QUICK_OPTIONS.map((o) => o.id))
+
+const SEVERITY_RANK: Record<string, number> = {
+	critical: 0,
+	high: 1,
+	medium: 2,
+	low: 3,
+}
+
+// Whose turn the item is shows on its badge: a ready item assigned to human waits on Tiago, and a closed one
+// says how it closed when that was not as completed.
+export function stateBadge(meta: Record<string, string>): string {
+	const state = meta.state ?? ""
+	if (state === "ready" && meta.assignee === "human") return "badge-failed"
+	if (state === "ready" || state === "in-progress") return "badge-running"
+	if (state === "done") return "badge-finished"
+	return "badge-muted"
+}
+
+export function stateLabel(meta: Record<string, string>): string {
+	const state = meta.state ?? "unknown"
+	if (state === "ready" && meta.assignee === "human") return "for you"
+	if (state === "ready" && meta.assignee) return `ready · ${meta.assignee}`
+	if (state === "in-progress" && meta.assignee) return `in progress · ${meta.assignee}`
+	if (state === "done" && meta.closedAs && meta.closedAs !== "completed") return `done · ${meta.closedAs}`
+	return state
+}
+
+export function isInReview(item: IssueRow): boolean {
+	const state = item.meta.state ?? ""
+	return !item.closed && (state === "ready" || state === "in-progress") && item.meta.assignee === "reviewer"
+}
+
+export function matchesQuickFilter(item: IssueRow, quick: QuickFilter): boolean {
+	switch (quick) {
+		case "for-me":
+			return item.waitsOnTiago
+		case "blocked":
+			return item.blocked
+		case "parked":
+			return item.parked
+		case "in-review":
+			return isInReview(item)
+		default:
+			return true
+	}
+}
+
+export function sortIssues(issues: IssueRow[]): IssueRow[] {
+	return [...issues].sort((a, b) => {
+		const tiagoDiff = (a.waitsOnTiago ? 0 : 1) - (b.waitsOnTiago ? 0 : 1)
+		if (tiagoDiff !== 0) return tiagoDiff
+		const closedDiff = (a.closed ? 1 : 0) - (b.closed ? 1 : 0)
+		if (closedDiff !== 0) return closedDiff
+		const sevA = SEVERITY_RANK[(a.meta.severity ?? "").toLowerCase()] ?? 4
+		const sevB = SEVERITY_RANK[(b.meta.severity ?? "").toLowerCase()] ?? 4
+		if (sevA !== sevB) return sevA - sevB
+		const rawPriA = Number(a.meta.priority)
+		const rawPriB = Number(b.meta.priority)
+		const priA = a.meta.priority && Number.isFinite(rawPriA) ? rawPriA : Number.POSITIVE_INFINITY
+		const priB = b.meta.priority && Number.isFinite(rawPriB) ? rawPriB : Number.POSITIVE_INFINITY
+		if (priA !== priB) return priA < priB ? -1 : 1
+		return a.id.localeCompare(b.id) || a.project.localeCompare(b.project)
+	})
+}
+
+export function filterIssues(issues: IssueRow[], filters: IssueFilters): IssueRow[] {
+	const needle = filters.q.trim().toLowerCase()
+	return issues.filter((item) => {
+		if (filters.quick && !matchesQuickFilter(item, filters.quick)) return false
+		if (filters.project && item.project !== filters.project) return false
+		if (filters.state === "open" && (item.closed || item.meta.state === "done")) return false
+		if (filters.state && filters.state !== "open" && filters.state !== "all" && (item.meta.state ?? "") !== filters.state) return false
+		if (filters.assignee && (item.meta.assignee ?? "") !== filters.assignee) return false
+		if (filters.severity && (item.meta.severity ?? "").toLowerCase() !== filters.severity) return false
+		if (!needle) return true
+		const title = (item.meta.title ?? "").toLowerCase()
+		return item.id.toLowerCase().includes(needle) || title.includes(needle)
+	})
+}
+
+export function parseIssueFilters(hash: string, defaultState: string, fixedProject?: string): IssueFilters {
+	const params = readHashQuery(hash)
+	const rawQuick = params.get("quick") ?? ""
+	const quick: QuickFilter = VALID_QUICK.has(rawQuick) ? (rawQuick as QuickFilter) : ""
+	return {
+		quick,
+		project: fixedProject ? "" : (params.get("project") ?? ""),
+		state: params.get("state") ?? defaultState,
+		assignee: params.get("assignee") ?? "",
+		severity: params.get("severity") ?? "",
+		q: params.get("q") ?? "",
+	}
+}
+
+export function buildFilterParams(filters: IssueFilters, defaultState: string, fixedProject?: string): URLSearchParams {
+	const params = new URLSearchParams()
+	if (filters.quick) params.set("quick", filters.quick)
+	if (!fixedProject && filters.project) params.set("project", filters.project)
+	if (filters.state !== defaultState) params.set("state", filters.state)
+	if (filters.assignee) params.set("assignee", filters.assignee)
+	if (filters.severity) params.set("severity", filters.severity)
+	if (filters.q) params.set("q", filters.q)
+	return params
+}
+
+export function formatIssueHash(baseHash: string, filters: IssueFilters, defaultState: string, fixedProject?: string): string {
+	return formatHashWithQuery(baseHash, buildFilterParams(filters, defaultState, fixedProject))
+}
+
+function severityClass(severity: string | undefined): string {
+	const s = (severity ?? "").toLowerCase()
+	if (s === "critical" || s === "high" || s === "medium" || s === "low") return `sev sev-${s}`
+	return "sev"
+}
+
+export function IssueList({
+	issues,
+	fixedProject,
+	initialFilters,
+}: {
+	issues: IssueRow[]
+	fixedProject?: string
+	initialFilters?: IssueFilters
+}) {
+	const hasClosed = issues.some((i) => i.closed)
+	const defaultState = hasClosed ? "open" : ""
+
+	const [filters, setFilters] = useState<IssueFilters>(() => {
+		if (initialFilters) return initialFilters
+		const hash = typeof window !== "undefined" ? window.location.hash : ""
+		return parseIssueFilters(hash, defaultState, fixedProject)
+	})
+
+	useEffect(() => {
+		if (typeof window === "undefined") return
+		const onHashChange = (): void => {
+			setFilters(parseIssueFilters(window.location.hash, defaultState, fixedProject))
+		}
+		window.addEventListener("hashchange", onHashChange)
+		return () => window.removeEventListener("hashchange", onHashChange)
+	}, [defaultState, fixedProject])
+
+	function updateFilters(patch: Partial<IssueFilters>): void {
+		setFilters((prev) => {
+			const next = { ...prev, ...patch }
+			replaceHashQuery(buildFilterParams(next, defaultState, fixedProject))
+			return next
+		})
+	}
+
+	function clearFilters(): void {
+		const next: IssueFilters = { quick: "", project: "", state: defaultState, assignee: "", severity: "", q: "" }
+		setFilters(next)
+		replaceHashQuery(buildFilterParams(next, defaultState, fixedProject))
+	}
+
+	const sorted = useMemo(() => sortIssues(issues), [issues])
+
+	const projects = useMemo(
+		() => [...new Set(issues.map((i) => i.project).filter(Boolean))].sort(),
+		[issues],
+	)
+	const states = useMemo(
+		() => [...new Set(issues.map((i) => i.meta.state).filter((s): s is string => Boolean(s)))].sort(),
+		[issues],
+	)
+	const assignees = useMemo(
+		() => [...new Set(issues.map((i) => i.meta.assignee).filter((s): s is string => Boolean(s)))].sort(),
+		[issues],
+	)
+	const severities = useMemo(() => {
+		const values = [...new Set(issues.map((i) => (i.meta.severity ?? "").toLowerCase()).filter(Boolean))]
+		return values.sort((a, b) => (SEVERITY_RANK[a] ?? 4) - (SEVERITY_RANK[b] ?? 4) || a.localeCompare(b))
+	}, [issues])
+
+	const quickScope = useMemo(
+		() => (hasClosed ? sorted.filter((i) => !i.closed && i.meta.state !== "done") : sorted),
+		[sorted, hasClosed],
+	)
+	const quickCounts = useMemo(() => {
+		const counts: Record<Exclude<QuickFilter, "">, number> = {
+			"for-me": 0,
+			blocked: 0,
+			parked: 0,
+			"in-review": 0,
+		}
+		for (const item of quickScope) {
+			if (item.waitsOnTiago) counts["for-me"] += 1
+			if (item.blocked) counts.blocked += 1
+			if (item.parked) counts.parked += 1
+			if (isInReview(item)) counts["in-review"] += 1
+		}
+		return counts
+	}, [quickScope])
+
+	const filtered = useMemo(() => filterIssues(sorted, filters), [sorted, filters])
+	const hasActiveFilters = Boolean(
+		filters.quick ||
+			(!fixedProject && filters.project) ||
+			filters.state !== defaultState ||
+			filters.assignee ||
+			filters.severity ||
+			filters.q,
+	)
+
+	const openCount = quickScope.length
+	const emptyText =
+		issues.length === 0
+			? fixedProject
+				? <>No issues yet. Items live in <code>.ana/issues/</code>.</>
+				: "No open issues across registered projects."
+			: "No issues match. Items live in .ana/issues/."
+
+	return (
+		<div className="stack">
+			<div className="issue-controls">
+				<div className="quick-filters" role="group" aria-label="Quick filters">
+					{QUICK_OPTIONS.map((opt) => {
+						const active = filters.quick === opt.id
+						const count = quickCounts[opt.id]
+						return (
+							<button
+								key={opt.id}
+								type="button"
+								className={`chip${active ? " chip-active" : ""}`}
+								aria-pressed={active}
+								onClick={() => updateFilters({ quick: active ? "" : opt.id })}
+							>
+								<span>{opt.label}</span>
+								<span className="chip-count num">{count}</span>
+							</button>
+						)
+					})}
+				</div>
+
+				<div className="filters" role="group" aria-label="Filter issues">
+					{!fixedProject && (
+						<label>
+							<span className="muted small">Project</span>
+							<select value={filters.project} onChange={(e) => updateFilters({ project: e.target.value })}>
+								<option value="">All</option>
+								{projects.map((p) => (
+									<option key={p} value={p}>{p}</option>
+								))}
+							</select>
+						</label>
+					)}
+					<label>
+						<span className="muted small">State</span>
+						<select value={filters.state} onChange={(e) => updateFilters({ state: e.target.value })}>
+							{hasClosed ? (
+								<>
+									<option value="open">Open</option>
+									<option value="all">All</option>
+								</>
+							) : (
+								<option value="">All</option>
+							)}
+							{states.map((s) => (
+								<option key={s} value={s}>{s}</option>
+							))}
+						</select>
+					</label>
+					<label>
+						<span className="muted small">Assignee</span>
+						<select value={filters.assignee} onChange={(e) => updateFilters({ assignee: e.target.value })}>
+							<option value="">All</option>
+							{assignees.map((a) => (
+								<option key={a} value={a}>{a}</option>
+							))}
+						</select>
+					</label>
+					<label>
+						<span className="muted small">Severity</span>
+						<select value={filters.severity} onChange={(e) => updateFilters({ severity: e.target.value })}>
+							<option value="">All</option>
+							{severities.map((s) => (
+								<option key={s} value={s}>{s}</option>
+							))}
+						</select>
+					</label>
+					<label className="filter-search">
+						<span className="muted small">Search</span>
+						<input
+							value={filters.q}
+							onChange={(e) => updateFilters({ q: e.target.value })}
+							placeholder="id or title"
+						/>
+					</label>
+					{hasActiveFilters && (
+						<button type="button" className="button-quiet" onClick={clearFilters}>
+							Clear filters
+						</button>
+					)}
+				</div>
+			</div>
+
+			{filtered.length === 0 ? (
+				<p className="empty">{emptyText}</p>
+			) : (
+				<ul className="list">
+					{filtered.map((item) => {
+						const incompleteDeps = item.dependencies.filter((d) => !d.complete)
+						const completeDeps = item.dependencies.filter((d) => d.complete)
+						return (
+							<li key={`${item.project}/${item.file}`}>
+								<div className="row-static issue-row">
+									<div className="row-main">
+										<a className="row-title row-title-wrap issue-title-link" href={href("projects", item.project, "issues", item.id)}>
+											<span className="mono muted">{item.id}</span> {item.meta.title ?? item.file}
+										</a>
+										<div className="row-sub issue-sub">
+											{!fixedProject && (
+												<a className="issue-project" href={href("projects", item.project, "issues")}>{item.project}</a>
+											)}
+											{item.inbox && (
+												<a href={`${INBOX_URL}/e/${item.inbox}`} target="_blank" rel="noreferrer">
+													inbox {item.inbox}
+												</a>
+											)}
+											{item.oddAssignee && (
+												<span className="issue-flag-odd">assigned to human in backlog</span>
+											)}
+											{incompleteDeps.length > 0 && (
+												<span>
+													blocked on{" "}
+													{incompleteDeps.map((dep, i) => (
+														<span key={dep.id}>
+															{i > 0 && ", "}
+															{dep.status === "missing" ? (
+																<span className="mono">{dep.id} (missing)</span>
+															) : (
+																<>
+																	<a className="mono" href={href("projects", item.project, "issues", dep.id)} title={dep.title ?? undefined}>
+																		{dep.id}
+																	</a>{" "}
+																	({dep.status})
+																</>
+															)}
+														</span>
+													))}
+												</span>
+											)}
+											{incompleteDeps.length === 0 && completeDeps.length > 0 && (
+												<span>
+													after{" "}
+													{completeDeps.map((dep, i) => (
+														<span key={dep.id}>
+															{i > 0 && ", "}
+															<a className="mono" href={href("projects", item.project, "issues", dep.id)} title={dep.title ?? undefined}>
+																{dep.id}
+															</a>
+														</span>
+													))}{" "}
+													(done)
+												</span>
+											)}
+											{item.parked && item.dispatchAfter && (
+												<span>
+													parked until {clock(item.dispatchAfter)}
+													{item.meta.dispatchDeferReason ? ` (${item.meta.dispatchDeferReason})` : ""}
+												</span>
+											)}
+											{item.lastRun && (
+												<span>
+													last run:{" "}
+													<a href={href("runs", item.project, item.lastRun.name)}>
+														{item.lastRun.agent} · {ago(item.lastRun.started)} ({item.lastRun.outcome})
+													</a>
+												</span>
+											)}
+										</div>
+									</div>
+									<div className="row-side issue-side">
+										{item.oddAssignee && (
+											<span className="badge badge-lost" title="Backlog item assigned to human; not counted as waiting">
+												odd
+											</span>
+										)}
+										{item.blocked && <span className="badge badge-lost">blocked</span>}
+										{item.parked && <span className="badge badge-muted">parked</span>}
+										<span className={`badge ${stateBadge(item.meta)}`}>{stateLabel(item.meta)}</span>
+										{item.meta.severity && (
+											<span className={severityClass(item.meta.severity)}>{item.meta.severity}</span>
+										)}
+										{item.meta.priority && <span className="muted small num">P{item.meta.priority}</span>}
+									</div>
+								</div>
+							</li>
+						)
+					})}
+				</ul>
+			)}
+
+			<p className="muted small">
+				{filtered.length} shown · {openCount} open{hasClosed ? ` · ${issues.length} total` : ""}
+			</p>
+		</div>
+	)
+}
+
+export function Issues() {
+	const issues = useData<IssueRow[]>("/api/issues")
+	if (issues.error) return <Problem error={issues.error} />
+	if (!issues.data) return <Skeleton rows={8} />
+	const forTiagoCount = issues.data.filter((i) => i.waitsOnTiago).length
+
+	return (
+		<div className="stack">
+			<div className="section-head">
+				<h1>Issues</h1>
+				<span className="muted num">
+					{issues.data.length} open{forTiagoCount > 0 ? ` · ${forTiagoCount} for you` : ""}
+				</span>
+			</div>
+			<IssueList issues={issues.data} />
+		</div>
+	)
+}

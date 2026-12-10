@@ -846,6 +846,32 @@ export interface IssueIndexEntry {
 	meta: Record<string, string>
 }
 
+export interface IssueDependency {
+	id: string
+	complete: boolean
+	status: string
+	title: string | null
+}
+
+export interface IssueLastRun {
+	agent: string
+	name: string
+	started: string | null
+	outcome: Outcome
+}
+
+export interface EnrichedIssue extends IssueIndexEntry {
+	project: string
+	blocked: boolean
+	dependencies: IssueDependency[]
+	parked: boolean
+	dispatchAfter: string | null
+	waitsOnTiago: boolean
+	inbox: string | null
+	oddAssignee: boolean
+	lastRun: IssueLastRun | null
+}
+
 export interface IssueDetail {
 	id: string
 	file: string
@@ -870,7 +896,7 @@ export interface ProjectDetail {
 	mistakesBytes: number | null
 	lessons: Lesson[]
 	openItems: OpenItem[]
-	issues: IssueIndexEntry[]
+	issues: EnrichedIssue[]
 	settingsFile: SettingsFile | null
 	memoryFiles: TextFile[]
 	memoryOmitted: number
@@ -1005,6 +1031,145 @@ export function readIssueIndex(project: Project): IssueIndexEntry[] {
 	return entries.sort(issueSort)
 }
 
+function localWallTimeMs(at: Date): number {
+	return Date.UTC(at.getFullYear(), at.getMonth(), at.getDate(), at.getHours(), at.getMinutes(), at.getSeconds(), at.getMilliseconds())
+}
+
+// Mirrors `autopilot_core.is_override_active` / `_dispatch_after_time`: timestamps without an offset
+// are host-local wall times, so callers in a UTC container pass Postgres's `localWallMs`.
+export function isTimestampFuture(raw: string | null | undefined, at = new Date(), localWallMs = localWallTimeMs(at)): boolean {
+	const text = (raw ?? "").trim()
+	if (!text) return false
+	if (/[zZ]|[+-]\d{2}:?\d{2}$/.test(text)) {
+		const t = Date.parse(text)
+		return Number.isFinite(t) && t > at.getTime()
+	}
+	const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?$/.exec(text)
+	if (!m) return false
+	const ms = Number((m[7] ?? "").padEnd(3, "0").slice(0, 3))
+	const wallMs = Date.UTC(
+		Number(m[1]),
+		Number(m[2]) - 1,
+		Number(m[3]),
+		Number(m[4] ?? 0),
+		Number(m[5] ?? 0),
+		Number(m[6] ?? 0),
+		ms,
+	)
+	return wallMs > localWallMs
+}
+
+// Same id-list parsing as agent-layer/scripts/ana_items.py (`id_list`): JSON array or comma-separated.
+export function parseIdList(value: string | undefined): string[] {
+	const raw = (value ?? "").trim()
+	if (!raw) return []
+	if (raw.startsWith("[") && raw.endsWith("]")) {
+		try {
+			const parsed = JSON.parse(raw) as unknown
+			if (Array.isArray(parsed)) {
+				return parsed.map((item) => String(item).trim()).filter(Boolean)
+			}
+		} catch {
+			// fall through to comma split
+		}
+	}
+	return raw
+		.split(",")
+		.map((part) => part.trim().replace(/^["']|["']$/g, ""))
+		.filter(Boolean)
+}
+
+// Mirrors agent-layer/scripts/ana_items.py (`unshipped_dependencies`): a dependency is complete only
+// when it exists, its state is `done`, and `closedAs` is `completed` (or omitted).
+export function resolveDependencies(meta: Record<string, string>, byId: Map<string, IssueIndexEntry>): IssueDependency[] {
+	const seen = new Set<string>()
+	const deps: IssueDependency[] = []
+	for (const depId of parseIdList(meta.dependsOn)) {
+		if (seen.has(depId)) continue
+		seen.add(depId)
+		const other = byId.get(depId)
+		if (!other) {
+			deps.push({ id: depId, complete: false, status: "missing", title: null })
+			continue
+		}
+		const state = other.meta.state ?? ""
+		const title = other.meta.title ?? null
+		if (state !== "done") {
+			deps.push({ id: depId, complete: false, status: "open", title })
+			continue
+		}
+		const closedAs = other.meta.closedAs || "completed"
+		if (closedAs !== "completed") {
+			deps.push({ id: depId, complete: false, status: closedAs, title })
+			continue
+		}
+		deps.push({ id: depId, complete: true, status: "completed", title })
+	}
+	return deps
+}
+
+export function enrichIssues(
+	projectName: string,
+	entries: IssueIndexEntry[],
+	options: { at?: Date; localWallMs?: number; lastRuns?: Map<string, IssueLastRun> } = {},
+): EnrichedIssue[] {
+	const at = options.at ?? new Date()
+	const localWallMs = options.localWallMs ?? localWallTimeMs(at)
+	const byId = new Map<string, IssueIndexEntry>()
+	for (const entry of entries) {
+		if (!byId.has(entry.id)) byId.set(entry.id, entry)
+	}
+	return entries.map((entry) => {
+		const meta = entry.meta
+		const state = meta.state ?? ""
+		const assignee = meta.assignee ?? ""
+		const dependencies = resolveDependencies(meta, byId)
+		const blocked = dependencies.some((d) => !d.complete)
+		const dispatchAfter = meta.dispatchAfter?.trim() || null
+		const parked = !entry.closed && isTimestampFuture(dispatchAfter, at, localWallMs)
+		const waitsOnTiago = !entry.closed && state === "ready" && assignee === "human"
+		const oddAssignee = !entry.closed && state === "backlog" && assignee === "human"
+		const inbox = meta.inbox?.trim() || null
+		const lastRun = options.lastRuns?.get(entry.id) ?? null
+		return {
+			...entry,
+			project: projectName,
+			blocked,
+			dependencies,
+			parked,
+			dispatchAfter,
+			waitsOnTiago,
+			inbox,
+			oddAssignee,
+			lastRun,
+		}
+	})
+}
+
+const SEVERITY_RANK: Record<string, number> = {
+	critical: 0,
+	high: 1,
+	medium: 2,
+	low: 3,
+}
+
+// Default sort: what waits on Tiago first, then severity, then priority, then id.
+export function compareIssues(a: EnrichedIssue, b: EnrichedIssue): number {
+	const tiagoDiff = (a.waitsOnTiago ? 0 : 1) - (b.waitsOnTiago ? 0 : 1)
+	if (tiagoDiff !== 0) return tiagoDiff
+	const closedDiff = (a.closed ? 1 : 0) - (b.closed ? 1 : 0)
+	if (closedDiff !== 0) return closedDiff
+	const sevA = SEVERITY_RANK[(a.meta.severity ?? "").toLowerCase()] ?? 4
+	const sevB = SEVERITY_RANK[(b.meta.severity ?? "").toLowerCase()] ?? 4
+	if (sevA !== sevB) return sevA - sevB
+	const rawPriA = Number(a.meta.priority)
+	const rawPriB = Number(b.meta.priority)
+	const priA = a.meta.priority && Number.isFinite(rawPriA) ? rawPriA : Number.POSITIVE_INFINITY
+	const priB = b.meta.priority && Number.isFinite(rawPriB) ? rawPriB : Number.POSITIVE_INFINITY
+	if (priA !== priB) return priA < priB ? -1 : 1
+	return a.id.localeCompare(b.id) || a.project.localeCompare(b.project)
+}
+
 // One issue by its four-digit id. Looks in the open folder, then closed/, then a closed-NNNN prefix.
 export function readIssueDetail(project: Project, id: string): IssueDetail | null {
 	if (!ISSUE_ID_RE.test(id)) return null
@@ -1034,15 +1199,19 @@ export function readIssueDetail(project: Project, id: string): IssueDetail | nul
 
 // A project's own documents, for its page: boundaries, learnings and mistakes as written, and its
 // issues (index only; open items stay as the short open subset for the facts strip).
-export function readProjectDetail(project: Project): ProjectDetail {
+export function readProjectDetail(
+	project: Project,
+	options: { at?: Date; localWallMs?: number; lastRuns?: Map<string, IssueLastRun> } = {},
+): ProjectDetail {
 	const ana = join(project.path, ".ana")
 	const boundaries = readText(join(ana, "boundaries.md"))
 	const store = readJson<{ mistakes?: { slug?: string; text?: string; count?: number; first_seen?: string; last_seen?: string }[] }>(join(ana, "mistakes.json"), {})
 	const mistakes = (store.mistakes ?? [])
 		.map((m) => ({ slug: m.slug ?? "", text: m.text ?? "", count: m.count ?? 1, firstSeen: m.first_seen ?? null, lastSeen: m.last_seen ?? null }))
 		.sort((a, b) => b.count - a.count || (b.lastSeen ?? "").localeCompare(a.lastSeen ?? ""))
-	const issues = readIssueIndex(project)
-	const openItems = issues
+	const rawIssues = readIssueIndex(project)
+	const issues = enrichIssues(project.name, rawIssues, options)
+	const openItems = rawIssues
 		.filter((item) => !item.closed && item.meta.state !== "done")
 		.map((item) => ({
 			id: item.id,

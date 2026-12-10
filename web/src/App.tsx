@@ -1,5 +1,6 @@
 import { href, LiveProvider, useLive, useRoute } from "./lib"
 import { Agents } from "./views/Agents"
+import { Issues } from "./views/Issues"
 import { Log } from "./views/Log"
 import { Now } from "./views/Now"
 import { Project } from "./views/Project"
@@ -9,6 +10,7 @@ import { Runs } from "./views/Runs"
 
 const TABS = [
 	["now", "Now"],
+	["issues", "Issues"],
 	["projects", "Projects"],
 	["agents", "Agents"],
 	["runs", "Runs"],
@@ -22,6 +24,7 @@ function Shell() {
 	let page
 	if (view === "runs" && project && sectionOrName) page = <Run project={project} name={sectionOrName} />
 	else if (view === "runs") page = <Runs />
+	else if (view === "issues") page = <Issues />
 	else if (view === "agents") page = <Agents />
 	else if (view === "projects" && project && sectionOrName === "issues" && issueOrExtra) {
 		page = <Project name={project} section="issues" focusId={issueOrExtra} />

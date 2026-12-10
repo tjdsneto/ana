@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { hasRules, markLooked, parseFrontmatter, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readProjectDetail, readProjectInfo, readRun, readRunDetail, resolveRunDir, runOutcome } from "./files.js"
+import { compareIssues, enrichIssues, hasRules, markLooked, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readProjectDetail, readProjectInfo, readRun, readRunDetail, resolveRunDir, runOutcome } from "./files.js"
 
 function project(): { name: string; path: string } {
 	const path = mkdtempSync(join(tmpdir(), "ana-files-"))
@@ -572,5 +572,45 @@ describe("readProjectDetail", () => {
 	it("tells a rule from the starter's comments and headings", () => {
 		expect(hasRules("# Boundaries\n\n<!-- - not yet -->\n")).toBe(false)
 		expect(hasRules("# Boundaries\n\n- Never push.\n")).toBe(true)
+	})
+
+	it("parses dependsOn lists, enriches dependency and human states, and sorts waits-on-Tiago first", () => {
+		expect(parseIdList(undefined)).toEqual([])
+		expect(parseIdList("0001, 0002")).toEqual(["0001", "0002"])
+		expect(parseIdList('["0233", "0235"]')).toEqual(["0233", "0235"])
+
+		const p = project()
+		mkdirSync(join(p.path, ".ana", "issues", "closed"), { recursive: true })
+		writeFileSync(join(p.path, ".ana", "issues", "closed", "0001-shipped.md"), '---\nid: "0001"\ntitle: "Shipped"\nstate: done\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "closed", "0002-dropped.md"), '---\nid: "0002"\ntitle: "Dropped"\nstate: done\nclosedAs: discarded\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0003-unblocked.md"), '---\nid: "0003"\ntitle: "Unblocked"\nstate: ready\nassignee: worker\nseverity: high\ndependsOn: "0001"\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0004-blocked.md"), '---\nid: "0004"\ntitle: "Blocked"\nstate: ready\nassignee: worker\nseverity: critical\ndependsOn: ["0001", "0002", "0003", "0099"]\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0005-tiago.md"), '---\nid: "0005"\ntitle: "Ask Tiago"\nstate: ready\nassignee: human\nseverity: low\ninbox: ib-1234\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0006-odd.md"), '---\nid: "0006"\ntitle: "Odd backlog"\nstate: backlog\nassignee: human\nseverity: high\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0007-parked.md"), '---\nid: "0007"\ntitle: "Parked"\nstate: ready\nassignee: worker\nseverity: medium\npriority: "1"\ndispatchAfter: "2099-01-01T00:00:00Z"\n---\n')
+
+		const at = new Date("2026-12-09T12:00:00Z")
+		const enriched = enrichIssues("proj", readIssueIndex(p), { at })
+		const byId = new Map(enriched.map((i) => [i.id, i]))
+
+		expect(byId.get("0003")).toMatchObject({
+			blocked: false,
+			dependencies: [{ id: "0001", complete: true, status: "completed", title: "Shipped" }],
+		})
+		expect(byId.get("0004")).toMatchObject({
+			blocked: true,
+			dependencies: [
+				{ id: "0001", complete: true, status: "completed", title: "Shipped" },
+				{ id: "0002", complete: false, status: "discarded", title: "Dropped" },
+				{ id: "0003", complete: false, status: "open", title: "Unblocked" },
+				{ id: "0099", complete: false, status: "missing", title: null },
+			],
+		})
+		expect(byId.get("0005")).toMatchObject({ waitsOnTiago: true, oddAssignee: false, inbox: "ib-1234" })
+		expect(byId.get("0006")).toMatchObject({ waitsOnTiago: false, oddAssignee: true, inbox: null })
+		expect(byId.get("0007")).toMatchObject({ parked: true })
+
+		const openSorted = enriched.filter((i) => !i.closed).sort(compareIssues)
+		expect(openSorted.map((i) => i.id)).toEqual(["0005", "0004", "0003", "0006", "0007"])
 	})
 })

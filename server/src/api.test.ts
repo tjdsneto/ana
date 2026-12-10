@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
-import { needsLook, now, runs } from "./api.js"
+import { issues, needsLook, now, project as projectApi, runs } from "./api.js"
 import { loadConfig, type Config } from "./config.js"
 import { connect, migrate, type Db } from "./db.js"
 
@@ -175,5 +175,78 @@ describe.skipIf(!url)("api", () => {
 		const result = (await now(config, db, at)) as { last24h: { runs: number; costUsd: number } }
 		expect(result.last24h.runs).toBe(126)
 		expect(result.last24h.costUsd).toBeCloseTo(125 * 1.5, 6)
+	})
+
+	it("returns every open issue across registered projects with dependencies, parked, human, odd backlog, and lastRun", async () => {
+		const alpha = join(home, "alpha")
+		const beta = join(home, "beta")
+		mkdirSync(join(alpha, ".ana", "issues", "closed"), { recursive: true })
+		mkdirSync(join(beta, ".ana", "issues"), { recursive: true })
+		writeFileSync(join(alpha, ".ana", "issues", "closed", "0001-done.md"), '---\nid: "0001"\ntitle: "Done"\nstate: done\n---\n')
+		writeFileSync(join(alpha, ".ana", "issues", "0002-ready.md"), '---\nid: "0002"\ntitle: "Ready after 0001"\nstate: ready\nassignee: worker\nseverity: high\ndependsOn: "0001"\n---\n')
+		writeFileSync(join(alpha, ".ana", "issues", "0003-blocked.md"), '---\nid: "0003"\ntitle: "Blocked"\nstate: ready\nassignee: worker\nseverity: critical\ndependsOn: "0002, 0099"\n---\n')
+		writeFileSync(join(alpha, ".ana", "issues", "0004-human.md"), '---\nid: "0004"\ntitle: "Needs Tiago"\nstate: ready\nassignee: human\nseverity: low\ninbox: ib-tiago\n---\n')
+		writeFileSync(join(alpha, ".ana", "issues", "0005-odd.md"), '---\nid: "0005"\ntitle: "Backlog human"\nstate: backlog\nassignee: human\nseverity: high\n---\n')
+		writeFileSync(join(beta, ".ana", "issues", "0010-parked.md"), '---\nid: "0010"\ntitle: "Parked"\nstate: ready\nassignee: worker\nseverity: medium\npriority: "1"\ndispatchAfter: "2026-12-10T14:00:00"\n---\n')
+		writeFileSync(join(beta, ".ana", "issues", "0011-due.md"), '---\nid: "0011"\ntitle: "Past due"\nstate: ready\nassignee: worker\nseverity: medium\npriority: "2"\ndispatchAfter: "2026-12-10T10:00:00"\n---\n')
+
+		writeFileSync(
+			config.registry,
+			JSON.stringify({
+				protocolVersion: 1,
+				projects: [
+					{ name: "alpha", path: alpha, layout: "local", appliedVersion: 1 },
+					{ name: "beta", path: beta, layout: "local", appliedVersion: 1 },
+				],
+			}),
+		)
+
+		const noon = await localInstant("2026-12-10T12:00:00")
+		await db.query(
+			`INSERT INTO runs (run_dir, project, agent, name, started, outcome, items) VALUES
+			 ($1, 'alpha', 'worker', '20261210-080000-worker', $2, 'failed', '["0003"]'),
+			 ($3, 'alpha', 'worker', '20261210-090000-worker', $4, 'finished', '["0003", "0002"]'),
+			 ($5, 'beta', 'worker', '20261210-070000-worker', $6, 'finished', '["0010"]')`,
+			[
+				`${alpha}/.ana/runs/20261210-080000-worker`, new Date(noon.getTime() - 4 * 3_600_000),
+				`${alpha}/.ana/runs/20261210-090000-worker`, new Date(noon.getTime() - 3 * 3_600_000),
+				`${beta}/.ana/runs/20261210-070000-worker`, new Date(noon.getTime() - 5 * 3_600_000),
+			],
+		)
+
+		const list = await issues(config, db, noon)
+		expect(list.map((i) => `${i.project}/${i.id}`)).toEqual([
+			"alpha/0004",
+			"alpha/0003",
+			"alpha/0002",
+			"alpha/0005",
+			"beta/0010",
+			"beta/0011",
+		])
+		expect(list[0]).toMatchObject({ project: "alpha", id: "0004", waitsOnTiago: true, inbox: "ib-tiago", blocked: false, parked: false, lastRun: null })
+		expect(list[1]).toMatchObject({
+			project: "alpha",
+			id: "0003",
+			blocked: true,
+			dependencies: [
+				{ id: "0002", complete: false, status: "open", title: "Ready after 0001" },
+				{ id: "0099", complete: false, status: "missing", title: null },
+			],
+			lastRun: { agent: "worker", name: "20261210-090000-worker", outcome: "finished" },
+		})
+		expect(list[2]).toMatchObject({
+			project: "alpha",
+			id: "0002",
+			blocked: false,
+			dependencies: [{ id: "0001", complete: true, status: "completed", title: "Done" }],
+			lastRun: { agent: "worker", name: "20261210-090000-worker", outcome: "finished" },
+		})
+		expect(list[3]).toMatchObject({ project: "alpha", id: "0005", waitsOnTiago: false, oddAssignee: true })
+		expect(list[4]).toMatchObject({ project: "beta", id: "0010", parked: true, lastRun: { name: "20261210-070000-worker" } })
+		expect(list[5]).toMatchObject({ project: "beta", id: "0011", parked: false })
+
+		const alphaDetail = (await projectApi(config, db, "alpha", noon)) as { issues: typeof list }
+		expect(alphaDetail.issues.find((i) => i.id === "0003")?.blocked).toBe(true)
+		expect(alphaDetail.issues.find((i) => i.id === "0003")?.lastRun?.name).toBe("20261210-090000-worker")
 	})
 })
