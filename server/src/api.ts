@@ -2,10 +2,10 @@ import type { IncomingMessage, ServerResponse } from "node:http"
 import type { Config } from "./config.js"
 import type { Db } from "./db.js"
 import { notify } from "./db.js"
-import { AGENT_NAME_RE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, markLooked, type Outcome, projectEnabled, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE } from "./files.js"
+import { AGENT_NAME_RE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, projectEnabled, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE } from "./files.js"
 
-// The read API, plus one write: marking a run looked at. That write records the same `looked` file as
-// `ana runs look`, under a registered project's run folder. Other levers stay on the CLI.
+import { ingestOnce } from "./ingest.js"
+import { callLever, isLeverAction, leverOriginAllowed, leverPayload } from "./levers.js"
 
 interface DaemonState {
 	override?: { intensity: string; until: string | null } | null
@@ -653,48 +653,106 @@ function send(res: ServerResponse, status: number, body: unknown): void {
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 	const chunks: Buffer[] = []
-	for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
-	const text = Buffer.concat(chunks).toString("utf8")
-	if (!text.trim()) return {}
-	return JSON.parse(text) as unknown
+	let size = 0
+	for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+		const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+		size += bytes.length
+		if (size > 64 * 1024) {
+			req.resume()
+			throw new Error("JSON body is too large")
+		}
+		chunks.push(bytes)
+	}
+	return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown
 }
 
-async function look(config: Config, db: Db, req: IncomingMessage): Promise<Json> {
-	const body = await readJsonBody(req)
-	const requested = body && typeof body === "object" && Array.isArray((body as { runDirs?: unknown }).runDirs)
-		? (body as { runDirs: unknown[] }).runDirs.filter((d): d is string => typeof d === "string")
-		: []
-	if (requested.length === 0) return { error: "name the runs" }
+async function look(config: Config, db: Db, body: unknown, refresh: Refresh): Promise<{ status: number; body: Json }> {
+	const runDirs = (body as { runDirs?: unknown } | null)?.runDirs
+	const requested = Array.isArray(runDirs) ? runDirs.filter((d): d is string => typeof d === "string") : []
+	if (requested.length === 0) return { status: 400, body: { error: "name the runs" } }
 	const projects = readRegistry(config.registry)
 	const looked: { runDir: string; lookedAt: string }[] = []
 	const missing: string[] = []
-	for (const runDir of requested) {
-		const dir = resolveRunDir(projects, runDir)
-		if (!dir) {
+	let failure: Awaited<ReturnType<typeof callLever>> | undefined
+	for (const runDir of new Set(requested)) {
+		const target = resolveRunDir(projects, runDir)
+		if (!target) {
 			missing.push(runDir)
 			continue
 		}
-		const lookedAt = markLooked(dir)
-		looked.push({ runDir: dir, lookedAt })
-		await db.query("UPDATE runs SET looked_at = $1 WHERE run_dir = $2 OR run_dir = $3", [lookedAt, runDir, dir])
+		const result = await callLever(config, "runs.look", { project: target.project.name, run: target.name })
+		if (result.status !== 200 || result.body.exitCode !== 0) {
+			failure ??= result
+			continue
+		}
+		const lookedAt = readRun(target.project, target.name)?.lookedAt
+		if (lookedAt) looked.push({ runDir: target.dir, lookedAt })
+		else failure ??= { status: 502, body: { exitCode: null, error: "Host helper returned without a looked marker" } }
 	}
-	if (looked.length) await notify(db, "looked")
-	return { looked, missing }
+	if (looked.length) {
+		await refresh(true)
+		await notify(db, "looked")
+	}
+	if (failure) {
+		const error = failure.body.error || failure.body.auditError || failure.body.stderr?.trim() || "Could not mark the run looked"
+		return { status: failure.status === 200 ? 502 : failure.status, body: { ...failure.body, error, looked, missing } }
+	}
+	return { status: missing.length && !looked.length ? 404 : 200, body: { looked, missing } }
 }
 
+type Refresh = (fullScan: boolean) => Promise<boolean>
+
 // Returns false when the request is not an API route, so the caller can serve the web app.
-export async function handle(config: Config, db: Db, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+export async function handle(
+	config: Config, db: Db, req: IncomingMessage, res: ServerResponse,
+	refresh: Refresh = (fullScan) => ingestOnce(db, config.dispatchLog, config.registry, fullScan, config.driftFile),
+): Promise<boolean> {
 	const url = new URL(req.url ?? "/", "http://localhost")
 	if (!url.pathname.startsWith("/api/")) return false
-	if (req.method === "POST" && url.pathname === "/api/runs/look") {
+	const lookRoute = url.pathname === "/api/runs/look"
+	if (req.method === "POST" && (lookRoute || url.pathname.startsWith("/api/levers/"))) {
+		if (!leverOriginAllowed(config, req)) {
+			send(res, 403, { error: "Origin is not allowed" })
+			return true
+		}
+		if (req.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+			send(res, 415, { error: "Expected an application/json body" })
+			return true
+		}
+		const action = url.pathname.slice("/api/levers/".length)
+		if (!lookRoute && !isLeverAction(action)) {
+			send(res, 404, { error: "Unknown lever action" })
+			return true
+		}
+		let body: unknown
 		try {
-			const result = await look(config, db, req)
-			const missing = (result as { missing?: string[] }).missing ?? []
-			const looked = (result as { looked?: unknown[] }).looked ?? []
-			if ("error" in (result as object) && looked.length === 0) send(res, 400, result)
-			else send(res, missing.length && looked.length === 0 ? 404 : 200, result)
+			body = await readJsonBody(req)
+		} catch {
+			send(res, 400, { error: "Invalid or oversized JSON body" })
+			return true
+		}
+		try {
+			if (lookRoute) {
+				const result = await look(config, db, body, refresh)
+				send(res, result.status, result.body)
+			} else if (isLeverAction(action) && leverPayload(action, body)) {
+				const result = await callLever(config, action, body)
+				if (result.status === 200 && result.body.exitCode === 0) {
+					try {
+						const changed = await refresh(action === "runs.look")
+						if (action === "runs.look") await notify(db, "looked")
+						else if (!changed) await notify(db, "changed")
+					} catch (err) {
+						// Preserve the CLI result. The periodic ingest can retry the refresh.
+						console.error(`lever refresh: ${(err as Error).message}`)
+					}
+				}
+				send(res, result.status, result.body)
+			} else {
+				send(res, 400, { error: "Invalid lever payload" })
+			}
 		} catch (err) {
-			send(res, 400, { error: (err as Error).message })
+			send(res, 500, { error: (err as Error).message })
 		}
 		return true
 	}

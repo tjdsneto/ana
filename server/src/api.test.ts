@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto"
+import { createServer, type Server } from "node:http"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
-import { issue as issueApi, issues, log, needsLook, now, project as projectApi, runs, templates, type TemplateCopyView, type TemplateView } from "./api.js"
+import { handle, issue as issueApi, issues, log, needsLook, now, project as projectApi, runs, templates, type TemplateCopyView, type TemplateView } from "./api.js"
 import { loadConfig, type Config } from "./config.js"
-import { connect, migrate, type Db } from "./db.js"
+import { CHANNEL, connect, migrate, type Db } from "./db.js"
 import { ingestOnce } from "./ingest.js"
 
 // Against a real Postgres: DATABASE_URL_TEST (the toolbox sets it to the ana_test database).
@@ -53,6 +54,108 @@ describe.skipIf(!url)("api", () => {
 		writeFileSync(config.autopilotConfig, JSON.stringify(autopilotConfig))
 		writeFileSync(config.state, JSON.stringify(state))
 	}
+
+	async function listen(server: Server): Promise<string> {
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+		const address = server.address()
+		if (!address || typeof address === "string") throw new Error("Expected a TCP address")
+		return `http://127.0.0.1:${address.port}`
+	}
+
+	it("proxies only valid lever requests, refreshes the log, and relays helper refusals", async () => {
+		const calls: unknown[] = []
+		const helper = createServer(async (req, res) => {
+			let raw = ""
+			for await (const chunk of req) raw += String(chunk)
+			const body = JSON.parse(raw)
+			calls.push([req.url, body, req.headers.origin])
+			const success = body.id === "0001"
+			if (success) writeFileSync(config.dispatchLog, JSON.stringify({
+				ts: at.toISOString(), event: "lever", project: "proj", action: "issue.ready", id: body.id, exitCode: 0,
+			}) + "\n")
+			const status = success ? 200 : body.id === "0002" ? 422 : 400
+			res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(status === 400
+				? { error: "unregistered project", exitCode: null }
+				: { stdout: success ? "ready" : "", stderr: success ? "" : "already closed", exitCode: success ? 0 : 1 }))
+		})
+		const cfg = { ...config, helperUrl: await listen(helper) }
+		const api = createServer((req, res) => void handle(cfg, db, req, res))
+		const base = await listen(api)
+		const post = (action: string, body: unknown, origin = base) => fetch(`${base}/api/levers/${action}`, {
+			method: "POST", headers: { "content-type": "application/json", origin }, body: JSON.stringify(body),
+		})
+		try {
+			expect((await post("toString", {})).status).toBe(404)
+			expect((await post("issue.ready", { project: "proj", id: "0001", extra: "x" })).status).toBe(400)
+			expect((await post("issue.ready", { project: "proj", id: "0001" }, "http://example.test")).status).toBe(403)
+			expect(calls).toHaveLength(0)
+			const success = await post("issue.ready", { project: "proj", id: "0001" })
+			expect(success.status).toBe(200)
+			expect(await success.json()).toEqual({ stdout: "ready", stderr: "", exitCode: 0 })
+			expect(calls[0]).toEqual(["/levers/issue.ready", { project: "proj", id: "0001" }, undefined])
+			expect(await log(db, new URL(`${base}/api/log?event=lever`))).toMatchObject([
+				{ event: "lever", data: { action: "issue.ready", id: "0001", exitCode: 0 } },
+			])
+			const failed = await post("issue.ready", { project: "proj", id: "0002" })
+			expect(failed.status).toBe(422)
+			expect(await failed.json()).toEqual({ stdout: "", stderr: "already closed", exitCode: 1 })
+			const refused = await post("issue.ready", { project: "unknown", id: "0003" })
+			expect(refused.status).toBe(400)
+			expect(await refused.json()).toEqual({ error: "unregistered project", exitCode: null })
+			expect(calls).toHaveLength(3)
+		} finally {
+			await Promise.all([new Promise<void>((resolve) => api.close(() => resolve())),
+				new Promise<void>((resolve) => helper.close(() => resolve()))])
+		}
+	})
+
+	it("marks Looked through the helper and updates the run before broadcasting", async () => {
+		const name = "20261127-090000-worker"
+		const root = join(home, "proj")
+		const runDir = join(root, ".ana", "runs", name)
+		const stamp = at.toISOString()
+		mkdirSync(runDir, { recursive: true })
+		writeFileSync(config.registry, JSON.stringify({ projects: [{ name: "proj", path: root }] }))
+		writeFileSync(join(runDir, "meta.json"), JSON.stringify({ agent: "worker", started: hoursAgo(3).toISOString() }))
+		writeFileSync(join(runDir, "exit_code"), "1")
+		const calls: unknown[] = []
+		const helper = createServer(async (req, res) => {
+			let raw = ""
+			for await (const chunk of req) raw += String(chunk)
+			calls.push([req.url, JSON.parse(raw)])
+			writeFileSync(join(runDir, "looked"), stamp + "\n")
+			res.writeHead(200, { "content-type": "application/json" }).end('{"exitCode":0}')
+		})
+		const cfg = { ...config, helperUrl: await listen(helper) }
+		const api = createServer((req, res) => void handle(cfg, db, req, res))
+		const base = await listen(api)
+		const listener = await db.connect()
+		try {
+			await listener.query(`LISTEN ${CHANNEL}`)
+			const notifications: (string | undefined)[] = []
+			listener.on("notification", (message) => notifications.push(message.payload))
+			await ingestOnce(db, config.dispatchLog, config.registry, true)
+			const response = await fetch(`${base}/api/runs/look`, {
+				method: "POST", headers: { "content-type": "application/json" },
+				body: JSON.stringify({ runDirs: [runDir, join(home, "missing")] }),
+			})
+			expect(response.status).toBe(200)
+			expect(await response.json()).toMatchObject({ looked: [{ lookedAt: stamp }], missing: [join(home, "missing")] })
+			expect(calls).toEqual([["/levers/runs.look", { project: "proj", run: name }]])
+			expect((await db.query("SELECT looked_at FROM runs WHERE project = 'proj' AND name = $1", [name])).rows)
+				.toEqual([{ looked_at: at }])
+			await expect.poll(() => notifications).toContain("looked")
+		} finally {
+			await listener.query("UNLISTEN *")
+			listener.removeAllListeners("notification")
+			listener.release()
+			await Promise.all([new Promise<void>((resolve) => api.close(() => resolve())),
+				new Promise<void>((resolve) => helper.close(() => resolve()))])
+			rmSync(root, { recursive: true })
+			rmSync(config.dispatchLog, { force: true })
+			writeFileSync(config.registry, JSON.stringify({ projects: [] }))
+		}
+	})
 
 	it("keeps a failure from the last day that sits behind more than 100 newer runs, with the window of ana runs", async () => {
 		await insert("old-failed", hoursAgo(20), "failed")

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { basename, join } from "node:path"
 
 // The only code that reads project folders. Everything it opens is built from a registered project's
@@ -408,19 +408,8 @@ export function readRun(project: Project, name: string): RunRecord | null {
 	}
 }
 
-// The mark that a run has been looked at. A sibling of meta.json, so the daemon's reap can rewrite
-// meta.json without clearing it. The same file `ana runs look` writes.
-export function markLooked(runDir: string): string {
-	const dir = realpathSync(runDir)
-	const name = basename(dir)
-	if (!RUN_NAME_RE.test(name) || !existsSync(join(dir, "meta.json"))) throw new Error(`no run at ${runDir}`)
-	const stamp = new Date().toISOString()
-	writeFileSync(join(dir, "looked"), `${stamp}\n`)
-	return stamp
-}
-
 // The run folder `runDir` names, when it is one registered project's `.ana/runs/<name>`. Anything else is refused.
-export function resolveRunDir(projects: Project[], runDir: string): string | null {
+export function resolveRunDir(projects: Project[], runDir: string): { dir: string; project: Project; name: string } | null {
 	let dir: string
 	try {
 		dir = realpathSync(runDir)
@@ -436,7 +425,7 @@ export function resolveRunDir(projects: Project[], runDir: string): string | nul
 		} catch {
 			continue
 		}
-		if (dir === join(runs, name)) return dir
+		if (dir === join(runs, name)) return { dir, project, name }
 	}
 	return null
 }

@@ -4,6 +4,8 @@ import { dirname, join, resolve } from "node:path"
 export interface Config {
 	databaseUrl: string
 	port: number
+	helperUrl: string
+	webOrigin?: string
 	anaHome: string
 	registry: string
 	templatesDir: string
@@ -31,6 +33,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 	return {
 		databaseUrl: env.DATABASE_URL ?? "postgres://localhost:5433/ana",
 		port: Number(env.PORT ?? 8796),
+		helperUrl: env.ANA_HELPER_URL ?? "http://127.0.0.1:8802",
+		webOrigin: env.ANA_WEB_ORIGIN,
 		anaHome,
 		registry: join(anaHome, "agent-layer", "registry.json"),
 		templatesDir: join(anaHome, "agent-layer", "templates", "agents"),

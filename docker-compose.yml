@@ -9,6 +9,8 @@ x-env: &env
   # folders named in the registry and the dispatch log resolve inside the container as they are.
   ANA_HOME: ${PWD}
   PORT: "8796"
+  ANA_HELPER_URL: ${ANA_HELPER_URL:-http://host.docker.internal:8802}
+  ANA_WEB_ORIGIN: ${ANA_WEB_ORIGIN:-https://tjdsneto-macbook.tail6c2cf1.ts.net:8446}
 
 services:
   server:
@@ -20,9 +22,7 @@ services:
     ports:
       - "127.0.0.1:${ANA_PORT:-8796}:8796"
     volumes:
-      # Writable so the Now page can record that a run has been looked at (`<run>/looked`).
-      # That file is the only thing the server writes; the daemon still owns everything else.
-      - ${HOME}/projects:${HOME}/projects
+      - ${HOME}/projects:${HOME}/projects:ro
     restart: unless-stopped
 
   # Dev toolbox: `./x npm ci`, `./x npm test`, `./x npm run build`, `./x sh`. The repo is mounted live
