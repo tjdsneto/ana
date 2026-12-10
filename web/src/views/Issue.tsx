@@ -331,7 +331,7 @@ export function IssueDetailView({ item, embedded = false }: { item: IssueDetail;
 											) : item.meta.state !== "done" ? (
 												`${b.id} waits on ${item.id}`
 											) : closedAs === "completed" ? (
-												"unblocked"
+												`${item.id} is complete`
 											) : (
 												<span className="issue-flag-odd">closed as {closedAs} — will not ship</span>
 											)

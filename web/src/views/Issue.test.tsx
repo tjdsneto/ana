@@ -122,8 +122,8 @@ describe("Issue detail view", () => {
 	it.each([
 		["discarded", "closed as discarded — will not ship"],
 		["deferred", "closed as deferred — will not ship"],
-		["completed", "unblocked"],
-		["", "unblocked"],
+		["completed", "0069 is complete"],
+		["", "0069 is complete"],
 	])("describes an open dependent when the prerequisite closes as %j", (closedAs, note) => {
 		const item = makeDetail({
 			id: "0069",
@@ -144,7 +144,59 @@ describe("Issue detail view", () => {
 
 		const html = renderToStaticMarkup(<IssueDetailView item={item} />)
 		expect(html).toContain(note)
-		if (note !== "unblocked") expect(html).not.toContain("unblocked")
+		expect(html).not.toContain("unblocked")
+	})
+
+	it("scopes completion to one prerequisite when another is open", () => {
+		const prerequisite = makeDetail({
+			id: "0047",
+			closed: true,
+			meta: { state: "done", closedAs: "completed" },
+			blocks: [
+				{
+					id: "0078",
+					title: "Dependent item",
+					state: "ready",
+					assignee: "worker",
+					closed: false,
+					closedAs: null,
+					missing: false,
+				},
+			],
+		})
+		const dependent = makeDetail({
+			id: "0078",
+			meta: { dependsOn: "0047,0088" },
+			blocked: true,
+			dependencies: [
+				{
+					id: "0047",
+					title: "Completed prerequisite",
+					state: "done",
+					assignee: null,
+					closed: true,
+					closedAs: "completed",
+					complete: true,
+					status: "completed",
+				},
+				{
+					id: "0088",
+					title: "Open prerequisite",
+					state: "ready",
+					assignee: "worker",
+					closed: false,
+					closedAs: null,
+					complete: false,
+					status: "open",
+				},
+			],
+		})
+
+		const blocksHtml = renderToStaticMarkup(<IssueDetailView item={prerequisite} />)
+		expect(blocksHtml).toContain('href="#/issues/ana/0078"')
+		expect(blocksHtml).toContain("0047 is complete")
+		expect(blocksHtml).not.toContain("unblocked")
+		expect(renderToStaticMarkup(<IssueDetailView item={dependent} />)).toContain("Held: waits on 0088")
 	})
 
 	it("nests the legacy route's sections below its issue heading", () => {
