@@ -1,5 +1,5 @@
-import type { ReactNode } from "react"
-import { INBOX_URL, type IssueDetail, type IssueRelated, type IssueShipMode } from "../api"
+import { useState, type ReactNode } from "react"
+import { INBOX_URL, postIssueLever, type IssueDetail, type IssueLever, type IssueRelated, type IssueShipMode } from "../api"
 import { ago, clock, cost, costTitle, duration, href, Markdown, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
 import { severityClass, stateBadge, stateLabel } from "./Issues"
 import { shortTrigger } from "./Runs"
@@ -197,7 +197,81 @@ function RelatedRow({ project, rel, note }: { project: string; rel: IssueRelated
 	)
 }
 
-export function IssueDetailView({ item, embedded = false }: { item: IssueDetail; embedded?: boolean }) {
+const ACTION_LABELS = {
+	ready: "Mark ready",
+	backlog: "Back to backlog",
+	approve: "Approve",
+} satisfies Record<IssueLever, string>
+
+function issueAction(item: IssueDetail): IssueLever | "inbox" | null {
+	if (item.closed) return null
+	const { state, assignee, reviewVerdict, approvedBy } = item.meta
+	if (state === "backlog") return "ready"
+	if (state !== "ready") return null
+	if (assignee === "human") {
+		if (reviewVerdict === "pass" && !approvedBy) return "approve"
+		if (item.inbox) return "inbox"
+	}
+	return "backlog"
+}
+
+export function confirmIssueAction(action: IssueLever, project: string, id: string) {
+	const command = `ana issue ${action} ${id}`
+	if (!window.confirm(`${ACTION_LABELS[action]} for ${project}/${id}?\n\nRun ${command}`)) return
+	return postIssueLever(action, project, id)
+}
+
+function IssueActions({ item, refresh, refreshing }: {
+	item: IssueDetail
+	refresh?: () => void
+	refreshing: boolean
+}) {
+	const action = issueAction(item)
+	const [saving, setSaving] = useState(false)
+	const [result, setResult] = useState<{ text: string; error?: boolean } | null>(null)
+
+	async function run(action: IssueLever) {
+		const request = confirmIssueAction(action, item.project, item.id)
+		if (!request) return
+		setSaving(true)
+		setResult(null)
+		const command = `ana issue ${action} ${item.id}`
+		try {
+			const response = await request
+			const output = response.stdout.trim()
+			setResult({ text: `Ran ${command}.${output ? ` ${output}` : ""}` })
+		} catch (err) {
+			setResult({ text: `${command}: ${err instanceof Error ? err.message : String(err)}`, error: true })
+		} finally {
+			refresh?.()
+			setSaving(false)
+		}
+	}
+
+	if (!action && !result) return null
+	return (
+		<div className="issue-actions">
+			{action === "inbox" && item.inbox && (
+				<a className="button" href={`${INBOX_URL}/e/${encodeURIComponent(item.inbox)}`} target="_blank" rel="noreferrer">
+					Open in inbox
+				</a>
+			)}
+			{action && action !== "inbox" && (
+				<button type="button" className="button" disabled={saving || refreshing} onClick={() => void run(action)}>
+					{ACTION_LABELS[action]}
+				</button>
+			)}
+			{result && <p className="small" role={result.error ? "alert" : "status"}>{result.text}</p>}
+		</div>
+	)
+}
+
+export function IssueDetailView({ item, embedded = false, refresh, refreshing = false }: {
+	item: IssueDetail
+	embedded?: boolean
+	refresh?: () => void
+	refreshing?: boolean
+}) {
 	const Heading = embedded ? "h2" : "h1"
 	const SectionHeading = embedded ? "h3" : "h2"
 	const RelationHeading = embedded ? "h4" : "h3"
@@ -256,6 +330,7 @@ export function IssueDetailView({ item, embedded = false }: { item: IssueDetail;
 							</>
 						)}
 					</p>
+					<IssueActions key={`${item.project}/${item.id}`} item={item} refresh={refresh} refreshing={refreshing} />
 				</div>
 				<div className="row-side issue-side">
 					{item.oddAssignee && (
@@ -411,9 +486,19 @@ export function IssueDetailView({ item, embedded = false }: { item: IssueDetail;
 	)
 }
 
-export function Issue({ project, id }: { project: string; id: string }) {
-	const issue = useData<IssueDetail>(`/api/issues/${encodeURIComponent(project)}/${encodeURIComponent(id)}`)
-	if (issue.error) return <Problem error={issue.error} />
-	if (!issue.data) return <Skeleton rows={8} />
-	return <IssueDetailView item={issue.data} />
+export function Issue({ project, id, embedded = false }: { project: string; id: string; embedded?: boolean }) {
+	const [revision, setRevision] = useState(0)
+	const issue = useData<IssueDetail>(`/api/issues/${encodeURIComponent(project)}/${encodeURIComponent(id)}`, revision)
+	if (!issue.data) return issue.error ? <Problem error={issue.error} /> : <Skeleton rows={embedded ? 6 : 8} />
+	return (
+		<>
+			{issue.error && <Problem error={issue.error} />}
+			<IssueDetailView
+				item={issue.data}
+				embedded={embedded}
+				refresh={() => setRevision((value) => value + 1)}
+				refreshing={issue.loading || Boolean(issue.error)}
+			/>
+		</>
+	)
 }

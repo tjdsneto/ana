@@ -351,6 +351,12 @@ export async function post<T>(path: string, body: unknown): Promise<T> {
 	return (await res.json()) as T
 }
 
+export type IssueLever = "ready" | "backlog" | "approve"
+
+export function postIssueLever(action: IssueLever, project: string, id: string) {
+	return post<{ stdout: string }>(`/api/levers/issue.${action}`, { project, id })
+}
+
 export function query(params: Record<string, string | undefined>): string {
 	const q = new URLSearchParams()
 	for (const [k, v] of Object.entries(params)) if (v) q.set(k, v)

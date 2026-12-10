@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react"
-import type { AgentDetail, AnaSlot, IssueDetail, Lesson, ProjectDetail, ValidationProblem } from "../api"
+import type { AgentDetail, AnaSlot, Lesson, ProjectDetail, ValidationProblem } from "../api"
 import { ago, clock, href, Markdown, Problem, Skeleton, useData } from "../lib"
-import { IssueDetailView } from "./Issue"
+import { Issue } from "./Issue"
 import { IssueList } from "./Issues"
 import { RunList } from "./Now"
 import { STATUS, anaExtraLabel } from "./Projects"
@@ -51,16 +51,9 @@ function noteDateLabel(name: string): string {
 
 function IssuesPane({ project, name, focusId }: { project: ProjectDetail; name: string; focusId?: string }) {
 	if (focusId) {
-		return <IssuePane name={name} issueId={focusId} />
+		return <Issue project={name} id={focusId} embedded />
 	}
 	return <IssueList key={name} issues={project.issues} fixedProject={name} />
-}
-
-function IssuePane({ name, issueId }: { name: string; issueId: string }) {
-	const issue = useData<IssueDetail>(`/api/issues/${encodeURIComponent(name)}/${encodeURIComponent(issueId)}`)
-	if (issue.error) return <Problem error={issue.error} />
-	if (!issue.data) return <Skeleton rows={6} />
-	return <IssueDetailView item={issue.data} embedded />
 }
 
 function fieldValue(value: unknown): string {
