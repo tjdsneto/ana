@@ -119,6 +119,34 @@ describe("Issue detail view", () => {
 		expect(html69).toContain("0070 waits on 0069")
 	})
 
+	it.each([
+		["discarded", "closed as discarded — will not ship"],
+		["deferred", "closed as deferred — will not ship"],
+		["completed", "unblocked"],
+		["", "unblocked"],
+	])("describes an open dependent when the prerequisite closes as %j", (closedAs, note) => {
+		const item = makeDetail({
+			id: "0069",
+			closed: true,
+			meta: { state: "done", ...(closedAs ? { closedAs } : {}) },
+			blocks: [
+				{
+					id: "0070",
+					title: "Dependent item",
+					state: "ready",
+					assignee: "worker",
+					closed: false,
+					closedAs: null,
+					missing: false,
+				},
+			],
+		})
+
+		const html = renderToStaticMarkup(<IssueDetailView item={item} />)
+		expect(html).toContain(note)
+		if (note !== "unblocked") expect(html).not.toContain("unblocked")
+	})
+
 	it("renders every frontmatter key, parent/children, inbox links, and runs newest first", () => {
 		const meta: Record<string, string> = {
 			id: "0077",

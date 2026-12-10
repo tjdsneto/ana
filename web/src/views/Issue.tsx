@@ -200,6 +200,7 @@ function RelatedRow({ project, rel, note }: { project: string; rel: IssueRelated
 export function IssueDetailView({ item, embedded = false }: { item: IssueDetail; embedded?: boolean }) {
 	const Heading = embedded ? "h2" : "h1"
 	const turn = issueTurnSummary(item)
+	const closedAs = item.meta.closedAs || "completed"
 
 	const pickEntries = (keys: readonly string[]): PropEntry[] => {
 		const out: PropEntry[] = []
@@ -323,11 +324,15 @@ export function IssueDetailView({ item, embedded = false }: { item: IssueDetail;
 										project={item.project}
 										rel={b}
 										note={
-											!item.closed && !b.closed
-												? `${b.id} waits on ${item.id}`
-												: b.closed
-													? "closed"
-													: "unblocked"
+											b.closed ? (
+												"closed"
+											) : item.meta.state !== "done" ? (
+												`${b.id} waits on ${item.id}`
+											) : closedAs === "completed" ? (
+												"unblocked"
+											) : (
+												<span className="issue-flag-odd">closed as {closedAs} — will not ship</span>
+											)
 										}
 									/>
 								))}
