@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
 import { basename, join } from "node:path"
 
@@ -1132,4 +1133,190 @@ export function readProjectDetail(project: Project): ProjectDetail {
 		notesOmitted: notes.omitted,
 		extraFiles,
 	}
+}
+
+export type DriftState = "current" | "behind" | "local" | "both" | "unknown"
+
+const DRIFT_STATES = new Set<DriftState>(["current", "behind", "local", "both", "unknown"])
+
+export interface AgentTemplate {
+	name: string
+	description: string
+	meta: Record<string, string>
+	body: string
+	text: string
+	sha256: string
+}
+
+export interface ProjectAgentOrigin {
+	project: string
+	agent: string
+	agentText: string | null
+	hasTemplateJson: boolean
+	malformed: boolean
+	template: string | null
+	sha256: string | null
+	copied: string | null
+}
+
+export interface DriftEntry {
+	project: string
+	agent: string
+	template: string | null
+	copied: string | null
+	sha256: string | null
+	original: string | null
+	state: DriftState
+	templateChanged: boolean
+	localChanged: boolean
+	templateDiff: string | null
+	localDiff: string | null
+	error: string | null
+	checkedAt: string | null
+}
+
+export interface ProjectDriftCheck {
+	project: string
+	error: string | null
+	checkedAt: string | null
+}
+
+export function renderTemplate(text: string, project: string): string {
+	return text.replace(/\$\$|\$\{project\}|\$project(?![A-Za-z0-9_])/g, (m) => (m === "$$" ? "$" : project))
+}
+
+export function readTemplates(templatesDir: string): AgentTemplate[] {
+	let entries: string[] = []
+	try {
+		entries = readdirSync(templatesDir).sort()
+	} catch {
+		return []
+	}
+	const out: AgentTemplate[] = []
+	for (const name of entries) {
+		if (!AGENT_NAME_RE.test(name)) continue
+		const path = join(templatesDir, name, "agent.md")
+		if (!existsSync(path)) continue
+		let text: string
+		try {
+			text = readFileSync(path, "utf8")
+		} catch {
+			continue
+		}
+		const { meta, body } = parseFrontmatter(text)
+		const sha256 = createHash("sha256").update(text, "utf8").digest("hex")
+		out.push({
+			name,
+			description: meta.description ?? "",
+			meta,
+			body,
+			text,
+			sha256,
+		})
+	}
+	return out
+}
+
+export function readProjectAgentOrigins(project: Project): ProjectAgentOrigin[] {
+	const dir = join(project.path, ".ana", "agents")
+	let entries: string[] = []
+	try {
+		entries = readdirSync(dir).sort()
+	} catch {
+		return []
+	}
+	const out: ProjectAgentOrigin[] = []
+	for (const entry of entries) {
+		if (!AGENT_NAME_RE.test(entry)) continue
+		const folder = join(dir, entry)
+		const agentPath = join(folder, "agent.md")
+		const olderPath = join(folder, `${entry}.md`)
+		const originPath = join(folder, "template.json")
+		const hasAgent = existsSync(agentPath) || existsSync(olderPath)
+		const hasTemplateJson = existsSync(originPath)
+		if (!hasAgent && !hasTemplateJson) continue
+		let agentText: string | null = null
+		try {
+			if (existsSync(agentPath)) agentText = readFileSync(agentPath, "utf8")
+		} catch {
+			agentText = null
+		}
+		if (!hasTemplateJson) {
+			out.push({
+				project: project.name,
+				agent: entry,
+				agentText,
+				hasTemplateJson: false,
+				malformed: false,
+				template: null,
+				sha256: null,
+				copied: null,
+			})
+			continue
+		}
+		let parsed: unknown = null
+		let malformed = false
+		try {
+			parsed = JSON.parse(readFileSync(originPath, "utf8"))
+		} catch {
+			malformed = true
+		}
+		const obj = isRecord(parsed) ? parsed : null
+		const template = obj && typeof obj.template === "string" && obj.template ? obj.template : null
+		const sha256 = obj && typeof obj.sha256 === "string" && obj.sha256 ? obj.sha256 : null
+		const copied = obj && typeof obj.copied === "string" && obj.copied ? obj.copied : null
+		if (!obj || !template || !sha256) malformed = true
+		out.push({
+			project: project.name,
+			agent: entry,
+			agentText,
+			hasTemplateJson: true,
+			malformed,
+			template,
+			sha256,
+			copied,
+		})
+	}
+	return out
+}
+
+export function readDriftFile(path: string): { checks: ProjectDriftCheck[]; entries: DriftEntry[] } | null {
+	let raw: unknown
+	try {
+		raw = JSON.parse(readFileSync(path, "utf8"))
+	} catch {
+		return null
+	}
+	if (!isRecord(raw) || !isRecord(raw.projects)) return null
+	const topCheckedAt = typeof raw.checkedAt === "string" ? raw.checkedAt : null
+	const checks: ProjectDriftCheck[] = []
+	const entries: DriftEntry[] = []
+	for (const [project, val] of Object.entries(raw.projects)) {
+		if (!isRecord(val)) continue
+		const checkedAt = typeof val.checkedAt === "string" ? val.checkedAt : topCheckedAt
+		const projectError = typeof val.error === "string" && val.error ? val.error : null
+		checks.push({ project, error: projectError, checkedAt })
+		if (!Array.isArray(val.agents)) continue
+		for (const item of val.agents) {
+			if (!isRecord(item) || typeof item.agent !== "string" || !item.agent) continue
+			const rawState = typeof item.state === "string" ? item.state : "unknown"
+			const state: DriftState = DRIFT_STATES.has(rawState as DriftState) ? (rawState as DriftState) : "unknown"
+			entries.push({
+				project,
+				agent: item.agent,
+				template: typeof item.template === "string" && item.template ? item.template : null,
+				copied: typeof item.copied === "string" && item.copied ? item.copied : null,
+				sha256: typeof item.sha256 === "string" && item.sha256 ? item.sha256 : null,
+				original: typeof item.original === "string" && item.original ? item.original : null,
+				state,
+				templateChanged: Boolean(item.templateChanged),
+				localChanged: Boolean(item.localChanged),
+				templateDiff: typeof item.templateDiff === "string" ? item.templateDiff : null,
+				localDiff: typeof item.localDiff === "string" ? item.localDiff : null,
+				error: typeof item.error === "string" && item.error ? item.error : null,
+				checkedAt,
+			})
+		}
+	}
+	return { checks, entries }
 }

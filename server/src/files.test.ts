@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { hasRules, markLooked, parseFrontmatter, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readProjectDetail, readProjectInfo, readRun, readRunDetail, resolveRunDir, runOutcome } from "./files.js"
+import { hasRules, markLooked, parseFrontmatter, readAgentDetail, readAgents, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, runOutcome } from "./files.js"
 
 function project(): { name: string; path: string } {
 	const path = mkdtempSync(join(tmpdir(), "ana-files-"))
@@ -572,5 +572,50 @@ describe("readProjectDetail", () => {
 	it("tells a rule from the starter's comments and headings", () => {
 		expect(hasRules("# Boundaries\n\n<!-- - not yet -->\n")).toBe(false)
 		expect(hasRules("# Boundaries\n\n- Never push.\n")).toBe(true)
+	})
+
+	it("reads agent templates, project template.json origins, and drift.json", () => {
+		const root = mkdtempSync(join(tmpdir(), "ana-tpl-"))
+		const tplDir = join(root, "templates")
+		mkdirSync(join(tplDir, "worker"), { recursive: true })
+		mkdirSync(join(tplDir, "empty"), { recursive: true })
+		writeFileSync(join(tplDir, "worker", "agent.md"), "---\nname: worker\ndescription: Builds things\n---\n\nWork on $project and ${project} ($$).\n")
+
+		const tpls = readTemplates(tplDir)
+		expect(tpls).toHaveLength(1)
+		expect(tpls[0]).toMatchObject({ name: "worker", description: "Builds things" })
+		expect(tpls[0]?.sha256).toMatch(/^[0-9a-f]{64}$/)
+		expect(renderTemplate(tpls[0]!.text, "demo")).toContain("Work on demo and demo ($).")
+
+		const p = project()
+		mkdirSync(join(p.path, ".ana", "agents", "worker"), { recursive: true })
+		writeFileSync(join(p.path, ".ana", "agents", "worker", "agent.md"), "Work on proj.\n")
+		writeFileSync(join(p.path, ".ana", "agents", "worker", "template.json"), JSON.stringify({ template: "worker", sha256: "abc", copied: "2026-12-01" }))
+		mkdirSync(join(p.path, ".ana", "agents", "bare"), { recursive: true })
+		writeFileSync(join(p.path, ".ana", "agents", "bare", "agent.md"), "Bare.\n")
+		mkdirSync(join(p.path, ".ana", "agents", "bad"), { recursive: true })
+		writeFileSync(join(p.path, ".ana", "agents", "bad", "agent.md"), "Bad.\n")
+		writeFileSync(join(p.path, ".ana", "agents", "bad", "template.json"), "{not json")
+
+		expect(readProjectAgentOrigins(p)).toEqual([
+			{ project: "proj", agent: "bad", agentText: "Bad.\n", hasTemplateJson: true, malformed: true, template: null, sha256: null, copied: null },
+			{ project: "proj", agent: "bare", agentText: "Bare.\n", hasTemplateJson: false, malformed: false, template: null, sha256: null, copied: null },
+			{ project: "proj", agent: "worker", agentText: "Work on proj.\n", hasTemplateJson: true, malformed: false, template: "worker", sha256: "abc", copied: "2026-12-01" },
+		])
+
+		const driftPath = join(root, "drift.json")
+		writeFileSync(driftPath, JSON.stringify({
+			checkedAt: "2026-12-10T00:00:00",
+			projects: {
+				proj: {
+					checkedAt: "2026-12-10T00:00:00",
+					agents: [{ agent: "worker", template: "worker", copied: "2026-12-01", sha256: "abc", original: "commit 1234", state: "behind", templateChanged: true, localChanged: false, templateDiff: "+line", localDiff: null, error: null }],
+				},
+				broken: { checkedAt: "2026-12-10T00:00:00", agents: [], error: "drift exited 2" },
+			},
+		}))
+		const drift = readDriftFile(driftPath)
+		expect(drift?.checks).toHaveLength(2)
+		expect(drift?.entries[0]).toMatchObject({ project: "proj", agent: "worker", state: "behind", templateDiff: "+line" })
 	})
 })

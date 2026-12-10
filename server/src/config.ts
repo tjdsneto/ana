@@ -1,14 +1,16 @@
 import { readFileSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 
 export interface Config {
 	databaseUrl: string
 	port: number
 	anaHome: string
 	registry: string
+	templatesDir: string
 	state: string
 	autopilotConfig: string
 	dispatchLog: string
+	driftFile: string
 	staticDir: string
 }
 
@@ -17,9 +19,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 	const anaHome = resolve(env.ANA_HOME ?? process.cwd())
 	const autopilotConfig = join(anaHome, "autopilot", "config.json")
 	let dispatchLog = join(anaHome, "autopilot", "state", "dispatch.jsonl")
+	let driftFile = join(anaHome, "autopilot", "state", "drift.json")
 	try {
-		const named = (JSON.parse(readFileSync(autopilotConfig, "utf8")) as { dispatchLog?: string }).dispatchLog
-		if (named) dispatchLog = resolve(join(anaHome, "autopilot"), named)
+		const named = JSON.parse(readFileSync(autopilotConfig, "utf8")) as { dispatchLog?: string; driftFile?: string }
+		if (named.dispatchLog) dispatchLog = resolve(join(anaHome, "autopilot"), named.dispatchLog)
+		if (named.driftFile) driftFile = resolve(join(anaHome, "autopilot"), named.driftFile)
+		else if (named.dispatchLog) driftFile = join(dirname(dispatchLog), "drift.json")
 	} catch {
 		// no config yet: the default path
 	}
@@ -28,9 +33,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 		port: Number(env.PORT ?? 8796),
 		anaHome,
 		registry: join(anaHome, "agent-layer", "registry.json"),
+		templatesDir: join(anaHome, "agent-layer", "templates", "agents"),
 		state: join(anaHome, "autopilot", "state", "state.json"),
 		autopilotConfig,
 		dispatchLog,
+		driftFile,
 		staticDir: env.STATIC_DIR ?? resolve(import.meta.dirname, "..", "..", "web", "dist"),
 	}
 }
