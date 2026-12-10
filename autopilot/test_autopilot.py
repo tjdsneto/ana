@@ -1464,17 +1464,24 @@ def test_dispatch_and_reap() -> None:
         check("inboxPost" not in meta, "posted to the inbox without an inbox command configured")
 
 
-def test_worker_main_checkout_dirt() -> None:
+def check_worker_main_checkout_dirt(layout: str) -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"worker": {}, "shipper": {}})
         config["inbox"] = ["fake-inbox"]
-        git = ["git", "-C", str(root), "-c", "core.hooksPath=/dev/null",
+        checkout = root
+        if layout != "local":
+            checkout = root / "app"
+            checkout.mkdir()
+        prefix = "" if checkout == root else "app/"
+        if layout == "wrapper-git":
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+        git = ["git", "-C", str(checkout), "-c", "core.hooksPath=/dev/null",
                "-c", "user.email=ana@example.invalid", "-c", "user.name=Ana Test"]
         subprocess.run([*git, "init", "-q"], check=True)
-        edited = root / "edited file.txt"
-        existing = root / "existing.txt"
-        held = root / "already-dirty.txt"
+        edited = checkout / "edited file.txt"
+        existing = checkout / "existing.txt"
+        held = checkout / "already-dirty.txt"
         for file in (edited, existing, held):
             file.write_text("original\n")
         subprocess.run([*git, "add", "--", edited.name, existing.name, held.name], check=True)
@@ -1489,6 +1496,7 @@ def test_worker_main_checkout_dirt() -> None:
         def run_worker(body: str, offset: int, expected_code: str = "0"):
             engine.write_text(
                 f"#!{sys.executable}\nimport os\nfrom pathlib import Path\n"
+                + f"os.chdir({str(checkout)!r})\n"
                 + body + "\n"
                 + "(Path(os.environ['ANA_RUN_DIR']) / 'report.md').write_text('Worker report.')\n"
             )
@@ -1518,7 +1526,7 @@ def test_worker_main_checkout_dirt() -> None:
             "Path('edited file.txt').write_text('new edit')\n"
             "Path('existing.txt').write_text('changed an existing edit')", 1,
         )
-        files = [edited.name, existing.name]
+        files = [prefix + edited.name, prefix + existing.name]
         check(meta.get("dirtiedMainCheckout") == files, f"wrong dirt record: {meta}")
         check(all(text in report["detail"] for text in [dirty.name, "0042", *files]),
               f"inbox report lacks run, issue or paths: {report}")
@@ -1548,7 +1556,7 @@ def test_worker_main_checkout_dirt() -> None:
             "import subprocess\nsubprocess.run(['git', 'add', '--', 'already-dirty.txt'], check=True)\n"
             "import sys\nprint('engine failure fixture', file=sys.stderr)\nraise SystemExit(1)", 2, "1",
         )
-        check(meta.get("dirtiedMainCheckout") == [held.name], f"staged edit missed: {meta}")
+        check(meta.get("dirtiedMainCheckout") == [prefix + held.name], f"staged edit missed: {meta}")
         check("Issues returned to ready: 0042" in report["detail"] and "state: ready" in issue.read_text(),
               f"item reset missing from checkout report: {report}")
 
@@ -1560,6 +1568,11 @@ def test_worker_main_checkout_dirt() -> None:
         context = core.run_context(shipper, tmp / "shipper-run")
         check("ana runs checkout-dirt" in context and "Name each matching worker run" in context,
               "shipper prompt does not ask for the recorded run")
+
+
+def test_worker_main_checkout_dirt() -> None:
+    for layout in ("local", "wrapper", "wrapper-git"):
+        check_worker_main_checkout_dirt(layout)
 
 
 def test_codex_engine() -> None:

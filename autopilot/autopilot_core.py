@@ -582,15 +582,16 @@ def _git_checkout_dirt(root: Path) -> dict[str, str] | None:
 
 
 def checkout_dirt(root: Path) -> dict[str, str] | None:
-    """Inspect the project checkout, or the checkout in a standard repo/ wrapper."""
+    """Inspect the project root and the immediate Git checkouts inside a wrapper."""
     dirty = _git_checkout_dirt(root)
-    if dirty is not None:
-        return dirty
-    if (root / "repo" / ".git").exists():
-        dirty = _git_checkout_dirt(root / "repo")
-        if dirty is not None:
-            return {f"repo/{path}": fingerprint for path, fingerprint in dirty.items()}
-    return None
+    for marker in sorted(root.glob("*/.git")):
+        child = marker.parent
+        changes = _git_checkout_dirt(child)
+        if changes is not None:
+            if dirty is None:
+                dirty = {}
+            dirty.update({f"{child.name}/{path}": fingerprint for path, fingerprint in changes.items()})
+    return dirty
 
 
 def checkout_dirt_reason(paths: list[str]) -> str:
