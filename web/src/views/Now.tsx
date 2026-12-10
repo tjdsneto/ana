@@ -1,9 +1,110 @@
-import type { NeedLookGroup, NeedLookRow, Now as NowData, RunRow } from "../api"
-import { post } from "../api"
-import { ago, clock, cost, costTitle, duration, href, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
 import { useState } from "react"
+import { INBOX_URL, post, type IssueRow, type NeedLookGroup, type NeedLookRow, type Now as NowData, type RunRow } from "../api"
+import { ago, clock, cost, costTitle, duration, href, hrefQuery, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
+import { severityClass, sortIssues } from "./Issues"
 
 const DAY_LABELS: Record<string, string> = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sun: "Sun" }
+
+export interface WaitingGroup {
+	id: "questions" | "approvals" | "other"
+	label: string
+	items: IssueRow[]
+}
+
+export function groupWaitingIssues(issues: IssueRow[]): WaitingGroup[] {
+	const waiting = sortIssues(issues.filter((i) => i.waitsOnTiago))
+	const questions: IssueRow[] = []
+	const approvals: IssueRow[] = []
+	const other: IssueRow[] = []
+	for (const item of waiting) {
+		if (item.inbox) {
+			questions.push(item)
+		} else if (item.meta.reviewVerdict === "pass" && !item.meta.approved) {
+			approvals.push(item)
+		} else {
+			other.push(item)
+		}
+	}
+	const groups: WaitingGroup[] = []
+	if (questions.length > 0) groups.push({ id: "questions", label: "Questions", items: questions })
+	if (approvals.length > 0) groups.push({ id: "approvals", label: "Approvals", items: approvals })
+	if (other.length > 0) groups.push({ id: "other", label: "Other", items: other })
+	return groups
+}
+
+export function verdictSummary(badCount: number, waitingCount: number): { tone: "ok" | "warn" | "bad"; headline: string } {
+	const parts: string[] = []
+	if (badCount > 0) parts.push(`${badCount} ${badCount === 1 ? "run needs" : "runs need"} a look`)
+	if (waitingCount > 0) parts.push(`${waitingCount} ${waitingCount === 1 ? "item waits" : "items wait"} on you`)
+	if (parts.length === 0) return { tone: "ok", headline: "All clear" }
+	return { tone: badCount > 0 ? "bad" : "warn", headline: parts.join(" · ") }
+}
+
+function waitingSubtitle(item: IssueRow, groupId: WaitingGroup["id"]): string {
+	const parts = [item.project]
+	if (item.meta.shipBlocked) {
+		parts.push(item.meta.shipBlocked)
+	} else if (item.blocked) {
+		const blocking = item.dependencies.filter((d) => !d.complete).map((d) => d.id)
+		if (blocking.length > 0) parts.push(`blocked on ${blocking.join(", ")}`)
+	} else if (groupId === "approvals") {
+		parts.push("passed review")
+	} else if (item.meta.handedBy) {
+		parts.push(`from ${item.meta.handedBy}`)
+	}
+	return parts.join(" · ")
+}
+
+function WaitingIssueRow({ item, groupId }: { item: IssueRow; groupId: WaitingGroup["id"] }) {
+	const issueHref = href("projects", item.project, "issues", item.id)
+	const sub = waitingSubtitle(item, groupId)
+	const side =
+		item.meta.severity || item.meta.priority ? (
+			<span className="row-side">
+				{item.meta.severity && <span className={severityClass(item.meta.severity)}>{item.meta.severity}</span>}
+				{item.meta.priority && <span className="muted small num">P{item.meta.priority}</span>}
+			</span>
+		) : null
+
+	if (item.inbox) {
+		return (
+			<li className="row-with-action">
+				<div className="row-static">
+					<span className="row-main">
+						<a className="row-title row-title-wrap issue-title-link" href={issueHref}>
+							<span className="mono muted">{item.id}</span> {item.meta.title ?? item.file}
+						</a>
+						<span className="row-sub">{sub}</span>
+					</span>
+					{side}
+				</div>
+				<a
+					className="button-quiet nowrap"
+					href={`${INBOX_URL}/e/${item.inbox}`}
+					target="_blank"
+					rel="noreferrer"
+					aria-label={`Open inbox ${item.inbox} for ${item.project} ${item.id}`}
+				>
+					inbox {item.inbox}
+				</a>
+			</li>
+		)
+	}
+
+	return (
+		<li>
+			<a className="row-link" href={issueHref}>
+				<span className="row-main">
+					<span className="row-title row-title-wrap">
+						<span className="mono muted">{item.id}</span> {item.meta.title ?? item.file}
+					</span>
+					<span className="row-sub">{sub}</span>
+				</span>
+				{side}
+			</a>
+		</li>
+	)
+}
 
 function formatIntensityReason(reason: string | null): string {
 	if (!reason) return "schedule"
@@ -21,15 +122,21 @@ function formatIntensityReason(reason: string | null): string {
 	return `schedule ${days} ${from}–${to}`
 }
 
-export function Now() {
-	const now = useData<NowData>("/api/now")
-	const runs = useData<RunRow[]>("/api/runs?limit=8")
+export function NowView({
+	now,
+	runs,
+	issues,
+	onLook,
+}: {
+	now: NowData
+	runs: RunRow[]
+	issues: IssueRow[]
+	onLook?: (dirs: string[]) => Promise<void>
+}) {
 	const [hidden, setHidden] = useState<string[]>([])
 	const [lookError, setLookError] = useState<string | null>(null)
-	if (now.error || runs.error) return <Problem error={now.error ?? runs.error ?? "unknown error"} />
-	if (!now.data || !runs.data) return <Skeleton rows={6} />
 
-	const { intensity, intensityReason, override, slots, slotsUsed, last24h, running, needsLook } = now.data
+	const { intensity, intensityReason, override, slots, slotsUsed, last24h, running, needsLook } = now
 
 	const isRowHidden = (row: NeedLookRow): boolean => row.runDirs.every((d) => hidden.includes(d))
 	const visibleGroups = needsLook
@@ -37,11 +144,16 @@ export function Now() {
 		.filter((g) => g.rows.length > 0)
 	const badCount = visibleGroups.reduce((n, g) => n + g.rows.length, 0)
 
+	const waitingGroups = groupWaitingIssues(issues)
+	const waitingCount = waitingGroups.reduce((n, g) => n + g.items.length, 0)
+	const verdict = verdictSummary(badCount, waitingCount)
+
 	async function look(dirs: string[]): Promise<void> {
 		setLookError(null)
 		setHidden((current) => [...current, ...dirs])
 		try {
-			await post("/api/runs/look", { runDirs: dirs })
+			if (onLook) await onLook(dirs)
+			else await post("/api/runs/look", { runDirs: dirs })
 		} catch (err) {
 			setHidden((current) => current.filter((dir) => !dirs.includes(dir)))
 			setLookError(err instanceof Error ? err.message : "could not mark looked")
@@ -53,8 +165,8 @@ export function Now() {
 
 	return (
 		<div className="stack">
-			<section className={`verdict ${badCount ? "verdict-bad" : "verdict-ok"}`} aria-live="polite">
-				<h1>{badCount ? `${badCount} need${badCount === 1 ? "s" : ""} a look` : "All clear"}</h1>
+			<section className={`verdict verdict-${verdict.tone}`} aria-live="polite">
+				<h1>{verdict.headline}</h1>
 				<p>
 					{last24h.runs === 0
 						? "Nothing ran in the last 24 hours."
@@ -82,6 +194,32 @@ export function Now() {
 					</dd>
 				</div>
 			</dl>
+
+			<section aria-labelledby="waiting-heading">
+				<div className="section-head">
+					<h2 id="waiting-heading">Waiting on you</h2>
+					<a href={hrefQuery(["issues"], { quick: "for-me" })}>
+						{waitingCount > 0 ? `All ${waitingCount} in Issues` : "Issues"}
+					</a>
+				</div>
+				{waitingCount === 0 ? (
+					<p className="empty">Nothing waits on you right now. Questions, approvals, and items assigned to you appear here.</p>
+				) : (
+					waitingGroups.map((g) => (
+						<div key={g.id} className="look-group">
+							<div className="look-group-head">
+								<h3>{g.label}</h3>
+								<span className="muted num">{g.items.length}</span>
+							</div>
+							<ul className="list">
+								{g.items.map((item) => (
+									<WaitingIssueRow key={`${item.project}/${item.id}`} item={item} groupId={g.id} />
+								))}
+							</ul>
+						</div>
+					))
+				)}
+			</section>
 
 			{badCount > 0 && (
 				<section>
@@ -173,10 +311,19 @@ export function Now() {
 					<h2>Latest runs</h2>
 					<a href={href("runs")}>All runs</a>
 				</div>
-				{runs.data.length === 0 ? <p className="empty">No runs recorded yet. Runs appear here as soon as the daemon launches one.</p> : <RunList runs={runs.data.slice(0, 8)} />}
+				{runs.length === 0 ? <p className="empty">No runs recorded yet. Runs appear here as soon as the daemon launches one.</p> : <RunList runs={runs.slice(0, 8)} />}
 			</section>
 		</div>
 	)
+}
+
+export function Now() {
+	const now = useData<NowData>("/api/now")
+	const runs = useData<RunRow[]>("/api/runs?limit=8")
+	const issues = useData<IssueRow[]>("/api/issues")
+	if (now.error || runs.error || issues.error) return <Problem error={now.error ?? runs.error ?? issues.error ?? "unknown error"} />
+	if (!now.data || !runs.data || !issues.data) return <Skeleton rows={6} />
+	return <NowView now={now.data} runs={runs.data} issues={issues.data} />
 }
 
 export function RunList({ runs }: { runs: RunRow[] }) {

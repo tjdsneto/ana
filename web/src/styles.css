@@ -299,6 +299,13 @@ code,
 .verdict-ok h1 {
 	color: var(--ok);
 }
+.verdict-warn {
+	background: var(--warn-soft);
+	border-color: color-mix(in oklch, var(--warn) 30%, transparent);
+}
+.verdict-warn h1 {
+	color: var(--warn);
+}
 .verdict-bad {
 	background: var(--bad-soft);
 	border-color: color-mix(in oklch, var(--bad) 30%, transparent);
@@ -724,6 +731,7 @@ select:hover {
 }
 .button-quiet:hover {
 	background: var(--accent-soft);
+	text-decoration: none;
 }
 .button:active,
 .button-quiet:active {
