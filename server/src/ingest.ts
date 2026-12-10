@@ -93,20 +93,20 @@ export async function upsertRun(db: Db, run: RunRecord): Promise<boolean> {
 	// A jsonb array parameter is serialized by pg as a Postgres array literal, not JSON; stringify it ourselves.
 	const items = m.items && m.items.length ? JSON.stringify(m.items) : null
 	const res = await db.query(
-		`INSERT INTO runs (run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at, cause, items)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+		`INSERT INTO runs (run_dir, project, agent, name, session_id, trig, engine, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at, cause, items)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 		 ON CONFLICT (run_dir) DO UPDATE SET
 			project = EXCLUDED.project, agent = EXCLUDED.agent, name = EXCLUDED.name, session_id = EXCLUDED.session_id,
-			trig = EXCLUDED.trig, model = EXCLUDED.model, started = EXCLUDED.started, ended = EXCLUDED.ended,
+			trig = EXCLUDED.trig, engine = EXCLUDED.engine, model = EXCLUDED.model, started = EXCLUDED.started, ended = EXCLUDED.ended,
 			exit_code = EXCLUDED.exit_code, outcome = EXCLUDED.outcome, usage = EXCLUDED.usage, inbox_post = EXCLUDED.inbox_post,
 			looked_at = EXCLUDED.looked_at, cause = EXCLUDED.cause, items = EXCLUDED.items
-		 WHERE (runs.project, runs.agent, runs.name, runs.session_id, runs.trig, runs.model, runs.started, runs.ended,
+		 WHERE (runs.project, runs.agent, runs.name, runs.session_id, runs.trig, runs.engine, runs.model, runs.started, runs.ended,
 				runs.exit_code, runs.outcome, runs.usage, runs.inbox_post, runs.looked_at, runs.cause, runs.items)
 			IS DISTINCT FROM (EXCLUDED.project, EXCLUDED.agent, EXCLUDED.name, EXCLUDED.session_id, EXCLUDED.trig,
-				EXCLUDED.model, EXCLUDED.started, EXCLUDED.ended, EXCLUDED.exit_code, EXCLUDED.outcome, EXCLUDED.usage,
+				EXCLUDED.engine, EXCLUDED.model, EXCLUDED.started, EXCLUDED.ended, EXCLUDED.exit_code, EXCLUDED.outcome, EXCLUDED.usage,
 				EXCLUDED.inbox_post, EXCLUDED.looked_at, EXCLUDED.cause, EXCLUDED.items)`,
 		[
-			run.runDir, run.project, run.agent, run.name, m.sessionId ?? null, m.trigger ?? null, m.model ?? null,
+			run.runDir, run.project, run.agent, run.name, m.sessionId ?? null, m.trigger ?? null, m.engine ?? null, m.model ?? null,
 			m.started ?? null, m.ended ?? null, run.exitCode, run.outcome, m.usage ?? null, m.inboxPost ?? null,
 			run.lookedAt, run.cause, items,
 		],

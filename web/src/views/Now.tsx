@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react"
-import { INBOX_URL, post, type IssueRow, type NeedLookGroup, type NeedLookRow, type Now as NowData, type RunRow } from "../api"
+import { INBOX_URL, post, type IssueRow, type NeedLookGroup, type NeedLookRow, type Now as NowData, type Outcome, type RunRow, type RunningRun } from "../api"
 import { ago, clock, cost, costTitle, duration, href, hrefQuery, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
 import { severityClass, sortIssues } from "./Issues"
+import { shortTrigger } from "./Runs"
 
 const DAY_LABELS: Record<string, string> = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sun: "Sun" }
 
@@ -139,11 +140,13 @@ export function NowView({
 	runs,
 	issues,
 	onLook,
+	clockNow,
 }: {
 	now: NowData
 	runs: RunRow[]
 	issues: IssueRow[]
 	onLook?: (dirs: string[]) => Promise<void>
+	clockNow?: number
 }) {
 	const [hidden, setHidden] = useState<string[]>([])
 	const [lookError, setLookError] = useState<string | null>(null)
@@ -192,6 +195,11 @@ export function NowView({
 
 	const allDirs = visibleGroups.flatMap((g) => g.rows.flatMap((r) => r.runDirs))
 	const groupDirs = (g: NeedLookGroup): string[] => g.rows.flatMap((r) => r.runDirs)
+	const runningDirs = new Set(running.map((r) => r.runDir).filter((d): d is string => Boolean(d)))
+	const runningKeys = new Set(running.map((r) => `${r.project}/${r.name}`))
+	const latestRuns = runs
+		.filter((r) => r.outcome !== "running" && !runningDirs.has(r.run_dir) && !runningKeys.has(`${r.project}/${r.name}`))
+		.slice(0, 8)
 
 	return (
 		<div className="stack">
@@ -363,24 +371,7 @@ export function NowView({
 				{running.length === 0 ? (
 					<p className="empty">No agent is running. Scheduled agents start on their own when they come due and a slot is free.</p>
 				) : (
-					<ul className="list">
-						{running.map((r) => (
-							<li key={r.name}>
-								<a className="row-link" href={href("runs", r.project, r.name)}>
-									<span className="row-main">
-										<span className="row-title">{r.agent}</span>
-										<span className="row-sub">
-											{r.project} · {r.trigger ?? "run"}
-										</span>
-									</span>
-									<span className="row-side">
-										<OutcomeBadge outcome="running" />
-										<span className="num muted">{duration(r.started, null)}</span>
-									</span>
-								</a>
-							</li>
-						))}
-					</ul>
+					<RunList runs={running} now={clockNow} />
 				)}
 			</section>
 
@@ -389,7 +380,13 @@ export function NowView({
 					<h2>Latest runs</h2>
 					<a href={href("runs")}>All runs</a>
 				</div>
-				{runs.length === 0 ? <p className="empty">No runs recorded yet. Runs appear here as soon as the daemon launches one.</p> : <RunList runs={runs.slice(0, 8)} />}
+				{latestRuns.length === 0 ? (
+					<p className="empty">
+						{running.length > 0 ? "No finished runs recorded yet." : "No runs recorded yet. Runs appear here as soon as the daemon launches one."}
+					</p>
+				) : (
+					<RunList runs={latestRuns} now={clockNow} />
+				)}
 			</section>
 		</div>
 	)
@@ -397,32 +394,159 @@ export function NowView({
 
 export function Now() {
 	const now = useData<NowData>("/api/now")
-	const runs = useData<RunRow[]>("/api/runs?limit=8")
+	const runs = useData<RunRow[]>("/api/runs?limit=16")
 	const issues = useData<IssueRow[]>("/api/issues")
 	if (now.error || runs.error || issues.error) return <Problem error={now.error ?? runs.error ?? issues.error ?? "unknown error"} />
 	if (!now.data || !runs.data || !issues.data) return <Skeleton rows={6} />
 	return <NowView now={now.data} runs={runs.data} issues={issues.data} />
 }
 
-export function RunList({ runs }: { runs: RunRow[] }) {
+export interface RunListItem {
+	key: string
+	project: string
+	agent: string
+	name: string
+	outcome: Outcome
+	started: string | null
+	ended: string | null
+	items: string[] | null
+	goal: string | null
+	trig: string | null
+	engine: string | null
+	model: string | null
+	costUsd: number | null
+}
+
+function pad2(n: number): string {
+	return String(n).padStart(2, "0")
+}
+
+function hhmm(d: Date): string {
+	return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+
+function sameDay(a: Date, b: Date): boolean {
+	return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
+}
+
+function shortDay(d: Date, nowDate: Date): string {
+	return d.toLocaleDateString([], {
+		month: "short",
+		day: "numeric",
+		...(d.getFullYear() !== nowDate.getFullYear() ? { year: "numeric" } : {}),
+	})
+}
+
+export function formatEngineModel(engine: string | null | undefined, model: string | null | undefined): string | null {
+	const e = engine?.trim() || ""
+	const m = model?.trim() || ""
+	if (!e && !m) return null
+	if (!e) return m
+	if (!m) return e
+	const shortModel = m.toLowerCase().startsWith(`${e.toLowerCase()}-`) ? m.slice(e.length + 1) : m
+	return `${e} ${shortModel}`
+}
+
+export function formatRunWork(items: string[] | null | undefined, goal: string | null | undefined, trig: string | null | undefined): string | null {
+	if (items && items.length > 0) return items.join(", ")
+	const trimmedGoal = goal?.trim()
+	if (trimmedGoal) return trimmedGoal.length > 60 ? `${trimmedGoal.slice(0, 59)}…` : trimmedGoal
+	const short = shortTrigger(trig)
+	return short === "—" ? null : short
+}
+
+export function formatRunTime(
+	started: string | null | undefined,
+	ended: string | null | undefined,
+	outcome: Outcome,
+	now = Date.now(),
+): { text: string; title: string | undefined } {
+	if (!started) return { text: "—", title: undefined }
+	const s = new Date(started)
+	if (Number.isNaN(s.getTime())) return { text: "—", title: undefined }
+	const nowDate = new Date(now)
+	const startClock = sameDay(s, nowDate) ? hhmm(s) : `${shortDay(s, nowDate)} ${hhmm(s)}`
+	const title = ago(started, now)
+	if (outcome === "running") {
+		return { text: `since ${startClock} · ${duration(started, null, now)}`, title }
+	}
+	if (!ended) {
+		return { text: startClock, title }
+	}
+	const e = new Date(ended)
+	if (Number.isNaN(e.getTime())) {
+		return { text: startClock, title }
+	}
+	const endClock = sameDay(s, e) ? hhmm(e) : `${shortDay(e, nowDate)} ${hhmm(e)}`
+	return { text: `${startClock}–${endClock} · ${duration(started, ended, now)}`, title }
+}
+
+export function toRunListItem(r: RunRow | RunningRun): RunListItem {
+	if ("run_dir" in r) {
+		return {
+			key: r.run_dir,
+			project: r.project,
+			agent: r.agent,
+			name: r.name,
+			outcome: r.outcome,
+			started: r.started,
+			ended: r.ended,
+			items: r.items ?? null,
+			goal: r.goal ?? null,
+			trig: r.trig,
+			engine: r.engine ?? null,
+			model: r.model ?? null,
+			costUsd: r.usage?.costUsd ?? null,
+		}
+	}
+	return {
+		key: r.runDir ?? `${r.project}/${r.name}`,
+		project: r.project,
+		agent: r.agent,
+		name: r.name,
+		outcome: "running",
+		started: r.started,
+		ended: null,
+		items: r.items ?? null,
+		goal: r.goal ?? null,
+		trig: r.trigger ?? null,
+		engine: r.engine ?? null,
+		model: r.model ?? null,
+		costUsd: null,
+	}
+}
+
+export function RunListRow({ run, now }: { run: RunListItem; now?: number }) {
+	const work = formatRunWork(run.items, run.goal, run.trig)
+	const engineModel = formatEngineModel(run.engine, run.model)
+	const sub = [run.project, work, engineModel].filter((p): p is string => Boolean(p)).join(" · ")
+	const time = formatRunTime(run.started, run.ended, run.outcome, now)
+	const costLabel = run.outcome === "running" ? "—" : cost(run.costUsd)
+	const costTooltip = run.outcome === "running" ? "Cost is recorded when the run finishes" : costTitle(run.costUsd)
+	return (
+		<li>
+			<a className="row-link run-row" href={href("runs", run.project, run.name)}>
+				<span className="row-main">
+					<span className="row-title">{run.agent}</span>
+					<span className="row-sub">{sub}</span>
+				</span>
+				<span className="row-side">
+					<OutcomeBadge outcome={run.outcome} />
+					<span className="num muted nowrap run-time" title={time.title}>{time.text}</span>
+					<span className="num muted nowrap run-cost" title={costTooltip}>{costLabel}</span>
+				</span>
+			</a>
+		</li>
+	)
+}
+
+export function RunList({ runs, now }: { runs: (RunRow | RunningRun)[]; now?: number }) {
 	return (
 		<ul className="list">
-			{runs.map((r) => (
-				<li key={r.run_dir}>
-					<a className="row-link" href={href("runs", r.project, r.name)}>
-						<span className="row-main">
-							<span className="row-title">{r.agent}</span>
-							<span className="row-sub">
-								{r.project} · {r.trig ?? "run"} · {ago(r.started)}
-							</span>
-						</span>
-						<span className="row-side">
-							<OutcomeBadge outcome={r.outcome} />
-							<span className="num muted" title={costTitle(r.usage?.costUsd)}>{cost(r.usage?.costUsd)}</span>
-						</span>
-					</a>
-				</li>
-			))}
+			{runs.map((r) => {
+				const item = toRunListItem(r)
+				return <RunListRow key={item.key} run={item} now={now} />
+			})}
 		</ul>
 	)
 }

@@ -1,8 +1,9 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
+import { join } from "node:path"
 import type { Config } from "./config.js"
 import type { Db } from "./db.js"
 import { notify } from "./db.js"
-import { AGENT_NAME_RE, CHECKOUT_DIRT_CAUSE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, type ProjectValidation, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE, type ValidationProblem } from "./files.js"
+import { AGENT_NAME_RE, CHECKOUT_DIRT_CAUSE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, type ProjectValidation, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE, type RunMeta, type ValidationProblem } from "./files.js"
 
 import { ingestOnce } from "./ingest.js"
 import { callLever, isLeverAction, leverOriginAllowed, leverPayload } from "./levers.js"
@@ -11,7 +12,18 @@ interface DaemonState {
 	override?: { intensity: string; until: string | null } | null
 	agentSchedules?: Record<string, { raw: string; label: string; nextDue: string | null }>
 	lastDecision?: Record<string, string>
-	running?: { project: string; agent: string; runDir: string; started: string; trigger?: string; essential?: boolean }[]
+	running?: {
+		project: string
+		agent: string
+		runDir: string
+		started: string
+		trigger?: string
+		essential?: boolean
+		engine?: string | null
+		model?: string | null
+		items?: string[] | null
+		goal?: string | null
+	}[]
 	failures?: Record<string, { count: number; at: string }>
 }
 
@@ -148,7 +160,17 @@ export async function now(config: Config, db: Db, at: Date = new Date()): Promis
 		slots: intensity ? presets[intensity]?.maxAgents ?? null : null,
 		slotsUsed: running.filter((r) => !r.essential).length,
 		last24h: { runs: stats.runs_24h, costUsd: stats.cost_24h },
-		running: running.map((r) => ({ ...r, name: r.runDir.split("/").at(-1) })),
+		running: running.map((r) => {
+			const meta = r.runDir ? readJson<RunMeta>(join(r.runDir, "meta.json"), {}) : {}
+			return {
+				...r,
+				name: r.runDir.split("/").at(-1),
+				engine: r.engine ?? meta.engine ?? null,
+				model: r.model ?? meta.model ?? null,
+				items: r.items ?? meta.items ?? null,
+				goal: r.goal ?? meta.goal ?? null,
+			}
+		}),
 		needsLook: await needsLook(db, at, state.failures ?? {}),
 	}
 }
@@ -243,7 +265,7 @@ export async function runs(db: Db, url: URL): Promise<Json> {
 	const rawOffset = Number(url.searchParams.get("offset") ?? 0)
 	const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0
 	args.push(limitOf(url, 100, 500), offset)
-	const sql = `SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at, items
+	const sql = `SELECT run_dir, project, agent, name, session_id, trig, engine, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at, items
 		FROM runs ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY started DESC NULLS LAST, name DESC, run_dir DESC LIMIT $${args.length - 1} OFFSET $${args.length}`
 	return (await db.query(sql, args)).rows
 }
@@ -636,7 +658,7 @@ export async function issue(config: Config, db: Db, projectName: string, id: str
 	const detail = readIssueDetail(entry, id, { at, localWallMs: local.wallMs })
 	if (!detail) return null
 	const runsRes = await db.query(
-		`SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at, items
+		`SELECT run_dir, project, agent, name, session_id, trig, engine, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at, items
 		 FROM runs
 		 WHERE project = $1 AND items IS NOT NULL AND items @> $2::jsonb
 		 ORDER BY started DESC NULLS LAST, name DESC, run_dir DESC`,
@@ -655,7 +677,7 @@ export async function project(config: Config, db: Db, name: string, at: Date = n
 		localNow(db, at),
 		lastRunsByIssue(db, name),
 		db.query(
-			`SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post
+			`SELECT run_dir, project, agent, name, session_id, trig, engine, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at, items
 			FROM runs WHERE project = $1 ORDER BY started DESC NULLS LAST, name DESC LIMIT 10`,
 			[name],
 		),

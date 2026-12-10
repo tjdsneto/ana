@@ -20,11 +20,7 @@ function Copy({ text, label }: { text: string; label: string }) {
 	)
 }
 
-export function Run({ project, name }: { project: string; name: string }) {
-	const run = useData<RunDetail>(`/api/runs/${encodeURIComponent(project)}/${encodeURIComponent(name)}`)
-	if (run.error) return <Problem error={run.error} />
-	if (!run.data) return <Skeleton rows={8} />
-	const r = run.data
+export function RunView({ r }: { r: RunDetail }) {
 	const m = r.meta
 	const u = m.usage ?? null
 	const inbox = m.inboxPost && !m.inboxPost.startsWith("error") && !m.inboxPost.startsWith("skipped") ? m.inboxPost : null
@@ -128,4 +124,11 @@ export function Run({ project, name }: { project: string; name: string }) {
 			</details>
 		</article>
 	)
+}
+
+export function Run({ project, name }: { project: string; name: string }) {
+	const run = useData<RunDetail>(`/api/runs/${encodeURIComponent(project)}/${encodeURIComponent(name)}`)
+	if (run.error) return <Problem error={run.error} />
+	if (!run.data) return <Skeleton rows={8} />
+	return <RunView r={run.data} />
 }

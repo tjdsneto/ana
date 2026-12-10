@@ -119,6 +119,7 @@ export interface RunMeta {
 	agent?: string
 	sessionId?: string
 	trigger?: string
+	engine?: string | null
 	model?: string | null
 	started?: string
 	ended?: string
@@ -130,6 +131,7 @@ export interface RunMeta {
 	resumedFrom?: string
 	// The item ids this run was started for (the daemon's `items`), so a run links to the issue it worked on.
 	items?: string[]
+	goal?: string | null
 }
 
 export type Outcome = "running" | "finished" | "failed" | "lost"

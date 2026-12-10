@@ -736,4 +736,67 @@ describe.skipIf(!url)("api", () => {
 		expect(fixedDetail.validation.problems).toEqual([])
 		rmSync(root, { recursive: true, force: true })
 	})
+
+	it("returns engine, model, and items on running runs, /api/runs, and project recentRuns", async () => {
+		const root = join(home, "run-fields-project")
+		const runningName = "20261210-152400-worker"
+		const finishedName = "20261210-152100-reviewer"
+		const runningDir = join(root, ".ana", "runs", runningName)
+		const finishedDir = join(root, ".ana", "runs", finishedName)
+		mkdirSync(runningDir, { recursive: true })
+		mkdirSync(finishedDir, { recursive: true })
+		writeFileSync(join(runningDir, "meta.json"), JSON.stringify({
+			project: "proj",
+			agent: "worker",
+			started: "2026-12-10T15:24:00",
+			engine: "agy",
+			model: "gemini-4-hydrogen-high",
+			items: ["0095"],
+			trigger: "1 ready item; agy/gemini-4-hydrogen-high (cursor/auto unavailable)",
+		}))
+		writeFileSync(join(finishedDir, "meta.json"), JSON.stringify({
+			project: "proj",
+			agent: "reviewer",
+			started: "2026-12-10T15:21:00",
+			ended: "2026-12-10T15:24:00",
+			engine: "codex",
+			model: "gpt-6.2-sol",
+			items: ["0044", "0069"],
+			trigger: "2 ready items; codex/gpt-6.2-sol (cursor/auto unavailable)",
+		}))
+		writeFileSync(join(finishedDir, "exit_code"), "0\n")
+		writeFileSync(join(finishedDir, "report.md"), "Pass.")
+		writeFileSync(config.registry, JSON.stringify({ projects: [{ name: "proj", path: root }] }))
+		writeAutopilotFiles(
+			{ presets: { high: { maxAgents: 2 } }, defaultIntensity: "high" },
+			{ override: null, running: [{ project: "proj", agent: "worker", runDir: runningDir, started: "2026-12-10T15:24:00", trigger: "1 ready item; agy/gemini-4-hydrogen-high (cursor/auto unavailable)" }] },
+		)
+		try {
+			await ingestOnce(db, config.dispatchLog, config.registry, true)
+			const nowPayload = (await now(config, db, at)) as {
+				running: { name: string; engine: string | null; model: string | null; items: string[] | null }[]
+			}
+			expect(nowPayload.running).toMatchObject([
+				{ name: runningName, engine: "agy", model: "gemini-4-hydrogen-high", items: ["0095"] },
+			])
+
+			const runList = (await runs(db, new URL("http://localhost/api/runs?limit=10"))) as {
+				name: string; engine: string | null; model: string | null; items: string[] | null
+			}[]
+			expect(runList.find((r) => r.name === finishedName)).toMatchObject({
+				engine: "codex", model: "gpt-6.2-sol", items: ["0044", "0069"],
+			})
+
+			const proj = (await projectApi(config, db, "proj")) as {
+				recentRuns: { name: string; engine: string | null; model: string | null; items: string[] | null }[]
+			}
+			expect(proj.recentRuns.find((r) => r.name === finishedName)).toMatchObject({
+				engine: "codex", model: "gpt-6.2-sol", items: ["0044", "0069"],
+			})
+		} finally {
+			writeFileSync(config.registry, JSON.stringify({ projects: [] }))
+			writeFileSync(config.state, JSON.stringify({}))
+			rmSync(root, { recursive: true, force: true })
+		}
+	})
 })
