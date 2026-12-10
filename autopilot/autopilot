@@ -48,7 +48,9 @@ def cmd_status(args, config, state) -> int:
         settings = core.project_settings(root)
         if not settings.get("enabled"):
             continue
-        print(f"project {project}: enabled, maxAgents {settings.get('maxAgents', 1)}")
+        cap, lower = core.project_caps(settings)
+        contended = f" ({lower} while another project waits)" if lower < cap else ""
+        print(f"project {project}: enabled, maxAgents {cap}{contended}")
         for agent in core.load_agents(project, root):
             if agent.problems:
                 print(f"  {agent.name}: BROKEN {'; '.join(agent.problems)}")
