@@ -51,8 +51,8 @@ describe.skipIf(!url)("ingestOnce", () => {
 		const old = join(project, ".ana", "runs", "20261123-090000-project-manager")
 		mkdirSync(run, { recursive: true })
 		mkdirSync(old, { recursive: true })
-		writeFileSync(join(run, "meta.json"), JSON.stringify({ agent: "project-manager", sessionId: "s1", started: "2026-11-24T10:00:06", trigger: "manual" }))
-		writeFileSync(join(old, "meta.json"), JSON.stringify({ agent: "project-manager", sessionId: "s0", started: "2026-11-23T09:00:00", ended: "2026-11-23T09:05:00", exitCode: "0" }))
+		writeFileSync(join(run, "meta.json"), JSON.stringify({ agent: "project-manager", engine: "codex", model: "gpt-6.2-sol", sessionId: "s1", started: "2026-11-24T10:00:06", trigger: "manual" }))
+		writeFileSync(join(old, "meta.json"), JSON.stringify({ agent: "project-manager", engine: "claude", model: "claude-opus-5-5", sessionId: "s0", started: "2026-11-23T09:00:00", ended: "2026-11-23T09:05:00", exitCode: "0" }))
 		writeFileSync(join(old, "exit_code"), "0\n")
 		writeFileSync(join(old, "report.md"), "done\n")
 		const registry = join(root, "registry.json")
@@ -69,10 +69,10 @@ describe.skipIf(!url)("ingestOnce", () => {
 			{ event: "intensity", project: null, agent: null },
 			{ event: "run.start", project: "proj", agent: "project-manager" },
 		])
-		const runs = (await db.query("SELECT name, outcome, session_id FROM runs ORDER BY name")).rows
+		const runs = (await db.query("SELECT name, outcome, session_id, engine, model FROM runs ORDER BY name")).rows
 		expect(runs).toEqual([
-			{ name: "20261123-090000-project-manager", outcome: "finished", session_id: "s0" },
-			{ name: "20261124-100006-project-manager", outcome: "running", session_id: "s1" },
+			{ name: "20261123-090000-project-manager", outcome: "finished", session_id: "s0", engine: "claude", model: "claude-opus-5-5" },
+			{ name: "20261124-100006-project-manager", outcome: "running", session_id: "s1", engine: "codex", model: "gpt-6.2-sol" },
 		])
 
 		// Nothing new: no rows, no notification.
