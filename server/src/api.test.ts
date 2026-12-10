@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
-import { issues, log, needsLook, now, project as projectApi, runs, templates, type TemplateCopyView, type TemplateView } from "./api.js"
+import { issue as issueApi, issues, log, needsLook, now, project as projectApi, runs, templates, type TemplateCopyView, type TemplateView } from "./api.js"
 import { loadConfig, type Config } from "./config.js"
 import { connect, migrate, type Db } from "./db.js"
 import { ingestOnce } from "./ingest.js"
@@ -392,5 +392,70 @@ describe.skipIf(!url)("api", () => {
 
 		expect(byName.get("shipper")!.copies).toEqual([])
 		expect(res.untracked).toEqual([{ project: "alpha", agent: "bare", reason: "no template.json (origin not recorded)" }])
+	})
+
+	it("returns issue detail with runs that named it in meta.json, newest first, plus dependencies and blocks", async () => {
+		const world = mkdtempSync(join(tmpdir(), "ana-issue-api-"))
+		const alpha = join(world, "alpha")
+		const beta = join(world, "beta")
+		mkdirSync(join(alpha, ".ana", "issues"), { recursive: true })
+		mkdirSync(join(beta, ".ana", "issues"), { recursive: true })
+		writeFileSync(join(alpha, ".ana", "settings.json"), JSON.stringify({ version: 1, shipMode: "ship" }))
+		writeFileSync(join(alpha, ".ana", "issues", "0069-base.md"), '---\nid: "0069"\ntitle: "Base"\nstate: ready\nassignee: worker\n---\n\nBase body.\n')
+		writeFileSync(join(alpha, ".ana", "issues", "0070-child.md"), '---\nid: "0070"\ntitle: "Child"\nstate: ready\nassignee: worker\ndependsOn: "0069"\n---\n\nChild body.\n')
+		writeFileSync(join(beta, ".ana", "issues", "0070-other.md"), '---\nid: "0070"\ntitle: "Other"\nstate: ready\n---\n')
+
+		const r1 = join(alpha, ".ana", "runs", "20261209-090000-worker")
+		const r2 = join(alpha, ".ana", "runs", "20261209-120000-reviewer")
+		const rOtherIssue = join(alpha, ".ana", "runs", "20261209-130000-worker")
+		const rOtherProj = join(beta, ".ana", "runs", "20261209-140000-worker")
+		for (const dir of [r1, r2, rOtherIssue, rOtherProj]) mkdirSync(dir, { recursive: true })
+		writeFileSync(join(r1, "meta.json"), JSON.stringify({ agent: "worker", started: "2026-12-09T09:00:00Z", ended: "2026-12-09T09:05:00Z", exitCode: "0", items: ["0069"] }))
+		writeFileSync(join(r1, "exit_code"), "0\n")
+		writeFileSync(join(r1, "report.md"), "ok\n")
+		writeFileSync(join(r2, "meta.json"), JSON.stringify({ agent: "reviewer", started: "2026-12-09T12:00:00Z", ended: "2026-12-09T12:02:00Z", exitCode: "1", items: ["0069", "0070"] }))
+		writeFileSync(join(r2, "exit_code"), "1\n")
+		writeFileSync(join(rOtherIssue, "meta.json"), JSON.stringify({ agent: "worker", started: "2026-12-09T13:00:00Z", exitCode: "0", items: ["0070"] }))
+		writeFileSync(join(rOtherIssue, "exit_code"), "0\n")
+		writeFileSync(join(rOtherProj, "meta.json"), JSON.stringify({ agent: "worker", started: "2026-12-09T14:00:00Z", exitCode: "0", items: ["0069"] }))
+		writeFileSync(join(rOtherProj, "exit_code"), "0\n")
+
+		mkdirSync(join(world, "agent-layer"), { recursive: true })
+		const registry = join(world, "agent-layer", "registry.json")
+		writeFileSync(registry, JSON.stringify({ projects: [{ name: "alpha", path: alpha }, { name: "beta", path: beta }] }))
+		const logFile = join(world, "dispatch.jsonl")
+		writeFileSync(logFile, "")
+		await ingestOnce(db, logFile, registry, true)
+
+		const worldCfg = loadConfig({ ANA_HOME: world })
+
+		const detail69 = (await issueApi(worldCfg, db, "alpha", "0069")) as {
+			id: string
+			blocks: { id: string }[]
+			runs: { name: string; agent: string; items: string[] }[]
+			shipMode: { effective: string; source: string }
+		}
+		const detail70 = (await issueApi(worldCfg, db, "alpha", "0070")) as {
+			id: string
+			blocked: boolean
+			dependencies: { id: string; status: string }[]
+			runs: { name: string }[]
+		}
+		rmSync(world, { recursive: true, force: true })
+
+		expect(detail69.id).toBe("0069")
+		expect(detail69.shipMode).toEqual({ effective: "ship", source: "project" })
+		expect(detail69.blocks.map((b) => b.id)).toEqual(["0070"])
+		expect(detail69.runs.map((r) => [r.name, r.agent])).toEqual([
+			["20261209-120000-reviewer", "reviewer"],
+			["20261209-090000-worker", "worker"],
+		])
+
+		expect(detail70.blocked).toBe(true)
+		expect(detail70.dependencies).toMatchObject([{ id: "0069", status: "open" }])
+		expect(detail70.runs.map((r) => r.name)).toEqual([
+			"20261209-130000-worker",
+			"20261209-120000-reviewer",
+		])
 	})
 })

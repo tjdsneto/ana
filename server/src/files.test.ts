@@ -529,11 +529,47 @@ describe("readProjectDetail", () => {
 		expect(open).toMatchObject({ id: "0001", closed: false, file: "0001-open.md" })
 		expect(open?.body).toContain("Do the thing.")
 		expect(open?.meta.title).toBe("Open")
+		expect(open?.shipMode).toEqual({ effective: "human", source: "project-default" })
 		expect(readIssueDetail(p, "0003")).toMatchObject({ id: "0003", closed: true, file: "closed/0003-shipped.md" })
 		expect(readIssueDetail(p, "0003")?.body).toContain("Done.")
 		expect(readIssueDetail(p, "9999")).toBeNull()
 		expect(readIssueDetail(p, "../x")).toBeNull()
 		expect(readIssueDetail(p, "1")).toBeNull()
+	})
+
+	it("returns dependencies, reverse blocks, parent/children, and effective shipMode for issue detail", () => {
+		const p = project()
+		writeFileSync(join(p.path, ".ana", "settings.json"), JSON.stringify({ version: 1, shipMode: "ship" }))
+		mkdirSync(join(p.path, ".ana", "issues", "closed"), { recursive: true })
+		writeFileSync(join(p.path, ".ana", "issues", "0050-epic.md"), '---\nid: "0050"\ntitle: "Parent"\nstate: split\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0069-base.md"), '---\nid: "0069"\ntitle: "Base"\nstate: ready\nassignee: worker\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0070-next.md"), '---\nid: "0070"\ntitle: "Next"\nstate: ready\nassignee: worker\ndependsOn: "0069"\nparent: "0050"\nshipMode: human\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "closed", "0071-old.md"), '---\nid: "0071"\ntitle: "Old"\nstate: done\ndependsOn: "0069"\n---\n')
+
+		const d70 = readIssueDetail(p, "0070")
+		expect(d70).toMatchObject({
+			project: "proj",
+			id: "0070",
+			blocked: true,
+			shipMode: { effective: "human", source: "item" },
+			parent: { id: "0050", title: "Parent", state: "split", missing: false },
+			dependencies: [
+				{ id: "0069", complete: false, status: "open", title: "Base", state: "ready", assignee: "worker", closed: false },
+			],
+		})
+
+		const d69 = readIssueDetail(p, "0069")
+		expect(d69).toMatchObject({
+			blocked: false,
+			shipMode: { effective: "ship", source: "project" },
+		})
+		expect(d69?.blocks.map((b) => [b.id, b.state, b.closed])).toEqual([
+			["0070", "ready", false],
+			["0071", "done", true],
+		])
+
+		const d50 = readIssueDetail(p, "0050")
+		expect(d50?.children.map((c) => c.id)).toEqual(["0070"])
 	})
 
 	it("reads settings, memory, notes and any other prose file, and caps a long notes directory", () => {
