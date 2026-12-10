@@ -109,12 +109,40 @@ def test_temporary_blocker_rule_shared() -> None:
 		  "the shipper does not claim before it commits")
 
 
+def test_templates_dependency_rule() -> None:
+	"""Templates retire waitsForDependencies and reflect the daemon-wide dependency hold."""
+	for name in ("worker", "reviewer", "shipper", "project-manager"):
+		meta = frontmatter((TEMPLATES / name / "agent.md").read_text())
+		check("waitsForDependencies" not in meta, f"template {name} still lists waitsForDependencies")
+	worker = (TEMPLATES / "worker" / "agent.md").read_text()
+	step3 = worker[worker.index("3. "):worker.index("4. Create the worktree")]
+	claim = step3.index('`ana issue take <id>`')
+	preflight = step3[:claim]
+	check("Re-read" in preflight and "reviewVerdict: pass" in preflight and "leave the item `ready`" in preflight,
+		  "worker template does not check dependency eligibility before claiming")
+	step4 = worker[worker.index("4. Create the worktree"):worker.index("5. Do the work")]
+	check("state: done" in step4 and "closedAs: completed" in step4 and "absent or empty" in step4
+		  and "default branch" in step4 and "baseBranch" in step4 and "no `shippedAs`" not in step4,
+		  "worker template does not choose the base from the dependency's completed state")
+	pm = (TEMPLATES / "project-manager" / "agent.md").read_text()
+	deps = pm[pm.index("6. **Dependencies:**"):pm.index("7. **Shape:**")]
+	check("passed review (`reviewVerdict: pass`) or closed as completed" in deps and "holds the shipper until it ships" in deps,
+		  "project-manager template dependencies point does not say the new rule")
+	shipper = (TEMPLATES / "shipper" / "agent.md").read_text()
+	check("waitsForDependencies" not in shipper, "shipper template still names waitsForDependencies")
+	for name in ("worker", "reviewer"):
+		text = (TEMPLATES / name / "agent.md").read_text()
+		block = text[text.index("## Temporary blockers"):]
+		check("or an unshipped `dependsOn`" not in block, f"template {name} still treats dependsOn as a temporary blocker")
+
+
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
 	test_shipper_baselines_before_merge_and_does_not_false_revert()
 	test_templates_omit_allowed_tools()
 	test_worker_finishes_a_shipper_conflict_back_in_review()
 	test_temporary_blocker_rule_shared()
+	test_templates_dependency_rule()
 	if FAILURES:
 		for f in FAILURES:
 			print(f"FAIL: {f}", file=sys.stderr)

@@ -216,29 +216,39 @@ def id_list(value: str | None) -> list[str]:
     return [part.strip().strip("\"'") for part in raw.split(",") if part.strip().strip("\"'")]
 
 
-def unshipped_dependencies(meta: dict[str, str], by_id: dict[str, dict[str, str]]) -> list[tuple[str, str]]:
-    """The items named in `dependsOn` that have not shipped, each with why: `open` (it may still ship),
-    `missing` (no such item), or how it closed when that was not as completed (it never will). `by_id`
-    holds every item, closed ones included."""
+def unshipped_dependencies(meta: dict[str, str], by_id: dict[str, dict[str, str]], *,
+                           past_review: bool = False) -> list[tuple[str, str]]:
+    """The items named in `dependsOn` that are not complete yet, each with why: `open` (not shipped yet;
+    when `past_review` is False), `unreviewed` (open and not yet `reviewVerdict: pass`; when `past_review`
+    is True), `missing` (no such item), or how it closed when that was not as completed (it never will).
+    `by_id` holds every item, closed ones included."""
     held = []
     for dep in id_list(meta.get("dependsOn")):
         other = by_id.get(dep)
         if other is None:
             held.append((dep, "missing"))
-        elif other.get("state") != "done":
+        elif other.get("state") == "done":
+            if (other.get("closedAs") or "completed") != "completed":
+                held.append((dep, other["closedAs"]))
+        elif past_review:
+            if other.get("reviewVerdict") != "pass":
+                held.append((dep, "unreviewed"))
+        else:
             held.append((dep, "open"))
-        elif (other.get("closedAs") or "completed") != "completed":
-            held.append((dep, other["closedAs"]))
     return held
 
 
 def dependency_reason(item: str, held: list[tuple[str, str]]) -> str:
     """One line for the log or a problem list: what an item waits on, and what will never ship."""
     waits = [dep for dep, why in held if why == "open"]
-    never = [f"{dep} ({'has no file' if why == 'missing' else 'closed as ' + why})" for dep, why in held if why != "open"]
+    unreviewed = [dep for dep, why in held if why == "unreviewed"]
+    never = [f"{dep} ({'has no file' if why == 'missing' else 'closed as ' + why})"
+             for dep, why in held if why not in ("open", "unreviewed")]
     parts = []
     if waits:
         parts.append(f"{item} waits on {', '.join(waits)}")
+    if unreviewed:
+        parts.append(f"{item} waits on {', '.join(unreviewed)} (not yet past review)")
     if never:
         parts.append(f"{item} depends on {', '.join(never)}, which will not ship")
     return "; ".join(parts)
