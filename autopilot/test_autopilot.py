@@ -3299,6 +3299,10 @@ def test_lever_helper() -> None:
 
     import helper
 
+    config = json.loads((HERE / "config.json").read_text())
+    check(config["helperPort"] == helper.DEFAULT_PORT,
+          "the bundled helper port differs from the CLI fallback")
+
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, _ = make_world(tmp, {"worker": {"enabled": "true"}})

@@ -13,7 +13,7 @@ import autopilot_core as core
 
 CLI = Path(__file__).resolve().parent.parent / "cli" / "ana"
 BIND = "127.0.0.1"
-DEFAULT_PORT = 8797
+DEFAULT_PORT = 8802
 LOCAL_PEERS = {BIND, "::1"}
 HOSTS = LOCAL_PEERS | {"localhost", "host.docker.internal"}
 MAX_BODY = 8192
