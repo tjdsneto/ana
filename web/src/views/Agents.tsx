@@ -37,7 +37,7 @@ export function Agents() {
 								{rows.map((a) => (
 									<tr key={a.name} className={a.enabled ? "" : "row-off"}>
 										<td className="cell-primary" data-label="Agent">
-											<span className="strong">{a.name}</span>
+											<a className="strong" href={`${href("projects", a.project, "agents", a.name)}?from=agents`}>{a.name}</a>
 											{!a.enabled && <span className="badge badge-muted" title="enabled: false in its agent.md">Off</span>}
 											{a.essential && <span className="badge badge-running">Essential</span>}
 											{a.problem && <span className="badge badge-failed">Broken: {a.problem}</span>}

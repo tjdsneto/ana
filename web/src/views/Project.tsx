@@ -306,10 +306,21 @@ function AgentPane({ name, agentName }: { name: string; agentName: string }) {
 	const files = a.files.filter((f) => f.kind === "file")
 	const dirs = a.files.filter((f) => f.kind === "dir")
 
+	const fromAgents = window.location.hash.includes("?from=agents")
 	return (
 		<article className="stack">
 			<nav className="crumbs" aria-label="Agent">
-				<a href={href("projects", name, "agents")}>Agents</a> <span aria-hidden="true">/</span> <span>{a.name}</span>
+				{fromAgents ? (
+					<>
+						<a href={href("agents")}>Agents</a> <span aria-hidden="true">/</span>{" "}
+						<a href={href("projects", name, "agents")}>{name}</a> <span aria-hidden="true">/</span>{" "}
+						<span>{a.name}</span>
+					</>
+				) : (
+					<>
+						<a href={href("projects", name, "agents")}>Agents</a> <span aria-hidden="true">/</span> <span>{a.name}</span>
+					</>
+				)}
 			</nav>
 			<header className="run-head">
 				<div>
