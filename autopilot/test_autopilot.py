@@ -50,7 +50,7 @@ def test_cron() -> None:
     last = weekly.last_at_or_before(at(2, "12:00"), at(-1, "00:00"))
     check(last == at(0, "09:00"), f"last match wrong: {last}")
     check(weekly.last_at_or_before(at(2, "12:00"), at(0, "09:00")) is None, "floor is not exclusive")
-    for bad in ("* * * *", "61 * * * *", "*/0 * * * *", "x * * * *"):
+    for bad in ("* * * *", "61 * * * *", "*/0 * * * *", "*/no * * * *", "x * * * *"):
         try:
             Cron(bad)
         except CronError:
@@ -169,6 +169,41 @@ def test_tick_schedule_and_capacity() -> None:
         check(len(fires) == 1, f"missed runs did not fire exactly once: {decisions}")
         # The 04:00 run held at 05:00 has no later slot today; it must still fire once.
         check(actions(decisions).get("proj/nightly") == "fire", f"a held run was dropped instead of deferred: {decisions}")
+
+
+def test_agent_schedule_display() -> None:
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        _, registry, config = make_world(tmp, {
+            "daily": {"triggerSchedule": "daily"},
+            "weekly": {"triggerSchedule": "0 20 * * sun"},
+            "paused": {"triggerSchedule": "daily", "enabled": "false"},
+        })
+        state = core.empty_state()
+        config["dispatchLog"] = str(tmp / "dispatch.jsonl")
+        with patch.object(core, "drift_projects"):
+            core.tick(config, state, registry, at(0, "08:30"))
+            schedules = state["agentSchedules"]
+            check(schedules["proj/daily"] == {
+                "raw": "daily", "label": "Daily at 09:00", "nextDue": "2026-11-23T09:00",
+            }, f"wrong next daily schedule: {schedules}")
+            check(schedules["proj/weekly"] == {
+                "raw": "0 20 * * sun", "label": "Sundays at 20:00", "nextDue": "2026-11-29T20:00",
+            }, f"wrong next cron schedule: {schedules}")
+            check(schedules["proj/paused"]["nextDue"] is None, "disabled agent has a next due time")
+            decisions = actions(core.tick(config, state, registry, at(0, "09:05")))
+            check(decisions.get("proj/daily") == "wait" and
+                  state["agentSchedules"]["proj/daily"]["nextDue"] == "2026-11-23T09:00",
+                  f"pending schedule diverged from dispatch decision: {decisions}")
+
+    leap = Cron("0 9 29 2 *")
+    check(leap.next_after(datetime(2096, 2, 29, 9)) == datetime(2104, 2, 29, 9),
+          "next schedule lost a leap-day match across a century")
+    combined = Cron("0 12 15 * mon")
+    check(combined.next_after(datetime(2026, 12, 14, 12)) == datetime(2026, 12, 15, 12),
+          "next schedule did not use cron's day-of-month or weekday rule")
 
 
 def test_project_cap_and_disabled() -> None:
@@ -3312,6 +3347,7 @@ def test_lever_helper() -> None:
         looked = root / ".ana" / "runs" / run_name / "looked"
         agent = core.agent_file(root, "worker")
         log = tmp / "dispatch.jsonl"
+        (tmp / "config.json").write_text(json.dumps({**CONFIG, "dispatchLog": str(log)}))
 
         class FixtureServer(helper.LeverServer):
             peer_override = None
@@ -3409,15 +3445,33 @@ def test_lever_helper() -> None:
                     "stdout": agent_result.stdout, "stderr": agent_result.stderr, "exitCode": 0,
                     "auditError": "fixture append failed",
                 } and agent.read_text() == expected_text, f"append failure hid the CLI result: {status} {actual}")
+                status, actual = post("agent.set", agent="worker", key="enabled", value="maybe")
+                check(status == 422 and "enabled must be true or false" in actual["stderr"]
+                      and agent.read_text() == expected_text, f"invalid enabled setting reached disk: {actual}")
+
+                status, actual = post("agent.set", agent="worker", key="enabled", value="true")
+                agent_meta, _ = core.ana_items.parse(agent.read_text())
+                status_cli = direct("status", "--registry", str(registry), "--config", str(tmp / "config.json"),
+                                    "--state", str(tmp / "state.json"))
+                check(status == 200 and agent_meta["enabled"] == "true"
+                      and status_cli.returncode == 0 and "worker:" in status_cli.stdout and "(off:" not in status_cli.stdout,
+                      f"helper enable did not agree with status: {actual}, {status_cli}")
+
+                status, actual = post("project.set", key="autopilot.enabled", value="false")
+                check(status == 200 and core.project_settings(root)["enabled"] is False,
+                      f"project toggle did not write a boolean: {actual}")
+                status, actual = post("project.set", key="shipMode", value="true")
+                check(status == 400 and actual["exitCode"] is None, f"project helper accepted unrelated key: {actual}")
             finally:
                 server.shutdown()
                 thread.join()
 
         entries = [json.loads(line) for line in log.read_text().splitlines()]
-        check(len(entries) == 11 and all(event["event"] == "lever" and event.get("ts") for event in entries),
+        check(len(entries) == 15 and all(event["event"] == "lever" and event.get("ts") for event in entries),
               f"expected one lever event per POST: {entries}")
         check([event["exitCode"] for event in entries[:5]] == [0] * 5 and entries[5]["exitCode"] != 0
-              and all(event["exitCode"] is None for event in entries[6:]), f"incorrect exit codes: {entries}")
+              and all(event["exitCode"] is None for event in entries[6:11])
+              and entries[11]["exitCode"] != 0 and [event["exitCode"] for event in entries[12:]] == [0, 0, None], f"incorrect exit codes: {entries}")
         check(entries[0]["project"] == "proj" and entries[0]["id"] == "0001"
               and entries[3]["agent"] == "worker" and entries[4]["run"] == run_name,
               f"missing lever target details: {entries}")
@@ -4267,6 +4321,7 @@ def main() -> None:
     test_trigger_schedule_aliases_load()
     test_intensity()
     test_tick_schedule_and_capacity()
+    test_agent_schedule_display()
     test_project_cap_and_disabled()
     test_broken_agent()
     test_routes_by_assignee()

@@ -1372,3 +1372,40 @@ details[open] > summary {
 		justify-content: flex-start;
 	}
 }
+
+.agent-switch, .agent-project-filter {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.5rem;
+}
+
+.agent-switch input {
+	appearance: none;
+	box-sizing: border-box;
+	width: 2rem;
+	height: 1.125rem;
+	margin: 0;
+	border: 1px solid currentColor;
+	border-radius: 1rem;
+	color: inherit;
+	cursor: pointer;
+}
+
+.agent-switch input::before {
+	content: "";
+	display: block;
+	width: 0.75rem;
+	height: 0.75rem;
+	margin: 0.125rem;
+	border-radius: 50%;
+	background: currentColor;
+}
+
+.agent-switch input:checked::before {
+	transform: translateX(0.875rem);
+}
+
+.agent-switch input:disabled {
+	opacity: 0.6;
+	cursor: wait;
+}

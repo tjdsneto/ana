@@ -25,6 +25,7 @@ ACTIONS = {
     "issue.approve": (("issue", "approve"), ("id",)),
     "runs.look": (("runs", "look"), ("run",)),
     "agent.set": (("agent", "set"), ("agent", "key", "value")),
+    "project.set": (("project", "set"), ("key", "value")),
 }
 
 
@@ -46,6 +47,8 @@ def command(action: str, body: dict, registry: Path, event: dict) -> tuple[list[
     words, fields = ACTIONS[action]
     if body.keys() != {"project", *fields}:
         raise Refused("expected fields: project, " + ", ".join(fields))
+    if action == "project.set" and (body["key"] != "autopilot.enabled" or body["value"] not in ("true", "false")):
+        raise Refused("project.set only accepts autopilot.enabled true or false")
     values = []
     for field in fields:
         value = body[field]

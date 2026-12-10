@@ -698,6 +698,8 @@ def set_frontmatter(text: str, key: str, value: str) -> str:
 
 
 def cmd_agent_set(args) -> int:
+    if args.key == "enabled" and args.value not in ("true", "false"):
+        raise ana_items.ItemError("enabled must be true or false")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.name):
         raise ana_items.ItemError(f"{args.name!r} is not an agent name")
     path = project_root(args.dir) / ".ana" / "agents" / args.name / "agent.md"

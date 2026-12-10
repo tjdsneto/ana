@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http"
 import type { Config } from "./config.js"
 import type { Db } from "./db.js"
 import { notify } from "./db.js"
-import { AGENT_NAME_RE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, projectEnabled, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE } from "./files.js"
+import { AGENT_NAME_RE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE } from "./files.js"
 
 import { ingestOnce } from "./ingest.js"
 import { callLever, isLeverAction, leverOriginAllowed, leverPayload } from "./levers.js"
@@ -10,6 +10,7 @@ import { callLever, isLeverAction, leverOriginAllowed, leverPayload } from "./le
 interface DaemonState {
 	override?: { intensity: string; until: string | null } | null
 	lastFired?: Record<string, string>
+	agentSchedules?: Record<string, { raw: string; label: string; nextDue: string | null }>
 	lastDecision?: Record<string, string>
 	running?: { project: string; agent: string; runDir: string; started: string; trigger?: string; essential?: boolean }[]
 	failures?: Record<string, { count: number; at: string }>
@@ -262,19 +263,29 @@ export async function agents(config: Config, db: Db): Promise<Json> {
 			"SELECT DISTINCT ON (project, agent) project, agent, name, started, trig, outcome FROM runs ORDER BY project, agent, started DESC NULLS LAST, name DESC",
 		)).rows.map((r) => [`${r.project}/${r.agent}`, { name: r.name, started: r.started, trigger: r.trig, outcome: r.outcome }]),
 	)
-	return readRegistry(config.registry).flatMap((project) =>
-		readAgents(project).map((agent) => {
+	return readRegistry(config.registry).flatMap((project) => {
+		const settings = readJson<{ autopilot?: { enabled?: boolean; maxAgents?: number } }>(
+			`${project.path}/.ana/settings.json`, {},
+		).autopilot
+		const enabled = settings?.enabled === true
+		return readAgents(project).map((agent) => {
 			const key = `${project.name}/${agent.name}`
 			const [action, ...reason] = (state.lastDecision?.[key] ?? "").split("|")
+			const observed = state.agentSchedules?.[key]
+			const schedule = observed?.raw === agent.schedule ? observed : undefined
 			return {
 				...agent,
-				projectEnabled: projectEnabled(project),
+				projectEnabled: enabled,
+				projectMaxAgents: settings?.maxAgents ?? 1,
+				scheduleLabel: schedule?.label ?? null,
+				nextDue: enabled && agent.enabled ? schedule?.nextDue ?? null : null,
+				failureCount: state.failures?.[key]?.count ?? 0,
 				lastFired: state.lastFired?.[key] ?? null,
 				lastRun: last.get(key) ?? null,
 				lastDecision: action ? { action, reason: reason.join("|") } : null,
 			}
-		}),
-	)
+		})
+	})
 }
 
 export interface TemplateCopyView {

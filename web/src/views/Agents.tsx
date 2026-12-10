@@ -1,5 +1,6 @@
-import type { AgentRow, DriftState, TemplateCopyView, TemplatesResponse, TemplateView } from "../api"
-import { ActionBadge, ago, href, hrefQuery, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
+import { useState } from "react"
+import { post, type AgentRow, type DriftState, type TemplateCopyView, type TemplatesResponse, type TemplateView } from "../api"
+import { ActionBadge, ago, href, hrefQuery, OutcomeBadge, Problem, Skeleton, useData, useHashQuery } from "../lib"
 
 export function agentLogHref(project: string, agent: string): string {
 	return hrefQuery(["log"], { project, agent })
@@ -9,23 +10,70 @@ export function agentLogLabel(agent: Pick<AgentRow, "lastDecision">): string {
 	return agent.lastDecision?.action === "wait" ? "Why is this waiting?" : "Recent decisions"
 }
 
-export function AgentsTable({ project, rows }: { project: string; rows: AgentRow[] }) {
-	const on = rows[0]!.projectEnabled
+function EnabledSwitch({ project, agent, enabled, refresh }: {
+	project: string
+	agent?: string
+	enabled: boolean
+	refresh: () => void
+}) {
+	const [saving, setSaving] = useState(false)
+	const [error, setError] = useState("")
+	const label = agent ? `${agent} in ${project}` : `${project} autopilot`
+
+	async function toggle() {
+		setSaving(true)
+		setError("")
+		const value = String(!enabled)
+		try {
+			if (agent) {
+				await post("/api/levers/agent.set", { project, agent, key: "enabled", value })
+			} else {
+				await post("/api/levers/project.set", { project, key: "autopilot.enabled", value })
+			}
+		} catch (err) {
+			setError(err instanceof Error ? err.message : String(err))
+		} finally {
+			refresh()
+			setSaving(false)
+		}
+	}
+
+	return (
+		<div>
+			<label className="agent-switch">
+				<input type="checkbox" role="switch" aria-label={label} checked={enabled} disabled={saving} onChange={() => void toggle()} />
+				<span>{!agent && "Autopilot "}{saving ? "Saving…" : enabled ? "On" : "Off"}</span>
+			</label>
+			{error && <div className="small" role="alert">{error}</div>}
+		</div>
+	)
+}
+
+export function AgentsTable({ project, rows, refresh }: {
+	project: string
+	rows: AgentRow[]
+	refresh: () => void
+}) {
+	const [first] = rows
+	if (!first) return null
 	return (
 		<section>
 			<div className="section-head">
 				<h2>{project}</h2>
-				<span className={`badge ${on ? "badge-finished" : "badge-muted"}`}>{on ? "Autopilot on" : "Autopilot off"}</span>
+				<span className="muted small">Up to {first.projectMaxAgents} at a time</span>
+				<EnabledSwitch project={project} enabled={first.projectEnabled} refresh={refresh} />
 			</div>
-			{!on && <p className="muted small">Scheduled runs are off for this project. Agents still run when started by hand.</p>}
+			{!first.projectEnabled && <p className="muted small">Scheduled runs are off for this project. Agents still run when started by hand.</p>}
 			<table className="table">
 				<thead>
 					<tr>
 						<th scope="col">Agent</th>
 						<th scope="col">Runs when</th>
-						<th scope="col">Model</th>
-						<th scope="col">Last run</th>
+						<th scope="col">Engine</th>
+						<th scope="col">Last fired</th>
+						<th scope="col">Next due</th>
 						<th scope="col">Last decision</th>
+						<th scope="col">Failures</th>
 					</tr>
 				</thead>
 				<tbody>
@@ -33,34 +81,30 @@ export function AgentsTable({ project, rows }: { project: string; rows: AgentRow
 						<tr key={a.name} className={a.enabled ? "" : "row-off"}>
 							<td className="cell-primary" data-label="Agent">
 								<a className="strong" href={`${href("projects", a.project, "agents", a.name)}?from=agents`}>{a.name}</a>
-								{!a.enabled && <span className="badge badge-muted" title="enabled: false in its agent.md">Off</span>}
 								{a.essential && <span className="badge badge-running">Essential</span>}
 								{a.problem && <span className="badge badge-failed">Broken: {a.problem}</span>}
 								{a.description && <div className="muted small">{a.description}</div>}
-								{!a.enabled && <div className="muted small">Off because its <code>agent.md</code> says <code>enabled: false</code>. Delete that line to turn it on.</div>}
+								<EnabledSwitch project={project} agent={a.name} enabled={a.enabled} refresh={refresh} />
 							</td>
 							<td data-label="Runs when">
-								{a.triggerAssigned ? (
-									<div>
-										<div>a ready item is assigned to it{a.takesUnassigned && <span className="muted"> or has no assignee</span>}</div>
-										{a.schedule && <div className="muted small">and on its own schedule, <span className="mono">{a.schedule}</span></div>}
-									</div>
-								) : a.schedule ? (
-									<div className="mono nowrap">{a.schedule}</div>
-								) : (
-									<span className="muted">only by hand</span>
+								{a.triggerAssigned && <div>When a ready item is assigned to it{a.takesUnassigned && " or has no assignee"}</div>}
+								{a.schedule && <div title={a.schedule}>{a.scheduleLabel ?? a.schedule}</div>}
+								{!a.triggerAssigned && !a.schedule && <span className="muted">Only by hand</span>}
+							</td>
+							<td data-label="Engine">
+								<div className="mono">{a.engine}{a.model && `/${a.model}`}</div>
+								{a.fallbacks.length > 0 && <div className="muted small">Fallbacks: {a.fallbacks.join(" → ")}</div>}
+							</td>
+							<td data-label="Last fired">
+								<div className="nowrap" title={a.lastFired ?? undefined}>{ago(a.lastFired)}</div>
+								{a.lastRun && (
+									<a className="small" href={href("runs", a.project, a.lastRun.name)}>
+										Latest run {ago(a.lastRun.started)} <OutcomeBadge outcome={a.lastRun.outcome} />
+									</a>
 								)}
 							</td>
-							<td className="mono nowrap" data-label="Model">{a.model ?? "default"}</td>
-							<td data-label="Last run">
-								{a.lastRun ? (
-									<div>
-										<a href={href("runs", a.project, a.lastRun.name)} className="nowrap">{ago(a.lastRun.started)}</a> <OutcomeBadge outcome={a.lastRun.outcome} />
-										<div className="muted small">{a.lastRun.trigger === "manual" ? "started by hand" : a.lastRun.trigger}</div>
-									</div>
-								) : (
-									<span className="muted">never</span>
-								)}
+							<td data-label="Next due">
+								{a.nextDue ? <time dateTime={a.nextDue}>{a.nextDue.replace("T", " ")}</time> : "—"}
 							</td>
 							<td data-label="Last decision">
 								{a.lastDecision ? (
@@ -74,6 +118,7 @@ export function AgentsTable({ project, rows }: { project: string; rows: AgentRow
 									<a className="small" href={agentLogHref(a.project, a.name)}>{agentLogLabel(a)}</a>
 								</div>
 							</td>
+							<td className="num" data-label="Failures">{a.failureCount}</td>
 						</tr>
 					))}
 				</tbody>
@@ -321,22 +366,39 @@ function TemplatesPane() {
 }
 
 export function Agents({ tab = "installed" }: { tab?: "installed" | "templates" }) {
-	if (tab === "templates") return <TemplatesPane />
+	return tab === "templates" ? <TemplatesPane /> : <InstalledAgents />
+}
 
-	const agents = useData<AgentRow[]>("/api/agents")
+function InstalledAgents() {
+	const [filter, setFilter] = useHashQuery("agents")
+	const [revision, setRevision] = useState(0)
+	const agents = useData<AgentRow[]>("/api/agents", revision)
 	if (agents.error) return <Problem error={agents.error} />
 	if (!agents.data) return <Skeleton rows={6} />
 	const byProject = new Map<string, AgentRow[]>()
 	for (const a of agents.data) byProject.set(a.project, [...(byProject.get(a.project) ?? []), a])
 
+	const selected = filter.get("project") ?? ""
+	const projects = [...byProject].filter(([project]) => !selected || project === selected)
 	return (
 		<div className="stack">
 			<AgentsHeader tab="installed" />
+			{byProject.size > 0 && (
+				<label className="agent-project-filter">
+					Project
+					<select value={selected} onChange={(event) => setFilter({ project: event.target.value })}>
+						<option value="">All projects</option>
+						{selected && !byProject.has(selected) && <option value={selected}>{selected}</option>}
+						{[...byProject.keys()].map((project) => <option key={project}>{project}</option>)}
+					</select>
+				</label>
+			)}
+			{selected && projects.length === 0 && <p className="empty">No agents for {selected}.</p>}
 			{byProject.size === 0 && (
 				<p className="empty">No project has agents yet. An agent is a folder in a project's <code>.ana/agents/</code> holding <code>agent.md</code>; add one with <code>autopilot agent install</code>.</p>
 			)}
-			{[...byProject].map(([project, rows]) => (
-				<AgentsTable key={project} project={project} rows={rows} />
+			{projects.map(([project, rows]) => (
+				<AgentsTable key={project} project={project} rows={rows} refresh={() => setRevision((value) => value + 1)} />
 			))}
 		</div>
 	)

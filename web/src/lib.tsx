@@ -127,7 +127,7 @@ export function selectLoaded<T>(state: Loaded<T> & { path: string | null }, path
 
 // Fetch `path`, again whenever it changes or the server announces a change. Keeps showing the last
 // data while a refetch is in flight, so live updates never flash an empty screen.
-export function useData<T>(path: string | null): Loaded<T> {
+export function useData<T>(path: string | null, refresh = 0): Loaded<T> {
 	const { version } = useLive()
 	const [state, setState] = useState<Loaded<T> & { path: string | null }>({ data: null, error: null, loading: Boolean(path), path })
 	useEffect(() => {
@@ -144,7 +144,7 @@ export function useData<T>(path: string | null): Loaded<T> {
 		return () => {
 			current = false
 		}
-	}, [path, version])
+	}, [path, version, refresh])
 	return selectLoaded(state, path)
 }
 

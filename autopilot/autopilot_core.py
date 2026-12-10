@@ -2631,6 +2631,7 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
     capacity = max_agents(config, intensity) - len(running)
     decided: list[tuple[int, Decision]] = []
     last_fired = state.setdefault("lastFired", {})
+    schedules: dict[str, tuple[Agent, bool]] = {}
     candidates: dict[str, list[Candidate]] = {}
     order: list[str] = []
     seq = 0
@@ -2647,13 +2648,18 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
 
     for project, root in registry_projects(registry):
         settings = project_settings(root)
-        if not settings.get("enabled"):
-            continue
-        order.append(project)
-        if not dry_run:
-            report_unreadable_items(config, project, root, state)
-            route_items(config, project, root, state)
+        enabled = bool(settings.get("enabled"))
+        if enabled:
+            order.append(project)
+            if not dry_run:
+                report_unreadable_items(config, project, root, state)
+                route_items(config, project, root, state)
         for agent in load_agents(project, root):
+            active = enabled and not agent.problems and agent.meta.get("enabled", "true").lower() != "false"
+            if agent.cron is not None and not dry_run:
+                schedules[agent.key] = (agent, active)
+            if not enabled:
+                continue
             seq += 1
             if agent.problems:
                 decided.append((seq, Decision(agent.key, "skip", "; ".join(agent.problems))))
@@ -2737,6 +2743,20 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
 
     decisions = [d for _, d in sorted(decided, key=lambda pair: pair[0])]
     if not dry_run:
+        schedule_info = {}
+        for key, (agent, active) in schedules.items():
+            cron = agent.cron
+            due = None
+            if active:
+                previous = last_fired.get(key)
+                if previous:
+                    due = cron.last_at_or_before(now, datetime.fromisoformat(previous))
+                due = due or cron.next_after(now)
+            schedule_info[key] = {
+                "raw": agent.meta["triggerSchedule"], "label": cron.description(),
+                "nextDue": due.isoformat(timespec="minutes") if due else None,
+            }
+        state["agentSchedules"] = schedule_info
         log_tick(config, state, intensity, decisions)
         drift_projects(config, registry, now, drift_out)
     return decisions
