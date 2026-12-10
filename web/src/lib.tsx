@@ -6,7 +6,7 @@ import { get, type Outcome } from "./api"
 // ---------- routing: #/now, #/runs/…, #/agents, #/projects/:name/:section, #/projects/:name/issues/:id, #/log ----------
 
 export function useRoute(): string[] {
-	const read = (): string[] => (window.location.hash.replace(/^#\/?/, "") || "now").split("/").map(decodeURIComponent)
+	const read = (): string[] => (window.location.hash.replace(/^#\/?/, "") || "now").split("/").map((s) => decodeURIComponent(s.split("?")[0] ?? ""))
 	const [route, setRoute] = useState(read)
 	useEffect(() => {
 		const onChange = (): void => setRoute(read())
