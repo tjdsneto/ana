@@ -298,6 +298,27 @@ describe("readProjectDetail", () => {
 })
 
 describe("readChangelog", () => {
+	it("omits heading-only weeks", () => {
+		expect(parseChangelog("## 2026-W50").weeks).toEqual([])
+	})
+
+	it("reports blank or multiline summaries and omits weeks with only rejected entries", () => {
+		const result = parseChangelog([
+			"## 2026-W50",
+			"- **2026-12-09** —   (0008)",
+			"- **2026-12-09** — First\u2028second. (0009)",
+			"- **2026-12-09** — First\u2029second. (0010)",
+			"- **2026-12-09** — First\rsecond. (0011)",
+			"## 2026-W49",
+			"- **2026-12-02** — A valid summary. (0012)",
+		].join("\r\n"))
+		expect(result.problems.map(({ line }) => line)).toEqual([2, 3, 4, 5])
+		expect(result.weeks).toEqual([{
+			week: "2026-W49",
+			entries: [{ date: "2026-12-02", text: "A valid summary.", itemId: "0012" }],
+		}])
+	})
+
 	it("returns an empty unpresent result when .ana/changelog.md is missing", () => {
 		const p = project()
 		expect(readChangelog(p)).toEqual({ present: false, weeks: [], problems: [] })

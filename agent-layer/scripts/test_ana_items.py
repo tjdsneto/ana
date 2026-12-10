@@ -763,8 +763,23 @@ def test_close_changelog_reminder() -> None:
         check(out.returncode == 0 and "0002" in out.stderr and "Second change." in out.stderr,
               f"missing reminder when item has only a malformed entry: {out.stderr!r}")
 
+        for item_id, entry in (
+            ("0008", "- **2026-12-09** —   (0008)"),
+            ("0009", "- **2026-12-09** — First\u2028second. (0009)"),
+            ("0010", "- **2026-12-09** — First\u2029second. (0010)"),
+            ("0011", "- **2026-12-09** — First\rsecond. (0011)"),
+        ):
+            changelog.write_text(f"## 2026-W50\r\n{entry}\r\n")
+            (issues / f"{item_id}-invalid.md").write_text(ana_items.dump(
+                {"id": item_id, "title": "Invalid entry", "state": "ready"},
+                "\n## Changelog\n\nValid draft.\n",
+            ))
+            out = close_cli(item_id)
+            check(out.returncode == 0 and f"reminder: {item_id}" in out.stderr,
+                  f"missing reminder for {entry!r}: {out.stderr!r}")
+
         # 3. Completed item already listed in changelog.md -> no reminder.
-        changelog.write_text("## 2026-W50\n\n- **2026-12-09** — Already there. (0003)\n")
+        changelog.write_text("## 2026-W50\r\n\r\n- **2026-12-09** — Already there. (0003)\r\n")
         (issues / "0003-three.md").write_text(ana_items.dump(
             {"id": "0003", "title": "Three", "state": "ready"},
             "\n## Changelog\n\nAlready there.\n",

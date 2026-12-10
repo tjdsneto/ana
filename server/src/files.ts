@@ -798,6 +798,7 @@ export function parseChangelog(text: string): { weeks: ChangelogWeek[]; problems
 	for (let i = 0; i < lines.length; i++) {
 		const raw = lines[i]!
 		const trimmed = raw.trim()
+		const singleLine = !/[\r\u2028\u2029]/.test(raw)
 		const line = i + 1
 		if (!trimmed) continue
 		if (!seenSection && /^#\s+/.test(trimmed)) continue
@@ -805,7 +806,7 @@ export function parseChangelog(text: string): { weeks: ChangelogWeek[]; problems
 			seenSection = true
 			const match = trimmed.match(WEEK_HEADING_RE)
 			const weekNum = match ? Number(match[2]) : 0
-			if (match && weekNum >= 1 && weekNum <= 53) {
+			if (singleLine && match && weekNum >= 1 && weekNum <= 53) {
 				currentWeek = match[1]!
 				if (!byWeek.has(currentWeek)) byWeek.set(currentWeek, [])
 			} else {
@@ -821,7 +822,7 @@ export function parseChangelog(text: string): { weeks: ChangelogWeek[]; problems
 				continue
 			}
 			const match = trimmed.match(CHANGELOG_ENTRY_RE)
-			if (!match) {
+			if (!singleLine || !match || !match[2]!.trim()) {
 				problems.push({ line, text: raw, reason: "expected `- **YYYY-MM-DD** — <entry> (NNNN)`" })
 				continue
 			}
@@ -839,6 +840,7 @@ export function parseChangelog(text: string): { weeks: ChangelogWeek[]; problems
 	}
 
 	const weeks = [...byWeek.entries()]
+		.filter(([, entries]) => entries.length > 0)
 		.sort(([a], [b]) => b.localeCompare(a))
 		.map(([week, entries]) => ({
 			week,

@@ -422,13 +422,15 @@ def changelog_lists_item(changelog_text: str, item_id: str) -> bool:
     """Recognize published entries using the web changelog's week and entry format."""
     in_week = False
     for raw in changelog_text.split("\n"):
-        line = raw.strip()
+        line = raw.removesuffix("\r")
+        single_line = not re.search(r"[\r\u2028\u2029]", line)
+        line = line.strip()
         if line.startswith("##"):
-            in_week = bool(CHANGELOG_WEEK_RE.fullmatch(line))
-        if not in_week:
+            in_week = single_line and bool(CHANGELOG_WEEK_RE.fullmatch(line))
+        if not in_week or not single_line:
             continue
         match = CHANGELOG_ENTRY_RE.fullmatch(line)
-        if not match or match[3] != item_id:
+        if not match or not match[2].strip() or match[3] != item_id:
             continue
         try:
             # The server uses Date.UTC, which treats years below 100 as 1900–1999.
@@ -450,7 +452,7 @@ def changelog_reminder(issues_dir: Path, closed_path: Path, closed_as: str = "co
     item_id = meta.get("id") or FILE_PREFIX_RE.sub("", closed_path.name)[:4]
     changelog_path = issues_dir.parent / "changelog.md"
     try:
-        changelog_text = changelog_path.read_text(encoding="utf-8") if changelog_path.is_file() else ""
+        changelog_text = changelog_path.read_bytes().decode("utf-8") if changelog_path.is_file() else ""
     except (OSError, UnicodeError) as error:
         return f"warning: could not read {changelog_path.name} to check the entry for {item_id}: {error}"
     if changelog_lists_item(changelog_text, item_id):
