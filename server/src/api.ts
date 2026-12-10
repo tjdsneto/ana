@@ -319,7 +319,7 @@ export async function log(db: Db, url: URL): Promise<Json> {
 		where.push(`e.${param} = $${args.length}`)
 	}
 	if (url.searchParams.get("hideWaitSkip") === "1") {
-		where.push("NOT (e.event = 'decision' AND e.data->>'action' IN ('wait', 'skip'))")
+		where.push("NOT (e.event = 'decision' AND COALESCE(e.data->>'action', '') IN ('wait', 'skip'))")
 	}
 	const before = Number(url.searchParams.get("before"))
 	if (Number.isFinite(before) && before > 0) {

@@ -213,12 +213,14 @@ describe.skipIf(!url)("api", () => {
 		await addEvent("k3", 3, hoursAgo(3), "decision", "ana", "worker", { action: "fire", reason: "1 ready item" })
 		await addEvent("k4", 4, hoursAgo(2), "run.start", "ana", "worker", { trigger: "manual", runDir: "/ana/.ana/runs/r1" })
 		await addEvent("k5", 5, hoursAgo(1), "decision", "ana", "reviewer", { action: "wait", reason: "cap" })
+		await addEvent("k6", 6, hoursAgo(0.5), "decision", "ana", "worker", {})
+		await addEvent("k7", 7, hoursAgo(0.25), "decision", "ana", "worker", { action: null })
 
-		const workerAll = (await log(db, new URL("http://localhost/api/log?project=ana&agent=worker"))) as { event: string; data: { action?: string } }[]
-		expect(workerAll).toHaveLength(4)
-		expect(workerAll.map((e) => e.data.action ?? e.event)).toEqual(["run.start", "fire", "skip", "wait"])
+		const workerAll = (await log(db, new URL("http://localhost/api/log?project=ana&agent=worker"))) as { line_key?: string; event: string; data: { action?: string | null } }[]
+		expect(workerAll).toHaveLength(6)
+		expect(workerAll.map((e) => e.data.action ?? e.event)).toEqual(["decision", "decision", "run.start", "fire", "skip", "wait"])
 
-		const workerNoNoise = (await log(db, new URL("http://localhost/api/log?project=ana&agent=worker&hideWaitSkip=1"))) as { event: string; data: { action?: string } }[]
-		expect(workerNoNoise.map((e) => e.data.action ?? e.event)).toEqual(["run.start", "fire"])
+		const workerNoNoise = (await log(db, new URL("http://localhost/api/log?project=ana&agent=worker&hideWaitSkip=1"))) as { id: string; event: string; data: { action?: string | null } }[]
+		expect(workerNoNoise.map((e) => e.data.action ?? e.event)).toEqual(["decision", "decision", "run.start", "fire"])
 	})
 })
