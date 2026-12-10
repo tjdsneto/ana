@@ -686,6 +686,28 @@ export interface Mistake {
 	lastSeen: string | null
 }
 
+// One `## date — title` section of learnings.md, parsed for the Lessons view.
+export interface Learning {
+	date: string | null
+	title: string
+	slug: string | null
+	body: string
+	excerpt: string
+}
+
+// A lesson as the Lessons view shows it: a learning entry joined to its mistake by slug, or a mistake
+// with no learning yet. The short line is the mistake's rule text when there is one, else the learning title.
+export interface Lesson {
+	slug: string | null
+	date: string | null
+	title: string
+	excerpt: string | null
+	body: string | null
+	mistakeText: string | null
+	mistakeCount: number | null
+	mistakeLastSeen: string | null
+}
+
 export interface OpenItem {
 	id: string
 	title: string
@@ -724,6 +746,7 @@ export interface ProjectDetail {
 	learningsBytes: number | null
 	mistakes: Mistake[]
 	mistakesBytes: number | null
+	lessons: Lesson[]
 	openItems: OpenItem[]
 	issues: IssueIndexEntry[]
 	settingsFile: SettingsFile | null
@@ -764,6 +787,44 @@ function fileBytes(path: string): number {
 	} catch {
 		return 0
 	}
+}
+
+const LESSON_EXCERPT = 320
+const LEARNING_SLUG_RE = /\*\*\[([^\]]+)\]\*\*\s*:/
+
+// A single-line, whitespace-flattened excerpt that breaks at a word when it can.
+function excerptOf(text: string, limit: number): string {
+	const one = text.replace(/\s+/g, " ").trim()
+	if (one.length <= limit) return one
+	const cut = one.slice(0, limit)
+	const at = cut.lastIndexOf(" ")
+	return (at > limit * 0.5 ? cut.slice(0, at) : cut) + "…"
+}
+
+// Learnings.md is `## YYYY-MM-DD — title` sections; the slug is the bold word(s) in `**[slug]**:`
+// (an older entry writes `**[slug · scope]**:`, and a plain `**label**:` has no slug). Returns them in file order.
+export function parseLearnings(text: string | null): Learning[] {
+	if (!text) return []
+	const out: Learning[] = []
+	let current: Learning | null = null
+	for (const line of text.split("\n")) {
+		const heading = line.match(/^##\s+(.+)$/)
+		if (heading) {
+			if (current) out.push(current)
+			const raw = heading[1]?.trim() ?? ""
+			const dated = raw.match(/^(\d{4}-\d{2}-\d{2})\s*[—-]\s*(.+)$/)
+			current = { date: dated?.[1] ?? null, title: dated?.[2] ?? raw, slug: null, body: "", excerpt: "" }
+			continue
+		}
+		if (!current) continue
+		current.body += line + "\n"
+		if (current.slug === null) {
+			const slug = line.match(LEARNING_SLUG_RE)
+			if (slug) current.slug = (slug[1] ?? "").split("·")[0]?.trim() ?? ""
+		}
+	}
+	if (current) out.push(current)
+	return out.map((l) => ({ ...l, body: l.body.trim(), excerpt: excerptOf(l.body, LESSON_EXCERPT) }))
 }
 
 // Markdown and text in a directory, capped so one project's memory cannot dominate the page.
@@ -876,12 +937,47 @@ export function readProjectDetail(project: Project): ProjectDetail {
 			const path = join(ana, n.name)
 			return { name: n.name, text: isProseName(n.name) ? readText(path, DOC_LIMIT) : null, bytes: fileBytes(path) }
 		})
+	const learningsText = readText(learningsPath)
+	const mistakesBySlug = new Map(mistakes.filter((m) => m.slug).map((m) => [m.slug, m]))
+	const lessons: Lesson[] = parseLearnings(learningsText).map((l) => {
+		const m = l.slug ? mistakesBySlug.get(l.slug) : undefined
+		return {
+			slug: l.slug,
+			date: l.date,
+			title: l.title,
+			excerpt: l.excerpt,
+			body: l.body,
+			mistakeText: m?.text ?? null,
+			mistakeCount: m?.count ?? null,
+			mistakeLastSeen: m?.lastSeen ?? null,
+		}
+	})
+	for (const m of mistakes) {
+		if (m.slug && !lessons.some((l) => l.slug === m.slug)) {
+			lessons.push({
+				slug: m.slug,
+				date: null,
+				title: m.text,
+				excerpt: null,
+				body: null,
+				mistakeText: m.text,
+				mistakeCount: m.count,
+				mistakeLastSeen: m.lastSeen,
+			})
+		}
+	}
+	lessons.sort((a, b) =>
+		(b.mistakeCount ?? 0) - (a.mistakeCount ?? 0)
+		|| (b.mistakeLastSeen ?? "").localeCompare(a.mistakeLastSeen ?? "")
+		|| (b.date ?? "").localeCompare(a.date ?? "")
+		|| a.title.localeCompare(b.title))
 	return {
 		boundaries: boundaries === null ? null : { text: boundaries, hasRules: hasRules(boundaries) },
-		learnings: readText(learningsPath),
+		learnings: learningsText,
 		learningsBytes: existsSync(learningsPath) ? fileBytes(learningsPath) : null,
 		mistakes,
 		mistakesBytes: existsSync(mistakesPath) ? fileBytes(mistakesPath) : null,
+		lessons,
 		openItems,
 		issues,
 		settingsFile: readSettingsFile(join(ana, "settings.json")),

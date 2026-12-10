@@ -145,12 +145,24 @@ export interface AgentDetail {
 	files: { name: string; kind: "file" | "dir"; bytes: number | null; count: number | null; text: string | null }[]
 }
 
+export interface Lesson {
+	slug: string | null
+	date: string | null
+	title: string
+	excerpt: string | null
+	body: string | null
+	mistakeText: string | null
+	mistakeCount: number | null
+	mistakeLastSeen: string | null
+}
+
 export interface ProjectDetail extends Omit<ProjectRow, "boundaries"> {
 	boundaries: { text: string; hasRules: boolean } | null
 	learnings: string | null
 	learningsBytes: number | null
 	mistakes: { slug: string; text: string; count: number; firstSeen: string | null; lastSeen: string | null }[]
 	mistakesBytes: number | null
+	lessons: Lesson[]
 	openItems: { id: string; title: string; state: string; priority: string | null; file: string }[]
 	issues: IssueIndexEntry[]
 	agentList: { name: string; description: string; enabled: boolean; problem: string | null }[]

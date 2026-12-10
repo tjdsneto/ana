@@ -341,6 +341,44 @@ describe("readProjectDetail", () => {
 		expect(detail.mistakesBytes).toBeGreaterThan(0)
 	})
 
+	it("joins learnings and mistakes by slug into lessons, with capped excerpts", () => {
+		const p = project()
+		writeFileSync(join(p.path, ".ana", "learnings.md"), [
+			"# Learnings",
+			"",
+			"## 2026-11-20 — the daemon keeps old code",
+			"**Project:** `/x`",
+			"**Task:** fix it",
+			"",
+			"**[autopilot-restart · project]**: edit then `ana service install`.",
+			"",
+			"## 2026-11-21 — an old label form",
+			"**Project:** `/x`",
+			"**Task:** other",
+			"",
+			"**a plain label**: no slug here.",
+			"",
+		].join("\n"))
+		writeFileSync(join(p.path, ".ana", "mistakes.json"), JSON.stringify({ mistakes: [
+			{ slug: "autopilot-restart", text: "restart after edit", count: 3, last_seen: "2026-11-20" },
+			{ slug: "orphan", text: "no learning yet", count: 1, last_seen: "2026-11-01" },
+		] }))
+		const detail = readProjectDetail(p)
+		expect(detail.lessons.map((l) => l.slug)).toEqual(["autopilot-restart", "orphan", null])
+		const joined = detail.lessons[0]
+		expect(joined).toMatchObject({
+			slug: "autopilot-restart",
+			date: "2026-11-20",
+			title: "the daemon keeps old code",
+			mistakeText: "restart after edit",
+			mistakeCount: 3,
+		})
+		expect(joined?.excerpt).toContain("edit then")
+		expect(joined?.excerpt?.length).toBeLessThanOrEqual(321)
+		expect(detail.lessons[1]).toMatchObject({ slug: "orphan", mistakeText: "no learning yet", body: null })
+		expect(detail.lessons[2]).toMatchObject({ slug: null, title: "an old label form", mistakeCount: null })
+	})
+
 	it("indexes closed/ and deferred issues, and reads one issue's body", () => {
 		const p = project()
 		mkdirSync(join(p.path, ".ana", "issues"))
