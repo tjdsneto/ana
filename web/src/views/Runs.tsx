@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from "react"
 import { get, query, type AgentRow, type Outcome, type RunRow } from "../api"
-import { cost, costTitle, duration, href, hrefQuery, OutcomeBadge, Problem, Skeleton, tokens, useData, useHashQuery } from "../lib"
+import { duration, href, hrefQuery, OutcomeBadge, Problem, RunCost, Skeleton, tokens, useData, useHashQuery } from "../lib"
 
 const OUTCOMES: Outcome[] = ["running", "finished", "failed", "lost"]
 export const RUNS_PAGE_SIZE = 200
@@ -170,7 +170,9 @@ export function RunsTable({ rows, now }: { rows: RunRow[]; now?: Date }) {
 							<td data-label="Outcome"><OutcomeBadge outcome={r.outcome} /></td>
 							<td className="num right nowrap" data-label="Duration">{duration(r.started, r.ended)}</td>
 							<td className="num right" data-label="Tokens out">{tokens(r.usage?.outputTokens)}</td>
-							<td className="num right" data-label="Cost" title={costTitle(r.usage?.costUsd)}>{cost(r.usage?.costUsd)}</td>
+							<td className="num right" data-label="Cost">
+								<RunCost usage={r.usage} engine={r.engine} model={r.model} outcome={r.outcome} focusable />
+							</td>
 						</tr>
 					))}
 				</tbody>

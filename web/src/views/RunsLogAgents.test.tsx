@@ -281,4 +281,45 @@ describe("Agents to Log decision flow", () => {
 			hideWaitSkip: true,
 		})
 	})
+
+	it("marks estimated costs distinctly from recorded costs on Runs and Log with focusable explanations", () => {
+		const rows: RunRow[] = [
+			makeRun({
+				name: "r-est",
+				engine: "codex",
+				model: "gpt-6.2-sol",
+				usage: { inputTokens: 883492, cacheReadTokens: 815104, outputTokens: 3555, costUsd: 0.25, costEstimated: true },
+			}),
+			makeRun({
+				name: "r-rec",
+				engine: "claude",
+				model: "claude-opus-5-5",
+				usage: { outputTokens: 1200, costUsd: 0.42 },
+			}),
+		]
+		const runsHtml = renderToStaticMarkup(<RunsTable rows={rows} now={new Date("2026-12-09T18:00:00Z")} />)
+		expect(runsHtml).toContain("cost-est")
+		expect(runsHtml).toContain("<button type=\"button\"")
+		expect(runsHtml).toContain("est.</span>")
+		expect(runsHtml).toContain("Estimated. Codex doesn&#x27;t report what a run cost")
+		expect(runsHtml).toContain('title="Reported by Claude Code">$0.42</span>')
+
+		const events: LogEvent[] = [
+			{
+				id: "10",
+				ts: "2026-12-10T15:24:00Z",
+				event: "run.end",
+				project: "ana",
+				agent: "reviewer",
+				data: { runDir: "/ana/.ana/runs/20261210-152100-reviewer", outcome: "finished", exitCode: "0" },
+				runEngine: "codex",
+				runModel: "gpt-6.2-sol",
+				runUsage: { inputTokens: 883492, cacheReadTokens: 815104, outputTokens: 3555, costUsd: 0.25, costEstimated: true },
+			},
+		]
+		const logHtml = renderToStaticMarkup(<LogList events={events} />)
+		expect(logHtml).toContain("cost-est")
+		expect(logHtml).toContain("<button type=\"button\"")
+		expect(logHtml).toContain("Estimated. Codex doesn&#x27;t report what a run cost")
+	})
 })

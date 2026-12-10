@@ -8,6 +8,7 @@ export interface Usage {
 	cacheReadTokens?: number
 	outputTokens?: number
 	costUsd?: number | null
+	costEstimated?: boolean
 	turns?: number | null
 	durationMs?: number | null
 }
@@ -53,7 +54,7 @@ export interface Now {
 	override: { intensity: string; until: string | null } | null
 	slots: number | null
 	slotsUsed: number
-	last24h: { runs: number; costUsd: number }
+	last24h: { runs: number; costUsd: number; costEstimated?: boolean }
 	running: RunningRun[]
 	needsLook: NeedLookGroup[]
 }
@@ -86,6 +87,7 @@ export interface RunDetail {
 	meta: {
 		sessionId?: string
 		trigger?: string
+		engine?: string | null
 		model?: string | null
 		started?: string
 		ended?: string
@@ -328,6 +330,8 @@ export interface LogEvent {
 	data: Record<string, unknown>
 	// The run's own usage from the runs table (run events only); a resumed run's log line carries the session total.
 	runUsage?: Usage | null
+	runEngine?: string | null
+	runModel?: string | null
 }
 
 // On the tailnet the inbox is served on port 8444 of the same host (`tailscale serve`, set up in agent-tools).
