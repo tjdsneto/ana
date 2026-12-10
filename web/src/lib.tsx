@@ -1,12 +1,16 @@
 import DOMPurify from "dompurify"
 import { marked } from "marked"
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react"
-import { get, type Outcome } from "./api"
+import { get, query, type Outcome } from "./api"
 
 // ---------- routing: #/now, #/runs/…, #/agents, #/projects/:name/:section, #/projects/:name/issues/:id, #/log ----------
 
 export function useRoute(): string[] {
-	const read = (): string[] => (window.location.hash.replace(/^#\/?/, "") || "now").split("/").map((s) => decodeURIComponent(s.split("?")[0] ?? ""))
+	const read = (): string[] => {
+		const raw = window.location.hash.replace(/^#\/?/, "") || "now"
+		const [pathPart = ""] = raw.split("?", 1)
+		return (pathPart || "now").split("/").map((s) => decodeURIComponent(s))
+	}
 	const [route, setRoute] = useState(read)
 	useEffect(() => {
 		const onChange = (): void => setRoute(read())
@@ -17,6 +21,45 @@ export function useRoute(): string[] {
 }
 
 export const href = (...parts: string[]): string => `#/${parts.map(encodeURIComponent).join("/")}`
+
+export const hrefQuery = (parts: string[], params: Record<string, string | undefined>): string => `${href(...parts)}${query(params)}`
+
+export function readHashSearch(hash: string = typeof window === "undefined" ? "" : window.location.hash): URLSearchParams {
+	const idx = hash.indexOf("?")
+	return new URLSearchParams(idx === -1 ? "" : hash.slice(idx + 1))
+}
+
+export function formatHashWithParams(
+	defaultRoute: string,
+	params: Record<string, string | undefined>,
+	currentHash: string = typeof window === "undefined" ? "" : window.location.hash,
+): string {
+	const raw = currentHash.replace(/^#\/?/, "")
+	const qIdx = raw.indexOf("?")
+	const path = (qIdx === -1 ? raw : raw.slice(0, qIdx)) || defaultRoute
+	return `#/${path}${query(params)}`
+}
+
+export function useHashQuery(defaultRoute: string): [URLSearchParams, (params: Record<string, string | undefined>) => void] {
+	const [search, setSearch] = useState(() => readHashSearch())
+	useEffect(() => {
+		const onHash = (): void => setSearch(readHashSearch())
+		window.addEventListener("hashchange", onHash)
+		window.addEventListener("popstate", onHash)
+		return () => {
+			window.removeEventListener("hashchange", onHash)
+			window.removeEventListener("popstate", onHash)
+		}
+	}, [])
+	const update = (params: Record<string, string | undefined>): void => {
+		const nextHash = formatHashWithParams(defaultRoute, params)
+		if (window.location.hash !== nextHash) {
+			window.history.replaceState(null, "", nextHash)
+		}
+		setSearch(readHashSearch(nextHash))
+	}
+	return [search, update]
+}
 
 // ---------- live updates: the server says "changed", every open view refetches ----------
 

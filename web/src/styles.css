@@ -645,6 +645,19 @@ select {
 select:hover {
 	border-color: var(--text-2);
 }
+.filters label.filter-check {
+	flex-direction: row;
+	align-items: center;
+	gap: 6px;
+	padding: 7px 2px;
+	font-size: 0.875rem;
+	color: var(--text);
+	cursor: pointer;
+}
+.filters label.filter-check input {
+	min-width: 0;
+	accent-color: var(--accent);
+}
 .button,
 .button-quiet {
 	font: inherit;
@@ -714,6 +727,15 @@ select:hover {
 }
 .table tbody tr:hover td {
 	background: color-mix(in oklch, var(--panel) 60%, var(--surface));
+}
+.table tr.table-day th {
+	font-weight: 600;
+	color: var(--text);
+	background: var(--panel);
+	padding: 6px 12px;
+}
+.table tbody + tbody tr.table-day th {
+	border-top: 1px solid var(--line);
 }
 .row-off td {
 	color: var(--text-2);
@@ -957,6 +979,14 @@ details[open] > summary {
 		display: block;
 		text-align: left;
 		padding-bottom: 6px;
+		white-space: normal;
+	}
+	.table tr.table-day {
+		padding: 0;
+	}
+	.table tr.table-day th {
+		display: block;
+		width: 100%;
 	}
 	.table td.cell-primary::before {
 		content: none;
