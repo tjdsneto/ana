@@ -126,6 +126,7 @@ export interface RunMeta {
 	usage?: Record<string, unknown> | null
 	inboxPost?: string
 	pid?: number
+	dirtiedMainCheckout?: string[]
 	resumedFrom?: string
 	// The item ids this run was started for (the daemon's `items`), so a run links to the issue it worked on.
 	items?: string[]
@@ -135,10 +136,10 @@ export type Outcome = "running" | "finished" | "failed" | "lost"
 
 // Same rules as the daemon's run.end: a run without an exit code is running until the daemon stamps
 // it ended (then its process vanished: lost). Exit 0 is finished only with a report, except a
-// question, which answers in its output.
+// question, which answers in its output. A checkout alert also flags a zero exit for review.
 export function runOutcome(meta: RunMeta, exitCode: string | null, hasReport: boolean): Outcome {
 	if (exitCode === null) return meta.ended ? "lost" : "running"
-	if (exitCode !== "0") return "failed"
+	if (exitCode !== "0" || meta.dirtiedMainCheckout?.length) return "failed"
 	return hasReport || meta.trigger === "question from Tiago" ? "finished" : "failed"
 }
 
@@ -217,7 +218,10 @@ function jsonErrors(text: string): string[] {
 // same thing: report → engine result (Codex last_message.md / dsh final / result·response) → output errors
 // → the last stderr line → an exit-code fallback. `failed` is still `failed` — this only says why, so a
 // zero-exit run with no report reads "exit 0 without report.md".
-function runCause(runDir: string, outcome: Outcome, exitCode: string | null): string | null {
+export const CHECKOUT_DIRT_CAUSE = "Main checkout changed during worker run: "
+
+function runCause(runDir: string, outcome: Outcome, exitCode: string | null, paths?: string[]): string | null {
+	if (paths?.length) return oneLine(CHECKOUT_DIRT_CAUSE + paths.join(", "))
 	if (outcome !== "failed" && outcome !== "lost") return null
 	const report = readText(join(runDir, "report.md"))
 	if (report) {
@@ -459,7 +463,7 @@ export function readRun(project: Project, name: string): RunRecord | null {
 		meta,
 		exitCode,
 		outcome,
-		cause: runCause(runDir, outcome, exitCode),
+		cause: runCause(runDir, outcome, exitCode, meta.dirtiedMainCheckout),
 		lookedAt: looked?.trim() || null,
 	}
 }

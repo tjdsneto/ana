@@ -10,6 +10,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -1461,6 +1462,100 @@ def test_dispatch_and_reap() -> None:
         meta = json.loads((run_dir / "meta.json").read_text())
         check(meta["exitCode"] == "0" and meta["ended"] and meta["sessionId"] == run["sessionId"], f"meta not stamped: {meta}")
         check("inboxPost" not in meta, "posted to the inbox without an inbox command configured")
+
+
+def test_worker_main_checkout_dirt() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {}, "shipper": {}})
+        config["inbox"] = ["fake-inbox"]
+        git = ["git", "-C", str(root), "-c", "core.hooksPath=/dev/null",
+               "-c", "user.email=ana@example.invalid", "-c", "user.name=Ana Test"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        edited = root / "edited file.txt"
+        existing = root / "existing.txt"
+        held = root / "already-dirty.txt"
+        for file in (edited, existing, held):
+            file.write_text("original\n")
+        subprocess.run([*git, "add", "--", edited.name, existing.name, held.name], check=True)
+        subprocess.run([*git, "commit", "-qm", "fixture", "--no-gpg-sign"], check=True)
+        existing.write_text("pre-existing edit\n")
+        held.write_text("leave this alone\n")
+
+        agent = core.find_agent(registry, "proj", "worker")
+        engine = Path(config["engines"]["claude"][0])
+        start = datetime.now() - timedelta(minutes=1)
+
+        def run_worker(body: str, offset: int, expected_code: str = "0"):
+            engine.write_text(
+                f"#!{sys.executable}\nimport os\nfrom pathlib import Path\n"
+                + body + "\n"
+                + "(Path(os.environ['ANA_RUN_DIR']) / 'report.md').write_text('Worker report.')\n"
+            )
+            state = core.empty_state()
+            run = core.dispatch(config, state, agent, start + timedelta(seconds=offset),
+                                "manual", dry_run=False, items=["0042"])
+            run_dir = Path(run["runDir"])
+            for _ in range(100):
+                exit_file = run_dir / "exit_code"
+                if exit_file.is_file() and exit_file.read_text().strip():
+                    break
+                time.sleep(0.05)
+            check(exit_file.is_file() and exit_file.read_text().strip() == expected_code,
+                  f"fake worker failed: {(run_dir / 'stderr.log').read_text()}")
+            with patch.object(core, "post_entry", return_value="ib-test") as inbox:
+                core.reap(state, config)
+                core.reap({**state, "running": [run]}, config)
+            check(inbox.call_count == 1, f"expected one inbox report, got {inbox.call_args_list}")
+            return run_dir, core.load_json(run_dir / "meta.json", {}), inbox.call_args.args[2]
+
+        unchanged, meta, report = run_worker("Path('untracked.txt').touch()", 0)
+        check("dirtiedMainCheckout" not in meta, f"pre-existing dirt was reported: {meta}")
+        check("finished" in report["title"], f"no-op run flagged: {report}")
+        check(not core.list_runs(registry, core.empty_state())["needsLook"], "no-op run needs a look")
+
+        dirty, meta, report = run_worker(
+            "Path('edited file.txt').write_text('new edit')\n"
+            "Path('existing.txt').write_text('changed an existing edit')", 1,
+        )
+        files = [edited.name, existing.name]
+        check(meta.get("dirtiedMainCheckout") == files, f"wrong dirt record: {meta}")
+        check(all(text in report["detail"] for text in [dirty.name, "0042", *files]),
+              f"inbox report lacks run, issue or paths: {report}")
+        needs = core.list_runs(registry, core.empty_state())["needsLook"]
+        check([row["name"] for row in needs] == [dirty.name] and "Main checkout changed" in needs[0]["cause"],
+              f"missing checkout reason: {needs}")
+        check(not core.needs_a_look_undigested(registry, core.empty_state()),
+              "the digest would post the same checkout alert again")
+        check(core.run_cause(dirty) == core.checkout_dirt_reason(files), "wrong failure cause")
+
+        ana = HERE.parent / "cli" / "ana"
+        command = [sys.executable, str(ana), "runs", "checkout-dirt", "--dir", str(root)]
+        matches = subprocess.check_output(command, text=True)
+        check(matches.count(dirty.name) == 2 and all(path in matches for path in files)
+              and held.name not in matches and unchanged.name not in matches, f"wrong shipper matches: {matches}")
+        edited.write_text("a newer edit")
+        matches = subprocess.check_output(command, text=True)
+        check(dirty.name in matches and edited.name not in matches, f"stale shipper match: {matches}")
+        # A failed worker can leave both a staged change and a taken item behind.
+        failed_name = f"{start + timedelta(seconds=2):%Y%m%d-%H%M%S}-worker"
+        issue = root / ".ana" / "issues" / "0042-fixture.md"
+        issue.write_text(core.ana_items.dump({
+            "id": "0042", "title": "Fixture", "state": "in-progress",
+            "assignee": "worker", "takenBy": failed_name,
+        }, "\n# Fixture\n"))
+        _, meta, report = run_worker(
+            "import subprocess\nsubprocess.run(['git', 'add', '--', 'already-dirty.txt'], check=True)\n"
+            "raise SystemExit(1)", 2, "1",
+        )
+        check(meta.get("dirtiedMainCheckout") == [held.name], f"staged edit missed: {meta}")
+        check("Issues returned to ready: 0042" in report["detail"] and "state: ready" in issue.read_text(),
+              f"item reset missing from checkout report: {report}")
+
+        shipper = core.find_agent(registry, "proj", "shipper")
+        context = core.run_context(shipper, tmp / "shipper-run")
+        check("ana runs checkout-dirt" in context and "Name each matching worker run" in context,
+              "shipper prompt does not ask for the recorded run")
 
 
 def test_codex_engine() -> None:
@@ -4505,6 +4600,7 @@ def main() -> None:
     test_deepseek_engine()
     test_archive_agents_window()
     test_dispatch_and_reap()
+    test_worker_main_checkout_dirt()
     test_codex_engine()
     test_edit_claude_folders_opt_in()
     test_claude_ignores_allowed_tools_frontmatter()

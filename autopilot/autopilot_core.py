@@ -9,6 +9,8 @@ import json
 import os
 import re
 import shutil
+import stat
+import subprocess
 import sys
 import uuid
 from dataclasses import dataclass, field
@@ -535,6 +537,86 @@ def _first_paragraph(text: str, limit: int = 500) -> str:
     return ""
 
 
+def _git_checkout_dirt(root: Path) -> dict[str, str] | None:
+    """Fingerprint tracked changes at a Git root without refreshing the index."""
+    try:
+        top = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            stderr=subprocess.DEVNULL, timeout=10,
+        )
+        if Path(os.fsdecode(top.removesuffix(b"\n"))).resolve() != root.resolve():
+            return None
+        status = subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", str(root), "status", "--porcelain=v2",
+             "-z", "--untracked-files=no", "--no-renames"],
+            stderr=subprocess.DEVNULL, timeout=10,
+        )
+        dirty = {}
+        for entry in status.split(b"\0"):
+            if not entry:
+                continue
+            # Porcelain v2 keeps index object IDs and modes, even when the worktree looks unchanged.
+            unmerged = entry.startswith(b"u ")
+            *fields, path = entry.split(b" ", 10 if unmerged else 8)
+            name = os.fsdecode(path)
+            file = root / name
+            fingerprint = hashlib.sha256(b" ".join(fields) + b"\0")
+            if fields[6 if unmerged else 5] == b"000000":
+                dirty[name] = fingerprint.hexdigest()
+                continue
+            try:
+                mode = file.lstat().st_mode
+                fingerprint.update(str(mode).encode())
+                if stat.S_ISLNK(mode):
+                    fingerprint.update(os.fsencode(os.readlink(file)))
+                elif stat.S_ISREG(mode):
+                    with file.open("rb") as stream:
+                        for chunk in iter(lambda: stream.read(65536), b""):
+                            fingerprint.update(chunk)
+            except FileNotFoundError:
+                pass  # A tracked deletion is already represented in the status record.
+            dirty[name] = fingerprint.hexdigest()
+        return dirty
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def checkout_dirt(root: Path) -> dict[str, str] | None:
+    """Inspect the project checkout, or the checkout in a standard repo/ wrapper."""
+    dirty = _git_checkout_dirt(root)
+    if dirty is not None:
+        return dirty
+    if (root / "repo" / ".git").exists():
+        dirty = _git_checkout_dirt(root / "repo")
+        if dirty is not None:
+            return {f"repo/{path}": fingerprint for path, fingerprint in dirty.items()}
+    return None
+
+
+def checkout_dirt_reason(paths: list[str]) -> str:
+    return "Main checkout changed during worker run: " + ", ".join(paths)
+
+
+def checkout_dirt_runs(root: Path) -> dict[str, str]:
+    """Match current dirty files to the most recent worker run that recorded the same state."""
+    current = checkout_dirt(root) or {}
+    matches = {}
+    for meta_path in sorted((root / ".ana" / "runs").glob("*/meta.json"), reverse=True):
+        if len(matches) == len(current):
+            break
+        try:
+            meta = load_json(meta_path, {})
+        except AutopilotError:
+            continue
+        fingerprints = meta.get("mainCheckoutDirtFingerprints") if isinstance(meta, dict) else None
+        if not isinstance(fingerprints, dict):
+            continue
+        for path, fingerprint in fingerprints.items():
+            if path not in matches and current.get(path) == fingerprint:
+                matches[path] = meta_path.parent.name
+    return matches
+
+
 def run_post(run: dict, meta: dict) -> dict:
     """The inbox post for a finished run: its report, or why there is none."""
     run_dir = Path(run["runDir"])
@@ -553,6 +635,27 @@ def run_post(run: dict, meta: dict) -> dict:
         tail = stderr.read_text().strip().splitlines()[-5:] if stderr.is_file() else []
         summary = f"Exit {code}, no report.md written." + ("\n\n```\n" + "\n".join(tail) + "\n```" if tail else "")
     detail = (report.strip() + "\n\n" if report.strip() else "") + f"Run folder: `{run_dir}`"
+    paths = meta.get("dirtiedMainCheckout")
+    if paths:
+        item_ids = run_taken(run_dir) or _items(run.get("items"))
+        summary = checkout_dirt_reason(paths)
+        returned = meta.get("itemsReset") or []
+        item_status = f"Issues returned to ready: {', '.join(returned)}\n\n" if returned else ""
+        detail = (
+            f"Run: {run['project']}/{run_dir.name}\n\n"
+            f"Issues: {', '.join(item_ids) or 'none recorded'}\n\n"
+            + item_status
+            + "The tracked changes below appeared or changed during this run. "
+            "Another session editing at the same time could have contributed.\n\n"
+            + "\n".join(f"- {json.dumps(path, ensure_ascii=True)}" for path in paths)
+            + "\n\n" + detail
+        )
+        return {
+            "title": f"{run['project']}/{run_dir.name}: main checkout changed",
+            "summary": _one_line(summary),
+            "detail": detail,
+            "priority": "normal",
+        }
     return {
         "title": f"{run['project']}/{run['agent']} {'finished' if ok else 'failed'} ({run.get('trigger', 'run')})",
         "summary": summary,
@@ -684,7 +787,7 @@ def settle_items(config: dict, run: dict, meta: dict) -> None:
             reset.append(item["id"])
     meta["itemsSettled"] = True
     meta["itemsReset"] = reset + deferred
-    if not reset:
+    if not reset or meta.get("dirtiedMainCheckout"):
         return
     if config.get("inbox"):
         ids = ", ".join(reset)
@@ -768,10 +871,10 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
 
 def run_outcome(meta: dict, exit_code: str | None, has_report: bool) -> str:
     """Same rule as the web app: no exit is lost once the run ended, otherwise still running;
-    a zero exit finishes a run that wrote a report or answered a question."""
+    a zero exit finishes a run that wrote a report or answered a question, unless checkout edits were flagged."""
     if exit_code is None:
         return "lost" if meta.get("ended") else "running"
-    if exit_code != "0":
+    if exit_code != "0" or meta.get("dirtiedMainCheckout"):
         return "failed"
     return "finished" if has_report or meta.get("trigger") == "question from Tiago" else "failed"
 
@@ -884,6 +987,8 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
                 meta.get("started"), meta.get("ended"), meta.get("trigger"), outcome, meta.get("items"),
                 run_taken(run_dir),
             ))
+            if meta.get("dirtiedMainCheckout"):
+                finished[-1]["cause"] = checkout_dirt_reason(meta["dirtiedMainCheckout"])
     finished.sort(key=lambda row: (row.get("started") or "", row.get("name") or ""), reverse=True)
     needs = []
     for row in finished:
@@ -910,6 +1015,9 @@ def _one_line(text: str, limit: int = 160) -> str:
 
 def run_cause(run_dir: Path, outcome: str | None = None, exit_code: str | None = None) -> str:
     """One-line cause for a failed or lost run: report.md -> output.json -> stderr.log -> fallback."""
+    meta = load_json(run_dir / "meta.json", {})
+    if isinstance(meta, dict) and meta.get("dirtiedMainCheckout"):
+        return _one_line(checkout_dirt_reason(meta["dirtiedMainCheckout"]))
     report_path = run_dir / "report.md"
     if report_path.is_file():
         try:
@@ -1953,11 +2061,22 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
             usage = run_usage(run_dir)
             if usage:
                 meta["usage"] = usage
+            before = meta.pop("mainCheckoutDirtBaseline", None)
+            if before is not None:
+                after = checkout_dirt(run_dir.parents[2])
+                if after is not None:
+                    changes = {path: value for path, value in after.items() if before.get(path) != value}
+                    if changes:
+                        meta["dirtiedMainCheckout"] = sorted(changes)
+                        meta["mainCheckoutDirtFingerprints"] = changes
             if config is not None:
                 settle_claims(config, run, meta)
             settle_items(config or {}, run, meta)
             if config and config.get("inbox") and "inboxPost" not in meta:
                 meta["inboxPost"] = post_to_inbox(config, run, meta)
+                if meta.get("dirtiedMainCheckout") and str(meta["inboxPost"]).startswith("ib-"):
+                    mark_digested(run_dir, meta["inboxPost"], run_outcome(meta, code, True), code)
+            # Checkout alerts affect the review queue; engine outcomes still govern dispatch retries.
             outcome = "lost" if code is None else ("finished" if code == "0" and (run_dir / "report.md").is_file() else "failed")
             key = f"{run['project']}/{run['agent']}"
             failures = state.setdefault("failures", {})
@@ -1990,7 +2109,7 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
             if config and config.get("dispatchLog") and not meta.get("endLogged"):
                 log_event(config, {
                     "event": "run.end", "project": run["project"], "agent": run["agent"], "runDir": str(run_dir),
-                    "sessionId": run.get("sessionId"), "exitCode": code, "outcome": outcome,
+                    "sessionId": run.get("sessionId"), "exitCode": code, "outcome": run_outcome(meta, code, (run_dir / "report.md").is_file()),
                     "usage": usage, "inboxPost": meta.get("inboxPost"),
                     **({"items": run["items"]} if run.get("items") else {}),
                     **({"goal": run["goal"]} if run.get("goal") else {}),
@@ -2060,6 +2179,14 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, eng
     elif goal:
         extra += (f"\n## This run\n\nYour sole focus for this run is this goal from Tiago (not an item in `.ana/issues/`):\n\n"
                   f"{goal}\n\nWork only on this goal; do not take or modify ready items.\n")
+    if agent.name == "shipper":
+        extra += (
+            "\n## If the main checkout is dirty\n\n"
+            "Before asking Tiago about dirty files, run `ana runs checkout-dirt` in the project root. "
+            "Name each matching worker run and its matching files in the inbox question. "
+            "Say those edits were observed during the run and concurrent edits are possible. "
+            "Describe any other files as changes with no matching run record.\n"
+        )
     if agent.flag("editClaudeFolders"):
         extra += ("\nYou may edit a nested `.claude/skills`, `.claude/commands` or `.claude/agents` folder inside the "
                   "repo (a craft skill), with the Edit or Write tool only. The project's own Claude, Codex and Cursor "
@@ -2497,6 +2624,10 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
         role = f"{run_context(agent, run_dir, items, engine=engine, goal=goal)}\n\n# Your role\n\n{role}"
     (run_dir / "prompt.md").write_text(role)
     meta = {**run, "engine": engine, "model": model, "command": cmd, **(meta_extra or {})}
+    if agent.name == "worker":
+        baseline = checkout_dirt(agent.root)
+        if baseline is not None:
+            meta["mainCheckoutDirtBaseline"] = baseline
     save_json(run_dir / "meta.json", meta)
     # The engine starts in the project root, like `ask`: Claude Code resolves relative permission rules
     # (Edit(.ana/**), Bash(git -C repo …)) against its cwd, so starting in the run folder denied every write.
