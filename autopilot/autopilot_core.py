@@ -638,6 +638,10 @@ def run_post(run: dict, meta: dict) -> dict:
     paths = meta.get("dirtiedMainCheckout")
     if paths:
         item_ids = run_taken(run_dir) or _items(run.get("items"))
+        if not report.strip():
+            detail = summary + "\n\n" + detail
+        elif code != "0":
+            detail = f"Exit {code}.\n\n" + detail
         summary = checkout_dirt_reason(paths)
         returned = meta.get("itemsReset") or []
         item_status = f"Issues returned to ready: {', '.join(returned)}\n\n" if returned else ""

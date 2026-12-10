@@ -1546,11 +1546,15 @@ def test_worker_main_checkout_dirt() -> None:
         }, "\n# Fixture\n"))
         _, meta, report = run_worker(
             "import subprocess\nsubprocess.run(['git', 'add', '--', 'already-dirty.txt'], check=True)\n"
-            "raise SystemExit(1)", 2, "1",
+            "import sys\nprint('engine failure fixture', file=sys.stderr)\nraise SystemExit(1)", 2, "1",
         )
         check(meta.get("dirtiedMainCheckout") == [held.name], f"staged edit missed: {meta}")
         check("Issues returned to ready: 0042" in report["detail"] and "state: ready" in issue.read_text(),
               f"item reset missing from checkout report: {report}")
+
+        check("Exit 1, no report.md written." in report["detail"]
+              and "engine failure fixture" in report["detail"],
+              f"engine failure missing from checkout report: {report}")
 
         shipper = core.find_agent(registry, "proj", "shipper")
         context = core.run_context(shipper, tmp / "shipper-run")
