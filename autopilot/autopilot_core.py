@@ -2490,85 +2490,170 @@ class Decision:
     reason: str
 
 
+@dataclass
+class Candidate:
+    """An agent that would start this tick if it had an agent slot: every gate but the slot has passed."""
+    agent: Agent
+    settings: dict
+    seq: int
+    kind: str  # item | schedule
+    reason: str
+    waiting: list[Path] = field(default_factory=list)
+    fingerprint: str = ""
+    unchanged: bool = False
+    due: datetime | None = None
+
+
+def project_caps(settings: dict) -> tuple[int, int]:
+    """A project's own cap (`maxAgents`, default 1) and the lower cap it keeps while another project waits
+    for a slot (`maxAgentsWhenContended`, default the same, never above `maxAgents`)."""
+    cap = int(settings.get("maxAgents", 1))
+    contended = int(settings.get("maxAgentsWhenContended", cap))
+    return cap, max(0, min(cap, contended))
+
+
+def project_last_fired(state: dict, project: str) -> str:
+    """When the project last had an agent started by a tick; "" (never) sorts as the longest wait."""
+    at = state.get("projectFiredAt", {}).get(project)
+    if at:
+        return at
+    prefix = f"{project}/"
+    seen = [v for k, v in state.get("lastItemsAt", {}).items() if k.startswith(prefix)]
+    return max(seen, default="")
+
+
 def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool = False) -> list[Decision]:
-    """One pass: adopt lost runs, reap, work out capacity, fire each due agent that fits. Mutates state."""
+    """One pass: adopt lost runs, reap, collect every agent that is due, then share the free slots. Mutates state.
+
+    Slots are shared, not first-come in registry order: each round gives the next slot to the waiting project
+    that holds the fewest slots, the one that last fired longest ago first, then registry order. A project
+    stops at `maxAgents`, or at `maxAgentsWhenContended` while another project still waits for a slot.
+    Essential agents start outside the count, as soon as they are due.
+    """
     if not dry_run:
         adopt_orphans(state, registry, config)
         reap(state, config)
     scheduled_digest(config, state, registry, now, dry_run=dry_run)
     intensity, _ = current_intensity(config, state, now)
-    capacity = max_agents(config, intensity) - sum(1 for r in state.get("running", []) if not r.get("essential"))
-    decisions: list[Decision] = []
+    running = [r for r in state.get("running", []) if not r.get("essential")]
+    capacity = max_agents(config, intensity) - len(running)
+    decided: list[tuple[int, Decision]] = []
     last_fired = state.setdefault("lastFired", {})
+    candidates: dict[str, list[Candidate]] = {}
+    order: list[str] = []
+    seq = 0
+
+    def launch(cand: Candidate, choice: tuple[str, str | None], picked: str) -> Decision:
+        if cand.kind == "item":
+            return fire_item(config, state, cand, choice, picked, now, dry_run)
+        agent = cand.agent
+        trigger = f"schedule {agent.cron.expr} due {cand.due:%Y-%m-%d %H:%M}; {picked}"
+        dispatch(config, state, agent, now, trigger, dry_run, choice=choice)
+        if not dry_run:
+            last_fired[agent.key] = now.isoformat(timespec="seconds")
+        return Decision(agent.key, "fire", f"due {cand.due:%Y-%m-%d %H:%M}; {picked}")
 
     for project, root in registry_projects(registry):
         settings = project_settings(root)
         if not settings.get("enabled"):
             continue
-        project_cap = int(settings.get("maxAgents", 1))
+        order.append(project)
         if not dry_run:
             report_unreadable_items(config, project, root, state)
             route_items(config, project, root, state)
         for agent in load_agents(project, root):
+            seq += 1
             if agent.problems:
-                decisions.append(Decision(agent.key, "skip", "; ".join(agent.problems)))
+                decided.append((seq, Decision(agent.key, "skip", "; ".join(agent.problems))))
                 continue
             if agent.meta.get("enabled", "true").lower() == "false":
                 continue
             if agent.meta.get("engine", "claude") in CLAUDE_FAMILY and not boundaries_in_instructions(root):
-                decisions.append(Decision(agent.key, "skip", f"{RULES} does not carry .ana/boundaries.md and could not be updated"))
+                decided.append((seq, Decision(agent.key, "skip", f"{RULES} does not carry .ana/boundaries.md and could not be updated")))
                 continue
+            cand: Candidate | None = None
             assigned = None
             if agent.flag("triggerAssigned"):
                 # Items handed to it fire it at once; its schedule, if it has one, still runs on its own.
-                assigned = item_trigger(config, state, agent, settings, intensity, capacity, now, dry_run)
+                found = item_candidate(config, state, agent, settings, seq, now, dry_run)
                 busy = any(r["project"] == project and r["agent"] == agent.name for r in state.get("running", []))
-                if assigned.action == "fire" and not agent.flag("essential"):
-                    capacity -= 1
-                if assigned.action == "fire" or agent.cron is None or busy:
-                    decisions.append(assigned)
+                if isinstance(found, Candidate):
+                    cand = found
+                else:
+                    assigned = found
+                    if agent.cron is None or busy:
+                        decided.append((seq, assigned))
+                        continue
+            if cand is None:
+                if agent.cron is None:
                     continue
-            if agent.cron is None:
+                previous = last_fired.get(agent.key)
+                if previous is None:
+                    # First sight: start the clock now rather than replaying history.
+                    last_fired[agent.key] = now.isoformat(timespec="seconds")
+                    decided.append((seq, Decision(agent.key, "baseline", "first seen; schedule starts now")))
+                    continue
+                due = agent.cron.last_at_or_before(now, datetime.fromisoformat(previous))
+                if due is None:
+                    if assigned:
+                        decided.append((seq, assigned))
+                    continue
+                cand = Candidate(agent, settings, seq, "schedule", "", due=due)
+            if agent.flag("essential"):
+                choice, picked = choose_launch(config, state, agent, settings, now)
+                decided.append((seq, launch(cand, choice, picked) if choice is not None
+                                else Decision(agent.key, "wait", picked)))
                 continue
-            previous = last_fired.get(agent.key)
-            if previous is None:
-                # First sight: start the clock now rather than replaying history.
-                last_fired[agent.key] = now.isoformat(timespec="seconds")
-                decisions.append(Decision(agent.key, "baseline", "first seen; schedule starts now"))
-                continue
-            due = agent.cron.last_at_or_before(now, datetime.fromisoformat(previous))
-            if due is None:
-                if assigned:
-                    decisions.append(assigned)
-                continue
-            essential = agent.flag("essential")
-            in_project = sum(1 for r in state.get("running", []) if r["project"] == project and not r.get("essential"))
-            if not essential and capacity <= 0:
-                decisions.append(Decision(agent.key, "wait", f"intensity {intensity} has no free agent slot"))
-                continue
-            if not essential and in_project >= project_cap:
-                decisions.append(Decision(agent.key, "wait", f"project at its cap of {project_cap}"))
-                continue
-            choice, picked = choose_launch(config, state, agent, settings, now)
+            candidates.setdefault(project, []).append(cand)
+
+    # Share the free slots among the projects with an agent waiting for one. First every project up to its
+    # contended cap, then, with slots still free, up to its own cap: a project passes its contended cap only
+    # when no other project can use the slot.
+    held = {p: sum(1 for r in running if r["project"] == p) for p in order}
+    caps = {p: project_caps(candidates[p][0].settings) for p in candidates}
+    rank = {p: i for i, p in enumerate(order)}
+    fired_at = {p: project_last_fired(state, p) for p in candidates}
+    for stage in (1, 0):
+        while capacity > 0:
+            open_ = [p for p in candidates if candidates[p] and held[p] < caps[p][stage]]
+            if not open_:
+                break
+            project = min(open_, key=lambda p: (held[p], fired_at[p], rank[p]))
+            cand = candidates[project].pop(0)
+            choice, picked = choose_launch(config, state, cand.agent, cand.settings, now)
             if choice is None:
-                decisions.append(Decision(agent.key, "wait", picked))
+                decided.append((cand.seq, Decision(cand.agent.key, "wait", picked)))
                 continue
-            trigger = f"schedule {agent.cron.expr} due {due:%Y-%m-%d %H:%M}; {picked}"
-            dispatch(config, state, agent, now, trigger, dry_run, choice=choice)
+            decided.append((cand.seq, launch(cand, choice, picked)))
+            held[project] += 1
+            capacity -= 1
+            fired_at[project] = now.isoformat(timespec="seconds")
             if not dry_run:
-                last_fired[agent.key] = now.isoformat(timespec="seconds")
-            if not essential:
-                capacity -= 1
-            decisions.append(Decision(agent.key, "fire", f"due {due:%Y-%m-%d %H:%M}; {picked}"))
+                state.setdefault("projectFiredAt", {})[project] = fired_at[project]
+
+    for project, left in candidates.items():
+        cap, lower = caps[project]
+        others = any(candidates[q] and held[q] < caps[q][0] for q in candidates if q != project)
+        for cand in left:
+            if held[project] >= cap:
+                why = f"project at its cap of {cap}"
+            elif held[project] >= lower and others:
+                why = f"project at its cap of {lower} while other projects wait for a slot"
+            else:
+                why = f"intensity {intensity} has no free agent slot"
+            decided.append((cand.seq, Decision(cand.agent.key, "wait", why)))
+
+    decisions = [d for _, d in sorted(decided, key=lambda pair: pair[0])]
     if not dry_run:
         log_tick(config, state, intensity, decisions)
     return decisions
 
 
-def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intensity: str, capacity: int,
-                 now: datetime, dry_run: bool) -> Decision:
+def item_candidate(config: dict, state: dict, agent: Agent, settings: dict, seq: int, now: datetime,
+                   dry_run: bool) -> Decision | Candidate:
     """Decide an agent that runs when an item is waiting for it (`triggerAssigned`): a ready item assigned to
-    it, or with `takesUnassigned` one with no assignee.
+    it, or with `takesUnassigned` one with no assignee. A Candidate means it should start once it has a slot;
+    a Decision says why it does not.
 
     It fires as soon as such an item is there, one run at a time, and again after each run while items are
     still waiting. If a run leaves the waiting items exactly as it found them, it would only repeat itself, so
@@ -2630,25 +2715,22 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
             return Decision(agent.key, "wait", f"gave up after {failed['count']} failed runs; waiting for one of the {count} to change")
         else:
             return Decision(agent.key, "wait", f"{count} unchanged since its last run")
-    essential = agent.flag("essential")
-    in_project = sum(1 for r in state.get("running", []) if r["project"] == agent.project and not r.get("essential"))
-    project_cap = int(settings.get("maxAgents", 1))
-    if not essential and capacity <= 0:
-        return Decision(agent.key, "wait", f"intensity {intensity} has no free agent slot")
-    if not essential and in_project >= project_cap:
-        return Decision(agent.key, "wait", f"project at its cap of {project_cap}")
-    choice, picked = choose_launch(config, state, agent, settings, now)
-    if choice is None:
-        return Decision(agent.key, "wait", picked)
-    fire_reason = f"{reason}; {picked}"
-    dispatch(config, state, agent, now, fire_reason, dry_run, items=[item_id(p) for p in sorted(waiting)],
+    return Candidate(agent, settings, seq, "item", reason, waiting=waiting, fingerprint=fingerprint, unchanged=unchanged)
+
+
+def fire_item(config: dict, state: dict, cand: Candidate, choice: tuple[str, str | None], picked: str,
+              now: datetime, dry_run: bool) -> Decision:
+    """Start an item-triggered agent that got its slot, and remember the items it was started for."""
+    agent = cand.agent
+    fire_reason = f"{cand.reason}; {picked}"
+    dispatch(config, state, agent, now, fire_reason, dry_run, items=[item_id(p) for p in sorted(cand.waiting)],
              choice=choice)
     if not dry_run:
-        if not unchanged:
+        if not cand.unchanged:
             # New work starts a fresh count of failures.
             state.setdefault("failures", {}).pop(agent.key, None)
-        seen[agent.key] = fingerprint
-        state["lastItemsAt"][agent.key] = now.isoformat(timespec="seconds")
+        state.setdefault("lastItems", {})[agent.key] = cand.fingerprint
+        state.setdefault("lastItemsAt", {})[agent.key] = now.isoformat(timespec="seconds")
     return Decision(agent.key, "fire", fire_reason)
 
 

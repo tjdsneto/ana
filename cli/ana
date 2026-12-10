@@ -1012,10 +1012,10 @@ def _validate_settings(root: Path, problems: list) -> None:
     if not isinstance(auto, dict):
         problems.append({"area": "settings", "ref": "autopilot", "message": "autopilot is not an object"})
         return
-    if "maxAgents" in auto and not (isinstance(auto["maxAgents"], int) and not isinstance(auto["maxAgents"], bool)
-                                    and auto["maxAgents"] >= 0):
-        problems.append({"area": "settings", "ref": "autopilot.maxAgents",
-                         "message": f"not a non-negative integer: {auto['maxAgents']!r}"})
+    for key in ("maxAgents", "maxAgentsWhenContended"):
+        if key in auto and not (isinstance(auto[key], int) and not isinstance(auto[key], bool) and auto[key] >= 0):
+            problems.append({"area": "settings", "ref": f"autopilot.{key}",
+                             "message": f"not a non-negative integer: {auto[key]!r}"})
     if "engines" in auto and not (isinstance(auto["engines"], list)
                                   and all(isinstance(e, str) for e in auto["engines"])):
         problems.append({"area": "settings", "ref": "autopilot.engines", "message": "not a list of strings"})
