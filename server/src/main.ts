@@ -33,13 +33,20 @@ async function main(): Promise<void> {
 	const applied = await migrate(db)
 	if (applied.length) console.log(`migrated: ${applied.join(", ")}`)
 
+	// The periodic tick and HTTP writes share the log cursor and run rows.
+	let pending = Promise.resolve()
+	const refresh = (fullScan: boolean): Promise<boolean> => {
+		const result = pending.then(() => ingestOnce(db, config.dispatchLog, config.registry, fullScan, config.driftFile))
+		pending = result.then(() => undefined, () => undefined)
+		return result
+	}
 	let pass = 0
 	let busy = false
 	const tick = async (): Promise<void> => {
 		if (busy) return
 		busy = true
 		try {
-			await ingestOnce(db, config.dispatchLog, config.registry, pass % FULL_SCAN_EVERY === 0, config.driftFile)
+			await refresh(pass % FULL_SCAN_EVERY === 0)
 		} catch (err) {
 			console.error(`ingest: ${(err as Error).message}`)
 		} finally {
@@ -51,7 +58,7 @@ async function main(): Promise<void> {
 	setInterval(() => void tick(), INGEST_MS)
 
 	const server = createServer((req, res) => {
-		void handle(config, db, req, res).then((handled) => {
+		void handle(config, db, req, res, refresh).then((handled) => {
 			if (handled) return
 			// The web app: a file from web/dist, or index.html for any other path (client-side routes).
 			const path = normalize(new URL(req.url ?? "/", "http://localhost").pathname).replace(/^(\.\.[/\\])+/, "")

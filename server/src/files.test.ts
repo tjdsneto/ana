@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { compareIssues, enrichIssues, hasRules, markLooked, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, runOutcome } from "./files.js"
+import { compareIssues, enrichIssues, hasRules, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, runOutcome } from "./files.js"
 
 function project(): { name: string; path: string } {
 	const path = mkdtempSync(join(tmpdir(), "ana-files-"))
@@ -75,11 +75,14 @@ describe("readRun", () => {
 		expect(detail?.stderrTail?.split("\n")).toHaveLength(40)
 		for (const bad of ["../../etc", "20261124-100006-../x", "x", ""]) expect(readRun(p, bad)).toBeNull()
 		expect(readRun(p, "20261124-100006-project-manager")?.lookedAt).toBeNull()
-		const stamp = markLooked(join(p.path, ".ana", "runs", "20261124-100006-project-manager"))
+		const stamp = "2026-11-24T12:00:00Z"
+		writeFileSync(join(p.path, ".ana", "runs", "20261124-100006-project-manager", "looked"), stamp + "\n")
 		expect(readRun(p, "20261124-100006-project-manager")?.lookedAt).toBe(stamp)
-		expect(resolveRunDir([p], join(p.path, ".ana", "runs", "20261124-100006-project-manager"))).toBe(
-			realpathSync(join(p.path, ".ana", "runs", "20261124-100006-project-manager")),
-		)
+		expect(resolveRunDir([p], join(p.path, ".ana", "runs", "20261124-100006-project-manager"))).toEqual({
+			dir: realpathSync(join(p.path, ".ana", "runs", "20261124-100006-project-manager")),
+			project: p,
+			name: "20261124-100006-project-manager",
+		})
 		expect(resolveRunDir([p], join(p.path, ".ana"))).toBeNull()
 	})
 

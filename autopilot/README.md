@@ -183,3 +183,9 @@ The response contains `stdout`, `stderr`, and `exitCode` when the CLI runs. HTTP
 helper errors return an `error` string and a null `exitCode`. Each POST handled
 by the helper appends a `lever` event to the dispatch log, including the target
 and CLI exit code if available.
+
+The Compose server sends web writes to this helper using `ANA_HELPER_URL`
+(default `http://host.docker.internal:8802` in Compose). Its project mount is
+read-only. Browser writes are accepted from localhost or the configured
+`ANA_WEB_ORIGIN` (the ana tailnet URL by default in Compose). The Log page's
+`lever` filter shows the command target and result.

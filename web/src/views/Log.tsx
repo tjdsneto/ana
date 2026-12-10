@@ -2,7 +2,7 @@ import { useEffect, useState } from "react"
 import { query, type AgentRow, type LogEvent, type Outcome } from "../api"
 import { ActionBadge, clock, cost, costTitle, href, hrefQuery, OutcomeBadge, Problem, Skeleton, useData, useHashQuery } from "../lib"
 
-const EVENTS = ["decision", "run.start", "run.end", "intensity"]
+const EVENTS = ["decision", "run.start", "run.end", "intensity", "lever"]
 export const LOG_PAGE_SIZE = 200
 
 export interface LogFilters {
@@ -46,6 +46,11 @@ function Describe({ e }: { e: LogEvent }) {
 	const name = runName(e)
 	const link = e.project && name ? <a href={href("runs", e.project, name)}>{e.project} / {e.agent}</a> : <span>{e.project} / {e.agent}</span>
 	switch (e.event) {
+		case "lever": {
+			const target = [e.project, d.id, d.run, d.agent, d.key].filter(Boolean).join(" / ")
+			const result = d.exitCode === 0 ? "Succeeded" : typeof d.exitCode === "number" ? `Failed · exit ${d.exitCode}` : "Refused or unavailable"
+			return <span><strong>{String(d.action || "Unknown lever")}</strong>{target && ` · ${target}`} <span className="muted">· {result}</span></span>
+		}
 		case "intensity":
 			return <span>Intensity became <strong>{String(d.intensity)}</strong>{d.previous ? <span className="muted"> (was {String(d.previous)})</span> : null}</span>
 		case "decision":
@@ -160,7 +165,7 @@ export function Log() {
 		<div className="stack">
 			<header className="page-head">
 				<h1>Log</h1>
-				<p className="muted small">Every dispatch decision, run start and end, and intensity change, newest first. A held agent is logged once when its decision changes, not every minute.</p>
+				<p className="muted small">Every dispatch decision, run start and end, intensity change, and lever call, newest first. A held agent is logged once when its decision changes, not every minute.</p>
 			</header>
 			<div className="filters" role="group" aria-label="Filter the log">
 				<label>

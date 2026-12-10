@@ -219,6 +219,21 @@ describe("Agents to Log decision flow", () => {
 		})
 	})
 
+	it("filters lever events and displays their targets and results", () => {
+		const data = { action: "runs.look", run: "20261210-090000-worker" }
+		const events: LogEvent[] = [
+			{ id: "1", ts: "2026-12-10T09:00:01Z", event: "lever", project: "ana", agent: null, data: { ...data, exitCode: 0 } },
+			{ id: "2", ts: "2026-12-10T09:00:02Z", event: "lever", project: "ana", agent: null, data: { ...data, exitCode: 2 } },
+			{ id: "3", ts: "2026-12-10T09:00:03Z", event: "lever", project: "ana", agent: null, data: { ...data, exitCode: null } },
+		]
+		expect(parseLogFilters(new URLSearchParams("event=lever")).event).toBe("lever")
+		const html = renderToStaticMarkup(<LogList events={events} />)
+		expect(html).toContain("ana / 20261210-090000-worker")
+		expect(html).toContain("Succeeded")
+		expect(html).toContain("Failed · exit 2")
+		expect(html).toContain("Refused or unavailable")
+	})
+
 	it("supports hide wait and skip toggle and hash persistence in Log", () => {
 		const events: LogEvent[] = [
 			{ id: "1", ts: "2026-12-09T12:00:00Z", event: "decision", project: "ana", agent: "worker", data: { action: "wait", reason: "no slot" } },
