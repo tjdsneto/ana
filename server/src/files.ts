@@ -83,6 +83,119 @@ export function runOutcome(meta: RunMeta, exitCode: string | null, hasReport: bo
 	return hasReport || meta.trigger === "question from Tiago" ? "finished" : "failed"
 }
 
+function oneLine(text: string, limit = 160): string {
+	const flat = text.replace(/\s+/g, " ").trim()
+	return flat.length > limit ? flat.slice(0, limit).trimEnd() + "…" : flat
+}
+
+// The first non-heading paragraph block, the same as the daemon's `_first_paragraph`.
+function firstParagraph(text: string, limit = 200): string {
+	for (const block of text.split(/\n\s*\n/)) {
+		const stripped = block.trim()
+		if (stripped && !stripped.startsWith("#")) {
+			return stripped.length <= limit ? stripped : stripped.slice(0, limit).trimEnd() + "…"
+		}
+	}
+	return ""
+}
+
+// The `final` event's text from a DeepSeek Harness run's newline-delimited output.json.
+function dshFinalText(runDir: string): string {
+	const text = readText(join(runDir, "output.json")) ?? ""
+	for (const line of text.split("\n").reverse()) {
+		try {
+			const row = JSON.parse(line) as unknown
+			if (isRecord(row) && row.type === "final" && typeof row.text === "string") return row.text.trim()
+		} catch {
+			continue
+		}
+	}
+	return ""
+}
+
+// The engine's final message, the same as the daemon's `engine_result`: Codex's `last_message.md`, or the
+// `result`/`response` field of a JSON output.json, or (for newline-delimited outputs) the dsh `final` event.
+function engineResult(runDir: string): string {
+	const last = readText(join(runDir, "last_message.md"))
+	if (last && last.trim()) return last.trim()
+	const raw = readText(join(runDir, "output.json"))
+	if (raw === null) return dshFinalText(runDir)
+	try {
+		const parsed = JSON.parse(raw) as unknown
+		if (isRecord(parsed)) {
+			const r = parsed.result ?? parsed.response
+			return typeof r === "string" ? r.trim() : ""
+		}
+		return ""
+	} catch {
+		return dshFinalText(runDir)
+	}
+}
+
+// The `error` string fields from a JSON doc or its JSONL lines, the same as the daemon's `_json_errors`.
+function jsonErrors(text: string): string[] {
+	const found: string[] = []
+	const take = (obj: unknown): void => {
+		if (isRecord(obj) && typeof obj.error === "string") found.push(obj.error)
+	}
+	try {
+		take(JSON.parse(text))
+		return found
+	} catch {
+		// fall through to per-line
+	}
+	for (const line of text.split("\n")) {
+		try {
+			take(JSON.parse(line))
+		} catch {
+			continue
+		}
+	}
+	return found
+}
+
+// Why a failed or lost run ended, mirroring the daemon's `run_cause` so the web and the daemon say the
+// same thing: report → engine result (Codex last_message.md / dsh final / result·response) → output errors
+// → the last stderr line → an exit-code fallback. `failed` is still `failed` — this only says why, so a
+// zero-exit run with no report reads "exit 0 without report.md".
+function runCause(runDir: string, outcome: Outcome, exitCode: string | null): string | null {
+	if (outcome !== "failed" && outcome !== "lost") return null
+	const report = readText(join(runDir, "report.md"))
+	if (report) {
+		const line = oneLine(firstParagraph(report, 200))
+		if (line) return line
+	}
+	const result = oneLine(engineResult(runDir))
+	if (result) return result
+	const raw = readText(join(runDir, "output.json"))
+	if (raw !== null) {
+		let errors = jsonErrors(raw)
+		if (!errors.length && raw.trim()) {
+			try {
+				const parsed = JSON.parse(raw) as unknown
+				if (isRecord(parsed) && Array.isArray(parsed.errors)) {
+					errors = parsed.errors.filter((e): e is string => typeof e === "string" && e.trim() !== "")
+				}
+			} catch {
+				// ignore
+			}
+		}
+		if (errors.length) {
+			const line = oneLine(errors.join("; "))
+			if (line) return line
+		}
+	}
+	const stderr = readText(join(runDir, "stderr.log"))
+	if (stderr) {
+		const lines = stderr.split("\n").map((l) => l.trim()).filter(Boolean)
+		if (lines.length) return oneLine(lines[lines.length - 1] ?? "")
+	}
+	if (exitCode === "0") return "exit 0 without report.md"
+	if (exitCode !== null) return `exit ${exitCode}, ended with no output`
+	if (outcome === "lost") return "lost (ended with no exit code)"
+	return "ended with no output"
+}
+
 export interface RunRecord {
 	runDir: string
 	project: string
@@ -91,6 +204,7 @@ export interface RunRecord {
 	meta: RunMeta
 	exitCode: string | null
 	outcome: Outcome
+	cause: string | null
 	lookedAt: string | null
 }
 
@@ -277,6 +391,7 @@ export function readRun(project: Project, name: string): RunRecord | null {
 	const exitText = readText(join(runDir, "exit_code"))
 	const exitCode = exitText === null ? null : exitText.trim()
 	const looked = readText(join(runDir, "looked"))
+	const outcome = runOutcome(meta, exitCode, existsSync(join(runDir, "report.md")))
 	return {
 		runDir,
 		project: project.name,
@@ -284,7 +399,8 @@ export function readRun(project: Project, name: string): RunRecord | null {
 		name,
 		meta,
 		exitCode,
-		outcome: runOutcome(meta, exitCode, existsSync(join(runDir, "report.md"))),
+		outcome,
+		cause: runCause(runDir, outcome, exitCode),
 		lookedAt: looked?.trim() || null,
 	}
 }

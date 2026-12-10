@@ -57,6 +57,7 @@ export interface RunDetail {
 	name: string
 	exitCode: string | null
 	outcome: Outcome
+	cause: string | null
 	meta: {
 		sessionId?: string
 		trigger?: string

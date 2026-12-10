@@ -45,6 +45,11 @@ export function Run({ project, name }: { project: string; name: string }) {
 				<OutcomeBadge outcome={r.outcome} />
 			</header>
 
+			{r.cause && (
+				<p className="run-cause muted">
+					<strong>{r.outcome === "lost" ? "Lost" : "Failed"}</strong> — {r.cause}
+				</p>
+			)}
 			<dl className="facts facts-wide">
 				<div><dt>Duration</dt><dd className="num">{duration(m.started, m.ended)}</dd></div>
 				<div>

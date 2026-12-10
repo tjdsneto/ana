@@ -193,6 +193,95 @@ describe("readRun", () => {
 		})
 		expect(readRun(p, "20261204-201000-project-manager")?.meta.usage?.costUsd).toBeNull()
 	})
+
+	it("says why a failed or lost run ended (cause), mirroring the daemon", () => {
+		const p = project()
+		runDir(p, "20261209-000000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "0\n",
+		})
+		expect(readRun(p, "20261209-000000-worker")?.cause).toBe("exit 0 without report.md")
+		runDir(p, "20261209-010000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "1\n",
+		})
+		expect(readRun(p, "20261209-010000-worker")?.cause).toBe("exit 1, ended with no output")
+		runDir(p, "20261209-020000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker", ended: "2026-12-09T02:00:00" }),
+		})
+		expect(readRun(p, "20261209-020000-worker")?.cause).toBe("lost (ended with no exit code)")
+		runDir(p, "20261209-030000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "0\n",
+			"stderr.log": "noise\nAPI Error: 402 Insufficient Balance\n",
+		})
+		expect(readRun(p, "20261209-030000-worker")?.cause).toBe("API Error: 402 Insufficient Balance")
+		runDir(p, "20261209-040000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "0\n",
+			"report.md": "# Done\n",
+		})
+		expect(readRun(p, "20261209-040000-worker")?.cause).toBeNull()
+	})
+
+	it("mirrors the daemon's engine-specific cause paths", () => {
+		const p = project()
+		// dsh (newline-delimited output.json): the final event wins over an unrelated stderr line.
+		runDir(p, "20261209-050000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "0\n",
+			"output.json": '{"type":"start","text":"hi"}\n{"type":"final","text":"ANA-DSH-OK"}\n',
+			"stderr.log": "[llm-deepseek-api-key] model listing loaded 2 model(s)\n",
+		})
+		expect(readRun(p, "20261209-050000-worker")?.cause).toBe("ANA-DSH-OK")
+		// Codex: last_message.md is the engine's final message.
+		runDir(p, "20261209-060000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "0\n",
+			"last_message.md": "the plan\n",
+		})
+		expect(readRun(p, "20261209-060000-worker")?.cause).toBe("the plan")
+		// A JSON result with only a `response` field (not `result`) still reads.
+		runDir(p, "20261209-070000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "0\n",
+			"output.json": JSON.stringify({ response: "answered the question" }),
+		})
+		expect(readRun(p, "20261209-070000-worker")?.cause).toBe("answered the question")
+		// A top-level `errors` array is joined, as the daemon does.
+		runDir(p, "20261209-080000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "0\n",
+			"output.json": JSON.stringify({ errors: ["first error", "second error"] }),
+		})
+		expect(readRun(p, "20261209-080000-worker")?.cause).toBe("first error; second error")
+		// An `error` field in a JSONL line is read even when the whole file is not a single JSON doc.
+		runDir(p, "20261209-090000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "1\n",
+			"output.json": '{"error":"API Error: 402 Insufficient Balance"}\n',
+		})
+		expect(readRun(p, "20261209-090000-worker")?.cause).toBe("API Error: 402 Insufficient Balance")
+	})
+
+	it("extracts the cause from the first non-heading paragraph, like the daemon", () => {
+		const p = project()
+		// A heading on the first line of the only paragraph block means there is no summary paragraph,
+		// so the daemon falls through to the exit fallback rather than reading the line after the heading.
+		runDir(p, "20261209-100000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "1\n",
+			"report.md": "# Heading\ntext after heading\n",
+		})
+		expect(readRun(p, "20261209-100000-worker")?.cause).toBe("exit 1, ended with no output")
+		// A blank-line-separated paragraph that is not a heading is the summary.
+		runDir(p, "20261209-110000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "1\n",
+			"report.md": "# Heading\n\nthe actual summary\n",
+		})
+		expect(readRun(p, "20261209-110000-worker")?.cause).toBe("the actual summary")
+	})
 })
 
 describe("readAgents", () => {
