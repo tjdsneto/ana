@@ -3292,6 +3292,133 @@ def test_run_saved_at_launch_and_orphans_adopted() -> None:
             alive.wait()
 
 
+def test_lever_helper() -> None:
+    import http.client
+    import threading
+    from unittest.mock import patch
+
+    import helper
+
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, _ = make_world(tmp, {"worker": {"enabled": "true"}})
+        issue = root / ".ana" / "issues" / "0001-fixture.md"
+        run_name = "20261126-140000-worker"
+        write_run(root, run_name, {"project": "proj", "agent": "worker"}, exit_code="0")
+        looked = root / ".ana" / "runs" / run_name / "looked"
+        agent = core.agent_file(root, "worker")
+        log = tmp / "dispatch.jsonl"
+
+        class FixtureServer(helper.LeverServer):
+            peer_override = None
+
+            def get_request(self):
+                request, peer = super().get_request()
+                return request, self.peer_override or peer
+
+        with FixtureServer(0, registry, {"dispatchLog": str(log)}) as server:
+            check(server.server_address[0] == "127.0.0.1", f"helper bound to {server.server_address}")
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+
+            def post(action, **fields):
+                conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+                try:
+                    conn.request("POST", f"/levers/{action}", json.dumps({"project": "proj", **fields}),
+                                 {"Content-Type": "application/json"})
+                    response = conn.getresponse()
+                    return response.status, json.loads(response.read())
+                finally:
+                    conn.close()
+
+            def direct(*args):
+                return subprocess.run([sys.executable, str(helper.CLI), *args], cwd=root, capture_output=True,
+                                      text=True, timeout=10)
+
+            try:
+                for action, meta in (
+                    ("ready", {"state": "backlog"}),
+                    ("backlog", {"state": "ready", "assignee": "worker"}),
+                    ("approve", {"state": "ready", "assignee": "human", "reviewVerdict": "pass"}),
+                ):
+                    initial = core.ana_items.dump({"id": "0001", "title": "Fixture", **meta}, "\n# Fixture\n")
+                    issue.write_text(initial)
+                    expected = direct("issue", action, "0001", "--dir", str(root))
+                    expected_text = issue.read_text()
+                    issue.write_text(initial)
+                    status, actual = post(f"issue.{action}", id="0001")
+                    check(status == 200 and expected.returncode == 0 and actual == {
+                        "stdout": expected.stdout, "stderr": expected.stderr, "exitCode": expected.returncode,
+                    }, f"issue.{action} CLI output differs: {status} {actual} vs {expected}")
+                    check(issue.read_text() == expected_text and "## Log" in expected_text,
+                          f"issue.{action} wrote different item or log content")
+
+                initial = agent.read_text()
+                expected = direct("agent", "set", "worker", "enabled", "false", "--dir", str(root))
+                agent_result = expected
+                expected_text = agent.read_text()
+                agent.write_text(initial)
+                status, actual = post("agent.set", agent="worker", key="enabled", value="false")
+                check(status == 200 and expected.returncode == 0 and actual == {
+                    "stdout": expected.stdout, "stderr": expected.stderr, "exitCode": expected.returncode,
+                } and agent.read_text() == expected_text, f"agent.set differs from CLI: {actual}")
+
+                expected = direct("runs", "look", f"proj/{run_name}", "--registry", str(registry))
+                check(expected.returncode == 0 and looked.is_file(), f"direct runs look failed: {expected}")
+                stamp = looked.read_text().strip()
+                looked.unlink()
+                status, actual = post("runs.look", run=run_name)
+                check(status == 200 and actual["exitCode"] == 0 and actual["stderr"] == expected.stderr,
+                      f"runs.look failed: {actual}")
+                check(actual["stdout"] == expected.stdout.replace(stamp, looked.read_text().strip()),
+                      f"runs.look output disagrees with its marker: {actual}")
+
+                expected = direct("issue", "ready", "9999", "--dir", str(root))
+                status, actual = post("issue.ready", id="9999")
+                check(status == 422 and expected.returncode != 0 and actual == {
+                    "stdout": expected.stdout, "stderr": expected.stderr, "exitCode": expected.returncode,
+                }, f"CLI failure response differs: {actual}")
+
+                for action, fields in (
+                    ("issue.close", {"id": "0001"}),
+                    ("issue.ready", {"project": str(root), "id": "0001"}),
+                    ("runs.look", {"run": "../outside"}),
+                    ("agent.set", {"agent": "worker", "key": "enabled", "value": "true", "args": ["--help"]}),
+                ):
+                    status, actual = post(action, **fields)
+                    check(status == 400 and actual["exitCode"] is None, f"accepted {action}: {actual}")
+                server.peer_override = ("192.0.2.1", 1234)
+                status, actual = post("agent.set", agent="worker", key="enabled", value="true")
+                check(status == 400 and actual.get("error") == "localhost peers only" and agent.read_text() == expected_text,
+                      f"non-local request reached CLI: {status} {actual}")
+
+                server.peer_override = None
+                with patch.dict(server.config, dispatchLog=str(tmp)):
+                    status, actual = post("agent.set", agent="worker", key="enabled", value="true")
+                check(status == 500 and actual["exitCode"] is None and actual.get("auditError")
+                      and agent.read_text() == expected_text, f"unavailable log allowed a mutation: {status} {actual}")
+
+                agent.write_text(initial)
+                with patch.object(core, "log_event", side_effect=OSError("fixture append failed")):
+                    status, actual = post("agent.set", agent="worker", key="enabled", value="false")
+                check(status == 500 and actual == {
+                    "stdout": agent_result.stdout, "stderr": agent_result.stderr, "exitCode": 0,
+                    "auditError": "fixture append failed",
+                } and agent.read_text() == expected_text, f"append failure hid the CLI result: {status} {actual}")
+            finally:
+                server.shutdown()
+                thread.join()
+
+        entries = [json.loads(line) for line in log.read_text().splitlines()]
+        check(len(entries) == 11 and all(event["event"] == "lever" and event.get("ts") for event in entries),
+              f"expected one lever event per POST: {entries}")
+        check([event["exitCode"] for event in entries[:5]] == [0] * 5 and entries[5]["exitCode"] != 0
+              and all(event["exitCode"] is None for event in entries[6:]), f"incorrect exit codes: {entries}")
+        check(entries[0]["project"] == "proj" and entries[0]["id"] == "0001"
+              and entries[3]["agent"] == "worker" and entries[4]["run"] == run_name,
+              f"missing lever target details: {entries}")
+
+
 def test_service_python() -> None:
     """The login service runs on a Python 3.11+ (tomllib): an older one first on PATH is passed over,
     none at all refuses the install, and the plist's PATH starts at the chosen Python's folder."""
@@ -3337,6 +3464,14 @@ def test_service_python() -> None:
         except RuntimeError as error:
             check("tomllib" in str(error) and "left as it was" in str(error), f"install check error does not say why: {error}")
         service.check_start(service.plist_data(60, python=sys.executable))  # the real daemon starts on this one
+        helper = service.plist_data(60, python=sys.executable, helper=True)
+        daemon = service.plist_data(60, python=sys.executable)
+        check(helper["Label"] != daemon["Label"] and helper["RunAtLoad"] and helper["KeepAlive"],
+              "helper lacks its own persistent login job")
+        check(helper["ProgramArguments"] == [*daemon["ProgramArguments"][:2], "helper"]
+              and helper["EnvironmentVariables"] == daemon["EnvironmentVariables"],
+              "helper doesn't use the daemon's interpreter and PATH")
+        service.check_start(helper)
 
     with tempfile.TemporaryDirectory() as t:
         _, registry, _ = make_world(Path(t), {"worker": {}})
@@ -3349,7 +3484,7 @@ def test_service_python() -> None:
     calls = []
     states = iter([True, True, False])  # still loaded twice after the bootout, then gone
     saved = service._launchctl, service.loaded, service.time.sleep
-    service.loaded = lambda: next(states, False)
+    service.loaded = lambda label: next(states, False)
     service.time.sleep = lambda seconds: None
     attempts = iter([5, 0])
     service._launchctl = lambda *args: (calls.append(args), subprocess.CompletedProcess(args, next(attempts), "", "Bootstrap failed: 5: Input/output error"))[1]
@@ -4202,6 +4337,7 @@ def main() -> None:
     test_daemon_stops_cleanly()
     test_run_saved_at_launch_and_orphans_adopted()
     test_service_python()
+    test_lever_helper()
     test_run_env_dotenv()
     test_digest_needs_a_look_idempotency_and_retry()
     test_scheduled_digest_and_cli()

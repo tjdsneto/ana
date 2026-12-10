@@ -8,7 +8,8 @@
   autopilot intensity LEVEL [--for 2h] manual lever; `auto` returns to the schedule
   autopilot scan [--base DIR]          discover .ana projects into the registry
   autopilot index PROJECT              regenerate .ana/issues/index.md
-  autopilot service install|uninstall|print   run the daemon at login (macOS LaunchAgent)
+  autopilot helper [--port PORT]       serve allowlisted levers on IPv4 loopback
+  autopilot service install|uninstall|print [--helper]   manage a macOS LaunchAgent
 """
 from __future__ import annotations
 
@@ -248,14 +249,30 @@ def cmd_index(args, config, state) -> int:
     raise core.AutopilotError(f"no project {args.project!r} in the registry")
 
 
+def cmd_helper(args, config, state) -> int:
+    import helper
+
+    port = args.port if args.port is not None else config.get("helperPort", helper.DEFAULT_PORT)
+    if type(port) is not int or not 0 <= port <= 65535:
+        raise core.AutopilotError("helper port must be an integer between 0 and 65535")
+    try:
+        with helper.LeverServer(port, args.registry, config) as server:
+            print(f"autopilot helper: listening on {helper.BIND}:{server.server_port}", flush=True)
+            server.serve_forever()
+    except KeyboardInterrupt:
+        return 0
+    except OSError as err:
+        raise core.AutopilotError(str(err)) from err
+
+
 def cmd_service(args, config, state) -> int:
     import service
 
     if args.action == "print":
-        print(service.describe(), end="")
+        print(service.describe(helper=args.helper), end="")
         return 0
     try:
-        message = service.install(args.interval) if args.action == "install" else service.uninstall()
+        message = service.install(args.interval, helper=args.helper) if args.action == "install" else service.uninstall(helper=args.helper)
     except RuntimeError as err:
         raise core.AutopilotError(str(err)) from err
     print(message)
@@ -315,14 +332,17 @@ def main() -> int:
     p.add_argument("--base", default="~/projects")
     p = sub.add_parser("index")
     p.add_argument("project")
+    p = sub.add_parser("helper")
+    p.add_argument("--port", type=int)
     p = sub.add_parser("service")
     p.add_argument("action", choices=["install", "uninstall", "print"])
     p.add_argument("--interval", type=int, default=60)
+    p.add_argument("--helper", action="store_true", help="manage the companion host lever helper")
     args = parser.parse_args()
 
     handlers = {
         "status": cmd_status, "tick": cmd_tick, "daemon": cmd_daemon, "run": cmd_run, "ask": cmd_ask, "claim": cmd_claim, "release": cmd_release, "subagents": cmd_subagents, "skills": cmd_subagents, "agent": cmd_agent,
-        "intensity": cmd_intensity, "scan": cmd_scan, "index": cmd_index, "service": cmd_service,
+        "intensity": cmd_intensity, "scan": cmd_scan, "index": cmd_index, "service": cmd_service, "helper": cmd_helper,
     }
     try:
         config = core.load_json(args.config, {})
