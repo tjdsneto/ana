@@ -130,7 +130,7 @@ export function formatIssueHash(baseHash: string, filters: IssueFilters, default
 	return formatHashWithQuery(baseHash, buildFilterParams(filters, defaultState, fixedProject))
 }
 
-function severityClass(severity: string | undefined): string {
+export function severityClass(severity: string | undefined): string {
 	const s = (severity ?? "").toLowerCase()
 	if (s === "critical" || s === "high" || s === "medium" || s === "low") return `sev sev-${s}`
 	return "sev"
