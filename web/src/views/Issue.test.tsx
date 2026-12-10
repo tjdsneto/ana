@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server"
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { INBOX_URL, type IssueDetail } from "../api"
-import { IssueDetailView, issueTurnSummary } from "./Issue"
+import { confirmIssueAction, IssueDetailView, issueTurnSummary } from "./Issue"
 import { IssueList } from "./Issues"
 
 vi.mock("dompurify", () => ({
@@ -32,6 +32,49 @@ function makeDetail(overrides: Partial<IssueDetail> & { id: string; meta?: Recor
 		...rest,
 	}
 }
+
+describe("Issue actions", () => {
+	afterEach(() => vi.unstubAllGlobals())
+
+	it.each([
+		[{ state: "backlog" }, null, "Mark ready"],
+		[{ state: "ready", assignee: "reviewer" }, null, "Back to backlog"],
+		[{ state: "ready", assignee: "human", reviewVerdict: "pass" }, "ib-fixture", "Approve"],
+		[{ state: "ready", assignee: "human", reviewVerdict: "pass", approvedBy: "human" }, null, "Back to backlog"],
+		[{ state: "ready", assignee: "human" }, "ib-fixture", "Open in inbox"],
+		[{ state: "in-progress" }, null, null],
+		[{ state: "split" }, null, null],
+		[{ state: "done" }, null, null],
+		[{ state: "blocked" }, null, null],
+	] as const)("picks the action for %j with inbox %j", (meta, inbox, label) => {
+		const html = renderToStaticMarkup(<IssueDetailView item={makeDetail({ id: "0001", meta, inbox })} />)
+		expect([...html.matchAll(/>(Mark ready|Back to backlog|Approve|Open in inbox)<\//g)].map((m) => m[1]))
+			.toEqual(label ? [label] : [])
+		if (label === "Open in inbox") expect(html).toContain(`href="${INBOX_URL}/e/ib-fixture"`)
+	})
+
+	it.each(["ready", "backlog", "approve"] as const)("posts %s only after confirmation", async (action) => {
+		const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true)
+		const fetch = vi.fn(async () => Response.json({ stdout: "Updated 0001" }))
+		vi.stubGlobal("window", { confirm })
+		vi.stubGlobal("fetch", fetch)
+
+		expect(confirmIssueAction(action, "ana", "0001")).toBeUndefined()
+		expect(fetch).not.toHaveBeenCalled()
+		await expect(confirmIssueAction(action, "ana", "0001")).resolves.toEqual({ stdout: "Updated 0001" })
+		expect(confirm).toHaveBeenCalledWith(expect.stringContaining(`ana issue ${action} 0001`))
+		expect(fetch).toHaveBeenCalledExactlyOnceWith(`/api/levers/issue.${action}`, expect.objectContaining({
+			method: "POST",
+			body: JSON.stringify({ project: "ana", id: "0001" }),
+		}))
+	})
+
+	it("surfaces a command refusal", async () => {
+		vi.stubGlobal("window", { confirm: () => true })
+		vi.stubGlobal("fetch", async () => Response.json({ stderr: "Issue is no longer ready\n" }, { status: 422 }))
+		await expect(confirmIssueAction("backlog", "ana", "0001")).rejects.toThrow("Issue is no longer ready")
+	})
+})
 
 describe("Issue detail view", () => {
 	it("links 0070 to 0069 with 0069 state and wait reason, and lists 0070 under blocks on 0069", () => {
