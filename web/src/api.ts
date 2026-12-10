@@ -27,6 +27,7 @@ export interface RunRow {
 	usage: Usage | null
 	inbox_post: string | null
 	looked_at: string | null
+	items?: string[] | null
 }
 
 export interface RunningRun {

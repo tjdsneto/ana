@@ -1,5 +1,86 @@
 import type { AgentRow } from "../api"
-import { ActionBadge, ago, href, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
+import { ActionBadge, ago, href, hrefQuery, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
+
+export function agentLogHref(project: string, agent: string): string {
+	return hrefQuery(["log"], { project, agent })
+}
+
+export function agentLogLabel(agent: Pick<AgentRow, "lastDecision">): string {
+	return agent.lastDecision?.action === "wait" ? "Why is this waiting?" : "Recent decisions"
+}
+
+export function AgentsTable({ project, rows }: { project: string; rows: AgentRow[] }) {
+	const on = rows[0]!.projectEnabled
+	return (
+		<section>
+			<div className="section-head">
+				<h2>{project}</h2>
+				<span className={`badge ${on ? "badge-finished" : "badge-muted"}`}>{on ? "Autopilot on" : "Autopilot off"}</span>
+			</div>
+			{!on && <p className="muted small">Scheduled runs are off for this project. Agents still run when started by hand.</p>}
+			<table className="table">
+				<thead>
+					<tr>
+						<th scope="col">Agent</th>
+						<th scope="col">Runs when</th>
+						<th scope="col">Model</th>
+						<th scope="col">Last run</th>
+						<th scope="col">Last decision</th>
+					</tr>
+				</thead>
+				<tbody>
+					{rows.map((a) => (
+						<tr key={a.name} className={a.enabled ? "" : "row-off"}>
+							<td className="cell-primary" data-label="Agent">
+								<a className="strong" href={`${href("projects", a.project, "agents", a.name)}?from=agents`}>{a.name}</a>
+								{!a.enabled && <span className="badge badge-muted" title="enabled: false in its agent.md">Off</span>}
+								{a.essential && <span className="badge badge-running">Essential</span>}
+								{a.problem && <span className="badge badge-failed">Broken: {a.problem}</span>}
+								{a.description && <div className="muted small">{a.description}</div>}
+								{!a.enabled && <div className="muted small">Off because its <code>agent.md</code> says <code>enabled: false</code>. Delete that line to turn it on.</div>}
+							</td>
+							<td data-label="Runs when">
+								{a.triggerAssigned ? (
+									<div>
+										<div>a ready item is assigned to it{a.takesUnassigned && <span className="muted"> or has no assignee</span>}</div>
+										{a.schedule && <div className="muted small">and on its own schedule, <span className="mono">{a.schedule}</span></div>}
+									</div>
+								) : a.schedule ? (
+									<div className="mono nowrap">{a.schedule}</div>
+								) : (
+									<span className="muted">only by hand</span>
+								)}
+							</td>
+							<td className="mono nowrap" data-label="Model">{a.model ?? "default"}</td>
+							<td data-label="Last run">
+								{a.lastRun ? (
+									<div>
+										<a href={href("runs", a.project, a.lastRun.name)} className="nowrap">{ago(a.lastRun.started)}</a> <OutcomeBadge outcome={a.lastRun.outcome} />
+										<div className="muted small">{a.lastRun.trigger === "manual" ? "started by hand" : a.lastRun.trigger}</div>
+									</div>
+								) : (
+									<span className="muted">never</span>
+								)}
+							</td>
+							<td data-label="Last decision">
+								{a.lastDecision ? (
+									<>
+										<ActionBadge action={a.lastDecision.action} /> <span className="muted small">{a.lastDecision.reason}</span>
+									</>
+								) : (
+									<span className="muted">none yet</span>
+								)}
+								<div>
+									<a className="small" href={agentLogHref(a.project, a.name)}>{agentLogLabel(a)}</a>
+								</div>
+							</td>
+						</tr>
+					))}
+				</tbody>
+			</table>
+		</section>
+	)
+}
 
 export function Agents() {
 	const agents = useData<AgentRow[]>("/api/agents")
@@ -14,75 +95,9 @@ export function Agents() {
 			{byProject.size === 0 && (
 				<p className="empty">No project has agents yet. An agent is a folder in a project's <code>.ana/agents/</code> holding <code>agent.md</code>; add one with <code>autopilot agent install</code>.</p>
 			)}
-			{[...byProject].map(([project, rows]) => {
-				const on = rows[0]!.projectEnabled
-				return (
-					<section key={project}>
-						<div className="section-head">
-							<h2>{project}</h2>
-							<span className={`badge ${on ? "badge-finished" : "badge-muted"}`}>{on ? "Autopilot on" : "Autopilot off"}</span>
-						</div>
-						{!on && <p className="muted small">Scheduled runs are off for this project. Agents still run when started by hand.</p>}
-						<table className="table">
-							<thead>
-								<tr>
-									<th scope="col">Agent</th>
-									<th scope="col">Runs when</th>
-									<th scope="col">Model</th>
-									<th scope="col">Last run</th>
-									<th scope="col">Last decision</th>
-								</tr>
-							</thead>
-							<tbody>
-								{rows.map((a) => (
-									<tr key={a.name} className={a.enabled ? "" : "row-off"}>
-										<td className="cell-primary" data-label="Agent">
-											<a className="strong" href={`${href("projects", a.project, "agents", a.name)}?from=agents`}>{a.name}</a>
-											{!a.enabled && <span className="badge badge-muted" title="enabled: false in its agent.md">Off</span>}
-											{a.essential && <span className="badge badge-running">Essential</span>}
-											{a.problem && <span className="badge badge-failed">Broken: {a.problem}</span>}
-											{a.description && <div className="muted small">{a.description}</div>}
-											{!a.enabled && <div className="muted small">Off because its <code>agent.md</code> says <code>enabled: false</code>. Delete that line to turn it on.</div>}
-										</td>
-										<td data-label="Runs when">
-											{a.triggerAssigned ? (
-												<div>
-													<div>a ready item is assigned to it{a.takesUnassigned && <span className="muted"> or has no assignee</span>}</div>
-													{a.schedule && <div className="muted small">and on its own schedule, <span className="mono">{a.schedule}</span></div>}
-												</div>
-											) : a.schedule ? (
-												<div className="mono nowrap">{a.schedule}</div>
-											) : (
-												<span className="muted">only by hand</span>
-											)}
-										</td>
-										<td className="mono nowrap" data-label="Model">{a.model ?? "default"}</td>
-										<td data-label="Last run">
-											{a.lastRun ? (
-												<div>
-													<a href={href("runs", a.project, a.lastRun.name)} className="nowrap">{ago(a.lastRun.started)}</a> <OutcomeBadge outcome={a.lastRun.outcome} />
-													<div className="muted small">{a.lastRun.trigger === "manual" ? "started by hand" : a.lastRun.trigger}</div>
-												</div>
-											) : (
-												<span className="muted">never</span>
-											)}
-										</td>
-										<td data-label="Last decision">
-											{a.lastDecision ? (
-												<>
-													<ActionBadge action={a.lastDecision.action} /> <span className="muted small">{a.lastDecision.reason}</span>
-												</>
-											) : (
-												<span className="muted">none yet</span>
-											)}
-										</td>
-									</tr>
-								))}
-							</tbody>
-						</table>
-					</section>
-				)
-			})}
+			{[...byProject].map(([project, rows]) => (
+				<AgentsTable key={project} project={project} rows={rows} />
+			))}
 		</div>
 	)
 }

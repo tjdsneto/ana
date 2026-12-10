@@ -239,9 +239,11 @@ export async function runs(db: Db, url: URL): Promise<Json> {
 		args.push(value)
 		where.push(`${column} = $${args.length}`)
 	}
-	args.push(limitOf(url, 100, 500))
-	const sql = `SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at
-		FROM runs ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY started DESC NULLS LAST, name DESC LIMIT $${args.length}`
+	const rawOffset = Number(url.searchParams.get("offset") ?? 0)
+	const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0
+	args.push(limitOf(url, 100, 500), offset)
+	const sql = `SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at, items
+		FROM runs ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY started DESC NULLS LAST, name DESC, run_dir DESC LIMIT $${args.length - 1} OFFSET $${args.length}`
 	return (await db.query(sql, args)).rows
 }
 
@@ -372,17 +374,20 @@ export async function log(db: Db, url: URL): Promise<Json> {
 		const value = url.searchParams.get(param)
 		if (!value) continue
 		args.push(value)
-		where.push(`${param} = $${args.length}`)
+		where.push(`e.${param} = $${args.length}`)
+	}
+	if (url.searchParams.get("hideWaitSkip") === "1") {
+		where.push("NOT (e.event = 'decision' AND COALESCE(e.data->>'action', '') IN ('wait', 'skip'))")
 	}
 	const before = Number(url.searchParams.get("before"))
 	if (Number.isFinite(before) && before > 0) {
 		args.push(before)
-		where.push(`id < $${args.length}`)
+		where.push(`e.id < $${args.length}`)
 	}
 	args.push(limitOf(url, 200, 1000))
 	const sql = `SELECT e.id, e.ts, e.event, e.project, e.agent, e.data, r.usage AS "runUsage"
 		FROM events e LEFT JOIN runs r ON r.run_dir = e.data->>'runDir'
-		${where.length ? `WHERE ${where.map((w) => `e.${w}`).join(" AND ")}` : ""} ORDER BY e.id DESC LIMIT $${args.length}`
+		${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY e.id DESC LIMIT $${args.length}`
 	return (await db.query(sql, args)).rows
 }
 
