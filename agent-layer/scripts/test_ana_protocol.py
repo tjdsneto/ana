@@ -2,6 +2,7 @@
 """Contract test for the ana-project todo / done / daily-note protocol."""
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills" / "ana-project" / "SKILL.md"
 README = ROOT / "README.md"
 APPLY = ROOT / "scripts" / "apply-ana-project"
+PREAMBLES = [ROOT.parent / "autopilot" / "preamble.md", ROOT.parent / "autopilot" / "preamble-chat.md"]
+LOGGING_TEMPLATES = [ROOT / "templates" / "agents" / name / "agent.md" for name in ("worker", "reviewer", "shipper")]
+# A Log line written by hand, with a date and no time: the docs must point at `ana issue log` instead.
+HAND_LOG_LINE = re.compile(r"`- YYYY-MM-DD — |`- \d{4}-\d{2}-\d{2} — ")
 
 SKILL_NEEDLES = [
     "These files are separate from the session-start read.",
@@ -112,6 +117,14 @@ def main() -> None:
     ):
         if needle not in command:
             fail(f"ana command section lost {needle}")
+
+    # Log lines are written by `ana issue log`, which stamps the date and time (0084).
+    for path in PREAMBLES + LOGGING_TEMPLATES:
+        text = path.read_text()
+        if "ana issue log <id>" not in text:
+            fail(f"{path.relative_to(ROOT.parent)} does not tell agents to use ana issue log")
+        if HAND_LOG_LINE.search(text):
+            fail(f"{path.relative_to(ROOT.parent)} still spells a date-only Log line by hand")
 
     review = ROOT / "skills" / "needs-a-look" / "SKILL.md"
     if not review.is_file():
