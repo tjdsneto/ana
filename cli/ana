@@ -18,6 +18,7 @@
   ana issue review <id>                                       send an item you hold to review (assignee reviewer)
   ana issue verdict <id> pass|fail [--approve]                fail: to the worker; pass: waits on Tiago, or approved, to the shipper
   ana issue approve <id>                                      Tiago approves a passed item: ready for the shipper
+  ana issue log <id> "<what happened>" [--as <who>]          append a timed line at the end of the item's ## Log
   ana issue defer <id> --minutes <n>|--after <ISO> --reason <text>  arm a later re-dispatch (soft stop)
   ana issue report-post <id> --commit <sha> [--attach …]      publish the latest ## Work as an inbox info post
   ana project set <key> <value>                               write one value in .ana/settings.json (dotted key)
@@ -241,6 +242,12 @@ def cmd_verdict(args) -> int:
 def cmd_approve(args) -> int:
     meta = ana_items.approve(issues_dir(args.dir), args.id)
     print(f"{meta['id']} approved {meta['approved']} by {meta['approvedBy']}; state {meta['state']}, waiting for {meta['assignee']}")
+    return 0
+
+
+def cmd_log(args) -> int:
+    """Append a timed line at the end of the item's ## Log."""
+    print(ana_items.log(issues_dir(args.dir), args.id, _as(args), " ".join(args.text)))
     return 0
 
 
@@ -1198,6 +1205,12 @@ def main() -> int:
     p.add_argument("id")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_approve)
+    p = issue.add_parser("log", help="append `- YYYY-MM-DD HH:MM — <who> — <what>` at the end of the item's ## Log")
+    p.add_argument("id")
+    p.add_argument("text", nargs="+", help="what happened, one line")
+    p.add_argument("--as", "--by", dest="who", help="who is logging (default: $ANA_AGENT; a session Tiago drives: interactive session)")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_log)
     p = issue.add_parser("defer", help="arm a later re-dispatch: dispatchAfter + attempt count (soft stop)")
     p.add_argument("id")
     p.add_argument("--minutes", type=int, help="defer this many minutes from now")
