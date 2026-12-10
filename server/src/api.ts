@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http"
 import type { Config } from "./config.js"
 import type { Db } from "./db.js"
 import { notify } from "./db.js"
-import { AGENT_NAME_RE, compareIssues, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, markLooked, type Outcome, projectEnabled, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readJson, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRunDetail, resolveRunDir, RUN_NAME_RE } from "./files.js"
+import { AGENT_NAME_RE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, markLooked, type Outcome, projectEnabled, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE } from "./files.js"
 
 // The read API, plus one write: marking a run looked at. That write records the same `looked` file as
 // `ana runs look`, under a registered project's run folder. Other levers stay on the CLI.
@@ -277,6 +277,245 @@ export async function agents(config: Config, db: Db): Promise<Json> {
 	)
 }
 
+export interface TemplateCopyView {
+	project: string
+	agent: string
+	copied: string | null
+	sha256: string | null
+	original: string | null
+	state: DriftState
+	templateChanged: boolean
+	localChanged: boolean
+	templateDiff: string | null
+	localDiff: string | null
+	error: string | null
+	checkedAt: string | null
+}
+
+export interface TemplateView {
+	name: string
+	description: string
+	meta: Record<string, string>
+	body: string
+	text: string
+	sha256: string
+	missing: boolean
+	copies: TemplateCopyView[]
+}
+
+export interface UntrackedAgentView {
+	project: string
+	agent: string
+	reason: string
+}
+
+interface DriftRow {
+	project: string
+	agent: string
+	template: string | null
+	copied: string | null
+	sha256: string | null
+	original: string | null
+	state: DriftState
+	template_changed: boolean
+	local_changed: boolean
+	template_diff: string | null
+	local_diff: string | null
+	error: string | null
+	checked_at: Date | null
+}
+
+interface DriftCheckRow {
+	project: string
+	error: string | null
+	checked_at: Date | null
+}
+
+export async function templates(config: Config, db: Db): Promise<Json> {
+	const tpls = readTemplates(config.templatesDir)
+	const tplByName = new Map(tpls.map((t) => [t.name, t]))
+	const projectsList = readRegistry(config.registry)
+
+	const driftRows = (await db.query<DriftRow>(
+		`SELECT project, agent, template, copied, sha256, original, state, template_changed, local_changed, template_diff, local_diff, error, checked_at
+		 FROM agent_drift`,
+	)).rows
+	const driftMap = new Map<string, DriftEntry>(
+		driftRows.map((r) => [
+			`${r.project}\u0000${r.agent}`,
+			{
+				project: r.project,
+				agent: r.agent,
+				template: r.template,
+				copied: r.copied,
+				sha256: r.sha256,
+				original: r.original,
+				state: r.state,
+				templateChanged: r.template_changed,
+				localChanged: r.local_changed,
+				templateDiff: r.template_diff,
+				localDiff: r.local_diff,
+				error: r.error,
+				checkedAt: r.checked_at ? r.checked_at.toISOString() : null,
+			},
+		]),
+	)
+	const checkRows = (await db.query<DriftCheckRow>("SELECT project, error, checked_at FROM project_drift_checks")).rows
+	const checkMap = new Map(
+		checkRows.map((r) => [
+			r.project,
+			{ project: r.project, error: r.error, checkedAt: r.checked_at ? r.checked_at.toISOString() : null },
+		]),
+	)
+
+	const copiesByTemplate = new Map<string, TemplateCopyView[]>()
+	const untracked: UntrackedAgentView[] = []
+
+	for (const proj of projectsList) {
+		const check = checkMap.get(proj.name)
+		for (const origin of readProjectAgentOrigins(proj)) {
+			if (!origin.hasTemplateJson) {
+				untracked.push({ project: proj.name, agent: origin.agent, reason: "no template.json (origin not recorded)" })
+				continue
+			}
+			const drift = driftMap.get(`${proj.name}\u0000${origin.agent}`)
+			const tpl = origin.template ? tplByName.get(origin.template) : undefined
+			let view: TemplateCopyView
+			if (origin.agentText === null) {
+				view = {
+					project: proj.name,
+					agent: origin.agent,
+					copied: origin.copied,
+					sha256: origin.sha256,
+					original: null,
+					state: "unknown",
+					templateChanged: false,
+					localChanged: false,
+					templateDiff: null,
+					localDiff: null,
+					error: drift?.error ?? "agent.md does not exist",
+					checkedAt: drift?.checkedAt ?? check?.checkedAt ?? null,
+				}
+			} else if (origin.malformed) {
+				view = {
+					project: proj.name,
+					agent: origin.agent,
+					copied: origin.copied,
+					sha256: origin.sha256,
+					original: null,
+					state: "unknown",
+					templateChanged: false,
+					localChanged: false,
+					templateDiff: null,
+					localDiff: null,
+					error: drift?.error ?? "template.json does not name a template and its sha256",
+					checkedAt: drift?.checkedAt ?? check?.checkedAt ?? null,
+				}
+			} else if (!tpl) {
+				view = {
+					project: proj.name,
+					agent: origin.agent,
+					copied: origin.copied,
+					sha256: origin.sha256,
+					original: null,
+					state: "unknown",
+					templateChanged: false,
+					localChanged: false,
+					templateDiff: null,
+					localDiff: null,
+					error: drift?.error ?? `template '${origin.template}' no longer exists`,
+					checkedAt: drift?.checkedAt ?? check?.checkedAt ?? null,
+				}
+			} else if (origin.sha256 === tpl.sha256) {
+				const localChanged = origin.agentText !== renderTemplate(tpl.text, proj.name)
+				const useRow = drift && !drift.templateChanged && drift.sha256 === origin.sha256 && drift.localChanged === localChanged
+				view = {
+					project: proj.name,
+					agent: origin.agent,
+					copied: origin.copied,
+					sha256: origin.sha256,
+					original: (useRow ? drift.original : null) ?? "the current template",
+					state: localChanged ? "local" : "current",
+					templateChanged: false,
+					localChanged,
+					templateDiff: null,
+					localDiff: useRow ? drift.localDiff : null,
+					error: null,
+					checkedAt: drift?.checkedAt ?? check?.checkedAt ?? null,
+				}
+			} else if (drift && drift.sha256 === origin.sha256 && drift.template === origin.template) {
+				view = {
+					project: proj.name,
+					agent: origin.agent,
+					copied: origin.copied ?? drift.copied,
+					sha256: origin.sha256,
+					original: drift.original,
+					state: drift.state,
+					templateChanged: drift.templateChanged,
+					localChanged: drift.localChanged,
+					templateDiff: drift.templateDiff,
+					localDiff: drift.localDiff,
+					error: drift.error,
+					checkedAt: drift.checkedAt,
+				}
+			} else {
+				view = {
+					project: proj.name,
+					agent: origin.agent,
+					copied: origin.copied,
+					sha256: origin.sha256,
+					original: null,
+					state: "unknown",
+					templateChanged: true,
+					localChanged: false,
+					templateDiff: null,
+					localDiff: null,
+					error: check?.error ?? "template changed since copy; waiting for daemon drift check",
+					checkedAt: check?.checkedAt ?? null,
+				}
+			}
+			const key = origin.template ?? "(invalid)"
+			copiesByTemplate.set(key, [...(copiesByTemplate.get(key) ?? []), view])
+		}
+	}
+
+	const templateViews: TemplateView[] = tpls.map((t) => ({
+		...t,
+		missing: false,
+		copies: (copiesByTemplate.get(t.name) ?? []).sort((a, b) => a.project.localeCompare(b.project) || a.agent.localeCompare(b.agent)),
+	}))
+	for (const [name, copies] of [...copiesByTemplate.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+		if (tplByName.has(name)) continue
+		templateViews.push({
+			name,
+			description: "",
+			meta: {},
+			body: "",
+			text: "",
+			sha256: "",
+			missing: true,
+			copies: copies.sort((a, b) => a.project.localeCompare(b.project) || a.agent.localeCompare(b.agent)),
+		})
+	}
+
+	const allChecks = [...checkMap.values()]
+	const checkedAt = allChecks
+		.map((c) => c.checkedAt)
+		.filter((c): c is string => Boolean(c))
+		.sort()
+		.at(-1) ?? null
+	const projectErrors = allChecks
+		.filter((c): c is { project: string; error: string; checkedAt: string | null } => Boolean(c.error))
+		.sort((a, b) => a.project.localeCompare(b.project))
+
+	return {
+		checkedAt,
+		projectErrors,
+		templates: templateViews,
+		untracked: untracked.sort((a, b) => a.project.localeCompare(b.project) || a.agent.localeCompare(b.agent)),
+	}
+}
+
 export async function projects(config: Config, db: Db): Promise<Json> {
 	const { protocolVersion, projects: entries } = readRegistryFull(config.registry)
 	// The latest run of each project, whatever started it.
@@ -456,6 +695,7 @@ export async function handle(config: Config, db: Db, req: IncomingMessage, res: 
 			send(res, detail ? 200 : 404, detail ?? { error: "no such run" })
 		} else if (url.pathname === "/api/agents") send(res, 200, await agents(config, db))
 		else if (url.pathname === "/api/issues") send(res, 200, await issues(config, db))
+		else if (url.pathname === "/api/templates") send(res, 200, await templates(config, db))
 		else if (url.pathname === "/api/projects") send(res, 200, await projects(config, db))
 		else if (parts.length === 5 && parts[1] === "projects" && parts[3] === "issues") {
 			const entry = readRegistry(config.registry).find((p) => p.name === parts[2])

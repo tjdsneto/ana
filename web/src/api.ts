@@ -111,6 +111,41 @@ export interface AgentRow {
 	lastDecision: { action: string; reason: string } | null
 }
 
+export type DriftState = "current" | "behind" | "local" | "both" | "unknown"
+
+export interface TemplateCopyView {
+	project: string
+	agent: string
+	copied: string | null
+	sha256: string | null
+	original: string | null
+	state: DriftState
+	templateChanged: boolean
+	localChanged: boolean
+	templateDiff: string | null
+	localDiff: string | null
+	error: string | null
+	checkedAt: string | null
+}
+
+export interface TemplateView {
+	name: string
+	description: string
+	meta: Record<string, string>
+	body: string
+	text: string
+	sha256: string
+	missing: boolean
+	copies: TemplateCopyView[]
+}
+
+export interface TemplatesResponse {
+	checkedAt: string | null
+	projectErrors: { project: string; error: string; checkedAt: string | null }[]
+	templates: TemplateView[]
+	untracked: { project: string; agent: string; reason: string }[]
+}
+
 export interface AnaNode {
 	name: string
 	kind: "file" | "dir"

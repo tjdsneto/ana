@@ -1,10 +1,12 @@
+import { createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
-import { issues, log, needsLook, now, project as projectApi, runs } from "./api.js"
+import { issues, log, needsLook, now, project as projectApi, runs, templates, type TemplateCopyView, type TemplateView } from "./api.js"
 import { loadConfig, type Config } from "./config.js"
 import { connect, migrate, type Db } from "./db.js"
+import { ingestOnce } from "./ingest.js"
 
 // Against a real Postgres: DATABASE_URL_TEST (the toolbox sets it to the ana_test database).
 const url = process.env.DATABASE_URL_TEST
@@ -28,7 +30,7 @@ describe.skipIf(!url)("api", () => {
 		await db.end()
 	})
 	beforeEach(async () => {
-		await db.query("TRUNCATE runs, events RESTART IDENTITY")
+		await db.query("TRUNCATE runs, events, agent_drift, project_drift_checks RESTART IDENTITY")
 	})
 
 	const at = new Date("2026-11-27T12:00:00Z")
@@ -295,5 +297,100 @@ describe.skipIf(!url)("api", () => {
 
 		const workerNoNoise = (await log(db, new URL("http://localhost/api/log?project=ana&agent=worker&hideWaitSkip=1"))) as { id: string; event: string; data: { action?: string | null } }[]
 		expect(workerNoNoise.map((e) => e.data.action ?? e.event)).toEqual(["decision", "decision", "run.start", "fire"])
+	})
+
+	it("lists every template and installed copy across current, behind, local, both, unknown, and untracked states", async () => {
+		const world = mkdtempSync(join(tmpdir(), "ana-tpl-api-"))
+		const tplDir = join(world, "agent-layer", "templates", "agents")
+		mkdirSync(join(tplDir, "worker"), { recursive: true })
+		mkdirSync(join(tplDir, "reviewer"), { recursive: true })
+		mkdirSync(join(tplDir, "shipper"), { recursive: true })
+
+		const workerV1 = "---\nname: worker\ndescription: Builds items\n---\n\nWork on $project.\n"
+		const workerV2 = "---\nname: worker\ndescription: Builds items\n---\n\nWork on $project.\nVerify tests.\n"
+		const reviewerText = "---\nname: reviewer\ndescription: Reviews items\n---\n\nReview $project.\n"
+		const shipperText = "---\nname: shipper\ndescription: Ships items\n---\n\nShip $project.\n"
+		writeFileSync(join(tplDir, "worker", "agent.md"), workerV2)
+		writeFileSync(join(tplDir, "reviewer", "agent.md"), reviewerText)
+		writeFileSync(join(tplDir, "shipper", "agent.md"), shipperText)
+
+		const sha = (s: string): string => createHash("sha256").update(s, "utf8").digest("hex")
+
+		const projA = join(world, "alpha")
+		const projB = join(world, "beta")
+		for (const [p, name] of [[projA, "worker"], [projA, "reviewer"], [projA, "bare"], [projB, "worker"], [projB, "reviewer"], [projB, "lost"]] as const) {
+			mkdirSync(join(p, ".ana", "agents", name), { recursive: true })
+		}
+		// alpha/worker: behind (copied v1, unmodified locally)
+		writeFileSync(join(projA, ".ana", "agents", "worker", "agent.md"), workerV1.replace("$project", "alpha"))
+		writeFileSync(join(projA, ".ana", "agents", "worker", "template.json"), JSON.stringify({ template: "worker", sha256: sha(workerV1), copied: "2026-12-01" }))
+		// alpha/reviewer: current (copied current, unmodified locally)
+		writeFileSync(join(projA, ".ana", "agents", "reviewer", "agent.md"), reviewerText.replace("$project", "alpha"))
+		writeFileSync(join(projA, ".ana", "agents", "reviewer", "template.json"), JSON.stringify({ template: "reviewer", sha256: sha(reviewerText), copied: "2026-12-05" }))
+		// alpha/bare: no template.json -> untracked
+		writeFileSync(join(projA, ".ana", "agents", "bare", "agent.md"), "Custom agent.\n")
+		// beta/worker: both (copied v1, edited locally)
+		writeFileSync(join(projB, ".ana", "agents", "worker", "agent.md"), workerV1.replace("$project", "beta") + "Extra local rule.\n")
+		writeFileSync(join(projB, ".ana", "agents", "worker", "template.json"), JSON.stringify({ template: "worker", sha256: sha(workerV1), copied: "2026-12-01" }))
+		// beta/reviewer: local (copied current, edited locally; note NOT in drift.json yet -> server detects directly)
+		writeFileSync(join(projB, ".ana", "agents", "reviewer", "agent.md"), reviewerText.replace("$project", "beta") + "Local checklist.\n")
+		writeFileSync(join(projB, ".ana", "agents", "reviewer", "template.json"), JSON.stringify({ template: "reviewer", sha256: sha(reviewerText), copied: "2026-12-05" }))
+		// beta/lost: unknown (unmatched sha256)
+		writeFileSync(join(projB, ".ana", "agents", "lost", "agent.md"), "Old.\n")
+		writeFileSync(join(projB, ".ana", "agents", "lost", "template.json"), JSON.stringify({ template: "worker", sha256: "0".repeat(64), copied: "2026-11-20" }))
+
+		const registry = join(world, "agent-layer", "registry.json")
+		writeFileSync(registry, JSON.stringify({ projects: [{ name: "alpha", path: projA }, { name: "beta", path: projB }] }))
+		mkdirSync(join(world, "autopilot", "state"), { recursive: true })
+		const log = join(world, "autopilot", "state", "dispatch.jsonl")
+		writeFileSync(log, "")
+		const driftFile = join(world, "autopilot", "state", "drift.json")
+		writeFileSync(driftFile, JSON.stringify({
+			checkedAt: "2026-12-10T00:10:00",
+			projects: {
+				alpha: {
+					checkedAt: "2026-12-10T00:10:00",
+					agents: [
+						{ agent: "worker", template: "worker", copied: "2026-12-01", sha256: sha(workerV1), original: "commit 1111111111 (2026-12-01)", state: "behind", templateChanged: true, localChanged: false, templateDiff: "--- template worker (original)\n+++ template worker (current)\n@@ -4,3 +4,4 @@\n Work on alpha.\n+Verify tests.\n", localDiff: null, error: null },
+					],
+				},
+				beta: {
+					checkedAt: "2026-12-10T00:10:00",
+					agents: [
+						{ agent: "worker", template: "worker", copied: "2026-12-01", sha256: sha(workerV1), original: "commit 1111111111 (2026-12-01)", state: "both", templateChanged: true, localChanged: true, templateDiff: "--- template worker (original)\n+++ template worker (current)\n@@ -4,3 +4,4 @@\n Work on beta.\n+Verify tests.\n", localDiff: "--- template worker (original)\n+++ worker (project copy)\n@@ -4,3 +4,4 @@\n Work on beta.\n+Extra local rule.\n", error: null },
+						{ agent: "lost", template: "worker", copied: "2026-11-20", sha256: "0".repeat(64), original: null, state: "unknown", templateChanged: false, localChanged: false, templateDiff: null, localDiff: null, error: "no version of template 'worker' has the sha256" },
+					],
+				},
+			},
+		}))
+
+		await ingestOnce(db, log, registry, false, driftFile)
+		const worldCfg = loadConfig({ ANA_HOME: world })
+		const res = (await templates(worldCfg, db)) as {
+			checkedAt: string | null
+			templates: TemplateView[]
+			untracked: { project: string; agent: string; reason: string }[]
+		}
+		rmSync(world, { recursive: true, force: true })
+
+		expect(res.checkedAt).toBe((await localInstant("2026-12-10T00:10:00")).toISOString())
+		expect(res.templates.map((t) => t.name)).toEqual(["reviewer", "shipper", "worker"])
+		const byName = new Map(res.templates.map((t) => [t.name, t]))
+
+		const reviewerCopies = byName.get("reviewer")!.copies
+		expect(reviewerCopies.map((c: TemplateCopyView) => [c.project, c.state])).toEqual([["alpha", "current"], ["beta", "local"]])
+
+		const workerCopies = byName.get("worker")!.copies
+		expect(workerCopies.map((c: TemplateCopyView) => [c.project, c.agent, c.state])).toEqual([
+			["alpha", "worker", "behind"],
+			["beta", "lost", "unknown"],
+			["beta", "worker", "both"],
+		])
+		expect(workerCopies[0]?.templateDiff).toContain("+Verify tests.")
+		expect(workerCopies[2]?.localDiff).toContain("+Extra local rule.")
+		expect(workerCopies[1]?.error).toContain("no version of template")
+
+		expect(byName.get("shipper")!.copies).toEqual([])
+		expect(res.untracked).toEqual([{ project: "alpha", agent: "bare", reason: "no template.json (origin not recorded)" }])
 	})
 })

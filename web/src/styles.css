@@ -212,6 +212,17 @@ code,
 	background: var(--surface);
 	box-shadow: var(--shadow);
 }
+.template-desc {
+	margin: 2px 0 0;
+}
+.subtabs {
+	display: inline-flex;
+	gap: 2px;
+	padding: 2px;
+	border: 1px solid var(--line);
+	border-radius: var(--r-sm);
+	background: var(--panel);
+}
 .live {
 	margin-left: auto;
 	flex-shrink: 0;
@@ -990,6 +1001,40 @@ details[open] > summary {
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
 }
+.diff-details {
+	padding: 0 10px;
+}
+.diff-details > summary {
+	padding: 6px 0;
+	font-size: 0.8125rem;
+}
+.diff-details[open] {
+	padding-bottom: 10px;
+}
+.diff {
+	margin: 0;
+	padding: 8px 10px;
+	background: var(--panel);
+	border-radius: var(--r-sm);
+	font: 0.78rem/1.5 var(--mono);
+	overflow-x: auto;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+.diff-line {
+	display: block;
+}
+.diff-add {
+	background: var(--ok-soft);
+	color: var(--ok);
+}
+.diff-del {
+	background: var(--bad-soft);
+	color: var(--bad);
+}
+.diff-hunk {
+	color: var(--accent);
+}
 .inline-code {
 	display: flex;
 	align-items: center;
@@ -1134,6 +1179,15 @@ details[open] > summary {
 	}
 	.table td.cell-primary > div {
 		text-align: left;
+	}
+	.table td.cell-block {
+		display: block;
+		text-align: left;
+		padding-top: 6px;
+	}
+	.table td.cell-block::before {
+		display: block;
+		margin-bottom: 4px;
 	}
 	.table td.right {
 		text-align: right;

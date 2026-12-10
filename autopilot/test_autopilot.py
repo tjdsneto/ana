@@ -2039,6 +2039,43 @@ def test_agent_drift() -> None:
               and not out.stdout, f"unmatched hash not explained: {out}")
         check(snapshot() == before, "drift wrote a project or template file")
 
+        # --all --json covers every state without guessing baselines.
+        (templates / "reviewer").mkdir(parents=True)
+        rev_text = "---\nenabled: false\n---\n\nReview for $project.\n"
+        (templates / "reviewer" / "agent.md").write_text(rev_text)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "add reviewer"], check=True)
+        (agents_dir / "clean").mkdir()
+        (agents_dir / "clean" / "agent.md").write_text(rev_text.replace("$project", "demo"))
+        (agents_dir / "clean" / "template.json").write_text(json.dumps(
+            {"template": "reviewer", "sha256": hashlib.sha256(rev_text.encode()).hexdigest(), "copied": "2026-12-01"}))
+        (agents_dir / "behind").mkdir()
+        (agents_dir / "behind" / "agent.md").write_text(original.replace("$project", "demo"))
+        (agents_dir / "behind" / "template.json").write_text(json.dumps(
+            {"template": "worker", "sha256": hashlib.sha256(original.encode()).hexdigest(), "copied": "2026-11-27"}))
+        (agents_dir / "edited").mkdir()
+        (agents_dir / "edited" / "agent.md").write_text(rev_text.replace("$project", "demo").replace("Review", "Audit"))
+        (agents_dir / "edited" / "template.json").write_text(json.dumps(
+            {"template": "reviewer", "sha256": hashlib.sha256(rev_text.encode()).hexdigest(), "copied": "2026-12-01"}))
+        before_all = snapshot()
+        all_out = subprocess.run([sys.executable, str(ana), "agent", "drift", "--all", "--json", "--dir", str(root),
+                                  "--project", "demo", "--templates", str(templates)],
+                                 capture_output=True, text=True, timeout=20)
+        check(all_out.returncode == 0, f"drift --all --json failed: {all_out.stderr}")
+        check(snapshot() == before_all, "drift --all --json wrote a project or template file")
+        by_agent = {row["agent"]: row for row in json.loads(all_out.stdout)["agents"]}
+        check(by_agent["clean"]["state"] == "current" and by_agent["clean"]["templateDiff"] is None, f"clean wrong: {by_agent['clean']}")
+        check(by_agent["behind"]["state"] == "behind" and "+Hand it to review." in (by_agent["behind"]["templateDiff"] or ""),
+              f"behind wrong: {by_agent['behind']}")
+        check(by_agent["edited"]["state"] == "local" and "+Audit for demo." in (by_agent["edited"]["localDiff"] or ""),
+              f"local wrong: {by_agent['edited']}")
+        check(by_agent["worker"]["state"] == "both" and by_agent["worker"]["templateChanged"] and by_agent["worker"]["localChanged"],
+              f"both wrong: {by_agent['worker']}")
+        check(by_agent["bare"]["state"] == "unknown" and by_agent["bare"]["template"] is None and "no template.json" in by_agent["bare"]["error"],
+              f"bare wrong: {by_agent['bare']}")
+        check(by_agent["lost"]["state"] == "unknown" and by_agent["lost"]["template"] == "worker" and "0" * 64 in by_agent["lost"]["error"],
+              f"lost wrong: {by_agent['lost']}")
+
 
 def test_agent_caught_up() -> None:
     """`ana agent caught-up` updates template.json to the current committed template's sha256,
@@ -3935,6 +3972,56 @@ print(json.dumps({{"entry": "ib-sched"}}))
               f"CLI second digest posted duplicate: {again.stdout}{again.stderr}")
 
 
+def test_drift_on_tick() -> None:
+    import hashlib
+
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        templates = tmp / "templates"
+        (templates / "worker").mkdir(parents=True)
+        git = ["git", "-C", str(templates), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        v1 = "---\nenabled: false\n---\n\nWork on $project.\n"
+        (templates / "worker" / "agent.md").write_text(v1)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "v1"], check=True)
+        v2 = "---\nenabled: false\n---\n\nWork on $project.\nTest it.\n"
+        (templates / "worker" / "agent.md").write_text(v2)
+        subprocess.run([*git, "commit", "-q", "-am", "v2"], check=True)
+
+        proj_root, _, base_cfg = make_world(tmp / "demo", {"worker": {"triggerAssigned": "true"}}, settings={"enabled": False})
+        (proj_root / ".ana" / "agents" / "worker" / "agent.md").write_text(v1.replace("$project", proj_root.name))
+        (proj_root / ".ana" / "agents" / "worker" / "template.json").write_text(json.dumps(
+            {"template": "worker", "sha256": hashlib.sha256(v1.encode()).hexdigest(), "copied": "2026-12-01"}))
+
+        registry = tmp / "registry.json"
+        registry.write_text(json.dumps({
+            "protocolVersion": 1,
+            "projects": [{"path": str(proj_root), "name": "demo", "layout": "local", "appliedVersion": 1, "appliedAt": "2026-12-09"}],
+        }))
+        drift_file = tmp / "drift.json"
+        config = {**base_cfg, "driftFile": str(drift_file), "templatesDir": str(templates)}
+        now = at(0, "10:00")
+
+        core.tick(config, core.empty_state(), registry, now, dry_run=True)
+        check(not drift_file.exists(), "dry-run tick wrote drift.json")
+
+        core.tick(config, core.empty_state(), registry, now)
+        check(drift_file.exists(), "tick did not write drift.json")
+        data = json.loads(drift_file.read_text())
+        check(data["checkedAt"] == now.isoformat(timespec="seconds"), f"wrong checkedAt: {data}")
+        entry = data["projects"]["demo"]
+        check(len(entry["agents"]) == 1 and entry["agents"][0]["state"] == "behind", f"unexpected drift: {entry}")
+        check("+Test it." in (entry["agents"][0]["templateDiff"] or ""), f"missing templateDiff: {entry}")
+
+        broken_cmd = tmp / "broken-drift"
+        broken_cmd.write_text(f"#!{sys.executable}\nimport sys\nprint('boom', file=sys.stderr)\nsys.exit(2)\n")
+        broken_cmd.chmod(0o755)
+        core.tick({**config, "driftCmd": [str(broken_cmd)]}, core.empty_state(), registry, now)
+        failed = json.loads(drift_file.read_text())["projects"]["demo"]
+        check(failed["agents"] == [] and "boom" in failed.get("error", ""), f"failed drift not recorded: {failed}")
+
+
 def main() -> None:
     test_cron()
     test_trigger_schedule_aliases_load()
@@ -4016,6 +4103,7 @@ def main() -> None:
     test_run_env_dotenv()
     test_digest_needs_a_look_idempotency_and_retry()
     test_scheduled_digest_and_cli()
+    test_drift_on_tick()
     print("ok: autopilot")
 
 

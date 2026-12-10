@@ -24,7 +24,7 @@ function Shell() {
 	const route = useRoute()
 	const { connected } = useLive()
 	const [view, project, sectionOrName, issueOrExtra, issueId] = route
-	const activeTab = view && TAB_IDS.has(view) ? view : "now"
+	const activeTab = view === "templates" ? "agents" : view && TAB_IDS.has(view) ? view : "now"
 	const tabsRef = useRef<HTMLElement>(null)
 	const [fade, setFade] = useState({ left: false, right: false })
 
@@ -70,7 +70,9 @@ function Shell() {
 	if (view === "runs" && project && sectionOrName) page = <Run project={project} name={sectionOrName} />
 	else if (view === "runs") page = <Runs />
 	else if (view === "issues") page = <Issues />
-	else if (view === "agents") page = <Agents />
+	else if (view === "agents" && project === "templates") page = <Agents tab="templates" />
+	else if (view === "agents") page = <Agents tab="installed" />
+	else if (view === "templates") page = <Agents tab="templates" />
 	else if (view === "projects" && project && sectionOrName === "issues" && issueOrExtra) {
 		page = <Project name={project} section="issues" focusId={issueOrExtra} />
 	} else if (view === "projects" && project && sectionOrName === "agents" && issueOrExtra) {

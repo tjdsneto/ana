@@ -1647,6 +1647,92 @@ def log_event(config: dict | None, event: dict) -> None:
         fh.write(json.dumps(line) + "\n")
 
 
+def drift_path(config: dict | None) -> Path | None:
+    """Where `drift_projects` writes its observations (`driftFile`, or sibling of `dispatchLog`)."""
+    if not config:
+        return None
+    raw = config.get("driftFile")
+    if raw:
+        path = Path(raw)
+        return path if path.is_absolute() else HERE / path
+    if config.get("dispatchLog"):
+        path = Path(config["dispatchLog"])
+        path = path if path.is_absolute() else HERE / path
+        return path.with_name("drift.json")
+    return None
+
+
+def _drift_one(base_cmd: list[str], project: str, root: Path, checked_at: str, templates_dir: str | None = None) -> dict:
+    import subprocess
+
+    cmd = [*base_cmd, "agent", "drift", "--all", "--dir", str(root), "--json"]
+    if templates_dir:
+        cmd += ["--templates", templates_dir]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return {
+            "project": project,
+            "root": str(root),
+            "agents": [],
+            "error": str(err),
+            "checkedAt": checked_at,
+        }
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        tail = f": {detail.splitlines()[-1]}" if detail else ""
+        return {
+            "project": project,
+            "root": str(root),
+            "agents": [],
+            "error": f"drift exited {proc.returncode}{tail}",
+            "checkedAt": checked_at,
+        }
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as err:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        msg = f"invalid drift output: {err}" + (f" ({detail.splitlines()[-1]})" if detail else "")
+        return {
+            "project": project,
+            "root": str(root),
+            "agents": [],
+            "error": msg,
+            "checkedAt": checked_at,
+        }
+    if not isinstance(data, dict) or not isinstance(data.get("agents"), list):
+        return {
+            "project": project,
+            "root": str(root),
+            "agents": [],
+            "error": "drift output missed expected fields",
+            "checkedAt": checked_at,
+        }
+    return {
+        "project": project,
+        "root": data.get("root", str(root)),
+        "agents": data["agents"],
+        "checkedAt": checked_at,
+    }
+
+
+def drift_projects(config: dict | None, registry: Path, now: datetime, path: Path | None = None) -> dict | None:
+    """Run `ana agent drift --all --json` for every registered project and save the results to `drift.json`."""
+    target = path or drift_path(config)
+    if target is None:
+        return None
+    checked_at = now.isoformat(timespec="seconds")
+    raw_cmd = config.get("driftCmd") if config else None
+    base_cmd = list(raw_cmd) if raw_cmd else [sys.executable, str(HERE.parent / "cli" / "ana")]
+    templates_dir = str(config["templatesDir"]) if config and config.get("templatesDir") else None
+    projects = {}
+    for project, root in registry_projects(registry):
+        projects[project] = _drift_one(base_cmd, project, root, checked_at, templates_dir=templates_dir)
+    payload = {"checkedAt": checked_at, "projects": projects}
+    save_json(target, payload)
+    return payload
+
+
 _WINDOW_ERRORS = frozenset({"rate_limit", "rate_limit_error"})
 _TOO_LONG = ("prompt_too_long", "prompt is too long", "context_length", "maximum context", "token limit", "too many tokens")
 _RESET = re.compile(r"resets ([A-Za-z]+ \d+ at \d+(?::\d+)?[ap]m)", re.IGNORECASE)
@@ -2490,7 +2576,8 @@ class Decision:
     reason: str
 
 
-def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool = False) -> list[Decision]:
+def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool = False,
+         drift_out: Path | None = None) -> list[Decision]:
     """One pass: adopt lost runs, reap, work out capacity, fire each due agent that fits. Mutates state."""
     if not dry_run:
         adopt_orphans(state, registry, config)
@@ -2562,6 +2649,7 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
             decisions.append(Decision(agent.key, "fire", f"due {due:%Y-%m-%d %H:%M}; {picked}"))
     if not dry_run:
         log_tick(config, state, intensity, decisions)
+        drift_projects(config, registry, now, drift_out)
     return decisions
 
 
