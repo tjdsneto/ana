@@ -17,8 +17,11 @@ STATES = ("backlog", "ready", "in-progress", "split", "done")
 # anywhere else an item in one is invalid, with a message that says to run the migration.
 OLD_STATES = ("proposed", "review", "blocked", "deferred")
 CLOSED_AS = ("completed", "discarded", "deferred")
+TYPES = ("bug", "enhancement", "feature", "task", "epic")
+PRIORITIES = ("0", "1", "2", "3", "4")
+SIZES = ("1", "2", "3", "5", "8", "13")
 # Frontmatter keys in the order they are written. Unknown keys are kept after these.
-KEY_ORDER = ("id", "title", "state", "severity", "tags", "priority", "permission")
+KEY_ORDER = ("id", "title", "state", "type", "severity", "tags", "priority", "size", "permission")
 FILE_RE = re.compile(r"^(?:(closed|deferred)-)?(\d{4})-[a-z0-9][a-z0-9-]*\.md$")
 FILE_PREFIX_RE = re.compile(r"^(?:closed|deferred)-")
 # Closed items live in this subfolder of the issues folder, under their open name.
@@ -166,6 +169,35 @@ def migrate_item_ship_mode(meta: dict[str, str]) -> dict[str, str]:
     return out
 
 
+_OPTIONAL_ENUMS = (
+    ("type", TYPES, False),
+    ("priority", PRIORITIES, True),
+    ("size", SIZES, True),
+)
+
+
+def _optional_enum_problem(key: str, value: object, allowed: tuple[str, ...], allow_int: bool) -> str | None:
+    if isinstance(value, bool):
+        return f"{key} {value!r} is not one of {', '.join(allowed)}"
+    text = str(value) if allow_int and isinstance(value, int) else value
+    if not isinstance(text, str):
+        return f"{key} {value!r} is not one of {', '.join(allowed)}"
+    if not text.strip():
+        return f"{key} must not be blank (one of {', '.join(allowed)})"
+    if text not in allowed:
+        return f"{key} {value!r} is not one of {', '.join(allowed)}"
+    return None
+
+
+def priority_sort_key(meta: dict[str, str]) -> tuple[int, int]:
+    """Sort lower numeric priority first, and unset (or non-numeric) priority last."""
+    raw = meta.get("priority")
+    text = str(raw).strip() if raw is not None else ""
+    if text.isdigit():
+        return (0, int(text))
+    return (1, 0)
+
+
 def invalid_reason(meta: dict[str, str], old_ok: bool = False) -> str | None:
     """Why the frontmatter is not a valid item, or None. With `old_ok` (the migration only) a state from
     before 0052 is accepted."""
@@ -179,6 +211,11 @@ def invalid_reason(meta: dict[str, str], old_ok: bool = False) -> str | None:
                 "run update-ana-projects --apply to migrate it")
     if meta["state"] not in STATES + (OLD_STATES if old_ok else ()):
         return f"state {meta['state']!r} is not one of {', '.join(STATES)}"
+    for key, allowed, allow_int in _OPTIONAL_ENUMS:
+        if key in meta:
+            problem = _optional_enum_problem(key, meta[key], allowed, allow_int)
+            if problem:
+                return problem
     return None
 
 
@@ -349,8 +386,18 @@ def _locked(issues_dir: Path):
         yield
 
 
-def new_item(issues_dir: Path, slug: str, title: str, state: str = "backlog", severity: str | None = None,
-             parent: str | None = None, assignee: str | None = None) -> Path:
+def new_item(
+    issues_dir: Path,
+    slug: str,
+    title: str,
+    state: str = "backlog",
+    severity: str | None = None,
+    parent: str | None = None,
+    assignee: str | None = None,
+    item_type: str | None = None,
+    priority: str | int | None = None,
+    size: str | int | None = None,
+) -> Path:
     """Create the next item file and return its path. Two sessions filing at once took the same number when
     each picked max + 1 and wrote the file later; here the number is picked and the file created under one
     lock, so the next caller sees it.
@@ -362,8 +409,20 @@ def new_item(issues_dir: Path, slug: str, title: str, state: str = "backlog", se
     if state not in STATES or state == "done":
         raise ItemError(f"state {state!r} is not one of {', '.join(s for s in STATES if s != 'done')}")
     meta = {"id": "0000", "title": title, "state": state}
-    if severity:
+    if severity is not None:
+        if not isinstance(severity, str) or not severity.strip():
+            raise ItemError("severity must not be blank")
         meta["severity"] = severity
+    if item_type is not None:
+        meta["type"] = item_type
+    if priority is not None:
+        if isinstance(priority, bool):
+            raise ItemError(f"priority {priority!r} is not one of {', '.join(PRIORITIES)}")
+        meta["priority"] = str(priority)
+    if size is not None:
+        if isinstance(size, bool):
+            raise ItemError(f"size {size!r} is not one of {', '.join(SIZES)}")
+        meta["size"] = str(size)
     if assignee:
         meta["assignee"] = assignee
     reason = invalid_reason(meta)
@@ -1009,11 +1068,23 @@ if __name__ == "__main__":
     p.add_argument("slug")
     p.add_argument("title")
     p.add_argument("--state", default="backlog")
-    p.add_argument("--severity")
+    p.add_argument("--type", help=f"optional item type ({', '.join(TYPES)})")
+    p.add_argument("--severity", help="impact of the problem (low, medium, high, critical)")
+    p.add_argument("--priority", help="urgency, 0-4 (0 most urgent)")
+    p.add_argument("--size", help=f"effort in story points: {', '.join(SIZES)} (13 signals a split)")
     args = parser.parse_args()
     try:
         if args.command == "new":
-            print(new_item(args.issues_dir, args.slug, args.title, args.state, args.severity))
+            print(new_item(
+                args.issues_dir,
+                args.slug,
+                args.title,
+                args.state,
+                args.severity,
+                item_type=args.type,
+                priority=args.priority,
+                size=args.size,
+            ))
             sys.exit(0)
         print(write_index(args.issues_dir))
         dupes = duplicate_ids(args.issues_dir)

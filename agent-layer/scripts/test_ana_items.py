@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -13,6 +14,8 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 import ana_items
+import ana_rules
+import ana_status
 
 MIGRATE = SCRIPTS / "migrate-issues"
 MIGRATE_SHIP_MODE = SCRIPTS / "migrate-ship-mode"
@@ -972,6 +975,207 @@ def test_dependencies() -> None:
           f"dead reason wrong: {reason}")
 
 
+def test_metadata_cli_and_validation() -> None:
+    ana_cli = BIN / "ana"
+
+    def make_project(tmp: Path) -> tuple[Path, Path]:
+        root = tmp / "proj"
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        (root / ".ana" / "agents").mkdir(parents=True)
+        (root / ".ana" / "settings.json").write_text(json.dumps({"version": 1}))
+        ana_rules.ensure_boundaries(root)
+        ana_rules.ensure(root)
+        registry = tmp / "registry.json"
+        registry.write_text(json.dumps({
+            "protocolVersion": 1,
+            "projects": [{"path": str(root), "name": "proj", "layout": "local", "appliedVersion": 1, "appliedAt": "2026-12-10"}],
+        }))
+        return root, registry
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        root, registry = make_project(tmp)
+        issues = root / ".ana" / "issues"
+
+        # Existing issues with omitted type/priority/size still validate.
+        (issues / "0001-legacy.md").write_text(ana_items.dump(
+            {"id": "0001", "title": "Legacy", "state": "backlog", "severity": "medium", "tags": "cli"},
+            "\n# 0001 — Legacy\n",
+        ))
+
+        # Every valid type, priority (0-4), and size (1, 2, 3, 5, 8, 13) creates, reads, and validates.
+        for item_type in ana_items.TYPES:
+            proc = subprocess.run(
+                [sys.executable, str(ana_cli), "issue", "new", f"t-{item_type}", f"Type {item_type}",
+                 "--type", item_type, "--severity", "low", "--dir", str(root)],
+                capture_output=True, text=True,
+            )
+            check(proc.returncode == 0, f"cli new --type {item_type} failed: {proc.stderr}")
+            meta = ana_items.read(Path(proc.stdout.strip()))
+            check(meta["type"] == item_type and meta["severity"] == "low", f"type round-trip wrong: {meta}")
+
+        for priority in ana_items.PRIORITIES:
+            proc = subprocess.run(
+                [sys.executable, str(ana_cli), "issue", "new", f"p-{priority}", f"Priority {priority}",
+                 "--priority", priority, "--dir", str(root)],
+                capture_output=True, text=True,
+            )
+            check(proc.returncode == 0, f"cli new --priority {priority} failed: {proc.stderr}")
+            meta = ana_items.read(Path(proc.stdout.strip()))
+            check(meta.get("priority") == priority, f"priority {priority!r} round-trip wrong: {meta}")
+
+        for size in ana_items.SIZES:
+            proc = subprocess.run(
+                [sys.executable, str(ana_cli), "issue", "new", f"s-{size}", f"Size {size}",
+                 "--size", size, "--dir", str(root)],
+                capture_output=True, text=True,
+            )
+            check(proc.returncode == 0, f"cli new --size {size} failed: {proc.stderr}")
+            meta = ana_items.read(Path(proc.stdout.strip()))
+            check(meta.get("size") == size, f"size {size!r} round-trip wrong: {meta}")
+
+        # Also check ana_items.py direct CLI and combined KEY_ORDER.
+        direct = subprocess.run(
+            [sys.executable, str(SCRIPTS / "ana_items.py"), "new", str(issues), "combo", "Combined",
+             "--type", "bug", "--severity", "high", "--priority", "0", "--size", "13"],
+            capture_output=True, text=True,
+        )
+        check(direct.returncode == 0, f"ana_items.py new failed: {direct.stderr}")
+        combo_path = Path(direct.stdout.strip())
+        combo_text = combo_path.read_text()
+        check(
+            combo_text.index("type:") < combo_text.index("severity:") < combo_text.index("priority:") < combo_text.index("size:"),
+            f"metadata key order wrong: {combo_text}",
+        )
+        check(ana_items.read(combo_path)["priority"] == "0", "priority 0 lost on read")
+
+        valid = subprocess.run(
+            [sys.executable, str(ana_cli), "validate", "--json", "--dir", str(root), "--registry", str(registry)],
+            capture_output=True, text=True,
+        )
+        check(valid.returncode == 0 and json.loads(valid.stdout)["ok"] is True,
+              f"validate failed on valid/legacy issues: {valid.stdout}{valid.stderr}")
+
+        # Invalid, blank explicit, and out-of-range values are rejected on creation without writing files.
+        before_count = len(list(issues.glob("*.md")))
+        bad_flags = [
+            ("--type", "chore"),
+            ("--type", "Bug"),
+            ("--type", ""),
+            ("--type", "   "),
+            ("--priority", "-1"),
+            ("--priority", "5"),
+            ("--priority", "01"),
+            ("--priority", "urgent"),
+            ("--priority", ""),
+            ("--priority", "  "),
+            ("--size", "0"),
+            ("--size", "4"),
+            ("--size", "21"),
+            ("--size", "-1"),
+            ("--size", "large"),
+            ("--size", ""),
+            ("--size", "  "),
+        ]
+        for flag, val in bad_flags:
+            proc = subprocess.run(
+                [sys.executable, str(ana_cli), "issue", "new", "bad-item", "Bad item", flag, val, "--dir", str(root)],
+                capture_output=True, text=True,
+            )
+            check(proc.returncode != 0 and proc.stderr.strip(),
+                  f"cli issue new accepted {flag} {val!r}: {proc.stdout}{proc.stderr}")
+        check(len(list(issues.glob("*.md"))) == before_count, "rejected creation wrote an issue file")
+
+        # Reading and validating reject invalid, blank explicit, and out-of-range frontmatter values.
+        bad_meta_cases = [
+            ("type", ""),
+            ("type", "chore"),
+            ("priority", ""),
+            ("priority", "-1"),
+            ("priority", "5"),
+            ("priority", "P0"),
+            ("size", ""),
+            ("size", "4"),
+            ("size", "21"),
+            ("size", "medium"),
+        ]
+        bad_file = issues / "0099-bad.md"
+        for field, val in bad_meta_cases:
+            bad_file.write_text(f"---\nid: \"0099\"\ntitle: Bad\nstate: backlog\n{field}: \"{val}\"\n---\n\nbody\n")
+            try:
+                ana_items.read(bad_file)
+            except ana_items.ItemError as err:
+                check(field in err.message, f"read error omitted {field}: {err.message}")
+            else:
+                fail(f"ana_items.read accepted {field}={val!r}")
+            out = subprocess.run(
+                [sys.executable, str(ana_cli), "validate", "--json", "--dir", str(root), "--registry", str(registry)],
+                capture_output=True, text=True,
+            )
+            check(out.returncode == 1, f"validate accepted {field}={val!r}: {out.stdout}")
+            problems = json.loads(out.stdout)["problems"]
+            check(any(p["ref"] == "0099-bad.md" and field in p["message"] for p in problems),
+                  f"validate did not name file and {field}: {problems}")
+
+
+def test_priority_sorting_and_cli_help() -> None:
+    ana_cli = BIN / "ana"
+    with tempfile.TemporaryDirectory() as tmp_str:
+        root = Path(tmp_str) / "proj"
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+
+        def write(item_id: str, slug: str, state: str, priority: str | None = None) -> None:
+            meta = {"id": item_id, "title": f"Item {item_id}", "state": state}
+            if state in ("ready", "in-progress"):
+                meta["assignee"] = "worker"
+            if priority is not None:
+                meta["priority"] = priority
+            (issues / f"{item_id}-{slug}.md").write_text(ana_items.dump(meta, "\n"))
+
+        # Unset priority gets lowest IDs to verify priority sorts before ID within each group.
+        write("0001", "ready-unset", "ready")
+        write("0002", "ready-p4", "ready", "4")
+        write("0003", "ready-p2", "ready", "2")
+        write("0004", "ready-p0", "ready", "0")
+        write("0005", "ready-p1", "ready", "1")
+        write("0006", "prog-unset", "in-progress")
+        write("0007", "prog-p0", "in-progress", "0")
+        write("0008", "back-unset", "backlog")
+        write("0009", "back-p3", "backlog", "3")
+        write("0010", "back-p0", "backlog", "0")
+
+        listed = subprocess.run([sys.executable, str(ana_cli), "issues", "--dir", str(root)],
+                                capture_output=True, text=True)
+        check(listed.returncode == 0, f"ana issues failed: {listed.stderr}")
+        got_ids = [line.split()[0] for line in listed.stdout.splitlines() if line.strip()]
+        expected_ids = ["0004", "0005", "0003", "0002", "0001", "0007", "0006", "0010", "0009", "0008"]
+        check(got_ids == expected_ids, f"priority sort order wrong: got {got_ids}, expected {expected_ids}")
+
+        report = ana_status.collect_status(root, issues, inbox_lookup=lambda _eid: {"state": "open"})
+        worker_ids = [item["id"] for item in report["buckets"]["forWorker"]["items"]]
+        check(worker_ids == ["0007", "0006", "0004", "0005", "0003", "0002", "0001"],
+              f"status worker bucket sort wrong: {worker_ids}")
+        backlog_ids = [item["id"] for item in report["buckets"]["remainder"]["items"]]
+        check(backlog_ids == ["0010", "0009", "0008"], f"status backlog sort wrong: {backlog_ids}")
+
+    for cmd in (
+        [sys.executable, str(ana_cli), "issue", "new", "--help"],
+        [sys.executable, str(SCRIPTS / "ana_items.py"), "new", "--help"],
+    ):
+        help_proc = subprocess.run(cmd, capture_output=True, text=True)
+        check(help_proc.returncode == 0, f"help failed for {cmd}: {help_proc.stderr}")
+        help_text = " ".join(help_proc.stdout.lower().split())
+        check("impact" in help_text, f"help missing severity impact description: {help_proc.stdout}")
+        check("urgency" in help_text and "0 most urgent" in help_text,
+              f"help missing priority urgency (0 most urgent) description: {help_proc.stdout}")
+        check("effort" in help_text and "13 signals a split" in help_text,
+              f"help missing size effort (13 signals a split) description: {help_proc.stdout}")
+        for item_type in ana_items.TYPES:
+            check(item_type in help_text, f"help missing type {item_type}: {help_proc.stdout}")
+
+
 def main() -> None:
     test_ship_mode()
     test_review_mode()
@@ -998,6 +1202,8 @@ def main() -> None:
     test_migrate_apply()
     test_migrate_in_place_plain_heading()
     test_dependencies()
+    test_metadata_cli_and_validation()
+    test_priority_sorting_and_cli_help()
     print("ok: ana items")
 
 
