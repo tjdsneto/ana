@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
-import { needsLook, now, runs } from "./api.js"
+import { log, needsLook, now, runs } from "./api.js"
 import { loadConfig, type Config } from "./config.js"
 import { connect, migrate, type Db } from "./db.js"
 
@@ -175,5 +175,50 @@ describe.skipIf(!url)("api", () => {
 		const result = (await now(config, db, at)) as { last24h: { runs: number; costUsd: number } }
 		expect(result.last24h.runs).toBe(126)
 		expect(result.last24h.costUsd).toBeCloseTo(125 * 1.5, 6)
+	})
+
+	it("returns items and pages past 500 runs via offset", async () => {
+		for (let i = 0; i < 520; i++) {
+			const name = `r-${String(i).padStart(3, "0")}`
+			const started = new Date(at.getTime() - (520 - i) * 60_000)
+			const items = i === 519 ? JSON.stringify(["0080"]) : i === 0 ? JSON.stringify(["0001", "0002"]) : null
+			await db.query(
+				"INSERT INTO runs (run_dir, project, agent, name, started, outcome, items) VALUES ($1, 'ana', 'worker', $2, $3, 'finished', $4)",
+				[`/ana/.ana/runs/${name}`, name, started, items],
+			)
+		}
+
+		const p1 = (await runs(db, new URL("http://localhost/api/runs?limit=200&offset=0"))) as { name: string; items: string[] | null }[]
+		const p2 = (await runs(db, new URL("http://localhost/api/runs?limit=200&offset=200"))) as { name: string; items: string[] | null }[]
+		const p3 = (await runs(db, new URL("http://localhost/api/runs?limit=200&offset=400"))) as { name: string; items: string[] | null }[]
+
+		expect(p1).toHaveLength(200)
+		expect(p2).toHaveLength(200)
+		expect(p3).toHaveLength(120)
+		expect(p1[0]).toMatchObject({ name: "r-519", items: ["0080"] })
+		expect(p3[119]).toMatchObject({ name: "r-000", items: ["0001", "0002"] })
+		const names = new Set([...p1, ...p2, ...p3].map((r) => r.name))
+		expect(names.size).toBe(520)
+	})
+
+	it("filters log events by agent and hides wait/skip decisions when asked", async () => {
+		const addEvent = async (key: string, offset: number, ts: Date, event: string, project: string | null, agent: string | null, data: unknown): Promise<void> => {
+			await db.query(
+				"INSERT INTO events (line_key, line_offset, ts, event, project, agent, data) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+				[key, offset, ts, event, project, agent, JSON.stringify(data)],
+			)
+		}
+		await addEvent("k1", 1, hoursAgo(5), "decision", "ana", "worker", { action: "wait", reason: "no slot" })
+		await addEvent("k2", 2, hoursAgo(4), "decision", "ana", "worker", { action: "skip", reason: "no ready item" })
+		await addEvent("k3", 3, hoursAgo(3), "decision", "ana", "worker", { action: "fire", reason: "1 ready item" })
+		await addEvent("k4", 4, hoursAgo(2), "run.start", "ana", "worker", { trigger: "manual", runDir: "/ana/.ana/runs/r1" })
+		await addEvent("k5", 5, hoursAgo(1), "decision", "ana", "reviewer", { action: "wait", reason: "cap" })
+
+		const workerAll = (await log(db, new URL("http://localhost/api/log?project=ana&agent=worker"))) as { event: string; data: { action?: string } }[]
+		expect(workerAll).toHaveLength(4)
+		expect(workerAll.map((e) => e.data.action ?? e.event)).toEqual(["run.start", "fire", "skip", "wait"])
+
+		const workerNoNoise = (await log(db, new URL("http://localhost/api/log?project=ana&agent=worker&hideWaitSkip=1"))) as { event: string; data: { action?: string } }[]
+		expect(workerNoNoise.map((e) => e.data.action ?? e.event)).toEqual(["run.start", "fire"])
 	})
 })
