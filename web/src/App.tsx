@@ -9,9 +9,9 @@ import { Runs } from "./views/Runs"
 
 const TABS = [
 	["now", "Now"],
-	["runs", "Runs"],
-	["agents", "Agents"],
 	["projects", "Projects"],
+	["agents", "Agents"],
+	["runs", "Runs"],
 	["log", "Log"],
 ] as const
 
