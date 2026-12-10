@@ -1179,24 +1179,27 @@ def _id_list(value: str | None) -> list[str]:
     return ana_items.id_list(value)
 
 
-def _validate_settings(root: Path, problems: list) -> None:
+def _validate_settings(root: Path, problems: list) -> dict[str, str] | None:
     path = root / ".ana" / "settings.json"
     if not path.is_file():
-        return
+        return None
     try:
         data = json.loads(path.read_text())
     except ValueError as err:
         problems.append({"area": "settings", "ref": str(path), "message": f"not JSON: {err}"})
-        return
+        return None
     if not isinstance(data, dict):
         problems.append({"area": "settings", "ref": str(path), "message": "not a JSON object"})
-        return
+        return None
+    catalog, label_problems = ana_items.labels_catalog(data)
+    for ref, message in label_problems:
+        problems.append({"area": "settings", "ref": ref, "message": message})
     auto = data.get("autopilot")
     if auto is None:
-        return
+        return catalog
     if not isinstance(auto, dict):
         problems.append({"area": "settings", "ref": "autopilot", "message": "autopilot is not an object"})
-        return
+        return catalog
     for key in ("maxAgents", "maxAgentsWhenContended"):
         if key in auto and not (isinstance(auto[key], int) and not isinstance(auto[key], bool) and auto[key] >= 0):
             problems.append({"area": "settings", "ref": f"autopilot.{key}",
@@ -1206,6 +1209,7 @@ def _validate_settings(root: Path, problems: list) -> None:
         problems.append({"area": "settings", "ref": "autopilot.engines", "message": "not a list of strings"})
     if "enabled" in auto and not isinstance(auto["enabled"], bool):
         problems.append({"area": "settings", "ref": "autopilot.enabled", "message": f"not a boolean: {auto['enabled']!r}"})
+    return catalog
 
 
 def _validate_agents(root: Path, problems: list) -> set[str]:
@@ -1217,7 +1221,14 @@ def _validate_agents(root: Path, problems: list) -> set[str]:
     return names
 
 
-def _validate_issues(root: Path, agent_names: set[str], problems: list) -> None:
+def _validate_issues(
+    root: Path,
+    agent_names: set[str],
+    problems: list,
+    *,
+    catalog: dict[str, str] | None = None,
+    warnings: list | None = None,
+) -> None:
     issues = root / ".ana" / "issues"
     if not issues.is_dir():
         return
@@ -1237,6 +1248,8 @@ def _validate_issues(root: Path, agent_names: set[str], problems: list) -> None:
         reason = ana_items.invalid_reason(meta)
         if reason:
             problems.append({"area": "issues", "ref": path.name, "message": reason})
+        if warnings is not None:
+            warnings.extend(ana_items.unknown_tag_warnings(meta, catalog, ref=path.name))
         ids.add(meta["id"])
     for item_id, names in ana_items.duplicate_ids(issues).items():
         problems.append({"area": "issues", "ref": item_id, "message": f"duplicate id used by {', '.join(names)}"})
@@ -1299,21 +1312,29 @@ def cmd_validate(args) -> int:
     """Check this project's .ana/ is sound: settings, agents, issues, boundaries, registry."""
     root = args.dir or project_root()
     problems: list[dict] = []
-    _validate_settings(root, problems)
+    warnings: list[dict] = []
+    catalog = _validate_settings(root, problems)
     agent_names = _validate_agents(root, problems)
-    _validate_issues(root, agent_names, problems)
+    _validate_issues(root, agent_names, problems, catalog=catalog, warnings=warnings)
     _validate_boundaries(root, problems)
     _validate_registry(root, args.registry or DEFAULT_REGISTRY, problems)
     if args.json:
-        print(json.dumps({"project": root.name, "root": str(root), "ok": not problems, "problems": problems},
-                         ensure_ascii=False, indent=2))
+        print(json.dumps(
+            {"project": root.name, "root": str(root), "ok": not problems, "problems": problems, "warnings": warnings},
+            ensure_ascii=False, indent=2,
+        ))
     elif not problems:
-        print(f"{root.name}: ok")
+        suffix = f" ({len(warnings)} warning{'s' if len(warnings) != 1 else ''})" if warnings else ""
+        print(f"{root.name}: ok{suffix}")
     else:
         print(f"{root.name}: {len(problems)} problem{'s' if len(problems) != 1 else ''}")
         for p in problems:
             ref = f" ({p['ref']})" if p.get("ref") else ""
             print(f"  {p['area']}: {p['message']}{ref}")
+    if not args.json:
+        for w in warnings:
+            ref = f" ({w['ref']})" if w.get("ref") else ""
+            print(f"  warning: {w['area']}: {w['message']}{ref}")
     return 0 if not problems else 1
 
 

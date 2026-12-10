@@ -84,6 +84,54 @@ def tag_list(value: str | None) -> list[str]:
     return found
 
 
+def labels_catalog(settings: dict) -> tuple[dict[str, str] | None, list[tuple[str, str]]]:
+    """Validate an optional `labels` map (`tag -> description`) in `.ana/settings.json`.
+
+    Returns `(catalog, problems)`. `catalog` is None when `labels` is absent or malformed.
+    """
+    if "labels" not in settings:
+        return None, []
+    raw = settings["labels"]
+    if not isinstance(raw, dict):
+        return None, [("labels", "labels is not an object")]
+    problems: list[tuple[str, str]] = []
+    catalog: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key.strip() or key != key.strip() or "," in key:
+            ref = f"labels.{key}" if isinstance(key, str) and key.strip() else "labels"
+            problems.append((ref, f"label name {key!r} must be non-empty, trimmed, and contain no commas"))
+            continue
+        if not isinstance(value, str) or not value.strip():
+            problems.append((f"labels.{key}", f"label {key!r} description must be a non-empty string"))
+            continue
+        catalog[key] = value
+    if problems:
+        return None, problems
+    return catalog, []
+
+
+def unknown_tag_warnings(
+    meta: dict[str, str],
+    catalog: dict[str, str] | None,
+    *,
+    ref: str | None = None,
+) -> list[dict[str, str]]:
+    """Return validation warnings for any tag on `meta` that is outside `catalog`."""
+    if catalog is None:
+        return []
+    issue_id = meta.get("id") or ref or "?"
+    target_ref = ref or issue_id
+    return [
+        {
+            "area": "issues",
+            "ref": target_ref,
+            "message": f"issue {issue_id} has unknown tag {tag!r} (not in settings.labels)",
+        }
+        for tag in tag_list(meta.get("tags"))
+        if tag not in catalog
+    ]
+
+
 def effective_ship_mode(project_mode: str | None, item_mode: str | None) -> str:
     """`ship` only when the project says ship and the item does not require a human.
 

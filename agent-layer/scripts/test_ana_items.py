@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -13,6 +14,7 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 import ana_items
+import ana_rules
 
 MIGRATE = SCRIPTS / "migrate-issues"
 MIGRATE_SHIP_MODE = SCRIPTS / "migrate-ship-mode"
@@ -972,6 +974,163 @@ def test_dependencies() -> None:
           f"dead reason wrong: {reason}")
 
 
+def test_label_catalog_validation_and_cli() -> None:
+    ana_cli = BIN / "ana"
+
+    def make_project(tmp: Path, name: str, settings: dict) -> tuple[Path, Path]:
+        root = tmp / name
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        (root / ".ana" / "agents").mkdir(parents=True)
+        (root / ".ana" / "settings.json").write_text(json.dumps(settings))
+        ana_rules.ensure_boundaries(root)
+        ana_rules.ensure(root)
+        registry = tmp / f"{name}-registry.json"
+        registry.write_text(json.dumps({
+            "protocolVersion": 1,
+            "projects": [{"path": str(root), "name": name, "layout": "local", "appliedVersion": 1, "appliedAt": "2026-12-10"}],
+        }))
+        return root, registry
+
+    def run_validate(root: Path, registry: Path, *, as_json: bool = True) -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, str(ana_cli), "validate", "--dir", str(root), "--registry", str(registry)]
+        if as_json:
+            cmd.append("--json")
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    # Unit checks for ana_items.labels_catalog and ana_items.unknown_tag_warnings.
+    catalog, errs = ana_items.labels_catalog({"version": 1})
+    check(catalog is None and errs == [], f"missing labels should return no catalog and no errors: {catalog} {errs}")
+    catalog, errs = ana_items.labels_catalog({"version": 1, "labels": {"component-web": "Web UI"}})
+    check(catalog == {"component-web": "Web UI"} and errs == [], f"valid labels rejected: {catalog} {errs}")
+    catalog, errs = ana_items.labels_catalog({"version": 1, "labels": {}})
+    check(catalog == {} and errs == [], f"empty labels dict rejected: {catalog} {errs}")
+    for bad_labels in (None, ["bug"], "bug", 42, True, {"": "blank"}, {" bug": "space"}, {"a,b": "comma"}, {"bug": 123}, {"bug": ""}):
+        catalog, errs = ana_items.labels_catalog({"version": 1, "labels": bad_labels})
+        check(catalog is None and errs, f"malformed labels accepted: {bad_labels!r}")
+
+    check(ana_items.unknown_tag_warnings({"id": "0001", "tags": "component-web"}, {"component-web": "Web"}) == [],
+          "known tag produced warning")
+    warn = ana_items.unknown_tag_warnings({"id": "0002", "tags": "component-web, rogue-tag"}, {"component-web": "Web"},
+                                          ref="0002-rogue.md")
+    check(len(warn) == 1 and "0002" in warn[0]["message"] and "rogue-tag" in warn[0]["message"] and warn[0]["ref"] == "0002-rogue.md",
+          f"unknown tag warning wrong: {warn}")
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+
+        # 1. Valid labels map with known tags -> clean validate (exit 0, no warnings).
+        root, registry = make_project(tmp, "catalog", {
+            "version": 1,
+            "labels": {
+                "component-web": "Web UI",
+                "scope-cli": "CLI behavior",
+            },
+        })
+        issues = root / ".ana" / "issues"
+        (issues / "0001-known.md").write_text(ana_items.dump(
+            {"id": "0001", "title": "Known tag", "state": "ready", "tags": "component-web, scope-cli"},
+            "\n# 0001 — Known tag\n",
+        ))
+        (issues / "0002-untagged.md").write_text(ana_items.dump(
+            {"id": "0002", "title": "No tags", "state": "backlog"},
+            "\n# 0002 — No tags\n",
+        ))
+        res = run_validate(root, registry)
+        check(res.returncode == 0, f"valid catalog failed validate: {res.stdout}{res.stderr}")
+        payload = json.loads(res.stdout)
+        check(payload["ok"] is True and payload["problems"] == [] and payload["warnings"] == [],
+              f"known tags produced problem/warning: {payload}")
+
+        # 2. Unknown tag -> names issue and tag, warns without failing exit code.
+        (issues / "0003-unknown.md").write_text(ana_items.dump(
+            {"id": "0003", "title": "Unknown tag", "state": "backlog", "tags": "component-web, legacy-tag"},
+            "\n# 0003 — Unknown tag\n",
+        ))
+        res_json = run_validate(root, registry, as_json=True)
+        check(res_json.returncode == 0, f"unknown tag failed validate exit code: {res_json.stdout}{res_json.stderr}")
+        payload = json.loads(res_json.stdout)
+        check(payload["ok"] is True and payload["problems"] == [], f"unknown tag recorded as problem: {payload}")
+        check(len(payload["warnings"]) == 1, f"expected 1 warning, got: {payload['warnings']}")
+        w = payload["warnings"][0]
+        check("0003" in w["ref"] and "0003" in w["message"] and "legacy-tag" in w["message"],
+              f"warning did not name issue and tag: {w}")
+
+        res_text = run_validate(root, registry, as_json=False)
+        check(res_text.returncode == 0, f"plain validate failed on unknown tag: {res_text.stdout}{res_text.stderr}")
+        check("warning" in res_text.stdout.lower() and "0003" in res_text.stdout and "legacy-tag" in res_text.stdout,
+              f"plain validate output missed warning/issue/tag: {res_text.stdout}")
+
+        # 3. Tag filtering and grouping work for both project labels and legacy tags.
+        filtered_label = subprocess.run(
+            [sys.executable, str(ana_cli), "issues", "--tag", "component-web", "--dir", str(root)],
+            capture_output=True, text=True,
+        )
+        check(filtered_label.returncode == 0, f"--tag project label failed: {filtered_label.stderr}")
+        got_label_ids = [line.split()[0] for line in filtered_label.stdout.splitlines() if line.strip()]
+        check(got_label_ids == ["0001", "0003"], f"--tag component-web wrong: {got_label_ids}")
+
+        filtered_legacy = subprocess.run(
+            [sys.executable, str(ana_cli), "issues", "--tag", "legacy-tag", "--dir", str(root)],
+            capture_output=True, text=True,
+        )
+        check(filtered_legacy.returncode == 0, f"--tag legacy-tag failed: {filtered_legacy.stderr}")
+        got_legacy_ids = [line.split()[0] for line in filtered_legacy.stdout.splitlines() if line.strip()]
+        check(got_legacy_ids == ["0003"], f"--tag legacy-tag wrong: {got_legacy_ids}")
+
+        grouped = subprocess.run(
+            [sys.executable, str(ana_cli), "issues", "--group", "tag", "--dir", str(root)],
+            capture_output=True, text=True,
+        )
+        check(grouped.returncode == 0, f"--group tag failed: {grouped.stderr}")
+        for needle in ("component-web", "legacy-tag", "scope-cli", "untagged", "0001", "0002", "0003"):
+            check(needle in grouped.stdout, f"--group tag missing {needle}: {grouped.stdout}")
+
+        # 4. Malformed labels map (without and with autopilot key) fails validate with settings problem.
+        for bad_settings in (
+            {"version": 1, "labels": ["component-web"]},
+            {"version": 1, "labels": {"component-web": 123}},
+            {"version": 1, "labels": {"bad,tag": "has comma"}, "autopilot": {"enabled": True}},
+        ):
+            (root / ".ana" / "settings.json").write_text(json.dumps(bad_settings))
+            bad_res = run_validate(root, registry, as_json=True)
+            check(bad_res.returncode == 1, f"malformed labels passed validate: {bad_settings} -> {bad_res.stdout}")
+            bad_payload = json.loads(bad_res.stdout)
+            check(bad_payload["ok"] is False and any(p["area"] == "settings" and "labels" in (p.get("ref") or "") for p in bad_payload["problems"]),
+                  f"malformed labels problem missing settings/labels ref: {bad_payload}")
+
+        # 5. Legacy project without a catalog validates cleanly and tag filtering/grouping still work.
+        legacy_root, legacy_registry = make_project(tmp, "legacy", {"version": 1})
+        legacy_issues = legacy_root / ".ana" / "issues"
+        (legacy_issues / "0001-bug.md").write_text(ana_items.dump(
+            {"id": "0001", "title": "Legacy bug", "state": "ready", "tags": "bug, cli"},
+            "\n# 0001 — Legacy bug\n",
+        ))
+        (legacy_issues / "0002-plain.md").write_text(ana_items.dump(
+            {"id": "0002", "title": "Legacy plain", "state": "backlog"},
+            "\n# 0002 — Legacy plain\n",
+        ))
+        leg_val = run_validate(legacy_root, legacy_registry, as_json=True)
+        check(leg_val.returncode == 0, f"legacy project validate failed: {leg_val.stdout}{leg_val.stderr}")
+        leg_payload = json.loads(leg_val.stdout)
+        check(leg_payload["ok"] is True and leg_payload["problems"] == [] and leg_payload["warnings"] == [],
+              f"legacy project had problems or warnings: {leg_payload}")
+
+        leg_filter = subprocess.run(
+            [sys.executable, str(ana_cli), "issues", "--tag", "bug", "--dir", str(legacy_root)],
+            capture_output=True, text=True,
+        )
+        check(leg_filter.returncode == 0 and [l.split()[0] for l in leg_filter.stdout.splitlines() if l.strip()] == ["0001"],
+              f"legacy --tag bug failed: {leg_filter.stdout}{leg_filter.stderr}")
+
+        leg_group = subprocess.run(
+            [sys.executable, str(ana_cli), "issues", "--group", "tag", "--dir", str(legacy_root)],
+            capture_output=True, text=True,
+        )
+        check(leg_group.returncode == 0 and "bug" in leg_group.stdout and "cli" in leg_group.stdout and "untagged" in leg_group.stdout,
+              f"legacy --group tag failed: {leg_group.stdout}{leg_group.stderr}")
+
+
 def main() -> None:
     test_ship_mode()
     test_review_mode()
@@ -998,6 +1157,7 @@ def main() -> None:
     test_migrate_apply()
     test_migrate_in_place_plain_heading()
     test_dependencies()
+    test_label_catalog_validation_and_cli()
     print("ok: ana items")
 
 
