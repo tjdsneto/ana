@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useMemo, useState, type ReactNode } from "react"
 import type { AgentDetail, AnaSlot, IssueDetail, Lesson, ProjectDetail } from "../api"
 import { ago, href, Markdown, Problem, Skeleton, useData } from "../lib"
 import { RunList } from "./Now"
@@ -66,39 +66,66 @@ function stateLabel(meta: Record<string, string>): string {
 }
 
 function IssuesPane({ project, name, focusId }: { project: ProjectDetail; name: string; focusId?: string }) {
-	const [state, setState] = useState("open")
+	const [openOnly, setOpenOnly] = useState(true)
+	const [state, setState] = useState("")
 	const [assignee, setAssignee] = useState("")
 	const [severity, setSeverity] = useState("")
 	const [q, setQ] = useState("")
 
 	const states = useMemo(() => [...new Set(project.issues.map((i) => i.meta.state).filter(Boolean))].sort(), [project.issues])
+	const openStates = useMemo(
+		() => new Set(project.issues.filter((i) => !i.closed).map((i) => i.meta.state).filter(Boolean)),
+		[project.issues],
+	)
 	const assignees = useMemo(() => [...new Set(project.issues.map((i) => i.meta.assignee).filter(Boolean))].sort(), [project.issues])
 	const severities = useMemo(() => [...new Set(project.issues.map((i) => i.meta.severity).filter(Boolean))].sort(), [project.issues])
 
 	const filtered = useMemo(() => {
 		const needle = q.trim().toLowerCase()
 		return project.issues.filter((item) => {
-			if (state === "open" && item.closed) return false
-			if (state && state !== "open" && (item.meta.state ?? "") !== state) return false
+			if (openOnly && item.closed) return false
+			if (state && (item.meta.state ?? "") !== state) return false
 			if (assignee && (item.meta.assignee ?? "") !== assignee) return false
 			if (severity && (item.meta.severity ?? "") !== severity) return false
 			if (!needle) return true
 			const title = (item.meta.title ?? "").toLowerCase()
 			return item.id.includes(needle) || title.includes(needle) || item.file.toLowerCase().includes(needle)
 		})
-	}, [project.issues, state, assignee, severity, q])
+	}, [project.issues, openOnly, state, assignee, severity, q])
 
 	if (focusId) {
 		return <IssuePane name={name} issueId={focusId} />
 	}
 
+	if (project.issues.length === 0) {
+		return <p className="empty">No issues yet. Items live in <code>.ana/issues/</code>.</p>
+	}
+
 	return (
 		<div className="stack">
 			<div className="filters">
+				<label className="filter-check">
+					<input
+						type="checkbox"
+						checked={openOnly}
+						onChange={(e) => {
+							const next = e.target.checked
+							setOpenOnly(next)
+							if (next && state && !openStates.has(state)) setState("")
+						}}
+					/>
+					<span>Open only</span>
+				</label>
 				<label>
 					<span className="muted small">State</span>
-					<select value={state} onChange={(e) => setState(e.target.value)}>
-						<option value="open">Open</option>
+					<select
+						value={state}
+						onChange={(e) => {
+							const next = e.target.value
+							setState(next)
+							if (next && !openStates.has(next)) setOpenOnly(false)
+						}}
+					>
 						<option value="">All</option>
 						{states.map((s) => <option key={s} value={s}>{s}</option>)}
 					</select>
@@ -123,7 +150,7 @@ function IssuesPane({ project, name, focusId }: { project: ProjectDetail; name: 
 				</label>
 			</div>
 			{filtered.length === 0 ? (
-				<p className="empty">No issues match. Items live in <code>.ana/issues/</code>.</p>
+				<p className="empty">No issues match.</p>
 			) : (
 				<ul className="list">
 					{filtered.map((item) => (
@@ -373,12 +400,31 @@ function AgentPane({ name, agentName }: { name: string; agentName: string }) {
 	)
 }
 
+function PaneBlurb({ summary, detail }: { summary: ReactNode; detail: ReactNode }) {
+	return (
+		<div className="pane-blurb">
+			<p>{summary}</p>
+			<details className="blurb-disclosure">
+				<summary>How this loads</summary>
+				<p>{detail}</p>
+			</details>
+		</div>
+	)
+}
+
 function MemoryPane({ project }: { project: ProjectDetail }) {
 	const [q, setQ] = useState("")
 	const blurb = (
-		<p className="pane-blurb">
-			Claude auto-memory for this project. Files live in <code>.ana/memory/</code>, pointed at by <code>autoMemoryDirectory</code> in the project's Claude settings. Sessions read <code>MEMORY.md</code> as the index and open a topic file only when that index says it is relevant. Cursor and Codex do not load this folder by themselves.
-		</p>
+		<PaneBlurb
+			summary={<>Claude auto-memory for this project under <code>.ana/memory/</code>.</>}
+			detail={
+				<>
+					Pointed at by <code>autoMemoryDirectory</code> in the project's Claude settings. Sessions read{" "}
+					<code>MEMORY.md</code> as the index and open a topic file only when that index says it is relevant.
+					Cursor and Codex do not load this folder by themselves.
+				</>
+			}
+		/>
 	)
 	if (project.layer.slots.find((s) => s.id === "memory")?.present === false) {
 		return (
@@ -388,7 +434,14 @@ function MemoryPane({ project }: { project: ProjectDetail }) {
 			</>
 		)
 	}
-	if (project.memoryFiles.length === 0) return <p className="empty">The memory folder is empty.</p>
+	if (project.memoryFiles.length === 0) {
+		return (
+			<>
+				{blurb}
+				<p className="empty">The memory folder is empty.</p>
+			</>
+		)
+	}
 	const needle = q.trim().toLowerCase()
 	const files = needle
 		? project.memoryFiles.filter((f) => f.name.toLowerCase().includes(needle) || (f.text ?? "").toLowerCase().includes(needle))
@@ -474,9 +527,20 @@ function LessonRow({ lesson }: { lesson: Lesson }) {
 function LessonsPane({ project }: { project: ProjectDetail }) {
 	const [q, setQ] = useState("")
 	const blurb = (
-		<p className="pane-blurb">
-			Every lesson a session learned the hard way, in one list: the counted rule (<code>.ana/mistakes.json</code>) joined by slug to its story (<code>.ana/learnings.md</code>). A row with a story expands to it; a rule with no story is short on its own. Memory lives beside this, under its own tab.
-		</p>
+		<PaneBlurb
+			summary={
+				<>
+					Counted rules (<code>.ana/mistakes.json</code>) joined by slug to their stories (<code>.ana/learnings.md</code>).
+				</>
+			}
+			detail={
+				<>
+					Every lesson a session learned the hard way, in one list: a row with a story expands to it, and a rule with
+					no story is short on its own. Sessions read the entries that bear on a step before doing it instead of
+					loading the list up front. Memory lives beside this, under its own tab.
+				</>
+			}
+		/>
 	)
 	const lessons = project.lessons ?? []
 	if (lessons.length === 0) {

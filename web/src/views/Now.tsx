@@ -1,7 +1,7 @@
 import type { NeedLookGroup, NeedLookRow, Now as NowData, RunRow } from "../api"
 import { post } from "../api"
 import { ago, clock, cost, costTitle, duration, href, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
 const DAY_LABELS: Record<string, string> = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sun: "Sun" }
 
@@ -26,6 +26,16 @@ export function Now() {
 	const runs = useData<RunRow[]>("/api/runs?limit=8")
 	const [hidden, setHidden] = useState<string[]>([])
 	const [lookError, setLookError] = useState<string | null>(null)
+	const [confirmAll, setConfirmAll] = useState(false)
+	const allLookedRef = useRef<HTMLButtonElement>(null)
+	const returnFocusRef = useRef(false)
+
+	useEffect(() => {
+		if (!confirmAll && returnFocusRef.current) {
+			returnFocusRef.current = false
+			allLookedRef.current?.focus()
+		}
+	}, [confirmAll])
 	if (now.error || runs.error) return <Problem error={now.error ?? runs.error ?? "unknown error"} />
 	if (!now.data || !runs.data) return <Skeleton rows={6} />
 
@@ -38,6 +48,7 @@ export function Now() {
 	const badCount = visibleGroups.reduce((n, g) => n + g.rows.length, 0)
 
 	async function look(dirs: string[]): Promise<void> {
+		setConfirmAll(false)
 		setLookError(null)
 		setHidden((current) => [...current, ...dirs])
 		try {
@@ -87,9 +98,41 @@ export function Now() {
 				<section>
 					<div className="section-head">
 						<h2>Needs a look</h2>
-						<button type="button" className="button-quiet" onClick={() => look(allDirs)}>
-							All looked
-						</button>
+						{confirmAll ? (
+							<span
+								className="confirm-inline"
+								role="group"
+								aria-label="Confirm marking all runs looked"
+								onKeyDown={(e) => {
+									if (e.key === "Escape") {
+										returnFocusRef.current = true
+										setConfirmAll(false)
+									}
+								}}
+							>
+								<span className="muted small">
+									Mark {allDirs.length} {allDirs.length === 1 ? "run" : "runs"} looked?
+								</span>
+								<button type="button" className="button-quiet" onClick={() => void look(allDirs)}>
+									Mark all looked
+								</button>
+								<button
+									type="button"
+									className="button-quiet"
+									autoFocus
+									onClick={() => {
+										returnFocusRef.current = true
+										setConfirmAll(false)
+									}}
+								>
+									Cancel
+								</button>
+							</span>
+						) : (
+							<button ref={allLookedRef} type="button" className="button-quiet" onClick={() => setConfirmAll(true)}>
+								All looked
+							</button>
+						)}
 					</div>
 					{lookError && <p className="problem">{lookError}</p>}
 					{visibleGroups.map((g) => (
@@ -102,7 +145,12 @@ export function Now() {
 										{g.failures} failure{g.failures === 1 ? "" : "s"}
 									</span>
 								)}
-								<button type="button" className="button-quiet" onClick={() => look(groupDirs(g))}>
+								<button
+									type="button"
+									className="button-quiet"
+									aria-label={`Mark ${g.project} ${g.agent} (${groupDirs(g).length} ${groupDirs(g).length === 1 ? "run" : "runs"}) looked`}
+									onClick={() => look(groupDirs(g))}
+								>
 									Looked
 								</button>
 							</div>
@@ -131,7 +179,12 @@ export function Now() {
 												<OutcomeBadge outcome={r.outcome} />
 											</span>
 										</div>
-										<button type="button" className="button-quiet" onClick={() => look(r.runDirs)}>
+										<button
+											type="button"
+											className="button-quiet"
+											aria-label={`Mark ${g.project} ${g.agent} run ${r.name}${r.items?.length ? ` (${r.items.join(", ")})` : ""} looked`}
+											onClick={() => look(r.runDirs)}
+										>
 											Looked
 										</button>
 									</li>

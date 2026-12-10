@@ -33,7 +33,8 @@ export function Run({ project, name }: { project: string; name: string }) {
 	return (
 		<article className="stack">
 			<nav className="crumbs" aria-label="Breadcrumb">
-				<a href={href("runs")}>Runs</a> <span aria-hidden="true">/</span> <span>{r.project}</span>
+				<a href={href("runs")}>Runs</a> <span aria-hidden="true">/</span>{" "}
+				<a href={href("projects", r.project)}>{r.project}</a>
 			</nav>
 			<header className="run-head">
 				<div>
