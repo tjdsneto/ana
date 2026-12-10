@@ -50,6 +50,15 @@ def test_cron() -> None:
     last = weekly.last_at_or_before(at(2, "12:00"), at(-1, "00:00"))
     check(last == at(0, "09:00"), f"last match wrong: {last}")
     check(weekly.last_at_or_before(at(2, "12:00"), at(0, "09:00")) is None, "floor is not exclusive")
+    descriptions = {
+        "0 12 15 * mon": "At 12:00 on day 15 of the month or Monday",
+        "0 9 29 2 *": "At 09:00 on day 29 of the month in February",
+        "*/20 9-11 * 12 mon,wed": "At :00, :20, :40 past the hour during the hours starting at 09:00–11:00 on Monday, Wednesday in December",
+        "* * * * *": "Every minute",
+    }
+    for expr, expected in descriptions.items():
+        label = Cron(expr).description()
+        check(label == expected, f"wrong description for {expr}: {label}")
     for bad in ("* * * *", "61 * * * *", "*/0 * * * *", "*/no * * * *", "x * * * *"):
         try:
             Cron(bad)

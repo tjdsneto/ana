@@ -88,7 +88,7 @@ export function AgentsTable({ project, rows, refresh }: {
 							</td>
 							<td data-label="Runs when">
 								{a.triggerAssigned && <div>When a ready item is assigned to it{a.takesUnassigned && " or has no assignee"}</div>}
-								{a.schedule && <div title={a.schedule}>{a.scheduleLabel ?? a.schedule}</div>}
+								{a.schedule && <div title={a.schedule}>{a.scheduleLabel ?? "Scheduled"}</div>}
 								{!a.triggerAssigned && !a.schedule && <span className="muted">Only by hand</span>}
 							</td>
 							<td data-label="Engine">
