@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
 import { basename, join } from "node:path"
 
@@ -846,12 +847,72 @@ export interface IssueIndexEntry {
 	meta: Record<string, string>
 }
 
+export interface IssueDependency {
+	id: string
+	complete: boolean
+	status: string
+	title: string | null
+}
+
+export interface IssueLastRun {
+	agent: string
+	name: string
+	started: string | null
+	outcome: Outcome
+}
+
+export interface EnrichedIssue extends IssueIndexEntry {
+	project: string
+	blocked: boolean
+	dependencies: IssueDependency[]
+	parked: boolean
+	dispatchAfter: string | null
+	waitsOnTiago: boolean
+	inbox: string | null
+	oddAssignee: boolean
+	lastRun: IssueLastRun | null
+}
+
+export interface IssueRelated {
+	id: string
+	title: string | null
+	state: string | null
+	assignee: string | null
+	closed: boolean
+	closedAs: string | null
+	missing: boolean
+}
+
+export interface IssueDetailDependency extends IssueDependency {
+	state: string | null
+	assignee: string | null
+	closed: boolean
+	closedAs: string | null
+}
+
+export interface IssueShipMode {
+	effective: "ship" | "human"
+	source: "project" | "project-default" | "item"
+}
+
 export interface IssueDetail {
+	project: string
 	id: string
 	file: string
 	closed: boolean
 	meta: Record<string, string>
 	body: string
+	blocked: boolean
+	dependencies: IssueDetailDependency[]
+	blocks: IssueRelated[]
+	parent: IssueRelated | null
+	children: IssueRelated[]
+	parked: boolean
+	dispatchAfter: string | null
+	waitsOnTiago: boolean
+	inbox: string | null
+	oddAssignee: boolean
+	shipMode: IssueShipMode
 }
 
 export interface TextFile {
@@ -870,7 +931,7 @@ export interface ProjectDetail {
 	mistakesBytes: number | null
 	lessons: Lesson[]
 	openItems: OpenItem[]
-	issues: IssueIndexEntry[]
+	issues: EnrichedIssue[]
 	settingsFile: SettingsFile | null
 	memoryFiles: TextFile[]
 	memoryOmitted: number
@@ -1005,8 +1066,182 @@ export function readIssueIndex(project: Project): IssueIndexEntry[] {
 	return entries.sort(issueSort)
 }
 
+function localWallTimeMs(at: Date): number {
+	return Date.UTC(at.getFullYear(), at.getMonth(), at.getDate(), at.getHours(), at.getMinutes(), at.getSeconds(), at.getMilliseconds())
+}
+
+// Mirrors `autopilot_core.is_override_active` / `_dispatch_after_time`: timestamps without an offset
+// are host-local wall times, so callers in a UTC container pass Postgres's `localWallMs`.
+export function isTimestampFuture(raw: string | null | undefined, at = new Date(), localWallMs = localWallTimeMs(at)): boolean {
+	const text = (raw ?? "").trim()
+	if (!text) return false
+	if (/[zZ]|[+-]\d{2}:?\d{2}$/.test(text)) {
+		const t = Date.parse(text)
+		return Number.isFinite(t) && t > at.getTime()
+	}
+	const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?$/.exec(text)
+	if (!m) return false
+	const ms = Number((m[7] ?? "").padEnd(3, "0").slice(0, 3))
+	const wallMs = Date.UTC(
+		Number(m[1]),
+		Number(m[2]) - 1,
+		Number(m[3]),
+		Number(m[4] ?? 0),
+		Number(m[5] ?? 0),
+		Number(m[6] ?? 0),
+		ms,
+	)
+	return wallMs > localWallMs
+}
+
+// Same id-list parsing as agent-layer/scripts/ana_items.py (`id_list`): JSON array or comma-separated.
+export function parseIdList(value: string | undefined): string[] {
+	const raw = (value ?? "").trim()
+	if (!raw) return []
+	if (raw.startsWith("[") && raw.endsWith("]")) {
+		try {
+			const parsed = JSON.parse(raw) as unknown
+			if (Array.isArray(parsed)) {
+				return parsed.map((item) => String(item).trim()).filter(Boolean)
+			}
+		} catch {
+			// fall through to comma split
+		}
+	}
+	return raw
+		.split(",")
+		.map((part) => part.trim().replace(/^["']|["']$/g, ""))
+		.filter(Boolean)
+}
+
+// Mirrors agent-layer/scripts/ana_items.py (`unshipped_dependencies`): a dependency is complete only
+// when it exists, its state is `done`, and `closedAs` is `completed` (or omitted).
+export function resolveDependencies(meta: Record<string, string>, byId: Map<string, IssueIndexEntry>): IssueDependency[] {
+	const seen = new Set<string>()
+	const deps: IssueDependency[] = []
+	for (const depId of parseIdList(meta.dependsOn)) {
+		if (seen.has(depId)) continue
+		seen.add(depId)
+		const other = byId.get(depId)
+		if (!other) {
+			deps.push({ id: depId, complete: false, status: "missing", title: null })
+			continue
+		}
+		const state = other.meta.state ?? ""
+		const title = other.meta.title ?? null
+		if (state !== "done") {
+			deps.push({ id: depId, complete: false, status: "open", title })
+			continue
+		}
+		const closedAs = other.meta.closedAs || "completed"
+		if (closedAs !== "completed") {
+			deps.push({ id: depId, complete: false, status: closedAs, title })
+			continue
+		}
+		deps.push({ id: depId, complete: true, status: "completed", title })
+	}
+	return deps
+}
+
+export function enrichIssues(
+	projectName: string,
+	entries: IssueIndexEntry[],
+	options: { at?: Date; localWallMs?: number; lastRuns?: Map<string, IssueLastRun> } = {},
+): EnrichedIssue[] {
+	const at = options.at ?? new Date()
+	const localWallMs = options.localWallMs ?? localWallTimeMs(at)
+	const byId = new Map<string, IssueIndexEntry>()
+	for (const entry of entries) {
+		if (!byId.has(entry.id)) byId.set(entry.id, entry)
+	}
+	return entries.map((entry) => {
+		const meta = entry.meta
+		const state = meta.state ?? ""
+		const assignee = meta.assignee ?? ""
+		const dependencies = resolveDependencies(meta, byId)
+		const blocked = dependencies.some((d) => !d.complete)
+		const dispatchAfter = meta.dispatchAfter?.trim() || null
+		const parked = !entry.closed && isTimestampFuture(dispatchAfter, at, localWallMs)
+		const waitsOnTiago = !entry.closed && state === "ready" && assignee === "human"
+		const oddAssignee = !entry.closed && state === "backlog" && assignee === "human"
+		const inbox = meta.inbox?.trim() || null
+		const lastRun = options.lastRuns?.get(entry.id) ?? null
+		return {
+			...entry,
+			project: projectName,
+			blocked,
+			dependencies,
+			parked,
+			dispatchAfter,
+			waitsOnTiago,
+			inbox,
+			oddAssignee,
+			lastRun,
+		}
+	})
+}
+
+const SEVERITY_RANK: Record<string, number> = {
+	critical: 0,
+	high: 1,
+	medium: 2,
+	low: 3,
+}
+
+// Default sort: what waits on Tiago first, then severity, then priority, then id.
+export function compareIssues(a: EnrichedIssue, b: EnrichedIssue): number {
+	const tiagoDiff = (a.waitsOnTiago ? 0 : 1) - (b.waitsOnTiago ? 0 : 1)
+	if (tiagoDiff !== 0) return tiagoDiff
+	const closedDiff = (a.closed ? 1 : 0) - (b.closed ? 1 : 0)
+	if (closedDiff !== 0) return closedDiff
+	const sevA = SEVERITY_RANK[(a.meta.severity ?? "").toLowerCase()] ?? 4
+	const sevB = SEVERITY_RANK[(b.meta.severity ?? "").toLowerCase()] ?? 4
+	if (sevA !== sevB) return sevA - sevB
+	const rawPriA = Number(a.meta.priority)
+	const rawPriB = Number(b.meta.priority)
+	const priA = a.meta.priority && Number.isFinite(rawPriA) ? rawPriA : Number.POSITIVE_INFINITY
+	const priB = b.meta.priority && Number.isFinite(rawPriB) ? rawPriB : Number.POSITIVE_INFINITY
+	if (priA !== priB) return priA < priB ? -1 : 1
+	return a.id.localeCompare(b.id) || a.project.localeCompare(b.project)
+}
+
+function toRelated(id: string, entry: IssueIndexEntry | undefined): IssueRelated {
+	if (!entry) {
+		return { id, title: null, state: null, assignee: null, closed: false, closedAs: null, missing: true }
+	}
+	return {
+		id: entry.id,
+		title: entry.meta.title ?? null,
+		state: entry.meta.state ?? null,
+		assignee: entry.meta.assignee ?? null,
+		closed: entry.closed || entry.meta.state === "done",
+		closedAs: entry.meta.closedAs?.trim() || null,
+		missing: false,
+	}
+}
+
+function effectiveShipMode(project: Project, itemMode: string | undefined): IssueShipMode {
+	const settings = readSettingsFile(join(project.path, ".ana", "settings.json"))
+	const raw =
+		settings && settings.ok && settings.json && typeof settings.json === "object" && !Array.isArray(settings.json)
+			? (settings.json as Record<string, unknown>).shipMode
+			: undefined
+	const projectMode = typeof raw === "string" ? raw.trim() : ""
+	if (projectMode !== "ship") {
+		return { effective: "human", source: projectMode ? "project" : "project-default" }
+	}
+	if ((itemMode ?? "").trim() === "human") {
+		return { effective: "human", source: "item" }
+	}
+	return { effective: "ship", source: "project" }
+}
+
 // One issue by its four-digit id. Looks in the open folder, then closed/, then a closed-NNNN prefix.
-export function readIssueDetail(project: Project, id: string): IssueDetail | null {
+export function readIssueDetail(
+	project: Project,
+	id: string,
+	options: { at?: Date; localWallMs?: number } = {},
+): IssueDetail | null {
 	if (!ISSUE_ID_RE.test(id)) return null
 	const issues = join(project.path, ".ana", "issues")
 	const candidates: { file: string; path: string; closed: boolean }[] = []
@@ -1028,21 +1263,72 @@ export function readIssueDetail(project: Project, id: string): IssueDetail | nul
 	const text = readText(hit.path, DOC_LIMIT)
 	if (text === null) return null
 	const { meta, body } = parseFrontmatter(text)
+	const issueId = meta.id ?? id
 	const closed = hit.closed || meta.state === "done"
-	return { id: meta.id ?? id, file: hit.file, closed, meta, body }
+	const at = options.at ?? new Date()
+	const localWallMs = options.localWallMs ?? localWallTimeMs(at)
+	const index = readIssueIndex(project)
+	const byId = new Map<string, IssueIndexEntry>()
+	for (const entry of index) {
+		if (!byId.has(entry.id)) byId.set(entry.id, entry)
+	}
+	const dependencies: IssueDetailDependency[] = resolveDependencies(meta, byId).map((dep) => {
+		const other = byId.get(dep.id)
+		return {
+			...dep,
+			state: other?.meta.state ?? null,
+			assignee: other?.meta.assignee ?? null,
+			closed: other ? other.closed || other.meta.state === "done" : false,
+			closedAs: other?.meta.closedAs?.trim() || null,
+		}
+	})
+	const blocks = index
+		.filter((entry) => entry.id !== issueId && parseIdList(entry.meta.dependsOn).includes(issueId))
+		.map((entry) => toRelated(entry.id, entry))
+	const parentId = meta.parent?.trim()
+	const parent = parentId ? toRelated(parentId, byId.get(parentId)) : null
+	const children = index
+		.filter((entry) => entry.id !== issueId && entry.meta.parent?.trim() === issueId)
+		.map((entry) => toRelated(entry.id, entry))
+	const state = meta.state ?? ""
+	const assignee = meta.assignee ?? ""
+	const dispatchAfter = meta.dispatchAfter?.trim() || null
+	return {
+		project: project.name,
+		id: issueId,
+		file: hit.file,
+		closed,
+		meta,
+		body,
+		blocked: dependencies.some((d) => !d.complete),
+		dependencies,
+		blocks,
+		parent,
+		children,
+		parked: !closed && isTimestampFuture(dispatchAfter, at, localWallMs),
+		dispatchAfter,
+		waitsOnTiago: !closed && state === "ready" && assignee === "human",
+		inbox: meta.inbox?.trim() || null,
+		oddAssignee: !closed && state === "backlog" && assignee === "human",
+		shipMode: effectiveShipMode(project, meta.shipMode),
+	}
 }
 
 // A project's own documents, for its page: boundaries, learnings and mistakes as written, and its
 // issues (index only; open items stay as the short open subset for the facts strip).
-export function readProjectDetail(project: Project): ProjectDetail {
+export function readProjectDetail(
+	project: Project,
+	options: { at?: Date; localWallMs?: number; lastRuns?: Map<string, IssueLastRun> } = {},
+): ProjectDetail {
 	const ana = join(project.path, ".ana")
 	const boundaries = readText(join(ana, "boundaries.md"))
 	const store = readJson<{ mistakes?: { slug?: string; text?: string; count?: number; first_seen?: string; last_seen?: string }[] }>(join(ana, "mistakes.json"), {})
 	const mistakes = (store.mistakes ?? [])
 		.map((m) => ({ slug: m.slug ?? "", text: m.text ?? "", count: m.count ?? 1, firstSeen: m.first_seen ?? null, lastSeen: m.last_seen ?? null }))
 		.sort((a, b) => b.count - a.count || (b.lastSeen ?? "").localeCompare(a.lastSeen ?? ""))
-	const issues = readIssueIndex(project)
-	const openItems = issues
+	const rawIssues = readIssueIndex(project)
+	const issues = enrichIssues(project.name, rawIssues, options)
+	const openItems = rawIssues
 		.filter((item) => !item.closed && item.meta.state !== "done")
 		.map((item) => ({
 			id: item.id,
@@ -1132,4 +1418,190 @@ export function readProjectDetail(project: Project): ProjectDetail {
 		notesOmitted: notes.omitted,
 		extraFiles,
 	}
+}
+
+export type DriftState = "current" | "behind" | "local" | "both" | "unknown"
+
+const DRIFT_STATES = new Set<DriftState>(["current", "behind", "local", "both", "unknown"])
+
+export interface AgentTemplate {
+	name: string
+	description: string
+	meta: Record<string, string>
+	body: string
+	text: string
+	sha256: string
+}
+
+export interface ProjectAgentOrigin {
+	project: string
+	agent: string
+	agentText: string | null
+	hasTemplateJson: boolean
+	malformed: boolean
+	template: string | null
+	sha256: string | null
+	copied: string | null
+}
+
+export interface DriftEntry {
+	project: string
+	agent: string
+	template: string | null
+	copied: string | null
+	sha256: string | null
+	original: string | null
+	state: DriftState
+	templateChanged: boolean
+	localChanged: boolean
+	templateDiff: string | null
+	localDiff: string | null
+	error: string | null
+	checkedAt: string | null
+}
+
+export interface ProjectDriftCheck {
+	project: string
+	error: string | null
+	checkedAt: string | null
+}
+
+export function renderTemplate(text: string, project: string): string {
+	return text.replace(/\$\$|\$\{project\}|\$project(?![A-Za-z0-9_])/g, (m) => (m === "$$" ? "$" : project))
+}
+
+export function readTemplates(templatesDir: string): AgentTemplate[] {
+	let entries: string[] = []
+	try {
+		entries = readdirSync(templatesDir).sort()
+	} catch {
+		return []
+	}
+	const out: AgentTemplate[] = []
+	for (const name of entries) {
+		if (!AGENT_NAME_RE.test(name)) continue
+		const path = join(templatesDir, name, "agent.md")
+		if (!existsSync(path)) continue
+		let text: string
+		try {
+			text = readFileSync(path, "utf8")
+		} catch {
+			continue
+		}
+		const { meta, body } = parseFrontmatter(text)
+		const sha256 = createHash("sha256").update(text, "utf8").digest("hex")
+		out.push({
+			name,
+			description: meta.description ?? "",
+			meta,
+			body,
+			text,
+			sha256,
+		})
+	}
+	return out
+}
+
+export function readProjectAgentOrigins(project: Project): ProjectAgentOrigin[] {
+	const dir = join(project.path, ".ana", "agents")
+	let entries: string[] = []
+	try {
+		entries = readdirSync(dir).sort()
+	} catch {
+		return []
+	}
+	const out: ProjectAgentOrigin[] = []
+	for (const entry of entries) {
+		if (!AGENT_NAME_RE.test(entry)) continue
+		const folder = join(dir, entry)
+		const agentPath = join(folder, "agent.md")
+		const olderPath = join(folder, `${entry}.md`)
+		const originPath = join(folder, "template.json")
+		const hasAgent = existsSync(agentPath) || existsSync(olderPath)
+		const hasTemplateJson = existsSync(originPath)
+		if (!hasAgent && !hasTemplateJson) continue
+		let agentText: string | null = null
+		try {
+			if (existsSync(agentPath)) agentText = readFileSync(agentPath, "utf8")
+		} catch {
+			agentText = null
+		}
+		if (!hasTemplateJson) {
+			out.push({
+				project: project.name,
+				agent: entry,
+				agentText,
+				hasTemplateJson: false,
+				malformed: false,
+				template: null,
+				sha256: null,
+				copied: null,
+			})
+			continue
+		}
+		let parsed: unknown = null
+		let malformed = false
+		try {
+			parsed = JSON.parse(readFileSync(originPath, "utf8"))
+		} catch {
+			malformed = true
+		}
+		const obj = isRecord(parsed) ? parsed : null
+		const template = obj && typeof obj.template === "string" && obj.template ? obj.template : null
+		const sha256 = obj && typeof obj.sha256 === "string" && obj.sha256 ? obj.sha256 : null
+		const copied = obj && typeof obj.copied === "string" && obj.copied ? obj.copied : null
+		if (!obj || !template || !sha256) malformed = true
+		out.push({
+			project: project.name,
+			agent: entry,
+			agentText,
+			hasTemplateJson: true,
+			malformed,
+			template,
+			sha256,
+			copied,
+		})
+	}
+	return out
+}
+
+export function readDriftFile(path: string): { checks: ProjectDriftCheck[]; entries: DriftEntry[] } | null {
+	let raw: unknown
+	try {
+		raw = JSON.parse(readFileSync(path, "utf8"))
+	} catch {
+		return null
+	}
+	if (!isRecord(raw) || !isRecord(raw.projects)) return null
+	const topCheckedAt = typeof raw.checkedAt === "string" ? raw.checkedAt : null
+	const checks: ProjectDriftCheck[] = []
+	const entries: DriftEntry[] = []
+	for (const [project, val] of Object.entries(raw.projects)) {
+		if (!isRecord(val)) continue
+		const checkedAt = typeof val.checkedAt === "string" ? val.checkedAt : topCheckedAt
+		const projectError = typeof val.error === "string" && val.error ? val.error : null
+		checks.push({ project, error: projectError, checkedAt })
+		if (!Array.isArray(val.agents)) continue
+		for (const item of val.agents) {
+			if (!isRecord(item) || typeof item.agent !== "string" || !item.agent) continue
+			const rawState = typeof item.state === "string" ? item.state : "unknown"
+			const state: DriftState = DRIFT_STATES.has(rawState as DriftState) ? (rawState as DriftState) : "unknown"
+			entries.push({
+				project,
+				agent: item.agent,
+				template: typeof item.template === "string" && item.template ? item.template : null,
+				copied: typeof item.copied === "string" && item.copied ? item.copied : null,
+				sha256: typeof item.sha256 === "string" && item.sha256 ? item.sha256 : null,
+				original: typeof item.original === "string" && item.original ? item.original : null,
+				state,
+				templateChanged: Boolean(item.templateChanged),
+				localChanged: Boolean(item.localChanged),
+				templateDiff: typeof item.templateDiff === "string" ? item.templateDiff : null,
+				localDiff: typeof item.localDiff === "string" ? item.localDiff : null,
+				error: typeof item.error === "string" && item.error ? item.error : null,
+				checkedAt,
+			})
+		}
+	}
+	return { checks, entries }
 }

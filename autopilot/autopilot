@@ -48,7 +48,9 @@ def cmd_status(args, config, state) -> int:
         settings = core.project_settings(root)
         if not settings.get("enabled"):
             continue
-        print(f"project {project}: enabled, maxAgents {settings.get('maxAgents', 1)}")
+        cap, lower = core.project_caps(settings)
+        contended = f" ({lower} while another project waits)" if lower < cap else ""
+        print(f"project {project}: enabled, maxAgents {cap}{contended}")
         for agent in core.load_agents(project, root):
             if agent.problems:
                 print(f"  {agent.name}: BROKEN {'; '.join(agent.problems)}")
@@ -70,7 +72,8 @@ def print_decisions(decisions) -> None:
 
 
 def cmd_tick(args, config, state) -> int:
-    decisions = core.tick(config, state, args.registry, datetime.now(), dry_run=args.dry_run)
+    drift_out = None if core.drift_path(config) else args.state.parent / "drift.json"
+    decisions = core.tick(config, state, args.registry, datetime.now(), dry_run=args.dry_run, drift_out=drift_out)
     print_decisions(decisions)
     if not args.dry_run:
         core.save_json(args.state, state)
@@ -98,7 +101,8 @@ def cmd_daemon(args, config, state) -> int:
         try:
             config = core.load_json(args.config, {})
             state = core.load_json(args.state, core.empty_state())
-            decisions = core.tick(config, state, args.registry, datetime.now())
+            drift_out = None if core.drift_path(config) else args.state.parent / "drift.json"
+            decisions = core.tick(config, state, args.registry, datetime.now(), drift_out=drift_out)
             core.save_json(args.state, state)
             for d in decisions:
                 if d.action != "wait":

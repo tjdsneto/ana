@@ -1,12 +1,15 @@
 import DOMPurify from "dompurify"
 import { marked } from "marked"
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react"
-import { get, type Outcome } from "./api"
+import { get, query, type Outcome } from "./api"
 
-// ---------- routing: #/now, #/runs/…, #/agents, #/projects/:name/:section, #/projects/:name/issues/:id, #/log ----------
+// ---------- routing: #/now, #/issues, #/issues/:project/:id, #/runs/…, #/agents, #/projects/:name/:section, #/log ----------
 
 export function useRoute(): string[] {
-	const read = (): string[] => (window.location.hash.replace(/^#\/?/, "") || "now").split("/").map((s) => decodeURIComponent(s.split("?")[0] ?? ""))
+	const read = (): string[] => {
+		const pathOnly = (window.location.hash.replace(/^#\/?/, "").split("?")[0] ?? "") || "now"
+		return pathOnly.split("/").map((s) => decodeURIComponent(s))
+	}
 	const [route, setRoute] = useState(read)
 	useEffect(() => {
 		const onChange = (): void => setRoute(read())
@@ -16,7 +19,65 @@ export function useRoute(): string[] {
 	return route
 }
 
+export function readHashQuery(hash = typeof window !== "undefined" ? window.location.hash : ""): URLSearchParams {
+	const qIndex = hash.indexOf("?")
+	return new URLSearchParams(qIndex === -1 ? "" : hash.slice(qIndex + 1))
+}
+
+export function formatHashWithQuery(hash: string, params: URLSearchParams): string {
+	const base = hash.split("?")[0] || "#/now"
+	const query = params.toString()
+	return query ? `${base}?${query}` : base
+}
+
+export function replaceHashQuery(params: URLSearchParams): void {
+	if (typeof window === "undefined") return
+	const next = formatHashWithQuery(window.location.hash || "#/now", params)
+	if (window.location.hash !== next) {
+		window.history.replaceState(null, "", next)
+	}
+}
+
 export const href = (...parts: string[]): string => `#/${parts.map(encodeURIComponent).join("/")}`
+
+export const hrefQuery = (parts: string[], params: Record<string, string | undefined>): string => `${href(...parts)}${query(params)}`
+
+export function readHashSearch(hash: string = typeof window === "undefined" ? "" : window.location.hash): URLSearchParams {
+	const idx = hash.indexOf("?")
+	return new URLSearchParams(idx === -1 ? "" : hash.slice(idx + 1))
+}
+
+export function formatHashWithParams(
+	defaultRoute: string,
+	params: Record<string, string | undefined>,
+	currentHash: string = typeof window === "undefined" ? "" : window.location.hash,
+): string {
+	const raw = currentHash.replace(/^#\/?/, "")
+	const qIdx = raw.indexOf("?")
+	const path = (qIdx === -1 ? raw : raw.slice(0, qIdx)) || defaultRoute
+	return `#/${path}${query(params)}`
+}
+
+export function useHashQuery(defaultRoute: string): [URLSearchParams, (params: Record<string, string | undefined>) => void] {
+	const [search, setSearch] = useState(() => readHashSearch())
+	useEffect(() => {
+		const onHash = (): void => setSearch(readHashSearch())
+		window.addEventListener("hashchange", onHash)
+		window.addEventListener("popstate", onHash)
+		return () => {
+			window.removeEventListener("hashchange", onHash)
+			window.removeEventListener("popstate", onHash)
+		}
+	}, [])
+	const update = (params: Record<string, string | undefined>): void => {
+		const nextHash = formatHashWithParams(defaultRoute, params)
+		if (window.location.hash !== nextHash) {
+			window.history.replaceState(null, "", nextHash)
+		}
+		setSearch(readHashSearch(nextHash))
+	}
+	return [search, update]
+}
 
 // ---------- live updates: the server says "changed", every open view refetches ----------
 
@@ -60,13 +121,20 @@ export interface Loaded<T> {
 	loading: boolean
 }
 
+export function selectLoaded<T>(state: Loaded<T> & { path: string | null }, path: string | null): Loaded<T> {
+	return state.path === path ? state : { data: null, error: null, loading: Boolean(path) }
+}
+
 // Fetch `path`, again whenever it changes or the server announces a change. Keeps showing the last
 // data while a refetch is in flight, so live updates never flash an empty screen.
 export function useData<T>(path: string | null): Loaded<T> {
 	const { version } = useLive()
-	const [state, setState] = useState<Loaded<T> & { path: string | null }>({ data: null, error: null, loading: true, path })
+	const [state, setState] = useState<Loaded<T> & { path: string | null }>({ data: null, error: null, loading: Boolean(path), path })
 	useEffect(() => {
-		if (!path) return
+		if (!path) {
+			setState({ data: null, error: null, loading: false, path: null })
+			return
+		}
 		let current = true
 		setState((s) => (s.path === path ? { ...s, loading: true } : { data: null, error: null, loading: true, path }))
 		get<T>(path).then(
@@ -77,7 +145,7 @@ export function useData<T>(path: string | null): Loaded<T> {
 			current = false
 		}
 	}, [path, version])
-	return state
+	return selectLoaded(state, path)
 }
 
 // ---------- formatting ----------

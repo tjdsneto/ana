@@ -123,4 +123,43 @@ describe.skipIf(!url)("ingestOnce", () => {
 			{ name: "20261209-102000-reviewer", cause: "exit 1, ended with no output", items: ["0067"] },
 		])
 	})
+
+	it("ingests drift.json and removes stale rows on update", async () => {
+		const root = mkdtempSync(join(tmpdir(), "ana-drift-"))
+		const registry = join(root, "registry.json")
+		writeFileSync(registry, JSON.stringify({ projects: [] }))
+		const log = join(root, "dispatch.jsonl")
+		writeFileSync(log, "")
+		const driftFile = join(root, "drift.json")
+		writeFileSync(driftFile, JSON.stringify({
+			checkedAt: "2026-12-10T00:00:00",
+			projects: {
+				proj: {
+					checkedAt: "2026-12-10T00:00:00",
+					agents: [
+						{ agent: "worker", template: "worker", copied: "2026-12-01", sha256: "abc", original: "commit 1", state: "behind", templateChanged: true, localChanged: false, templateDiff: "+new", localDiff: null, error: null },
+						{ agent: "reviewer", template: "reviewer", copied: "2026-12-01", sha256: "def", original: "the current template", state: "current", templateChanged: false, localChanged: false, templateDiff: null, localDiff: null, error: null },
+					],
+				},
+			},
+		}))
+
+		expect(await ingestOnce(db, log, registry, false, driftFile)).toBe(true)
+		expect(await ingestOnce(db, log, registry, false, driftFile)).toBe(false)
+
+		writeFileSync(driftFile, JSON.stringify({
+			checkedAt: "2026-12-10T00:01:00",
+			projects: {
+				proj: {
+					checkedAt: "2026-12-10T00:01:00",
+					agents: [
+						{ agent: "worker", template: "worker", copied: "2026-12-01", sha256: "abc", original: "commit 1", state: "both", templateChanged: true, localChanged: true, templateDiff: "+new", localDiff: "+edit", error: null },
+					],
+				},
+			},
+		}))
+		expect(await ingestOnce(db, log, registry, false, driftFile)).toBe(true)
+		const rows = (await db.query("SELECT agent, state, local_diff FROM agent_drift ORDER BY agent")).rows
+		expect(rows).toEqual([{ agent: "worker", state: "both", local_diff: "+edit" }])
+	})
 })

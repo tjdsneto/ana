@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { closeSync, openSync, readSync, statSync } from "node:fs"
 import { notify, type Db } from "./db.js"
-import { listRunNames, readRegistry, readRun, type Project, type RunRecord } from "./files.js"
+import { listRunNames, readDriftFile, readRegistry, readRun, type Project, type RunRecord } from "./files.js"
 
 // Keeps Postgres in step with the files the daemon writes: the dispatch log (append-only lines) and
 // each project's run folders. The files stay the source of truth; the tables are what the app queries.
@@ -127,9 +127,85 @@ export async function scanRuns(db: Db, projects: Project[]): Promise<number> {
 	return changed
 }
 
-// One pass: the log, then the runs it named, then (when asked) every run folder. Notifies listeners
-// once when anything changed.
-export async function ingestOnce(db: Db, logPath: string, registryPath: string, fullScan: boolean): Promise<boolean> {
+// Sync `agent_drift` and `project_drift_checks` with `autopilot/state/drift.json`. Returns rows changed.
+export async function ingestDrift(db: Db, driftPath: string): Promise<number> {
+	const data = readDriftFile(driftPath)
+	if (data === null) return 0
+	let changed = 0
+	for (const c of data.checks) {
+		const res = await db.query(
+			`INSERT INTO project_drift_checks (project, error, checked_at)
+			 VALUES ($1, $2, $3)
+			 ON CONFLICT (project) DO UPDATE SET
+				error = EXCLUDED.error,
+				checked_at = EXCLUDED.checked_at
+			 WHERE (project_drift_checks.error, project_drift_checks.checked_at)
+				IS DISTINCT FROM (EXCLUDED.error, EXCLUDED.checked_at)`,
+			[c.project, c.error, c.checkedAt],
+		)
+		changed += res.rowCount ?? 0
+	}
+	const checkNames = data.checks.map((c) => c.project)
+	const delChecks = checkNames.length > 0
+		? await db.query("DELETE FROM project_drift_checks WHERE project != ALL($1::text[])", [checkNames])
+		: await db.query("DELETE FROM project_drift_checks")
+	changed += delChecks.rowCount ?? 0
+
+	for (const e of data.entries) {
+		const res = await db.query(
+			`INSERT INTO agent_drift (project, agent, template, copied, sha256, original, state, template_changed, local_changed, template_diff, local_diff, error, checked_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+			 ON CONFLICT (project, agent) DO UPDATE SET
+				template = EXCLUDED.template,
+				copied = EXCLUDED.copied,
+				sha256 = EXCLUDED.sha256,
+				original = EXCLUDED.original,
+				state = EXCLUDED.state,
+				template_changed = EXCLUDED.template_changed,
+				local_changed = EXCLUDED.local_changed,
+				template_diff = EXCLUDED.template_diff,
+				local_diff = EXCLUDED.local_diff,
+				error = EXCLUDED.error,
+				checked_at = EXCLUDED.checked_at
+			 WHERE (agent_drift.template, agent_drift.copied, agent_drift.sha256, agent_drift.original, agent_drift.state,
+					agent_drift.template_changed, agent_drift.local_changed, agent_drift.template_diff, agent_drift.local_diff,
+					agent_drift.error, agent_drift.checked_at)
+				IS DISTINCT FROM (EXCLUDED.template, EXCLUDED.copied, EXCLUDED.sha256, EXCLUDED.original, EXCLUDED.state,
+					EXCLUDED.template_changed, EXCLUDED.local_changed, EXCLUDED.template_diff, EXCLUDED.local_diff,
+					EXCLUDED.error, EXCLUDED.checked_at)`,
+			[
+				e.project, e.agent, e.template, e.copied, e.sha256, e.original, e.state,
+				e.templateChanged, e.localChanged, e.templateDiff, e.localDiff, e.error, e.checkedAt,
+			],
+		)
+		changed += res.rowCount ?? 0
+	}
+	if (data.entries.length > 0) {
+		const delEntries = await db.query(
+			`DELETE FROM agent_drift
+			 WHERE NOT EXISTS (
+				SELECT 1 FROM unnest($1::text[], $2::text[]) AS keep(project, agent)
+				WHERE keep.project = agent_drift.project AND keep.agent = agent_drift.agent
+			 )`,
+			[data.entries.map((e) => e.project), data.entries.map((e) => e.agent)],
+		)
+		changed += delEntries.rowCount ?? 0
+	} else {
+		const delEntries = await db.query("DELETE FROM agent_drift")
+		changed += delEntries.rowCount ?? 0
+	}
+	return changed
+}
+
+// One pass: the log, then the runs it named, then (when asked) every run folder, then drift
+// observations. Notifies listeners once when anything changed.
+export async function ingestOnce(
+	db: Db,
+	logPath: string,
+	registryPath: string,
+	fullScan: boolean,
+	driftPath?: string,
+): Promise<boolean> {
 	const projects = readRegistry(registryPath)
 	const { inserted, runDirs } = await ingestLog(db, logPath)
 	let changed = inserted
@@ -139,6 +215,7 @@ export async function ingestOnce(db: Db, logPath: string, registryPath: string, 
 		if (run && (await upsertRun(db, run))) changed++
 	}
 	if (fullScan) changed += await scanRuns(db, projects)
+	if (driftPath) changed += await ingestDrift(db, driftPath)
 	if (changed > 0) await notify(db, "changed")
 	return changed > 0
 }

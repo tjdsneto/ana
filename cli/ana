@@ -7,12 +7,14 @@
   ana issue new … --parent <id> [--assignee worker]           file a part; the parent becomes `split`
   ana issue close <id>                                        close it; a split whose parts are all done closes too
   ana agent templates | ana agent add <name>                  list templates; copy one into this project, off
-  ana agent drift <name> [--project P]                        read-only: template changes since the copy, and local edits
+  ana agent drift [<name> | --all] [--project P] [--json]    read-only: template changes since the copy, and local edits
   ana agent caught-up <name>                                  mark the copy caught up to its current template
   ana agent export <name> --baseline F [--select 1,3]         read-only: list the copy's changes; print chosen ones as a template patch
   ana agent set <name> <key> <value>                          set one frontmatter key on that agent's file
   ana issue take <id>                                         start on a ready item (in-progress, yours)
   ana issue start <id>                                        interactive session: start on any open item now
+  ana issue ready <id> [--assignee worker]                    move a backlog item to ready, waiting for assignee
+  ana issue backlog <id>                                      move a ready (or stale in-progress) item to backlog
   ana issue working <id>                                      record the issue this run is on, without taking it
   ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…]   hand it on; human needs the question's id
   ana issue review <id>                                       send an item you hold to review (assignee reviewer)
@@ -238,6 +240,18 @@ def cmd_verdict(args) -> int:
     return 0
 
 
+def cmd_ready(args) -> int:
+    meta = ana_items.ready(issues_dir(args.dir), args.id, assignee=args.assignee)
+    print(f"{meta['id']} ready, waiting for {meta['assignee']}")
+    return 0
+
+
+def cmd_backlog(args) -> int:
+    meta = ana_items.backlog(issues_dir(args.dir), args.id)
+    print(f"{meta['id']} moved to backlog")
+    return 0
+
+
 def cmd_approve(args) -> int:
     meta = ana_items.approve(issues_dir(args.dir), args.id)
     print(f"{meta['id']} approved {meta['approved']} by {meta['approvedBy']}; state {meta['state']}, waiting for {meta['assignee']}")
@@ -405,51 +419,160 @@ def _diff(before: str, after: str, before_name: str, after_name: str) -> str:
     return text or "none\n"
 
 
-def cmd_agent_drift(args) -> int:
-    """Read-only: what changed in an agent's template since the project copied it, next to the project's own edits."""
+def _agent_drift_entry(
+    root: Path,
+    agent_name: str,
+    templates: Path,
+    project: str,
+    committed_cache: dict[Path, list[tuple[str, str]]] | None = None,
+) -> dict:
+    """Compute three-way template drift for one installed agent without modifying anything."""
     import hashlib
     from string import Template
 
-    root = project_root(args.dir)
-    folder = root / ".ana" / "agents" / args.name
+    def err_entry(
+        message: str,
+        *,
+        template: str | None = None,
+        copied: str | None = None,
+        sha256: str | None = None,
+    ) -> dict:
+        return {
+            "project": project,
+            "agent": agent_name,
+            "template": template,
+            "copied": copied,
+            "sha256": sha256,
+            "original": None,
+            "state": "unknown",
+            "templateChanged": False,
+            "localChanged": False,
+            "templateDiff": None,
+            "localDiff": None,
+            "error": message,
+        }
+
+    folder = root / ".ana" / "agents" / agent_name
     copy = folder / "agent.md"
     if not copy.is_file():
-        raise ana_items.ItemError(f"{copy} does not exist")
+        return err_entry(f"{copy} does not exist")
     origin_file = folder / "template.json"
     if not origin_file.is_file():
-        raise ana_items.ItemError(
-            f"{args.name} has no template.json, so where its copy started is not recorded (it may predate the templates); "
-            "no baseline is guessed, so no drift is shown")
+        return err_entry(
+            f"{agent_name} has no template.json, so where its copy started is not recorded (it may predate the templates); "
+            "no baseline is guessed, so no drift is shown"
+        )
     try:
         origin = json.loads(origin_file.read_text())
         name, digest = origin["template"], origin["sha256"]
+        if not isinstance(name, str) or not name or not isinstance(digest, str) or not digest:
+            raise ValueError("empty template or sha256")
     except (ValueError, KeyError, TypeError):
-        raise ana_items.ItemError(f"{origin_file} does not name a template and its sha256; no baseline is guessed")
-    templates = args.templates or TEMPLATES
+        return err_entry(f"{origin_file} does not name a template and its sha256; no baseline is guessed")
+    copied = origin.get("copied") if isinstance(origin.get("copied"), str) else None
     source = templates / name / "agent.md"
     original = None
-    for label, text in _template_versions(source):
-        if hashlib.sha256(text.encode()).hexdigest() == digest:
-            original = (label, text)
-            break
+    if source.is_file():
+        current_text = source.read_text()
+        if hashlib.sha256(current_text.encode()).hexdigest() == digest:
+            original = ("the current template", current_text)
     if original is None:
-        raise ana_items.ItemError(
-            f"no version of template {name!r} ({source}, now or in its git history) has the sha256 {digest} that "
-            f"{origin_file} recorded; the original is unknown, so no baseline is guessed and no drift is shown")
+        if committed_cache is not None:
+            history = committed_cache.get(source)
+            if history is None:
+                history = list(_committed_template_versions(source))
+                committed_cache[source] = history
+        else:
+            history = _committed_template_versions(source)
+        for label, text in history:
+            if hashlib.sha256(text.encode()).hexdigest() == digest:
+                original = (label, text)
+                break
     if not source.is_file():
-        raise ana_items.ItemError(f"template {name!r} no longer exists at {source}")
-    project = args.project or root.name
+        return err_entry(f"template {name!r} no longer exists at {source}", template=name, copied=copied, sha256=digest)
+    if original is None:
+        return err_entry(
+            f"no version of template {name!r} ({source}, now or in its git history) has the sha256 {digest} that "
+            f"{origin_file} recorded; the original is unknown, so no baseline is guessed and no drift is shown",
+            template=name,
+            copied=copied,
+            sha256=digest,
+        )
 
     def render(text: str) -> str:
         return Template(text).safe_substitute(project=project)
 
     base = render(original[1])
-    print(f"{args.name}: template {name}, copied {origin.get('copied', 'on an unrecorded date')}; "
-          f"original is {original[0]}, rendered for {project}")
+    template_diff = _diff(base, render(source.read_text()), f"template {name} (original)", f"template {name} (current)")
+    local_diff = _diff(base, copy.read_text(), f"template {name} (original)", f"{agent_name} (project copy)")
+    template_changed = template_diff != "none\n"
+    local_changed = local_diff != "none\n"
+    if template_changed and local_changed:
+        state = "both"
+    elif template_changed:
+        state = "behind"
+    elif local_changed:
+        state = "local"
+    else:
+        state = "current"
+    return {
+        "project": project,
+        "agent": agent_name,
+        "template": name,
+        "copied": copied,
+        "sha256": digest,
+        "original": original[0],
+        "state": state,
+        "templateChanged": template_changed,
+        "localChanged": local_changed,
+        "templateDiff": template_diff if template_changed else None,
+        "localDiff": local_diff if local_changed else None,
+        "error": None,
+    }
+
+
+def cmd_agent_drift(args) -> int:
+    """Read-only: what changed in an agent's template since the project copied it, next to the project's own edits."""
+    if args.all and args.name:
+        raise ana_items.ItemError("pass an agent name or --all, not both")
+    if not args.all and not args.name:
+        raise ana_items.ItemError("name an agent, or pass --all")
+
+    root = project_root(args.dir)
+    templates = args.templates or TEMPLATES
+    project = args.project or root.name
+
+    if args.all:
+        agents_dir = root / ".ana" / "agents"
+        names = []
+        if agents_dir.is_dir():
+            for p in sorted(agents_dir.iterdir()):
+                if p.is_dir() and ((p / "agent.md").is_file() or (p / "template.json").is_file() or (p / f"{p.name}.md").is_file()):
+                    names.append(p.name)
+        cache: dict[Path, list[tuple[str, str]]] = {}
+        entries = [_agent_drift_entry(root, n, templates, project, cache) for n in names]
+        if args.json:
+            print(json.dumps({"project": project, "root": str(root), "agents": entries}, indent=2))
+            return 0
+        for e in entries:
+            if e["error"]:
+                print(f"{e['agent']}: unknown ({e['error']})")
+            else:
+                print(f"{e['agent']}: {e['state']} (template {e['template']}, copied {e['copied'] or 'unrecorded'})")
+        return 0
+
+    entry = _agent_drift_entry(root, args.name, templates, project)
+    if args.json:
+        print(json.dumps(entry, indent=2))
+        return 0
+    if entry["error"]:
+        raise ana_items.ItemError(entry["error"])
+    print(f"{entry['agent']}: template {entry['template']}, copied {entry['copied'] or 'on an unrecorded date'}; "
+          f"original is {entry['original']}, rendered for {project}")
     print("\n== Template changes since the copy (original template -> current template)")
-    print(_diff(base, render(source.read_text()), f"template {name} (original)", f"template {name} (current)"), end="")
+    print(entry["templateDiff"] or "none\n", end="")
     print("\n== Project edits (original template -> project copy)")
-    print(_diff(base, copy.read_text(), f"template {name} (original)", f"{args.name} (project copy)"), end="")
+    print(entry["localDiff"] or "none\n", end="")
     return 0
 
 
@@ -1012,10 +1135,10 @@ def _validate_settings(root: Path, problems: list) -> None:
     if not isinstance(auto, dict):
         problems.append({"area": "settings", "ref": "autopilot", "message": "autopilot is not an object"})
         return
-    if "maxAgents" in auto and not (isinstance(auto["maxAgents"], int) and not isinstance(auto["maxAgents"], bool)
-                                    and auto["maxAgents"] >= 0):
-        problems.append({"area": "settings", "ref": "autopilot.maxAgents",
-                         "message": f"not a non-negative integer: {auto['maxAgents']!r}"})
+    for key in ("maxAgents", "maxAgentsWhenContended"):
+        if key in auto and not (isinstance(auto[key], int) and not isinstance(auto[key], bool) and auto[key] >= 0):
+            problems.append({"area": "settings", "ref": f"autopilot.{key}",
+                             "message": f"not a non-negative integer: {auto[key]!r}"})
     if "engines" in auto and not (isinstance(auto["engines"], list)
                                   and all(isinstance(e, str) for e in auto["engines"])):
         problems.append({"area": "settings", "ref": "autopilot.engines", "message": "not a list of strings"})
@@ -1194,6 +1317,15 @@ def main() -> int:
     p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_verdict)
+    p = issue.add_parser("ready", help="move a backlog item to ready, waiting for assignee (default: worker)")
+    p.add_argument("id")
+    p.add_argument("--assignee", default=ana_items.WORKER, help="who it waits for (default: worker)")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_ready)
+    p = issue.add_parser("backlog", help="move a ready (or stale in-progress) item back to backlog")
+    p.add_argument("id")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_backlog)
     p = issue.add_parser("approve", help="Tiago approves a passed item: approvedBy human, ready for the shipper")
     p.add_argument("id")
     p.add_argument("--dir", type=Path)
@@ -1233,7 +1365,9 @@ def main() -> int:
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
     p.set_defaults(handler=cmd_agent_add)
     p = agent.add_parser("drift", help="read-only: template changes since the copy, next to the project's edits")
-    p.add_argument("name")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--all", action="store_true", help="check every installed agent in this project")
+    p.add_argument("--json", action="store_true", help="print JSON output")
     p.add_argument("--project", help="the name the copy was rendered with (default: the project folder's name)")
     p.add_argument("--templates", type=Path, help="the templates folder (default: this repo's)")
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")

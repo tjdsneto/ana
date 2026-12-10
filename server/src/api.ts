@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http"
 import type { Config } from "./config.js"
 import type { Db } from "./db.js"
 import { notify } from "./db.js"
-import { AGENT_NAME_RE, ISSUE_ID_RE, markLooked, projectEnabled, readAgentDetail, readAgents, readIssueDetail, readJson, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRunDetail, resolveRunDir, RUN_NAME_RE } from "./files.js"
+import { AGENT_NAME_RE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, markLooked, type Outcome, projectEnabled, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE } from "./files.js"
 
 // The read API, plus one write: marking a run looked at. That write records the same `looked` file as
 // `ana runs look`, under a registered project's run folder. Other levers stay on the CLI.
@@ -52,15 +52,17 @@ function parseLocalNow(text: string): { wallMs: number; weekday: number; minute:
 function isOverrideActive(override: DaemonState["override"], at: Date, localWallMs: number): boolean {
 	if (!override?.intensity) return false
 	if (override.until == null) return true
-	if (/[zZ]|[+-]\d{2}:?\d{2}$/.test(override.until)) {
-		const t = Date.parse(override.until)
-		return Number.isFinite(t) && t > at.getTime()
-	}
-	const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?$/.exec(override.until)
-	if (!m) return false
-	const ms = Number((m[7] ?? "").padEnd(3, "0").slice(0, 3))
-	const untilWallMs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] ?? 0), ms)
-	return untilWallMs > localWallMs
+	return isTimestampFuture(override.until, at, localWallMs)
+}
+
+async function localNow(db: Db, at: Date): Promise<{ wallMs: number; weekday: number; minute: number }> {
+	const row = (
+		await db.query<{ local_now: string }>(
+			"SELECT to_char($1::timestamptz, 'YYYY MM DD HH24 MI SS MS ID') AS local_now",
+			[at],
+		)
+	).rows[0]!
+	return parseLocalNow(row.local_now)
 }
 
 function parseDays(spec: string): Set<number> {
@@ -237,9 +239,11 @@ export async function runs(db: Db, url: URL): Promise<Json> {
 		args.push(value)
 		where.push(`${column} = $${args.length}`)
 	}
-	args.push(limitOf(url, 100, 500))
-	const sql = `SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at
-		FROM runs ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY started DESC NULLS LAST, name DESC LIMIT $${args.length}`
+	const rawOffset = Number(url.searchParams.get("offset") ?? 0)
+	const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0
+	args.push(limitOf(url, 100, 500), offset)
+	const sql = `SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at, items
+		FROM runs ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY started DESC NULLS LAST, name DESC, run_dir DESC LIMIT $${args.length - 1} OFFSET $${args.length}`
 	return (await db.query(sql, args)).rows
 }
 
@@ -273,6 +277,245 @@ export async function agents(config: Config, db: Db): Promise<Json> {
 	)
 }
 
+export interface TemplateCopyView {
+	project: string
+	agent: string
+	copied: string | null
+	sha256: string | null
+	original: string | null
+	state: DriftState
+	templateChanged: boolean
+	localChanged: boolean
+	templateDiff: string | null
+	localDiff: string | null
+	error: string | null
+	checkedAt: string | null
+}
+
+export interface TemplateView {
+	name: string
+	description: string
+	meta: Record<string, string>
+	body: string
+	text: string
+	sha256: string
+	missing: boolean
+	copies: TemplateCopyView[]
+}
+
+export interface UntrackedAgentView {
+	project: string
+	agent: string
+	reason: string
+}
+
+interface DriftRow {
+	project: string
+	agent: string
+	template: string | null
+	copied: string | null
+	sha256: string | null
+	original: string | null
+	state: DriftState
+	template_changed: boolean
+	local_changed: boolean
+	template_diff: string | null
+	local_diff: string | null
+	error: string | null
+	checked_at: Date | null
+}
+
+interface DriftCheckRow {
+	project: string
+	error: string | null
+	checked_at: Date | null
+}
+
+export async function templates(config: Config, db: Db): Promise<Json> {
+	const tpls = readTemplates(config.templatesDir)
+	const tplByName = new Map(tpls.map((t) => [t.name, t]))
+	const projectsList = readRegistry(config.registry)
+
+	const driftRows = (await db.query<DriftRow>(
+		`SELECT project, agent, template, copied, sha256, original, state, template_changed, local_changed, template_diff, local_diff, error, checked_at
+		 FROM agent_drift`,
+	)).rows
+	const driftMap = new Map<string, DriftEntry>(
+		driftRows.map((r) => [
+			`${r.project}\u0000${r.agent}`,
+			{
+				project: r.project,
+				agent: r.agent,
+				template: r.template,
+				copied: r.copied,
+				sha256: r.sha256,
+				original: r.original,
+				state: r.state,
+				templateChanged: r.template_changed,
+				localChanged: r.local_changed,
+				templateDiff: r.template_diff,
+				localDiff: r.local_diff,
+				error: r.error,
+				checkedAt: r.checked_at ? r.checked_at.toISOString() : null,
+			},
+		]),
+	)
+	const checkRows = (await db.query<DriftCheckRow>("SELECT project, error, checked_at FROM project_drift_checks")).rows
+	const checkMap = new Map(
+		checkRows.map((r) => [
+			r.project,
+			{ project: r.project, error: r.error, checkedAt: r.checked_at ? r.checked_at.toISOString() : null },
+		]),
+	)
+
+	const copiesByTemplate = new Map<string, TemplateCopyView[]>()
+	const untracked: UntrackedAgentView[] = []
+
+	for (const proj of projectsList) {
+		const check = checkMap.get(proj.name)
+		for (const origin of readProjectAgentOrigins(proj)) {
+			if (!origin.hasTemplateJson) {
+				untracked.push({ project: proj.name, agent: origin.agent, reason: "no template.json (origin not recorded)" })
+				continue
+			}
+			const drift = driftMap.get(`${proj.name}\u0000${origin.agent}`)
+			const tpl = origin.template ? tplByName.get(origin.template) : undefined
+			let view: TemplateCopyView
+			if (origin.agentText === null) {
+				view = {
+					project: proj.name,
+					agent: origin.agent,
+					copied: origin.copied,
+					sha256: origin.sha256,
+					original: null,
+					state: "unknown",
+					templateChanged: false,
+					localChanged: false,
+					templateDiff: null,
+					localDiff: null,
+					error: drift?.error ?? "agent.md does not exist",
+					checkedAt: drift?.checkedAt ?? check?.checkedAt ?? null,
+				}
+			} else if (origin.malformed) {
+				view = {
+					project: proj.name,
+					agent: origin.agent,
+					copied: origin.copied,
+					sha256: origin.sha256,
+					original: null,
+					state: "unknown",
+					templateChanged: false,
+					localChanged: false,
+					templateDiff: null,
+					localDiff: null,
+					error: drift?.error ?? "template.json does not name a template and its sha256",
+					checkedAt: drift?.checkedAt ?? check?.checkedAt ?? null,
+				}
+			} else if (!tpl) {
+				view = {
+					project: proj.name,
+					agent: origin.agent,
+					copied: origin.copied,
+					sha256: origin.sha256,
+					original: null,
+					state: "unknown",
+					templateChanged: false,
+					localChanged: false,
+					templateDiff: null,
+					localDiff: null,
+					error: drift?.error ?? `template '${origin.template}' no longer exists`,
+					checkedAt: drift?.checkedAt ?? check?.checkedAt ?? null,
+				}
+			} else if (origin.sha256 === tpl.sha256) {
+				const localChanged = origin.agentText !== renderTemplate(tpl.text, proj.name)
+				const useRow = drift && !drift.templateChanged && drift.sha256 === origin.sha256 && drift.localChanged === localChanged
+				view = {
+					project: proj.name,
+					agent: origin.agent,
+					copied: origin.copied,
+					sha256: origin.sha256,
+					original: (useRow ? drift.original : null) ?? "the current template",
+					state: localChanged ? "local" : "current",
+					templateChanged: false,
+					localChanged,
+					templateDiff: null,
+					localDiff: useRow ? drift.localDiff : null,
+					error: null,
+					checkedAt: drift?.checkedAt ?? check?.checkedAt ?? null,
+				}
+			} else if (drift && drift.sha256 === origin.sha256 && drift.template === origin.template) {
+				view = {
+					project: proj.name,
+					agent: origin.agent,
+					copied: origin.copied ?? drift.copied,
+					sha256: origin.sha256,
+					original: drift.original,
+					state: drift.state,
+					templateChanged: drift.templateChanged,
+					localChanged: drift.localChanged,
+					templateDiff: drift.templateDiff,
+					localDiff: drift.localDiff,
+					error: drift.error,
+					checkedAt: drift.checkedAt,
+				}
+			} else {
+				view = {
+					project: proj.name,
+					agent: origin.agent,
+					copied: origin.copied,
+					sha256: origin.sha256,
+					original: null,
+					state: "unknown",
+					templateChanged: true,
+					localChanged: false,
+					templateDiff: null,
+					localDiff: null,
+					error: check?.error ?? "template changed since copy; waiting for daemon drift check",
+					checkedAt: check?.checkedAt ?? null,
+				}
+			}
+			const key = origin.template ?? "(invalid)"
+			copiesByTemplate.set(key, [...(copiesByTemplate.get(key) ?? []), view])
+		}
+	}
+
+	const templateViews: TemplateView[] = tpls.map((t) => ({
+		...t,
+		missing: false,
+		copies: (copiesByTemplate.get(t.name) ?? []).sort((a, b) => a.project.localeCompare(b.project) || a.agent.localeCompare(b.agent)),
+	}))
+	for (const [name, copies] of [...copiesByTemplate.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+		if (tplByName.has(name)) continue
+		templateViews.push({
+			name,
+			description: "",
+			meta: {},
+			body: "",
+			text: "",
+			sha256: "",
+			missing: true,
+			copies: copies.sort((a, b) => a.project.localeCompare(b.project) || a.agent.localeCompare(b.agent)),
+		})
+	}
+
+	const allChecks = [...checkMap.values()]
+	const checkedAt = allChecks
+		.map((c) => c.checkedAt)
+		.filter((c): c is string => Boolean(c))
+		.sort()
+		.at(-1) ?? null
+	const projectErrors = allChecks
+		.filter((c): c is { project: string; error: string; checkedAt: string | null } => Boolean(c.error))
+		.sort((a, b) => a.project.localeCompare(b.project))
+
+	return {
+		checkedAt,
+		projectErrors,
+		templates: templateViews,
+		untracked: untracked.sort((a, b) => a.project.localeCompare(b.project) || a.agent.localeCompare(b.agent)),
+	}
+}
+
 export async function projects(config: Config, db: Db): Promise<Json> {
 	const { protocolVersion, projects: entries } = readRegistryFull(config.registry)
 	// The latest run of each project, whatever started it.
@@ -288,19 +531,91 @@ export async function projects(config: Config, db: Db): Promise<Json> {
 	})
 }
 
-export async function project(config: Config, db: Db, name: string): Promise<Json | null> {
+async function lastRunsByIssue(db: Db, projectName?: string): Promise<Map<string, Map<string, IssueLastRun>>> {
+	const where = projectName ? "WHERE r.project = $1 AND r.items IS NOT NULL" : "WHERE r.items IS NOT NULL"
+	const args = projectName ? [projectName] : []
+	const rows = (
+		await db.query<{
+			project: string
+			item_id: string
+			agent: string
+			name: string
+			started: Date | string | null
+			outcome: Outcome
+		}>(
+			`SELECT DISTINCT ON (r.project, item_id) r.project, item_id, r.agent, r.name, r.started, r.outcome
+			 FROM runs r, jsonb_array_elements_text(r.items) AS item_id
+			 ${where}
+			 ORDER BY r.project, item_id, r.started DESC NULLS LAST, r.name DESC`,
+			args,
+		)
+	).rows
+	const byProject = new Map<string, Map<string, IssueLastRun>>()
+	for (const r of rows) {
+		const started = r.started instanceof Date ? r.started.toISOString() : r.started
+		let map = byProject.get(r.project)
+		if (!map) {
+			map = new Map()
+			byProject.set(r.project, map)
+		}
+		map.set(r.item_id, {
+			agent: r.agent,
+			name: r.name,
+			started: started ?? null,
+			outcome: r.outcome,
+		})
+	}
+	return byProject
+}
+
+export async function issues(config: Config, db: Db, at: Date = new Date()): Promise<EnrichedIssue[]> {
+	const [local, byProject] = await Promise.all([localNow(db, at), lastRunsByIssue(db)])
+	const all: EnrichedIssue[] = []
+	for (const entry of readRegistry(config.registry)) {
+		const index = readIssueIndex(entry)
+		const lastRuns = byProject.get(entry.name)
+		for (const item of enrichIssues(entry.name, index, { at, localWallMs: local.wallMs, lastRuns })) {
+			if (!item.closed && item.meta.state !== "done") all.push(item)
+		}
+	}
+	return all.sort(compareIssues)
+}
+
+export async function issue(config: Config, db: Db, projectName: string, id: string, at: Date = new Date()): Promise<Json | null> {
+	const entry = readRegistry(config.registry).find((p) => p.name === projectName)
+	if (!entry || !ISSUE_ID_RE.test(id)) return null
+	const local = await localNow(db, at)
+	const detail = readIssueDetail(entry, id, { at, localWallMs: local.wallMs })
+	if (!detail) return null
+	const runsRes = await db.query(
+		`SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at, items
+		 FROM runs
+		 WHERE project = $1 AND items IS NOT NULL AND items @> $2::jsonb
+		 ORDER BY started DESC NULLS LAST, name DESC, run_dir DESC`,
+		[projectName, JSON.stringify([detail.id])],
+	)
+	return { ...detail, runs: runsRes.rows }
+}
+
+export async function project(config: Config, db: Db, name: string, at: Date = new Date()): Promise<Json | null> {
 	const { protocolVersion, projects: entries } = readRegistryFull(config.registry)
 	const entry = entries.find((p) => p.name === name)
 	if (!entry) return null
 	const info = readProjectInfo(entry)
 	const status = !info.present ? "missing" : protocolVersion !== null && entry.appliedVersion < protocolVersion ? "behind" : "current"
-	const runs = (await db.query(
-		`SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post
-		FROM runs WHERE project = $1 ORDER BY started DESC NULLS LAST, name DESC LIMIT 10`,
-		[name],
-	)).rows
+	const [local, byProject, runsRes] = await Promise.all([
+		localNow(db, at),
+		lastRunsByIssue(db, name),
+		db.query(
+			`SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post
+			FROM runs WHERE project = $1 ORDER BY started DESC NULLS LAST, name DESC LIMIT 10`,
+			[name],
+		),
+	])
+	const lastRuns = byProject.get(name)
+	const runs = runsRes.rows
 	return {
-		...entry, protocolVersion, status, ...info, ...readProjectDetail(entry),
+		...entry, protocolVersion, status, ...info, ...readProjectDetail(entry, { at, localWallMs: local.wallMs, lastRuns }),
 		agentList: readAgents(entry).map((a) => ({ name: a.name, description: a.description, enabled: a.enabled, problem: a.problem })),
 		recentRuns: runs,
 		lastRun: runs[0] ? { agent: runs[0].agent, name: runs[0].name, started: runs[0].started, outcome: runs[0].outcome } : null,
@@ -314,17 +629,20 @@ export async function log(db: Db, url: URL): Promise<Json> {
 		const value = url.searchParams.get(param)
 		if (!value) continue
 		args.push(value)
-		where.push(`${param} = $${args.length}`)
+		where.push(`e.${param} = $${args.length}`)
+	}
+	if (url.searchParams.get("hideWaitSkip") === "1") {
+		where.push("NOT (e.event = 'decision' AND COALESCE(e.data->>'action', '') IN ('wait', 'skip'))")
 	}
 	const before = Number(url.searchParams.get("before"))
 	if (Number.isFinite(before) && before > 0) {
 		args.push(before)
-		where.push(`id < $${args.length}`)
+		where.push(`e.id < $${args.length}`)
 	}
 	args.push(limitOf(url, 200, 1000))
 	const sql = `SELECT e.id, e.ts, e.event, e.project, e.agent, e.data, r.usage AS "runUsage"
 		FROM events e LEFT JOIN runs r ON r.run_dir = e.data->>'runDir'
-		${where.length ? `WHERE ${where.map((w) => `e.${w}`).join(" AND ")}` : ""} ORDER BY e.id DESC LIMIT $${args.length}`
+		${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY e.id DESC LIMIT $${args.length}`
 	return (await db.query(sql, args)).rows
 }
 
@@ -386,22 +704,30 @@ export async function handle(config: Config, db: Db, req: IncomingMessage, res: 
 	}
 	try {
 		const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent)
+		const issueRoute =
+			parts.length === 4 && parts[1] === "issues"
+				? { project: parts[2]!, id: parts[3]! }
+				: parts.length === 5 && parts[1] === "projects" && parts[3] === "issues"
+					? { project: parts[2]!, id: parts[4]! }
+					: null
 		if (url.pathname === "/api/now") send(res, 200, await now(config, db))
 		else if (url.pathname === "/api/runs") send(res, 200, await runs(db, url))
 		else if (parts.length === 4 && parts[1] === "runs") {
 			const detail = run(config, parts[2]!, parts[3]!)
 			send(res, detail ? 200 : 404, detail ?? { error: "no such run" })
 		} else if (url.pathname === "/api/agents") send(res, 200, await agents(config, db))
-		else if (url.pathname === "/api/projects") send(res, 200, await projects(config, db))
-		else if (parts.length === 5 && parts[1] === "projects" && parts[3] === "issues") {
-			const entry = readRegistry(config.registry).find((p) => p.name === parts[2])
+		else if (url.pathname === "/api/issues") send(res, 200, await issues(config, db))
+		else if (issueRoute) {
+			const entry = readRegistry(config.registry).find((p) => p.name === issueRoute.project)
 			if (!entry) send(res, 404, { error: "no such project" })
-			else if (!ISSUE_ID_RE.test(parts[4]!)) send(res, 404, { error: "no such issue" })
+			else if (!ISSUE_ID_RE.test(issueRoute.id)) send(res, 404, { error: "no such issue" })
 			else {
-				const detail = readIssueDetail(entry, parts[4]!)
+				const detail = await issue(config, db, issueRoute.project, issueRoute.id)
 				send(res, detail ? 200 : 404, detail ?? { error: "no such issue" })
 			}
 		}
+		else if (url.pathname === "/api/templates") send(res, 200, await templates(config, db))
+		else if (url.pathname === "/api/projects") send(res, 200, await projects(config, db))
 		else if (parts.length === 5 && parts[1] === "projects" && parts[3] === "agents") {
 			const entry = readRegistry(config.registry).find((p) => p.name === parts[2])
 			if (!entry) send(res, 404, { error: "no such project" })

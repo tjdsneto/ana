@@ -1,10 +1,12 @@
+import { createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
-import { needsLook, now, runs } from "./api.js"
+import { issue as issueApi, issues, log, needsLook, now, project as projectApi, runs, templates, type TemplateCopyView, type TemplateView } from "./api.js"
 import { loadConfig, type Config } from "./config.js"
 import { connect, migrate, type Db } from "./db.js"
+import { ingestOnce } from "./ingest.js"
 
 // Against a real Postgres: DATABASE_URL_TEST (the toolbox sets it to the ana_test database).
 const url = process.env.DATABASE_URL_TEST
@@ -28,7 +30,7 @@ describe.skipIf(!url)("api", () => {
 		await db.end()
 	})
 	beforeEach(async () => {
-		await db.query("TRUNCATE runs, events RESTART IDENTITY")
+		await db.query("TRUNCATE runs, events, agent_drift, project_drift_checks RESTART IDENTITY")
 	})
 
 	const at = new Date("2026-11-27T12:00:00Z")
@@ -175,5 +177,285 @@ describe.skipIf(!url)("api", () => {
 		const result = (await now(config, db, at)) as { last24h: { runs: number; costUsd: number } }
 		expect(result.last24h.runs).toBe(126)
 		expect(result.last24h.costUsd).toBeCloseTo(125 * 1.5, 6)
+	})
+
+	it("returns every open issue across registered projects with dependencies, parked, human, odd backlog, and lastRun", async () => {
+		const alpha = join(home, "alpha")
+		const beta = join(home, "beta")
+		mkdirSync(join(alpha, ".ana", "issues", "closed"), { recursive: true })
+		mkdirSync(join(beta, ".ana", "issues"), { recursive: true })
+		writeFileSync(join(alpha, ".ana", "issues", "closed", "0001-done.md"), '---\nid: "0001"\ntitle: "Done"\nstate: done\n---\n')
+		writeFileSync(join(alpha, ".ana", "issues", "0002-ready.md"), '---\nid: "0002"\ntitle: "Ready after 0001"\nstate: ready\nassignee: worker\nseverity: high\ndependsOn: "0001"\n---\n')
+		writeFileSync(join(alpha, ".ana", "issues", "0003-blocked.md"), '---\nid: "0003"\ntitle: "Blocked"\nstate: ready\nassignee: worker\nseverity: critical\ndependsOn: "0002, 0099"\n---\n')
+		writeFileSync(join(alpha, ".ana", "issues", "0004-human.md"), '---\nid: "0004"\ntitle: "Needs Tiago"\nstate: ready\nassignee: human\nseverity: low\ninbox: ib-tiago\n---\n')
+		writeFileSync(join(alpha, ".ana", "issues", "0005-odd.md"), '---\nid: "0005"\ntitle: "Backlog human"\nstate: backlog\nassignee: human\nseverity: high\n---\n')
+		writeFileSync(join(beta, ".ana", "issues", "0010-parked.md"), '---\nid: "0010"\ntitle: "Parked"\nstate: ready\nassignee: worker\nseverity: medium\npriority: "1"\ndispatchAfter: "2026-12-10T14:00:00"\n---\n')
+		writeFileSync(join(beta, ".ana", "issues", "0011-due.md"), '---\nid: "0011"\ntitle: "Past due"\nstate: ready\nassignee: worker\nseverity: medium\npriority: "2"\ndispatchAfter: "2026-12-10T10:00:00"\n---\n')
+
+		writeFileSync(
+			config.registry,
+			JSON.stringify({
+				protocolVersion: 1,
+				projects: [
+					{ name: "alpha", path: alpha, layout: "local", appliedVersion: 1 },
+					{ name: "beta", path: beta, layout: "local", appliedVersion: 1 },
+				],
+			}),
+		)
+
+		const noon = await localInstant("2026-12-10T12:00:00")
+		await db.query(
+			`INSERT INTO runs (run_dir, project, agent, name, started, outcome, items) VALUES
+			 ($1, 'alpha', 'worker', '20261210-080000-worker', $2, 'failed', '["0003"]'),
+			 ($3, 'alpha', 'worker', '20261210-090000-worker', $4, 'finished', '["0003", "0002"]'),
+			 ($5, 'beta', 'worker', '20261210-070000-worker', $6, 'finished', '["0010"]')`,
+			[
+				`${alpha}/.ana/runs/20261210-080000-worker`, new Date(noon.getTime() - 4 * 3_600_000),
+				`${alpha}/.ana/runs/20261210-090000-worker`, new Date(noon.getTime() - 3 * 3_600_000),
+				`${beta}/.ana/runs/20261210-070000-worker`, new Date(noon.getTime() - 5 * 3_600_000),
+			],
+		)
+
+		const list = await issues(config, db, noon)
+		expect(list.map((i) => `${i.project}/${i.id}`)).toEqual([
+			"alpha/0004",
+			"alpha/0003",
+			"alpha/0002",
+			"alpha/0005",
+			"beta/0010",
+			"beta/0011",
+		])
+		expect(list[0]).toMatchObject({ project: "alpha", id: "0004", waitsOnTiago: true, inbox: "ib-tiago", blocked: false, parked: false, lastRun: null })
+		expect(list[1]).toMatchObject({
+			project: "alpha",
+			id: "0003",
+			blocked: true,
+			dependencies: [
+				{ id: "0002", complete: false, status: "open", title: "Ready after 0001" },
+				{ id: "0099", complete: false, status: "missing", title: null },
+			],
+			lastRun: { agent: "worker", name: "20261210-090000-worker", outcome: "finished" },
+		})
+		expect(list[2]).toMatchObject({
+			project: "alpha",
+			id: "0002",
+			blocked: false,
+			dependencies: [{ id: "0001", complete: true, status: "completed", title: "Done" }],
+			lastRun: { agent: "worker", name: "20261210-090000-worker", outcome: "finished" },
+		})
+		expect(list[3]).toMatchObject({ project: "alpha", id: "0005", waitsOnTiago: false, oddAssignee: true })
+		expect(list[4]).toMatchObject({ project: "beta", id: "0010", parked: true, lastRun: { name: "20261210-070000-worker" } })
+		expect(list[5]).toMatchObject({ project: "beta", id: "0011", parked: false })
+
+		const alphaDetail = (await projectApi(config, db, "alpha", noon)) as { issues: typeof list }
+		expect(alphaDetail.issues.find((i) => i.id === "0003")?.blocked).toBe(true)
+		expect(alphaDetail.issues.find((i) => i.id === "0003")?.lastRun?.name).toBe("20261210-090000-worker")
+	})
+
+	it("returns items and pages past 500 runs via offset", async () => {
+		for (let i = 0; i < 520; i++) {
+			const name = `r-${String(i).padStart(3, "0")}`
+			const started = new Date(at.getTime() - (520 - i) * 60_000)
+			const items = i === 519 ? JSON.stringify(["0080"]) : i === 0 ? JSON.stringify(["0001", "0002"]) : null
+			await db.query(
+				"INSERT INTO runs (run_dir, project, agent, name, started, outcome, items) VALUES ($1, 'ana', 'worker', $2, $3, 'finished', $4)",
+				[`/ana/.ana/runs/${name}`, name, started, items],
+			)
+		}
+
+		const p1 = (await runs(db, new URL("http://localhost/api/runs?limit=200&offset=0"))) as { name: string; items: string[] | null }[]
+		const p2 = (await runs(db, new URL("http://localhost/api/runs?limit=200&offset=200"))) as { name: string; items: string[] | null }[]
+		const p3 = (await runs(db, new URL("http://localhost/api/runs?limit=200&offset=400"))) as { name: string; items: string[] | null }[]
+
+		expect(p1).toHaveLength(200)
+		expect(p2).toHaveLength(200)
+		expect(p3).toHaveLength(120)
+		expect(p1[0]).toMatchObject({ name: "r-519", items: ["0080"] })
+		expect(p3[119]).toMatchObject({ name: "r-000", items: ["0001", "0002"] })
+		const names = new Set([...p1, ...p2, ...p3].map((r) => r.name))
+		expect(names.size).toBe(520)
+	})
+
+	it("filters log events by agent and hides wait/skip decisions when asked", async () => {
+		const addEvent = async (key: string, offset: number, ts: Date, event: string, project: string | null, agent: string | null, data: unknown): Promise<void> => {
+			await db.query(
+				"INSERT INTO events (line_key, line_offset, ts, event, project, agent, data) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+				[key, offset, ts, event, project, agent, JSON.stringify(data)],
+			)
+		}
+		await addEvent("k1", 1, hoursAgo(5), "decision", "ana", "worker", { action: "wait", reason: "no slot" })
+		await addEvent("k2", 2, hoursAgo(4), "decision", "ana", "worker", { action: "skip", reason: "no ready item" })
+		await addEvent("k3", 3, hoursAgo(3), "decision", "ana", "worker", { action: "fire", reason: "1 ready item" })
+		await addEvent("k4", 4, hoursAgo(2), "run.start", "ana", "worker", { trigger: "manual", runDir: "/ana/.ana/runs/r1" })
+		await addEvent("k5", 5, hoursAgo(1), "decision", "ana", "reviewer", { action: "wait", reason: "cap" })
+		await addEvent("k6", 6, hoursAgo(0.5), "decision", "ana", "worker", {})
+		await addEvent("k7", 7, hoursAgo(0.25), "decision", "ana", "worker", { action: null })
+
+		const workerAll = (await log(db, new URL("http://localhost/api/log?project=ana&agent=worker"))) as { line_key?: string; event: string; data: { action?: string | null } }[]
+		expect(workerAll).toHaveLength(6)
+		expect(workerAll.map((e) => e.data.action ?? e.event)).toEqual(["decision", "decision", "run.start", "fire", "skip", "wait"])
+
+		const workerNoNoise = (await log(db, new URL("http://localhost/api/log?project=ana&agent=worker&hideWaitSkip=1"))) as { id: string; event: string; data: { action?: string | null } }[]
+		expect(workerNoNoise.map((e) => e.data.action ?? e.event)).toEqual(["decision", "decision", "run.start", "fire"])
+	})
+
+	it("lists every template and installed copy across current, behind, local, both, unknown, and untracked states", async () => {
+		const world = mkdtempSync(join(tmpdir(), "ana-tpl-api-"))
+		const tplDir = join(world, "agent-layer", "templates", "agents")
+		mkdirSync(join(tplDir, "worker"), { recursive: true })
+		mkdirSync(join(tplDir, "reviewer"), { recursive: true })
+		mkdirSync(join(tplDir, "shipper"), { recursive: true })
+
+		const workerV1 = "---\nname: worker\ndescription: Builds items\n---\n\nWork on $project.\n"
+		const workerV2 = "---\nname: worker\ndescription: Builds items\n---\n\nWork on $project.\nVerify tests.\n"
+		const reviewerText = "---\nname: reviewer\ndescription: Reviews items\n---\n\nReview $project.\n"
+		const shipperText = "---\nname: shipper\ndescription: Ships items\n---\n\nShip $project.\n"
+		writeFileSync(join(tplDir, "worker", "agent.md"), workerV2)
+		writeFileSync(join(tplDir, "reviewer", "agent.md"), reviewerText)
+		writeFileSync(join(tplDir, "shipper", "agent.md"), shipperText)
+
+		const sha = (s: string): string => createHash("sha256").update(s, "utf8").digest("hex")
+
+		const projA = join(world, "alpha")
+		const projB = join(world, "beta")
+		for (const [p, name] of [[projA, "worker"], [projA, "reviewer"], [projA, "bare"], [projB, "worker"], [projB, "reviewer"], [projB, "lost"]] as const) {
+			mkdirSync(join(p, ".ana", "agents", name), { recursive: true })
+		}
+		// alpha/worker: behind (copied v1, unmodified locally)
+		writeFileSync(join(projA, ".ana", "agents", "worker", "agent.md"), workerV1.replace("$project", "alpha"))
+		writeFileSync(join(projA, ".ana", "agents", "worker", "template.json"), JSON.stringify({ template: "worker", sha256: sha(workerV1), copied: "2026-12-01" }))
+		// alpha/reviewer: current (copied current, unmodified locally)
+		writeFileSync(join(projA, ".ana", "agents", "reviewer", "agent.md"), reviewerText.replace("$project", "alpha"))
+		writeFileSync(join(projA, ".ana", "agents", "reviewer", "template.json"), JSON.stringify({ template: "reviewer", sha256: sha(reviewerText), copied: "2026-12-05" }))
+		// alpha/bare: no template.json -> untracked
+		writeFileSync(join(projA, ".ana", "agents", "bare", "agent.md"), "Custom agent.\n")
+		// beta/worker: both (copied v1, edited locally)
+		writeFileSync(join(projB, ".ana", "agents", "worker", "agent.md"), workerV1.replace("$project", "beta") + "Extra local rule.\n")
+		writeFileSync(join(projB, ".ana", "agents", "worker", "template.json"), JSON.stringify({ template: "worker", sha256: sha(workerV1), copied: "2026-12-01" }))
+		// beta/reviewer: local (copied current, edited locally; note NOT in drift.json yet -> server detects directly)
+		writeFileSync(join(projB, ".ana", "agents", "reviewer", "agent.md"), reviewerText.replace("$project", "beta") + "Local checklist.\n")
+		writeFileSync(join(projB, ".ana", "agents", "reviewer", "template.json"), JSON.stringify({ template: "reviewer", sha256: sha(reviewerText), copied: "2026-12-05" }))
+		// beta/lost: unknown (unmatched sha256)
+		writeFileSync(join(projB, ".ana", "agents", "lost", "agent.md"), "Old.\n")
+		writeFileSync(join(projB, ".ana", "agents", "lost", "template.json"), JSON.stringify({ template: "worker", sha256: "0".repeat(64), copied: "2026-11-20" }))
+
+		const registry = join(world, "agent-layer", "registry.json")
+		writeFileSync(registry, JSON.stringify({ projects: [{ name: "alpha", path: projA }, { name: "beta", path: projB }] }))
+		mkdirSync(join(world, "autopilot", "state"), { recursive: true })
+		const log = join(world, "autopilot", "state", "dispatch.jsonl")
+		writeFileSync(log, "")
+		const driftFile = join(world, "autopilot", "state", "drift.json")
+		writeFileSync(driftFile, JSON.stringify({
+			checkedAt: "2026-12-10T00:10:00",
+			projects: {
+				alpha: {
+					checkedAt: "2026-12-10T00:10:00",
+					agents: [
+						{ agent: "worker", template: "worker", copied: "2026-12-01", sha256: sha(workerV1), original: "commit 1111111111 (2026-12-01)", state: "behind", templateChanged: true, localChanged: false, templateDiff: "--- template worker (original)\n+++ template worker (current)\n@@ -4,3 +4,4 @@\n Work on alpha.\n+Verify tests.\n", localDiff: null, error: null },
+					],
+				},
+				beta: {
+					checkedAt: "2026-12-10T00:10:00",
+					agents: [
+						{ agent: "worker", template: "worker", copied: "2026-12-01", sha256: sha(workerV1), original: "commit 1111111111 (2026-12-01)", state: "both", templateChanged: true, localChanged: true, templateDiff: "--- template worker (original)\n+++ template worker (current)\n@@ -4,3 +4,4 @@\n Work on beta.\n+Verify tests.\n", localDiff: "--- template worker (original)\n+++ worker (project copy)\n@@ -4,3 +4,4 @@\n Work on beta.\n+Extra local rule.\n", error: null },
+						{ agent: "lost", template: "worker", copied: "2026-11-20", sha256: "0".repeat(64), original: null, state: "unknown", templateChanged: false, localChanged: false, templateDiff: null, localDiff: null, error: "no version of template 'worker' has the sha256" },
+					],
+				},
+			},
+		}))
+
+		await ingestOnce(db, log, registry, false, driftFile)
+		const worldCfg = loadConfig({ ANA_HOME: world })
+		const res = (await templates(worldCfg, db)) as {
+			checkedAt: string | null
+			templates: TemplateView[]
+			untracked: { project: string; agent: string; reason: string }[]
+		}
+		rmSync(world, { recursive: true, force: true })
+
+		expect(res.checkedAt).toBe((await localInstant("2026-12-10T00:10:00")).toISOString())
+		expect(res.templates.map((t) => t.name)).toEqual(["reviewer", "shipper", "worker"])
+		const byName = new Map(res.templates.map((t) => [t.name, t]))
+
+		const reviewerCopies = byName.get("reviewer")!.copies
+		expect(reviewerCopies.map((c: TemplateCopyView) => [c.project, c.state])).toEqual([["alpha", "current"], ["beta", "local"]])
+
+		const workerCopies = byName.get("worker")!.copies
+		expect(workerCopies.map((c: TemplateCopyView) => [c.project, c.agent, c.state])).toEqual([
+			["alpha", "worker", "behind"],
+			["beta", "lost", "unknown"],
+			["beta", "worker", "both"],
+		])
+		expect(workerCopies[0]?.templateDiff).toContain("+Verify tests.")
+		expect(workerCopies[2]?.localDiff).toContain("+Extra local rule.")
+		expect(workerCopies[1]?.error).toContain("no version of template")
+
+		expect(byName.get("shipper")!.copies).toEqual([])
+		expect(res.untracked).toEqual([{ project: "alpha", agent: "bare", reason: "no template.json (origin not recorded)" }])
+	})
+
+	it("returns issue detail with runs that named it in meta.json, newest first, plus dependencies and blocks", async () => {
+		const world = mkdtempSync(join(tmpdir(), "ana-issue-api-"))
+		const alpha = join(world, "alpha")
+		const beta = join(world, "beta")
+		mkdirSync(join(alpha, ".ana", "issues"), { recursive: true })
+		mkdirSync(join(beta, ".ana", "issues"), { recursive: true })
+		writeFileSync(join(alpha, ".ana", "settings.json"), JSON.stringify({ version: 1, shipMode: "ship" }))
+		writeFileSync(join(alpha, ".ana", "issues", "0069-base.md"), '---\nid: "0069"\ntitle: "Base"\nstate: ready\nassignee: worker\n---\n\nBase body.\n')
+		writeFileSync(join(alpha, ".ana", "issues", "0070-child.md"), '---\nid: "0070"\ntitle: "Child"\nstate: ready\nassignee: worker\ndependsOn: "0069"\n---\n\nChild body.\n')
+		writeFileSync(join(beta, ".ana", "issues", "0070-other.md"), '---\nid: "0070"\ntitle: "Other"\nstate: ready\n---\n')
+
+		const r1 = join(alpha, ".ana", "runs", "20261209-090000-worker")
+		const r2 = join(alpha, ".ana", "runs", "20261209-120000-reviewer")
+		const rOtherIssue = join(alpha, ".ana", "runs", "20261209-130000-worker")
+		const rOtherProj = join(beta, ".ana", "runs", "20261209-140000-worker")
+		for (const dir of [r1, r2, rOtherIssue, rOtherProj]) mkdirSync(dir, { recursive: true })
+		writeFileSync(join(r1, "meta.json"), JSON.stringify({ agent: "worker", started: "2026-12-09T09:00:00Z", ended: "2026-12-09T09:05:00Z", exitCode: "0", items: ["0069"] }))
+		writeFileSync(join(r1, "exit_code"), "0\n")
+		writeFileSync(join(r1, "report.md"), "ok\n")
+		writeFileSync(join(r2, "meta.json"), JSON.stringify({ agent: "reviewer", started: "2026-12-09T12:00:00Z", ended: "2026-12-09T12:02:00Z", exitCode: "1", items: ["0069", "0070"] }))
+		writeFileSync(join(r2, "exit_code"), "1\n")
+		writeFileSync(join(rOtherIssue, "meta.json"), JSON.stringify({ agent: "worker", started: "2026-12-09T13:00:00Z", exitCode: "0", items: ["0070"] }))
+		writeFileSync(join(rOtherIssue, "exit_code"), "0\n")
+		writeFileSync(join(rOtherProj, "meta.json"), JSON.stringify({ agent: "worker", started: "2026-12-09T14:00:00Z", exitCode: "0", items: ["0069"] }))
+		writeFileSync(join(rOtherProj, "exit_code"), "0\n")
+
+		mkdirSync(join(world, "agent-layer"), { recursive: true })
+		const registry = join(world, "agent-layer", "registry.json")
+		writeFileSync(registry, JSON.stringify({ projects: [{ name: "alpha", path: alpha }, { name: "beta", path: beta }] }))
+		const logFile = join(world, "dispatch.jsonl")
+		writeFileSync(logFile, "")
+		await ingestOnce(db, logFile, registry, true)
+
+		const worldCfg = loadConfig({ ANA_HOME: world })
+
+		const detail69 = (await issueApi(worldCfg, db, "alpha", "0069")) as {
+			id: string
+			blocks: { id: string }[]
+			runs: { name: string; agent: string; items: string[] }[]
+			shipMode: { effective: string; source: string }
+		}
+		const detail70 = (await issueApi(worldCfg, db, "alpha", "0070")) as {
+			id: string
+			blocked: boolean
+			dependencies: { id: string; status: string }[]
+			runs: { name: string }[]
+		}
+		rmSync(world, { recursive: true, force: true })
+
+		expect(detail69.id).toBe("0069")
+		expect(detail69.shipMode).toEqual({ effective: "ship", source: "project" })
+		expect(detail69.blocks.map((b) => b.id)).toEqual(["0070"])
+		expect(detail69.runs.map((r) => [r.name, r.agent])).toEqual([
+			["20261209-120000-reviewer", "reviewer"],
+			["20261209-090000-worker", "worker"],
+		])
+
+		expect(detail70.blocked).toBe(true)
+		expect(detail70.dependencies).toMatchObject([{ id: "0069", status: "open" }])
+		expect(detail70.runs.map((r) => r.name)).toEqual([
+			"20261209-130000-worker",
+			"20261209-120000-reviewer",
+		])
 	})
 })

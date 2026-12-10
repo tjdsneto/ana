@@ -27,6 +27,7 @@ export interface RunRow {
 	usage: Usage | null
 	inbox_post: string | null
 	looked_at: string | null
+	items?: string[] | null
 }
 
 export interface RunningRun {
@@ -110,6 +111,41 @@ export interface AgentRow {
 	lastDecision: { action: string; reason: string } | null
 }
 
+export type DriftState = "current" | "behind" | "local" | "both" | "unknown"
+
+export interface TemplateCopyView {
+	project: string
+	agent: string
+	copied: string | null
+	sha256: string | null
+	original: string | null
+	state: DriftState
+	templateChanged: boolean
+	localChanged: boolean
+	templateDiff: string | null
+	localDiff: string | null
+	error: string | null
+	checkedAt: string | null
+}
+
+export interface TemplateView {
+	name: string
+	description: string
+	meta: Record<string, string>
+	body: string
+	text: string
+	sha256: string
+	missing: boolean
+	copies: TemplateCopyView[]
+}
+
+export interface TemplatesResponse {
+	checkedAt: string | null
+	projectErrors: { project: string; error: string; checkedAt: string | null }[]
+	templates: TemplateView[]
+	untracked: { project: string; agent: string; reason: string }[]
+}
+
 export interface AnaNode {
 	name: string
 	kind: "file" | "dir"
@@ -147,12 +183,73 @@ export interface IssueIndexEntry {
 	meta: Record<string, string>
 }
 
+export interface IssueDependency {
+	id: string
+	complete: boolean
+	status: string
+	title: string | null
+}
+
+export interface IssueLastRun {
+	agent: string
+	name: string
+	started: string | null
+	outcome: Outcome
+}
+
+export interface IssueRow extends IssueIndexEntry {
+	project: string
+	blocked: boolean
+	dependencies: IssueDependency[]
+	parked: boolean
+	dispatchAfter: string | null
+	waitsOnTiago: boolean
+	inbox: string | null
+	oddAssignee: boolean
+	lastRun: IssueLastRun | null
+}
+
+export interface IssueRelated {
+	id: string
+	title: string | null
+	state: string | null
+	assignee: string | null
+	closed: boolean
+	closedAs: string | null
+	missing: boolean
+}
+
+export interface IssueDetailDependency extends IssueDependency {
+	state: string | null
+	assignee: string | null
+	closed: boolean
+	closedAs: string | null
+}
+
+export interface IssueShipMode {
+	effective: "ship" | "human"
+	source: "project" | "project-default" | "item"
+}
+
 export interface IssueDetail {
+	project: string
 	id: string
 	file: string
 	closed: boolean
 	meta: Record<string, string>
 	body: string
+	blocked: boolean
+	dependencies: IssueDetailDependency[]
+	blocks: IssueRelated[]
+	parent: IssueRelated | null
+	children: IssueRelated[]
+	parked: boolean
+	dispatchAfter: string | null
+	waitsOnTiago: boolean
+	inbox: string | null
+	oddAssignee: boolean
+	shipMode: IssueShipMode
+	runs: RunRow[]
 }
 
 export interface AgentDetail {
@@ -184,7 +281,7 @@ export interface ProjectDetail extends Omit<ProjectRow, "boundaries"> {
 	mistakesBytes: number | null
 	lessons: Lesson[]
 	openItems: { id: string; title: string; state: string; priority: string | null; file: string }[]
-	issues: IssueIndexEntry[]
+	issues: IssueRow[]
 	agentList: { name: string; description: string; enabled: boolean; problem: string | null }[]
 	recentRuns: RunRow[]
 	settingsFile: { ok: true; json: unknown } | { ok: false; raw: string } | null
@@ -207,7 +304,10 @@ export interface LogEvent {
 }
 
 // On the tailnet the inbox is served on port 8444 of the same host (`tailscale serve`, set up in agent-tools).
-export const INBOX_URL = location.hostname.endsWith(".ts.net") ? `https://${location.hostname}:8444` : "http://127.0.0.1:8797"
+export const INBOX_URL =
+	typeof location !== "undefined" && location.hostname.endsWith(".ts.net")
+		? `https://${location.hostname}:8444`
+		: "http://127.0.0.1:8797"
 
 export async function get<T>(path: string): Promise<T> {
 	const res = await fetch(path, { headers: { accept: "application/json" } })
