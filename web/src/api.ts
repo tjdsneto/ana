@@ -47,7 +47,24 @@ export interface Now {
 	slotsUsed: number
 	last24h: { runs: number; costUsd: number }
 	running: RunningRun[]
-	needsLook: RunRow[]
+	needsLook: NeedLookGroup[]
+}
+
+export interface NeedLookRow {
+	items: string[] | null
+	reason: string | null
+	runDirs: string[]
+	name: string
+	started: string | null
+	outcome: Outcome
+	attempts: number
+}
+
+export interface NeedLookGroup {
+	project: string
+	agent: string
+	failures: number | null
+	rows: NeedLookRow[]
 }
 
 export interface RunDetail {
@@ -67,6 +84,7 @@ export interface RunDetail {
 		usage?: Usage | null
 		inboxPost?: string
 		resumedFrom?: string
+		items?: string[]
 		[key: string]: unknown
 	}
 	prompt: string | null

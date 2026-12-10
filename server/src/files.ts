@@ -70,6 +70,8 @@ export interface RunMeta {
 	inboxPost?: string
 	pid?: number
 	resumedFrom?: string
+	// The item ids this run was started for (the daemon's `items`), so a run links to the issue it worked on.
+	items?: string[]
 }
 
 export type Outcome = "running" | "finished" | "failed" | "lost"

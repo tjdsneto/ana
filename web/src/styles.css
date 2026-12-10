@@ -490,13 +490,31 @@ code,
 	display: flex;
 	align-items: center;
 }
-.row-with-action .row-link {
+.row-with-action .row-link,
+.row-with-action .row-static {
 	flex: 1;
 	min-width: 0;
 }
 .row-with-action .button-quiet {
 	flex: none;
 	margin-right: 8px;
+}
+/* One Needs-a-look group per project and agent. */
+.look-group + .look-group {
+	margin-top: 20px;
+}
+.look-group-head {
+	display: flex;
+	align-items: baseline;
+	gap: 8px;
+	margin: 0 0 6px;
+}
+.look-group-head h3 {
+	margin: 0;
+	font-size: 0.9375rem;
+}
+.look-group-head .button-quiet {
+	margin-left: auto;
 }
 /* A list row that is not a link: the same layout, no hover. */
 .row-static,

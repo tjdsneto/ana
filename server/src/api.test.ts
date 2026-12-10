@@ -65,8 +65,44 @@ describe.skipIf(!url)("api", () => {
 		const newest = (await runs(db, new URL("http://localhost/api/runs?limit=100"))) as { name: string }[]
 		expect(newest.map((r) => r.name)).not.toContain("old-failed")
 
-		const names = ((await needsLook(db, at)) as { name: string }[]).map((r) => r.name)
+		const names = (await needsLook(db, at)).flatMap((g) => g.rows.map((r) => r.name))
 		expect(names).toEqual(["old-failed", "old-lost"])
+	})
+
+	it("groups needs-look by project and agent, folds retries of one item, and links each row to its issue", async () => {
+		const ins = async (runDir: string, project: string, agent: string, name: string, started: Date, outcome: string, cause: string, items: string[] | null): Promise<void> => {
+			await db.query(
+				"INSERT INTO runs (run_dir, project, agent, name, started, outcome, cause, items) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+				[runDir, project, agent, name, started, outcome, cause, items ? JSON.stringify(items) : null],
+			)
+		}
+		// ana/worker failed the same item three times (retries) → one folded row, attempts 3.
+		await ins("/ana/.ana/runs/r1", "ana", "worker", "r1", hoursAgo(3), "failed", "API Error: 402 Insufficient Balance", ["0073"])
+		await ins("/ana/.ana/runs/r2", "ana", "worker", "r2", hoursAgo(2), "failed", "API Error: 402 Insufficient Balance", ["0073"])
+		await ins("/ana/.ana/runs/r3", "ana", "worker", "r3", hoursAgo(1), "failed", "API Error: 402 Insufficient Balance", ["0073"])
+		// ana/reviewer failed a different item once.
+		await ins("/ana/.ana/runs/r4", "ana", "reviewer", "r4", hoursAgo(4), "failed", "DeepSeek key read failed", ["0067"])
+		// agent-tools/worker lost with no items → its own row, no issue link.
+		await ins("/at/.ana/runs/r5", "agent-tools", "worker", "r5", hoursAgo(5), "lost", "process gone", null)
+
+		const groups = await needsLook(db, at, { "ana/worker": { count: 3 }, "ana/reviewer": { count: 1 } })
+		// Ordered by latest failure first, not registry order.
+		expect(groups.map((g) => `${g.project}/${g.agent}`)).toEqual(["ana/worker", "ana/reviewer", "agent-tools/worker"])
+		expect(groups[0]).toMatchObject({
+			project: "ana",
+			agent: "worker",
+			failures: 3,
+			rows: [{
+				items: ["0073"],
+				reason: "API Error: 402 Insufficient Balance",
+				attempts: 3,
+				runDirs: ["/ana/.ana/runs/r3", "/ana/.ana/runs/r2", "/ana/.ana/runs/r1"],
+				outcome: "failed",
+			}],
+		})
+		expect(groups[1]?.rows).toHaveLength(1)
+		expect(groups[1]?.rows[0]).toMatchObject({ items: ["0067"], reason: "DeepSeek key read failed", attempts: 1 })
+		expect(groups[2]).toMatchObject({ agent: "worker", failures: null, rows: [{ items: null, reason: "process gone", attempts: 1, outcome: "lost" }] })
 	})
 
 	it("ignores an expired override, falls back to the schedule with its slots, and evaluates wrap rules", async () => {

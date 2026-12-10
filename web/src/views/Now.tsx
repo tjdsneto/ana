@@ -1,4 +1,4 @@
-import type { Now as NowData, RunRow } from "../api"
+import type { NeedLookGroup, NeedLookRow, Now as NowData, RunRow } from "../api"
 import { post } from "../api"
 import { ago, clock, cost, costTitle, duration, href, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
 import { useState } from "react"
@@ -30,7 +30,12 @@ export function Now() {
 	if (!now.data || !runs.data) return <Skeleton rows={6} />
 
 	const { intensity, intensityReason, override, slots, slotsUsed, last24h, running, needsLook } = now.data
-	const bad = needsLook.filter((r) => !hidden.includes(r.run_dir))
+
+	const isRowHidden = (row: NeedLookRow): boolean => row.runDirs.every((d) => hidden.includes(d))
+	const visibleGroups = needsLook
+		.map((g) => ({ ...g, rows: g.rows.filter((r) => !isRowHidden(r)) }))
+		.filter((g) => g.rows.length > 0)
+	const badCount = visibleGroups.reduce((n, g) => n + g.rows.length, 0)
 
 	async function look(dirs: string[]): Promise<void> {
 		setLookError(null)
@@ -43,10 +48,13 @@ export function Now() {
 		}
 	}
 
+	const allDirs = visibleGroups.flatMap((g) => g.rows.flatMap((r) => r.runDirs))
+	const groupDirs = (g: NeedLookGroup): string[] => g.rows.flatMap((r) => r.runDirs)
+
 	return (
 		<div className="stack">
-			<section className={`verdict ${bad.length ? "verdict-bad" : "verdict-ok"}`} aria-live="polite">
-				<h1>{bad.length ? `${bad.length} ${bad.length === 1 ? "run needs" : "runs need"} a look` : "All clear"}</h1>
+			<section className={`verdict ${badCount ? "verdict-bad" : "verdict-ok"}`} aria-live="polite">
+				<h1>{badCount ? `${badCount} need${badCount === 1 ? "s" : ""} a look` : "All clear"}</h1>
 				<p>
 					{last24h.runs === 0
 						? "Nothing ran in the last 24 hours."
@@ -75,16 +83,62 @@ export function Now() {
 				</div>
 			</dl>
 
-			{bad.length > 0 && (
+			{badCount > 0 && (
 				<section>
 					<div className="section-head">
 						<h2>Needs a look</h2>
-						<button type="button" className="button-quiet" onClick={() => look(bad.map((r) => r.run_dir))}>
+						<button type="button" className="button-quiet" onClick={() => look(allDirs)}>
 							All looked
 						</button>
 					</div>
 					{lookError && <p className="problem">{lookError}</p>}
-					<LookList runs={bad} onLook={(run) => look([run.run_dir])} />
+					{visibleGroups.map((g) => (
+						<div key={`${g.project}/${g.agent}`} className="look-group">
+							<div className="look-group-head">
+								<h3>{g.agent}</h3>
+								<span className="muted">{g.project}</span>
+								{g.failures != null && g.failures > 0 && (
+									<span className="badge badge-failed" title="Failures counted by the daemon">
+										{g.failures} failure{g.failures === 1 ? "" : "s"}
+									</span>
+								)}
+								<button type="button" className="button-quiet" onClick={() => look(groupDirs(g))}>
+									Looked
+								</button>
+							</div>
+							<ul className="list">
+								{g.rows.map((r) => (
+									<li key={r.runDirs[0]} className="row-with-action">
+										<div className="row-static">
+											<span className="row-main">
+												<span className="row-title-wrap">
+													{r.items && r.items.length
+														? r.items.map((id, i) => (
+																<span key={id}>
+																	{i > 0 && ", "}
+																	<a href={href("projects", g.project, "issues", id)}>{id}</a>
+																</span>
+															))
+														: <span className="muted">no issue</span>}
+													{r.reason && <span className="muted"> — {r.reason}</span>}
+												</span>
+												<span className="row-sub">
+													{r.attempts > 1 ? `${r.outcome} ${r.attempts} of ${r.attempts}` : r.outcome} ·{" "}
+													<a href={href("runs", g.project, r.name)}>run</a> · {ago(r.started)}
+												</span>
+											</span>
+											<span className="row-side">
+												<OutcomeBadge outcome={r.outcome} />
+											</span>
+										</div>
+										<button type="button" className="button-quiet" onClick={() => look(r.runDirs)}>
+											Looked
+										</button>
+									</li>
+								))}
+							</ul>
+						</div>
+					))}
 				</section>
 			)}
 
@@ -122,32 +176,6 @@ export function Now() {
 				{runs.data.length === 0 ? <p className="empty">No runs recorded yet. Runs appear here as soon as the daemon launches one.</p> : <RunList runs={runs.data.slice(0, 8)} />}
 			</section>
 		</div>
-	)
-}
-
-export function LookList({ runs, onLook }: { runs: RunRow[]; onLook: (run: RunRow) => void }) {
-	return (
-		<ul className="list">
-			{runs.map((r) => (
-				<li key={r.run_dir} className="row-with-action">
-					<a className="row-link" href={href("runs", r.project, r.name)}>
-						<span className="row-main">
-							<span className="row-title">{r.agent}</span>
-							<span className="row-sub">
-								{r.project} · {r.trig ?? "run"} · {ago(r.started)}
-							</span>
-						</span>
-						<span className="row-side">
-							<OutcomeBadge outcome={r.outcome} />
-							<span className="num muted" title={costTitle(r.usage?.costUsd)}>{cost(r.usage?.costUsd)}</span>
-						</span>
-					</a>
-					<button type="button" className="button-quiet" onClick={() => onLook(r)}>
-						Looked
-					</button>
-				</li>
-			))}
-		</ul>
 	)
 }
 
