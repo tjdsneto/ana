@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { INBOX_URL, type RunDetail } from "../api"
-import { clock, cost, costTitle, duration, href, Markdown, OutcomeBadge, Problem, Skeleton, tokens, useData } from "../lib"
+import { clock, describeCost, duration, href, Markdown, OutcomeBadge, Problem, RunCost, Skeleton, tokens, useData } from "../lib"
 
 function Copy({ text, label }: { text: string; label: string }) {
 	const [done, setDone] = useState(false)
@@ -23,6 +23,7 @@ function Copy({ text, label }: { text: string; label: string }) {
 export function RunView({ r }: { r: RunDetail }) {
 	const m = r.meta
 	const u = m.usage ?? null
+	const costInfo = describeCost(u, { engine: m.engine, model: m.model, outcome: r.outcome })
 	const inbox = m.inboxPost && !m.inboxPost.startsWith("error") && !m.inboxPost.startsWith("skipped") ? m.inboxPost : null
 	const resume = m.sessionId ? `cd ${r.runDir.split("/.ana/")[0]} && claude --resume ${m.sessionId}` : null
 
@@ -51,9 +52,11 @@ export function RunView({ r }: { r: RunDetail }) {
 				<div><dt>Duration</dt><dd className="num">{duration(m.started, m.ended)}</dd></div>
 				<div>
 					<dt>Cost</dt>
-					<dd className="num" title={costTitle(u?.costUsd)}>
-						{cost(u?.costUsd)}
-						{u && u.costUsd == null && <span className="muted"> (not reported)</span>}
+					<dd className="num">
+						<RunCost usage={u} engine={m.engine} model={m.model} outcome={r.outcome} focusable />
+						{costInfo.estimated && <span className="muted"> (estimated from tokens)</span>}
+						{costInfo.missingKind === "no-tokens" && u && <span className="muted"> (no tokens recorded)</span>}
+						{costInfo.missingKind === "unpriced-model" && <span className="muted"> (not reported; model unpriced)</span>}
 					</dd>
 				</div>
 				<div><dt>Turns</dt><dd className="num">{u?.turns ?? "—"}</dd></div>

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { closeSync, openSync, readSync, statSync } from "node:fs"
 import { notify, type Db } from "./db.js"
 import { listRunNames, readDriftFile, readRegistry, readRun, readValidateFile, type Project, type RunRecord } from "./files.js"
+import { readPricing, type PricingTable } from "./pricing.js"
 
 // Keeps Postgres in step with the files the daemon writes: the dispatch log (append-only lines) and
 // each project's run folders. The files stay the source of truth; the tables are what the app queries.
@@ -116,11 +117,11 @@ export async function upsertRun(db: Db, run: RunRecord): Promise<boolean> {
 
 // Refresh every run folder of every registered project. Catches runs that predate the log and any
 // change the log does not announce (the daemon stamping meta.json after a run ends).
-export async function scanRuns(db: Db, projects: Project[]): Promise<number> {
+export async function scanRuns(db: Db, projects: Project[], pricing: PricingTable | null = null): Promise<number> {
 	let changed = 0
 	for (const project of projects) {
 		for (const name of listRunNames(project)) {
-			const run = readRun(project, name)
+			const run = readRun(project, name, { pricing })
 			if (run && (await upsertRun(db, run))) changed++
 		}
 	}
@@ -235,16 +236,18 @@ export async function ingestOnce(
 	fullScan: boolean,
 	driftPath?: string,
 	validatePath?: string,
+	pricingPath?: string,
 ): Promise<boolean> {
 	const projects = readRegistry(registryPath)
+	const pricing = pricingPath ? readPricing(pricingPath) : null
 	const { inserted, runDirs } = await ingestLog(db, logPath)
 	let changed = inserted
 	for (const runDir of runDirs) {
 		const project = projects.find((p) => runDir.startsWith(`${p.path}/.ana/runs/`))
-		const run = project && readRun(project, runDir.slice(project.path.length + "/.ana/runs/".length))
+		const run = project && readRun(project, runDir.slice(project.path.length + "/.ana/runs/".length), { pricing })
 		if (run && (await upsertRun(db, run))) changed++
 	}
-	if (fullScan) changed += await scanRuns(db, projects)
+	if (fullScan) changed += await scanRuns(db, projects, pricing)
 	if (driftPath) changed += await ingestDrift(db, driftPath)
 	if (validatePath) changed += await ingestValidate(db, validatePath)
 	if (changed > 0) await notify(db, "changed")

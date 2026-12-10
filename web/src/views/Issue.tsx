@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react"
 import { INBOX_URL, postIssueLever, type IssueDetail, type IssueLever, type IssueRelated, type IssueShipMode } from "../api"
-import { ago, clock, cost, costTitle, duration, href, Markdown, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
+import { ago, clock, duration, href, Markdown, OutcomeBadge, Problem, RunCost, Skeleton, useData } from "../lib"
 import { severityClass, stateBadge, stateLabel } from "./Issues"
 import { shortTrigger } from "./Runs"
 
@@ -466,9 +466,7 @@ export function IssueDetailView({ item, embedded = false, refresh, refreshing = 
 									</span>
 									<span className="row-side">
 										<span className="muted small num">{duration(r.started, r.ended)}</span>
-										<span className="muted small num" title={costTitle(r.usage?.costUsd)}>
-											{cost(r.usage?.costUsd)}
-										</span>
+										<RunCost className="muted small num" usage={r.usage} engine={r.engine} model={r.model} outcome={r.outcome} />
 										<OutcomeBadge outcome={r.outcome} />
 									</span>
 								</a>

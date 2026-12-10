@@ -1,8 +1,9 @@
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { describe, expect, it } from "vitest"
 import { compareIssues, enrichIssues, hasRules, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, readValidateFile, renderTemplate, resolveRunDir, runOutcome } from "./files.js"
+import { readPricing } from "./pricing.js"
 
 function project(): { name: string; path: string } {
 	const path = mkdtempSync(join(tmpdir(), "ana-files-"))
@@ -743,5 +744,97 @@ describe("readValidateFile", () => {
 			},
 			{ project: "errored", root: "/errored", ok: false, problems: [], error: "validate exited 2", checkedAt: "2026-12-09T18:55:00" },
 		])
+	})
+})
+
+describe("cost estimation from pricing table", () => {
+	it("estimates cost for token-only engines, keeps recorded Claude cost, and leaves unpriced or zero-token runs null", () => {
+		const pricingPath = resolve(import.meta.dirname, "..", "..", "autopilot", "pricing.json")
+		const pricing = readPricing(pricingPath)
+		expect(pricing).not.toBeNull()
+
+		const p = project()
+		// 1. Codex run with tokens and priced model: subtracts cached_input_tokens from input_tokens.
+		runDir(p, "20261210-152100-reviewer", {
+			"meta.json": JSON.stringify({
+				agent: "reviewer",
+				engine: "codex",
+				model: "gpt-6.2-sol",
+				usage: { inputTokens: 883492, cacheCreationTokens: 0, cacheReadTokens: 815104, outputTokens: 3555, costUsd: null, turns: 1 },
+			}),
+			exit_code: "0\n",
+			"report.md": "# Pass\n",
+		})
+		const codexRun = readRun(p, "20261210-152100-reviewer", { pricing })
+		// (883492 - 815104)*2.0/1e6 + 815104*0.1/1e6 + 3555*10.0/1e6 = 0.136776 + 0.0815104 + 0.03555 = 0.2538364
+		expect(codexRun?.meta.usage).toMatchObject({
+			costUsd: 0.253836,
+			costEstimated: true,
+			inputTokens: 883492,
+			cacheReadTokens: 815104,
+			outputTokens: 3555,
+		})
+
+		// 2. Antigravity run: inputTokens does not include cacheReadTokens.
+		runDir(p, "20261210-190605-reviewer", {
+			"meta.json": JSON.stringify({
+				agent: "reviewer",
+				engine: "agy",
+				model: "gemini-4-hydrogen-high",
+				usage: { inputTokens: 251910, cacheCreationTokens: 0, cacheReadTokens: 2018026, outputTokens: 15354, costUsd: null, turns: 1 },
+			}),
+			exit_code: "0\n",
+			"report.md": "# Pass\n",
+		})
+		const agyRun = readRun(p, "20261210-190605-reviewer", { pricing })
+		// 251910*1.5/1e6 + 2018026*0.075/1e6 + 15354*7.5/1e6 = 0.377865 + 0.15135195 + 0.115155 = 0.64437195
+		expect(agyRun?.meta.usage).toMatchObject({
+			costUsd: 0.644372,
+			costEstimated: true,
+		})
+
+		// 3. Claude run with recorded cost keeps its reported cost untouched.
+		runDir(p, "20261210-182236-shipper", {
+			"meta.json": JSON.stringify({
+				agent: "shipper",
+				engine: "claude",
+				model: "claude-opus-5-5",
+				usage: { inputTokens: 56, cacheCreationTokens: 84186, cacheReadTokens: 2424656, outputTokens: 8542, costUsd: 1.33 },
+			}),
+			exit_code: "0\n",
+			"report.md": "# Shipped\n",
+		})
+		const claudeRun = readRun(p, "20261210-182236-shipper", { pricing })
+		expect(claudeRun?.meta.usage?.costUsd).toBe(1.33)
+		expect(claudeRun?.meta.usage?.costEstimated).toBeUndefined()
+
+		// 4. Unpriced model (cursor/auto) leaves costUsd null.
+		runDir(p, "20261203-164121-shipper", {
+			"meta.json": JSON.stringify({
+				agent: "shipper",
+				engine: "cursor",
+				model: "auto",
+				usage: { inputTokens: 77700, cacheCreationTokens: 0, cacheReadTokens: 265856, outputTokens: 4047, costUsd: null },
+			}),
+			exit_code: "0\n",
+			"report.md": "# Done\n",
+		})
+		const autoRun = readRun(p, "20261203-164121-shipper", { pricing })
+		expect(autoRun?.meta.usage?.costUsd).toBeNull()
+		expect(autoRun?.meta.usage?.costEstimated).toBeUndefined()
+
+		// 5. Zero tokens on a priced model leaves costUsd null (no $0.00 estimate).
+		runDir(p, "20261210-150000-worker", {
+			"meta.json": JSON.stringify({
+				agent: "worker",
+				engine: "codex",
+				model: "gpt-6.2-sol",
+				usage: { inputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0, outputTokens: 0, costUsd: null },
+			}),
+			exit_code: "1\n",
+		})
+		const emptyRun = readRun(p, "20261210-150000-worker", { pricing })
+		expect(emptyRun?.meta.usage?.costUsd).toBeNull()
+		expect(emptyRun?.meta.usage?.costEstimated).toBeUndefined()
 	})
 })

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react"
-import { INBOX_URL, post, type IssueRow, type NeedLookGroup, type NeedLookRow, type Now as NowData, type Outcome, type RunRow, type RunningRun } from "../api"
-import { ago, clock, cost, costTitle, duration, href, hrefQuery, OutcomeBadge, Problem, Skeleton, useData } from "../lib"
+import { INBOX_URL, post, type IssueRow, type NeedLookGroup, type NeedLookRow, type Now as NowData, type Outcome, type RunRow, type RunningRun, type Usage } from "../api"
+import { ago, clock, duration, href, hrefQuery, OutcomeBadge, Problem, RunCost, Skeleton, TotalCost, useData } from "../lib"
 import { severityClass, sortIssues } from "./Issues"
 import { shortTrigger } from "./Runs"
 
@@ -208,7 +208,7 @@ export function NowView({
 				<p>
 					{last24h.runs === 0
 						? "Nothing ran in the last 24 hours."
-						: `${last24h.runs} ${last24h.runs === 1 ? "run" : "runs"} in the last 24 hours, ${cost(last24h.costUsd)} spent.`}{" "}
+						: <>{last24h.runs} {last24h.runs === 1 ? "run" : "runs"} in the last 24 hours, <TotalCost usd={last24h.costUsd} estimated={last24h.costEstimated} /></>}{" "}
 					{running.length ? `${running.length} running now.` : "Nothing running now."}
 				</p>
 			</section>
@@ -414,7 +414,7 @@ export interface RunListItem {
 	trig: string | null
 	engine: string | null
 	model: string | null
-	costUsd: number | null
+	usage: Usage | null
 }
 
 function pad2(n: number): string {
@@ -496,7 +496,7 @@ export function toRunListItem(r: RunRow | RunningRun): RunListItem {
 			trig: r.trig,
 			engine: r.engine ?? null,
 			model: r.model ?? null,
-			costUsd: r.usage?.costUsd ?? null,
+			usage: r.usage ?? null,
 		}
 	}
 	return {
@@ -512,7 +512,7 @@ export function toRunListItem(r: RunRow | RunningRun): RunListItem {
 		trig: r.trigger ?? null,
 		engine: r.engine ?? null,
 		model: r.model ?? null,
-		costUsd: null,
+		usage: null,
 	}
 }
 
@@ -521,8 +521,6 @@ export function RunListRow({ run, now }: { run: RunListItem; now?: number }) {
 	const engineModel = formatEngineModel(run.engine, run.model)
 	const sub = [run.project, work, engineModel].filter((p): p is string => Boolean(p)).join(" · ")
 	const time = formatRunTime(run.started, run.ended, run.outcome, now)
-	const costLabel = run.outcome === "running" ? "—" : cost(run.costUsd)
-	const costTooltip = run.outcome === "running" ? "Cost is recorded when the run finishes" : costTitle(run.costUsd)
 	return (
 		<li>
 			<a className="row-link run-row" href={href("runs", run.project, run.name)}>
@@ -533,7 +531,7 @@ export function RunListRow({ run, now }: { run: RunListItem; now?: number }) {
 				<span className="row-side">
 					<OutcomeBadge outcome={run.outcome} />
 					<span className="num muted nowrap run-time" title={time.title}>{time.text}</span>
-					<span className="num muted nowrap run-cost" title={costTooltip}>{costLabel}</span>
+					<RunCost className="num muted nowrap run-cost" usage={run.usage} engine={run.engine} model={run.model} outcome={run.outcome} />
 				</span>
 			</a>
 		</li>

@@ -351,4 +351,89 @@ describe("Now run rows", () => {
 		const html = renderToStaticMarkup(<RunView r={detail} />)
 		expect(html).toContain(fullTrigger)
 	})
+
+	it("renders estimated, recorded, and missing costs distinctly across Now and Run views, and labels totals with estimates", () => {
+		const clockNow = new Date("2026-12-10T15:30:00").getTime()
+		const runs: RunRow[] = [
+			makeRunRow({
+				name: "20261210-152100-reviewer",
+				agent: "reviewer",
+				started: "2026-12-10T15:21:00",
+				ended: "2026-12-10T15:24:00",
+				engine: "codex",
+				model: "gpt-6.2-sol",
+				usage: { inputTokens: 883492, cacheReadTokens: 815104, outputTokens: 3555, costUsd: 0.25, costEstimated: true },
+			}),
+			makeRunRow({
+				name: "20261210-151500-worker",
+				agent: "worker",
+				started: "2026-12-10T15:15:00",
+				ended: "2026-12-10T15:18:00",
+				engine: "claude",
+				model: "claude-opus-5-5",
+				usage: { outputTokens: 500, costUsd: 1.1 },
+			}),
+			makeRunRow({
+				name: "20261210-151000-shipper",
+				agent: "shipper",
+				started: "2026-12-10T15:10:00",
+				ended: "2026-12-10T15:11:00",
+				engine: "cursor",
+				model: "auto",
+				usage: { inputTokens: 77700, cacheReadTokens: 265856, outputTokens: 4047, costUsd: null },
+			}),
+			makeRunRow({
+				name: "20261210-150500-worker",
+				agent: "worker",
+				started: "2026-12-10T15:05:00",
+				ended: "2026-12-10T15:05:10",
+				outcome: "failed",
+				engine: "codex",
+				model: "gpt-6.2-sol",
+				usage: null,
+			}),
+		]
+
+		const nowWithEstimate = makeNow({ last24h: { runs: 4, costUsd: 1.35, costEstimated: true } })
+		const html = renderToStaticMarkup(<NowView now={nowWithEstimate} runs={runs} issues={[]} clockNow={clockNow} />)
+		expect(html).toContain("spent (includes estimates).")
+		expect(html).toContain('cost-est')
+		expect(html).toContain("est.</span>")
+		expect(html).toContain("Estimated. Codex doesn&#x27;t report what a run cost, so this is 883k input (815k cached) and 3.6k output tokens at gpt-6.2-sol&#x27;s API prices. A subscription run may have cost nothing extra.")
+		expect(html).toContain('title="Reported by Claude Code">$1.10</span>')
+		expect(html).toContain("auto has no price in the pricing table")
+		expect(html).toContain("no token counts were recorded")
+
+		const nowPlain = makeNow({ last24h: { runs: 1, costUsd: 1.1, costEstimated: false } })
+		const plainHtml = renderToStaticMarkup(<NowView now={nowPlain} runs={[runs[1]!]} issues={[]} clockNow={clockNow} />)
+		expect(plainHtml).toContain("1 run in the last 24 hours, $1.10 spent.")
+		expect(plainHtml).not.toContain("includes estimates")
+		expect(plainHtml).not.toContain("cost-est")
+
+		const estDetail: RunDetail = {
+			runDir: "/ana/.ana/runs/20261210-152100-reviewer",
+			project: "ana",
+			agent: "reviewer",
+			name: "20261210-152100-reviewer",
+			exitCode: "0",
+			outcome: "finished",
+			cause: null,
+			meta: {
+				engine: "agy",
+				model: "gemini-4-hydrogen-high",
+				started: "2026-12-10T15:21:00",
+				ended: "2026-12-10T15:24:00",
+				usage: { inputTokens: 251910, cacheReadTokens: 2018026, outputTokens: 15354, costUsd: 0.64, costEstimated: true },
+			},
+			prompt: null,
+			report: "LGTM",
+			stderrTail: null,
+			result: null,
+		}
+		const detailHtml = renderToStaticMarkup(<RunView r={estDetail} />)
+		expect(detailHtml).toContain("cost-est")
+		expect(detailHtml).toContain("<button type=\"button\"")
+		expect(detailHtml).toContain("Estimated. Antigravity doesn&#x27;t report what a run cost, so this is 2.3M input (2.0M cached) and 15k output tokens at gemini-4-hydrogen-high&#x27;s API prices.")
+		expect(detailHtml).toContain("(estimated from tokens)")
+	})
 })

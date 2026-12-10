@@ -353,12 +353,13 @@ describe("Issue detail view", () => {
 					name: "20261209-090000-worker",
 					session_id: null,
 					trig: "1 ready item assigned to it",
-					model: "sonnet",
+					engine: "codex",
+					model: "gpt-6.2-sol",
 					started: "2026-12-09T09:00:00Z",
 					ended: "2026-12-09T09:10:00Z",
 					exit_code: "1",
 					outcome: "failed",
-					usage: { costUsd: 0.25 },
+					usage: { inputTokens: 883492, cacheReadTokens: 815104, outputTokens: 3555, costUsd: 0.25, costEstimated: true },
 					inbox_post: null,
 					looked_at: null,
 					items: ["0077"],
@@ -386,6 +387,8 @@ describe("Issue detail view", () => {
 		expect(html).toContain('href="#/issues/ana/0078"')
 		expect(html).toContain('href="#/runs/ana/20261209-120000-reviewer"')
 		expect(html).toContain('href="#/runs/ana/20261209-090000-worker"')
+		expect(html).toContain('class="muted small num cost-est"')
+		expect(html).toContain("Estimated. Codex doesn&#x27;t report what a run cost")
 		expect(html.indexOf("20261209-120000-reviewer")).toBeLessThan(html.indexOf("20261209-090000-worker"))
 	})
 

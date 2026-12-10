@@ -364,9 +364,20 @@ describe.skipIf(!url)("api", () => {
 		await insert("too-old", hoursAgo(25), "finished", null, 99)
 		await insert("future", new Date(at.getTime() + 60_000), "finished", null, 50)
 
-		const result = (await now(config, db, at)) as { last24h: { runs: number; costUsd: number } }
+		const result = (await now(config, db, at)) as { last24h: { runs: number; costUsd: number; costEstimated: boolean } }
 		expect(result.last24h.runs).toBe(126)
 		expect(result.last24h.costUsd).toBeCloseTo(125 * 1.5, 6)
+		expect(result.last24h.costEstimated).toBe(false)
+
+		await db.query(
+			`INSERT INTO runs (run_dir, project, agent, name, started, outcome, engine, model, usage)
+			 VALUES ('/p/.ana/runs/est-1', 'p', 'worker', 'est-1', $1, 'finished', 'codex', 'gpt-6.2-sol', $2::jsonb)`,
+			[hoursAgo(1), JSON.stringify({ costUsd: 0.25, costEstimated: true, inputTokens: 883492, cacheReadTokens: 815104, outputTokens: 3555 })],
+		)
+		const withEstimate = (await now(config, db, at)) as { last24h: { runs: number; costUsd: number; costEstimated: boolean } }
+		expect(withEstimate.last24h.runs).toBe(127)
+		expect(withEstimate.last24h.costUsd).toBeCloseTo(125 * 1.5 + 0.25, 6)
+		expect(withEstimate.last24h.costEstimated).toBe(true)
 	})
 
 	it("returns every open issue across registered projects with dependencies, parked, human, odd backlog, and lastRun", async () => {

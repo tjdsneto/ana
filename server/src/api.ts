@@ -7,6 +7,7 @@ import { AGENT_NAME_RE, CHECKOUT_DIRT_CAUSE, compareIssues, type DriftEntry, typ
 
 import { ingestOnce } from "./ingest.js"
 import { callLever, isLeverAction, leverOriginAllowed, leverPayload } from "./levers.js"
+import { readPricing } from "./pricing.js"
 
 interface DaemonState {
 	override?: { intensity: string; until: string | null } | null
@@ -124,11 +125,12 @@ export async function now(config: Config, db: Db, at: Date = new Date()): Promis
 	const last = (await db.query<{ ts: Date; data: { intensity?: string } }>(
 		"SELECT ts, data FROM events WHERE event = 'intensity' ORDER BY ts DESC, id DESC LIMIT 1",
 	)).rows[0]
-	const stats = (await db.query<{ local_now: string; runs_24h: number; cost_24h: number }>(
+	const stats = (await db.query<{ local_now: string; runs_24h: number; cost_24h: number; has_estimated_24h: boolean }>(
 		`SELECT
 			to_char($1::timestamptz, 'YYYY MM DD HH24 MI SS MS ID') AS local_now,
 			COUNT(*)::int AS runs_24h,
-			COALESCE(SUM(CASE WHEN jsonb_typeof(usage->'costUsd') = 'number' THEN (usage->>'costUsd')::double precision END), 0) AS cost_24h
+			COALESCE(SUM(CASE WHEN jsonb_typeof(usage->'costUsd') = 'number' THEN (usage->>'costUsd')::double precision END), 0) AS cost_24h,
+			COALESCE(BOOL_OR(usage->'costEstimated' = 'true'::jsonb), false) AS has_estimated_24h
 		FROM runs
 		WHERE started <= $1 AND started > $1::timestamptz - interval '1 day'`,
 		[at],
@@ -159,7 +161,7 @@ export async function now(config: Config, db: Db, at: Date = new Date()): Promis
 		override,
 		slots: intensity ? presets[intensity]?.maxAgents ?? null : null,
 		slotsUsed: running.filter((r) => !r.essential).length,
-		last24h: { runs: stats.runs_24h, costUsd: stats.cost_24h },
+		last24h: { runs: stats.runs_24h, costUsd: stats.cost_24h, costEstimated: stats.has_estimated_24h },
 		running: running.map((r) => {
 			const meta = r.runDir ? readJson<RunMeta>(join(r.runDir, "meta.json"), {}) : {}
 			return {
@@ -273,7 +275,7 @@ export async function runs(db: Db, url: URL): Promise<Json> {
 export function run(config: Config, project: string, name: string): Json | null {
 	const found = readRegistry(config.registry).find((p) => p.name === project)
 	if (!found || !RUN_NAME_RE.test(name)) return null
-	const detail = readRunDetail(found, name)
+	const detail = readRunDetail(found, name, { pricing: readPricing(config.pricingFile) })
 	return detail ? { ...detail } : null
 }
 
@@ -716,7 +718,7 @@ export async function log(db: Db, url: URL): Promise<Json> {
 		where.push(`e.id < $${args.length}`)
 	}
 	args.push(limitOf(url, 200, 1000))
-	const sql = `SELECT e.id, e.ts, e.event, e.project, e.agent, e.data, r.usage AS "runUsage"
+	const sql = `SELECT e.id, e.ts, e.event, e.project, e.agent, e.data, r.usage AS "runUsage", r.engine AS "runEngine", r.model AS "runModel"
 		FROM events e LEFT JOIN runs r ON r.run_dir = e.data->>'runDir'
 		${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY e.id DESC LIMIT $${args.length}`
 	return (await db.query(sql, args)).rows
@@ -761,7 +763,7 @@ async function look(config: Config, db: Db, body: unknown, refresh: Refresh): Pr
 			failure ??= result
 			continue
 		}
-		const lookedAt = readRun(target.project, target.name)?.lookedAt
+		const lookedAt = readRun(target.project, target.name, { pricing: readPricing(config.pricingFile) })?.lookedAt
 		if (lookedAt) looked.push({ runDir: target.dir, lookedAt })
 		else failure ??= { status: 502, body: { exitCode: null, error: "Host helper returned without a looked marker" } }
 	}
@@ -781,7 +783,7 @@ type Refresh = (fullScan: boolean) => Promise<boolean>
 // Returns false when the request is not an API route, so the caller can serve the web app.
 export async function handle(
 	config: Config, db: Db, req: IncomingMessage, res: ServerResponse,
-	refresh: Refresh = (fullScan) => ingestOnce(db, config.dispatchLog, config.registry, fullScan, config.driftFile, config.validateFile),
+	refresh: Refresh = (fullScan) => ingestOnce(db, config.dispatchLog, config.registry, fullScan, config.driftFile, config.validateFile, config.pricingFile),
 ): Promise<boolean> {
 	const url = new URL(req.url ?? "/", "http://localhost")
 	if (!url.pathname.startsWith("/api/")) return false

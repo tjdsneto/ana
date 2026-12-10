@@ -162,4 +162,67 @@ describe.skipIf(!url)("ingestOnce", () => {
 		const rows = (await db.query("SELECT agent, state, local_diff FROM agent_drift ORDER BY agent")).rows
 		expect(rows).toEqual([{ agent: "worker", state: "both", local_diff: "+edit" }])
 	})
+
+	it("estimates token-only run costs from pricing.json and re-prices when pricing changes", async () => {
+		const root = mkdtempSync(join(tmpdir(), "ana-pricing-"))
+		const project = join(root, "proj")
+		const run = join(project, ".ana", "runs", "20261210-152100-reviewer")
+		mkdirSync(run, { recursive: true })
+		writeFileSync(
+			join(run, "meta.json"),
+			JSON.stringify({
+				agent: "reviewer",
+				engine: "codex",
+				model: "gpt-6.2-sol",
+				started: "2026-12-10T15:21:00",
+				ended: "2026-12-10T15:24:00",
+				exitCode: "0",
+				usage: { inputTokens: 883492, cacheReadTokens: 815104, outputTokens: 3555, costUsd: null },
+			}),
+		)
+		writeFileSync(join(run, "exit_code"), "0\n")
+		writeFileSync(join(run, "report.md"), "Pass\n")
+		const registry = join(root, "registry.json")
+		writeFileSync(registry, JSON.stringify({ projects: [{ name: "proj", path: project }] }))
+		const log = join(root, "dispatch.jsonl")
+		writeFileSync(log, "")
+		const pricingFile = join(root, "pricing.json")
+		writeFileSync(
+			pricingFile,
+			JSON.stringify({
+				engines: {
+					codex: {
+						inputIncludesCacheRead: true,
+						models: { "gpt-6.2-sol": { input: 2.0, cacheRead: 0.1, output: 10.0 } },
+					},
+				},
+			}),
+		)
+
+		expect(await ingestOnce(db, log, registry, true, undefined, undefined, pricingFile)).toBe(true)
+		const first = (await db.query("SELECT usage FROM runs WHERE name = '20261210-152100-reviewer'")).rows[0] as {
+			usage: { costUsd: number; costEstimated: boolean }
+		}
+		expect(first.usage.costUsd).toBeCloseTo(0.253836, 6)
+		expect(first.usage.costEstimated).toBe(true)
+
+		// Updating pricing.json re-prices the stored run on the next full scan without touching meta.json.
+		writeFileSync(
+			pricingFile,
+			JSON.stringify({
+				engines: {
+					codex: {
+						inputIncludesCacheRead: true,
+						models: { "gpt-6.2-sol": { input: 4.0, cacheRead: 0.2, output: 20.0 } },
+					},
+				},
+			}),
+		)
+		expect(await ingestOnce(db, log, registry, true, undefined, undefined, pricingFile)).toBe(true)
+		const repriced = (await db.query("SELECT usage FROM runs WHERE name = '20261210-152100-reviewer'")).rows[0] as {
+			usage: { costUsd: number; costEstimated: boolean }
+		}
+		expect(repriced.usage.costUsd).toBeCloseTo(0.507673, 6)
+		expect(repriced.usage.costEstimated).toBe(true)
+	})
 })

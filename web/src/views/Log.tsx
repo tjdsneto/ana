@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
-import { query, type AgentRow, type LogEvent, type Outcome } from "../api"
-import { ActionBadge, clock, cost, costTitle, href, hrefQuery, OutcomeBadge, Problem, Skeleton, useData, useHashQuery } from "../lib"
+import { query, type AgentRow, type LogEvent, type Outcome, type Usage } from "../api"
+import { ActionBadge, clock, href, hrefQuery, OutcomeBadge, Problem, RunCost, Skeleton, useData, useHashQuery } from "../lib"
 
 const EVENTS = ["decision", "run.start", "run.end", "intensity", "lever"]
 export const LOG_PAGE_SIZE = 200
@@ -58,8 +58,18 @@ function Describe({ e }: { e: LogEvent }) {
 		case "run.start":
 			return <span>Started {link} <span className="muted">{String(d.trigger ?? "")}</span></span>
 		case "run.end": {
-			const usage = (e.runUsage ?? d.usage) as { costUsd?: number } | null
-			return <span><OutcomeBadge outcome={String(d.outcome) as Outcome} /> {link} <span className="muted num" title={costTitle(usage?.costUsd)}>exit {String(d.exitCode ?? "—")} · {cost(usage?.costUsd)}</span></span>
+			const usage = (e.runUsage ?? d.usage) as Usage | null
+			const engine = e.runEngine ?? (typeof d.engine === "string" ? d.engine : null)
+			const model = e.runModel ?? (typeof d.model === "string" ? d.model : null)
+			const outcome = String(d.outcome) as Outcome
+			return (
+				<span>
+					<OutcomeBadge outcome={outcome} /> {link}{" "}
+					<span className="muted num">
+						exit {String(d.exitCode ?? "—")} · <RunCost usage={usage} engine={engine} model={model} outcome={outcome} focusable />
+					</span>
+				</span>
+			)
 		}
 		default:
 			return <span>{e.event}</span>

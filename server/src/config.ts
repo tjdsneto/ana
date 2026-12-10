@@ -11,6 +11,7 @@ export interface Config {
 	templatesDir: string
 	state: string
 	autopilotConfig: string
+	pricingFile: string
 	dispatchLog: string
 	driftFile: string
 	validateFile: string
@@ -21,11 +22,18 @@ export interface Config {
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 	const anaHome = resolve(env.ANA_HOME ?? process.cwd())
 	const autopilotConfig = join(anaHome, "autopilot", "config.json")
+	let pricingFile = join(anaHome, "autopilot", "pricing.json")
 	let dispatchLog = join(anaHome, "autopilot", "state", "dispatch.jsonl")
 	let driftFile = join(anaHome, "autopilot", "state", "drift.json")
 	let validateFile = join(anaHome, "autopilot", "state", "validate.json")
 	try {
-		const named = JSON.parse(readFileSync(autopilotConfig, "utf8")) as { dispatchLog?: string; driftFile?: string; validateFile?: string }
+		const named = JSON.parse(readFileSync(autopilotConfig, "utf8")) as {
+			pricingFile?: string
+			dispatchLog?: string
+			driftFile?: string
+			validateFile?: string
+		}
+		if (named.pricingFile) pricingFile = resolve(join(anaHome, "autopilot"), named.pricingFile)
 		if (named.dispatchLog) dispatchLog = resolve(join(anaHome, "autopilot"), named.dispatchLog)
 		if (named.driftFile) driftFile = resolve(join(anaHome, "autopilot"), named.driftFile)
 		else if (named.dispatchLog) driftFile = join(dirname(dispatchLog), "drift.json")
@@ -44,6 +52,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 		templatesDir: join(anaHome, "agent-layer", "templates", "agents"),
 		state: join(anaHome, "autopilot", "state", "state.json"),
 		autopilotConfig,
+		pricingFile,
 		dispatchLog,
 		driftFile,
 		validateFile,
