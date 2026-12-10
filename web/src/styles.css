@@ -615,6 +615,10 @@ code,
 	gap: 12px;
 	flex-shrink: 0;
 }
+.run-cost {
+	min-width: 3.5rem;
+	text-align: right;
+}
 
 .empty {
 	margin: 0;
@@ -1340,6 +1344,30 @@ details[open] > summary {
 	}
 	.row-main > .lesson-body {
 		grid-column: 1 / -1;
+	}
+	.row-link.run-row {
+		display: flex;
+		flex-direction: column;
+		align-items: stretch;
+		gap: 6px;
+		padding: 10px 14px;
+	}
+	.row-link.run-row .row-main {
+		display: flex;
+	}
+	.row-link.run-row .row-sub {
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
+	.row-link.run-row .row-side {
+		width: 100%;
+		flex-wrap: wrap;
+		justify-content: flex-start;
+		gap: 6px 10px;
+	}
+	.row-link.run-row .run-cost {
+		margin-left: auto;
+		min-width: 0;
 	}
 	.row-with-action {
 		display: grid;

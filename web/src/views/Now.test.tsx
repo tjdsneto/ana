@@ -1,7 +1,12 @@
 import { renderToStaticMarkup } from "react-dom/server"
-import { describe, expect, it } from "vitest"
-import { INBOX_URL, type IssueRow, type Now as NowData } from "../api"
-import { NowView, groupWaitingIssues, verdictSummary } from "./Now"
+import { describe, expect, it, vi } from "vitest"
+import { INBOX_URL, type IssueRow, type Now as NowData, type RunDetail, type RunRow } from "../api"
+import { NowView, formatEngineModel, formatRunTime, groupWaitingIssues, verdictSummary } from "./Now"
+import { RunView } from "./Run"
+
+vi.mock("dompurify", () => ({
+	default: { sanitize: (html: string) => html },
+}))
 
 function makeNow(overrides: Partial<NowData> = {}): NowData {
 	return {
@@ -173,5 +178,177 @@ describe("Now waiting-on-you view", () => {
 		expect(html).toContain("All clear")
 		expect(html).toContain("No issues need your attention right now.")
 		expect(html).not.toContain("Needs a look")
+	})
+})
+
+function makeRunRow(overrides: Partial<RunRow> & { name: string }): RunRow {
+	const { name, project = "ana", agent = "worker", ...rest } = overrides
+	return {
+		run_dir: `/${project}/.ana/runs/${name}`,
+		project,
+		agent,
+		name,
+		session_id: null,
+		trig: "2 ready items assigned to it; codex/gpt-6.2-sol (cursor/auto unavailable, deepseek/deepseek-v4-pro unavailable)",
+		engine: "codex",
+		model: "gpt-6.2-sol",
+		started: "2026-12-10T15:21:00",
+		ended: "2026-12-10T15:24:00",
+		exit_code: "0",
+		outcome: "finished",
+		usage: { outputTokens: 1200, costUsd: 2.52 },
+		inbox_post: null,
+		looked_at: null,
+		items: ["0044", "0069"],
+		...rest,
+	}
+}
+
+describe("Now run rows", () => {
+	it("formats engine/model and start-end/since times deterministically", () => {
+		const clockNow = new Date(2026, 11, 10, 15, 27, 0).getTime()
+		expect(formatEngineModel("codex", "gpt-6.2-sol")).toBe("codex gpt-6.2-sol")
+		expect(formatEngineModel("claude", "claude-opus-5-5")).toBe("claude opus-5-5")
+		expect(formatEngineModel("deepseek", "deepseek-v4-pro")).toBe("deepseek v4-pro")
+		expect(formatEngineModel("agy", "gemini-4-hydrogen-high")).toBe("agy gemini-4-hydrogen-high")
+		expect(formatEngineModel("claude", null)).toBe("claude")
+		expect(formatEngineModel(null, null)).toBeNull()
+
+		expect(formatRunTime("2026-12-10T15:21:00", "2026-12-10T15:24:00", "finished", clockNow)).toEqual({
+			text: "15:21–15:24 · 3 min 00 s",
+			title: "6 min ago",
+		})
+		expect(formatRunTime("2026-12-10T15:26:42", null, "running", clockNow)).toEqual({
+			text: "since 15:26 · 18 s",
+			title: "just now",
+		})
+		const yesterday = formatRunTime("2026-12-09T15:21:00", "2026-12-09T15:24:00", "finished", clockNow)
+		expect(yesterday.text).toMatch(/9.*15:21–15:24 · 3 min 00 s/)
+		expect(yesterday.title).toBe("1 d ago")
+	})
+
+	it("renders Running and Latest runs with the same row shape, drops fallback notes, and avoids listing a running run twice", () => {
+		const clockNow = new Date(2026, 11, 10, 15, 24, 18).getTime()
+		const runningDir = "/ana/.ana/runs/20261210-152400-worker"
+		const triggerWithFallback =
+			"3 ready items assigned to it; codex/gpt-6.2-sol (cursor/auto unavailable, deepseek/deepseek-v4-pro unavailable)"
+		const nowData = makeNow({
+			running: [
+				{
+					project: "ana",
+					agent: "worker",
+					name: "20261210-152400-worker",
+					runDir: runningDir,
+					started: "2026-12-10T15:24:00",
+					trigger: triggerWithFallback,
+					engine: "agy",
+					model: "gemini-4-hydrogen-high",
+					items: ["0095", "0096"],
+				},
+			],
+		})
+		const runs: RunRow[] = [
+			makeRunRow({
+				name: "20261210-152400-worker",
+				run_dir: runningDir,
+				ended: null,
+				exit_code: null,
+				outcome: "running",
+				usage: null,
+				engine: "agy",
+				model: "gemini-4-hydrogen-high",
+				items: ["0095", "0096"],
+				trig: triggerWithFallback,
+			}),
+			makeRunRow({
+				name: "20261210-152100-reviewer",
+				agent: "reviewer",
+				started: "2026-12-10T15:21:00",
+				ended: "2026-12-10T15:24:00",
+				engine: "codex",
+				model: "gpt-6.2-sol",
+				items: ["0044", "0069"],
+				trig: triggerWithFallback,
+				usage: { outputTokens: 900, costUsd: 2.52 },
+			}),
+			makeRunRow({
+				name: "20261210-151000-visual-bug-finder",
+				agent: "visual-bug-finder",
+				started: "2026-12-10T15:10:00",
+				ended: "2026-12-10T15:15:00",
+				engine: "claude",
+				model: "claude-opus-5-5",
+				items: null,
+				trig: "schedule 0 9 * * * due 2026-12-10 09:00; claude/claude-opus-5-5 (cursor/auto unavailable)",
+				usage: { outputTokens: 500, costUsd: 1.1 },
+			}),
+		]
+
+		const html = renderToStaticMarkup(<NowView now={nowData} runs={runs} issues={[]} clockNow={clockNow} />)
+
+		// Running and Latest runs both use the shared .run-row layout and same right-hand slot order.
+		const runRowCount = html.match(/class="row-link run-row"/g)?.length ?? 0
+		expect(runRowCount).toBe(3)
+
+		// Running run appears only once (in Running, not duplicated in Latest runs).
+		expect(html.match(/20261210-152400-worker/g)?.length).toBe(1)
+
+		// Trigger reason and fallback note are completely absent from Now page rows.
+		expect(html).not.toContain("unavailable")
+		expect(html).not.toContain("ready items assigned to it")
+
+		// Second line format: project · items/kind · engine model.
+		expect(html).toContain("ana · 0095, 0096 · agy gemini-4-hydrogen-high")
+		expect(html).toContain("ana · 0044, 0069 · codex gpt-6.2-sol")
+		expect(html).toContain("ana · schedule · claude opus-5-5")
+
+		// Right side slots in order: status badge, time, cost.
+		expect(html).toContain("since 15:24 · 18 s")
+		expect(html).toContain("15:21–15:24 · 3 min 00 s")
+		expect(html).toContain("15:10–15:15 · 5 min 00 s")
+		expect(html).toContain("$2.52")
+		expect(html).toContain("$1.10")
+		expect(html).toContain("run-cost\" title=\"Cost is recorded when the run finishes\">—</span>")
+
+		const runningStart = html.indexOf("20261210-152400-worker")
+		const runningBadge = html.indexOf("badge-running", runningStart)
+		const runningTime = html.indexOf("since 15:24 · 18 s", runningStart)
+		const runningCost = html.indexOf("run-cost", runningStart)
+		expect(runningBadge).toBeLessThan(runningTime)
+		expect(runningTime).toBeLessThan(runningCost)
+
+		const finishedStart = html.indexOf("20261210-152100-reviewer")
+		const finishedBadge = html.indexOf("badge-finished", finishedStart)
+		const finishedTime = html.indexOf("15:21–15:24 · 3 min 00 s", finishedStart)
+		const finishedCost = html.indexOf("$2.52", finishedStart)
+		expect(finishedBadge).toBeLessThan(finishedTime)
+		expect(finishedTime).toBeLessThan(finishedCost)
+	})
+
+	it("keeps the full trigger with fallback notes on the Run detail page", () => {
+		const fullTrigger =
+			"3 ready items assigned to it; codex/gpt-6.2-sol (cursor/auto unavailable, deepseek/deepseek-v4-pro unavailable)"
+		const detail: RunDetail = {
+			runDir: "/ana/.ana/runs/20261210-152100-reviewer",
+			project: "ana",
+			agent: "reviewer",
+			name: "20261210-152100-reviewer",
+			exitCode: "0",
+			outcome: "finished",
+			cause: null,
+			meta: {
+				trigger: fullTrigger,
+				model: "gpt-6.2-sol",
+				started: "2026-12-10T15:21:00",
+				ended: "2026-12-10T15:24:00",
+				items: ["0044", "0069"],
+			},
+			prompt: null,
+			report: "LGTM",
+			stderrTail: null,
+			result: null,
+		}
+		const html = renderToStaticMarkup(<RunView r={detail} />)
+		expect(html).toContain(fullTrigger)
 	})
 })

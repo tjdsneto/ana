@@ -19,6 +19,7 @@ export interface RunRow {
 	name: string
 	session_id: string | null
 	trig: string | null
+	engine?: string | null
 	model: string | null
 	started: string | null
 	ended: string | null
@@ -28,15 +29,21 @@ export interface RunRow {
 	inbox_post: string | null
 	looked_at: string | null
 	items?: string[] | null
+	goal?: string | null
 }
 
 export interface RunningRun {
 	project: string
 	agent: string
 	name: string
+	runDir?: string
 	started: string
 	trigger?: string
 	essential?: boolean
+	engine?: string | null
+	model?: string | null
+	items?: string[] | null
+	goal?: string | null
 }
 
 export interface Now {
