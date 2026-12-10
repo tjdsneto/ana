@@ -92,6 +92,9 @@ CONFIG = {
         {"days": "*", "from": "03:00", "to": "08:00", "intensity": "off"},
     ],
     "defaultIntensity": "high",
+    # Every engine has budget, so a test never reads the host's real `agt budget`: when Tiago's Claude
+    # window is spent, that answered `unavailable` and due agents waited instead of firing.
+    "budget": [sys.executable, "-c", "print('available')"],
 }
 
 
