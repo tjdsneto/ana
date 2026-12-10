@@ -69,6 +69,7 @@
       "ana"
     ]
   },
+  "helperPort": 8797,
   "dispatchLog": "state/dispatch.jsonl",
   "driftFile": "state/drift.json"
 }

@@ -160,3 +160,26 @@ Every run's environment also carries the `KEY=VALUE` lines of the repo's `.env` 
 ```bash
 python3 autopilot/test_autopilot.py
 ```
+
+## Host lever helper
+
+Run `ana helper` in the foreground, or install its separate macOS login job with
+`ana service install --helper`. Use `ana service print --helper` to inspect its
+LaunchAgent and `ana service uninstall --helper` to remove it. It listens on
+`127.0.0.1:8797`. Set `helperPort` in `autopilot/config.json` or pass `--port`
+when running it in the foreground. There is no browser-facing endpoint here.
+
+Send `POST /levers/<action>` with `Content-Type: application/json`, a registered
+project name in `project`, and these string fields:
+
+| Action | Additional fields |
+| --- | --- |
+| `issue.ready`, `issue.backlog`, `issue.approve` | `id` |
+| `runs.look` | `run` (run folder name) |
+| `agent.set` | `agent`, `key`, `value` |
+
+The response contains `stdout`, `stderr`, and `exitCode` when the CLI runs. HTTP
+200 means it exited successfully, and 422 carries a nonzero exit. Refusals and
+helper errors return an `error` string and a null `exitCode`. Each POST handled
+by the helper appends a `lever` event to the dispatch log, including the target
+and CLI exit code if available.
