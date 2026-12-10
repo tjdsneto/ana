@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -284,6 +285,77 @@ def test_take_and_hand_over() -> None:
         bare = {k: v for k, v in env.items() if k != "ANA_AGENT"}
         out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "hand-over", "2", "--to", "back", "--dir", str(d)], env=bare, capture_output=True, text=True)
         check(out.returncode == 1 and "--as" in out.stderr, f"no actor not refused: {out}")
+
+
+def test_log() -> None:
+    """`ana issue log` appends a timed line at the end of ## Log, creates the section, and refuses an unknown item."""
+    from datetime import datetime
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        at = datetime(2026, 12, 10, 9, 5)
+
+        def refused(*args, **kwargs) -> str:
+            try:
+                ana_items.log(d, *args, **kwargs)
+            except ana_items.ItemError as err:
+                return err.message
+            fail(f"log{args} was not refused")
+
+        # No ## Log yet: it is created at the end, after the body.
+        (d / "0001-x.md").write_text(ana_items.dump({"id": "0001", "title": "X", "state": "ready"}, "\n# 0001 — X\n\nbody kept\n"))
+        line = ana_items.log(d, "1", "worker", "finished the work, in review", now=at)
+        check(line == "- 2026-12-10 09:05 — worker — finished the work, in review", f"line wrong: {line!r}")
+        text = (d / "0001-x.md").read_text()
+        check(text.endswith("body kept\n\n## Log\n\n- 2026-12-10 09:05 — worker — finished the work, in review\n"), f"new section wrong: {text!r}")
+        check(ana_items.read(d / "0001-x.md")["state"] == "ready", "frontmatter changed")
+
+        # An existing ## Log, followed by another section: the line goes last in Log, before the next heading;
+        # older date-only lines stay as they are.
+        body = "\n# 0002 — Y\n\n## Log\n\n- 2026-12-09 — reviewer — pass\n\n## Shipped (2026-12-09)\n\nmerged\n"
+        (d / "0002-y.md").write_text(ana_items.dump({"id": "0002", "title": "Y", "state": "ready"}, body))
+        ana_items.log(d, "0002", "shipper", "shipped", now=at)
+        text = (d / "0002-y.md").read_text()
+        check("- 2026-12-09 — reviewer — pass\n- 2026-12-10 09:05 — shipper — shipped\n\n## Shipped (2026-12-09)\n\nmerged\n" in text,
+              f"line not at the end of Log: {text!r}")
+
+        # Log last in the file, with trailing blank lines and no final newline variations.
+        (d / "0003-z.md").write_text(ana_items.dump({"id": "0003", "title": "Z", "state": "ready"}, "\n## Log\n\n- a\n- b\n\n\n"))
+        ana_items.log(d, "3", "reviewer", "fail", now=at)
+        text = (d / "0003-z.md").read_text()
+        check(text.endswith("- a\n- b\n- 2026-12-10 09:05 — reviewer — fail\n\n\n"), f"trailing blanks wrong: {text!r}")
+        (d / "0004-w.md").write_text(ana_items.dump({"id": "0004", "title": "W", "state": "ready"}, "\n## Log\n- a"))
+        ana_items.log(d, "4", "reviewer", "pass", now=at)
+        check((d / "0004-w.md").read_text().endswith("## Log\n- a\n- 2026-12-10 09:05 — reviewer — pass\n"), "no final newline wrong")
+        # An empty ## Log heading gets a blank line, then the line.
+        (d / "0005-v.md").write_text(ana_items.dump({"id": "0005", "title": "V", "state": "ready"}, "\n## Log\n"))
+        ana_items.log(d, "5", "worker", "took it", now=at)
+        check((d / "0005-v.md").read_text().endswith("## Log\n\n- 2026-12-10 09:05 — worker — took it\n"), "empty Log wrong")
+
+        # A closed item is still found, so a line written right after close lands.
+        ana_items.close_item(d, "0005")
+        ana_items.log(d, "5", "shipper", "closed", now=at)
+        check("— shipper — closed" in (d / "closed" / "0005-v.md").read_text(), "closed item not logged")
+
+        check("no open file" in refused("0099", "worker", "x"), "unknown item not refused")
+        check("who" in refused("0001", "", "x"), "no actor not refused")
+        check("what happened" in refused("0001", "worker", "  "), "empty text not refused")
+        check("one line" in refused("0001", "worker", "a\nb"), "multi-line text not refused")
+
+        # Through the command line: the actor from $ANA_AGENT or --as / --by, the time from the clock.
+        env = {**os.environ, "ANA_AGENT": "reviewer"}
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "log", "2", "pass;", "approved", "--dir", str(d)],
+                             env=env, capture_output=True, text=True)
+        check(out.returncode == 0 and "— reviewer — pass; approved" in out.stdout, f"cli log: {out}")
+        check(re.search(r"- \d{4}-\d{2}-\d{2} \d{2}:\d{2} — reviewer — pass; approved\n\n## Shipped", (d / "0002-y.md").read_text()),
+              f"cli line not stamped: {(d / '0002-y.md').read_text()!r}")
+        bare = {k: v for k, v in os.environ.items() if k != "ANA_AGENT"}
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "log", "2", "x", "--dir", str(d)], env=bare, capture_output=True, text=True)
+        check(out.returncode == 1 and "--as" in out.stderr, f"cli with no actor not refused: {out}")
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "log", "2", "filed", "--by", "interactive session", "--dir", str(d)],
+                             env=bare, capture_output=True, text=True)
+        check(out.returncode == 0 and "— interactive session — filed" in out.stdout, f"cli --by: {out}")
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "log", "77", "x", "--dir", str(d)], env=env, capture_output=True, text=True)
+        check(out.returncode == 1 and "no open file" in out.stderr, f"cli unknown item not refused: {out}")
 
 
 def test_interactive_start() -> None:
@@ -890,6 +962,7 @@ def main() -> None:
     test_new_item_and_duplicates()
     test_take_and_hand_over()
     test_interactive_start()
+    test_log()
     test_review_and_ship_path()
     test_migrate_states()
     test_defer()

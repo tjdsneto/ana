@@ -568,6 +568,53 @@ def find(issues_dir: Path, item_id: str) -> Path:
     return found[0]
 
 
+LOG_HEADING = "## Log"
+
+
+def with_log_line(body: str, line: str) -> str:
+    """The body with `line` added as the newest line of `## Log`: after the section's last line, before the
+    next `##` heading. A body with no `## Log` gets one at the end."""
+    lines = body.split("\n")
+    start = next((i for i, text in enumerate(lines) if text.rstrip() == LOG_HEADING), None)
+    if start is None:
+        kept = body.rstrip("\n")
+        return f"{kept}\n\n{LOG_HEADING}\n\n{line}\n"
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+    last = end - 1
+    while last > start and not lines[last].strip():
+        last -= 1
+    lines[last + 1:last + 1] = [line] if last > start else ["", line]
+    if lines[-1] != "":
+        lines.append("")  # the file ends with a newline
+    return "\n".join(lines)
+
+
+def log(issues_dir: Path, item_id: str, by: str, text: str, now: datetime | None = None) -> str:
+    """Append `- YYYY-MM-DD HH:MM — <by> — <text>` (local time, 24-hour) at the end of the item's `## Log`,
+    under the lock, creating the section when it is missing. A closed item (in `closed/`) is found too, so a
+    line written right after `ana issue close` still lands. Returns the line."""
+    by, text = (by or "").strip(), (text or "").strip()
+    if not by:
+        raise ItemError("say who is logging with --as <who>")
+    if not text:
+        raise ItemError("say what happened")
+    if "\n" in text or "\n" in by:
+        raise ItemError("a Log line is one line; leave newlines out")
+    stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M")
+    line = f"- {stamp} — {by} — {text}"
+    with _locked(issues_dir):
+        try:
+            path = find(issues_dir, item_id)
+        except ItemError:
+            closed = sorted((issues_dir / CLOSED_DIR).glob(f"{item_id.zfill(4)}-*.md")) if (issues_dir / CLOSED_DIR).is_dir() else []
+            if len(closed) != 1:
+                raise
+            path = closed[0]
+        meta, body = parse(path.read_text())
+        path.write_text(dump(meta, with_log_line(body, line)))
+    return line
+
+
 def update(
     issues_dir: Path,
     item_id: str,
