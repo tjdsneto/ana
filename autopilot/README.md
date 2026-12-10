@@ -166,7 +166,7 @@ python3 autopilot/test_autopilot.py
 Run `ana helper` in the foreground, or install its separate macOS login job with
 `ana service install --helper`. Use `ana service print --helper` to inspect its
 LaunchAgent and `ana service uninstall --helper` to remove it. It listens on
-`127.0.0.1:8797`. Set `helperPort` in `autopilot/config.json` or pass `--port`
+`127.0.0.1:8802`. Set `helperPort` in `autopilot/config.json` or pass `--port`
 when running it in the foreground. There is no browser-facing endpoint here.
 
 Send `POST /levers/<action>` with `Content-Type: application/json`, a registered
