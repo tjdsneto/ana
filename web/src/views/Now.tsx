@@ -56,7 +56,7 @@ function waitingSubtitle(item: IssueRow, groupId: WaitingGroup["id"]): string {
 }
 
 function WaitingIssueRow({ item, groupId }: { item: IssueRow; groupId: WaitingGroup["id"] }) {
-	const issueHref = href("projects", item.project, "issues", item.id)
+	const issueHref = href("issues", item.project, item.id)
 	const sub = waitingSubtitle(item, groupId)
 	const side =
 		item.meta.severity || item.meta.priority ? (
@@ -254,7 +254,7 @@ export function NowView({
 														? r.items.map((id, i) => (
 																<span key={id}>
 																	{i > 0 && ", "}
-																	<a href={href("projects", g.project, "issues", id)}>{id}</a>
+																	<a href={href("issues", g.project, id)}>{id}</a>
 																</span>
 															))
 														: <span className="muted">no issue</span>}

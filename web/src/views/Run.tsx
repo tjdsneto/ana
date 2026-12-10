@@ -70,7 +70,7 @@ export function Run({ project, name }: { project: string; name: string }) {
 							? m.items.map((id, i) => (
 									<span key={id}>
 										{i > 0 && ", "}
-										<a href={href("projects", r.project, "issues", id)}>{id}</a>
+										<a href={href("issues", r.project, id)}>{id}</a>
 									</span>
 								))
 							: <span className="muted">none</span>}

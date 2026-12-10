@@ -581,6 +581,22 @@ export async function issues(config: Config, db: Db, at: Date = new Date()): Pro
 	return all.sort(compareIssues)
 }
 
+export async function issue(config: Config, db: Db, projectName: string, id: string, at: Date = new Date()): Promise<Json | null> {
+	const entry = readRegistry(config.registry).find((p) => p.name === projectName)
+	if (!entry || !ISSUE_ID_RE.test(id)) return null
+	const local = await localNow(db, at)
+	const detail = readIssueDetail(entry, id, { at, localWallMs: local.wallMs })
+	if (!detail) return null
+	const runsRes = await db.query(
+		`SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at, items
+		 FROM runs
+		 WHERE project = $1 AND items IS NOT NULL AND items @> $2::jsonb
+		 ORDER BY started DESC NULLS LAST, name DESC, run_dir DESC`,
+		[projectName, JSON.stringify([detail.id])],
+	)
+	return { ...detail, runs: runsRes.rows }
+}
+
 export async function project(config: Config, db: Db, name: string, at: Date = new Date()): Promise<Json | null> {
 	const { protocolVersion, projects: entries } = readRegistryFull(config.registry)
 	const entry = entries.find((p) => p.name === name)
@@ -688,6 +704,12 @@ export async function handle(config: Config, db: Db, req: IncomingMessage, res: 
 	}
 	try {
 		const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent)
+		const issueRoute =
+			parts.length === 4 && parts[1] === "issues"
+				? { project: parts[2]!, id: parts[3]! }
+				: parts.length === 5 && parts[1] === "projects" && parts[3] === "issues"
+					? { project: parts[2]!, id: parts[4]! }
+					: null
 		if (url.pathname === "/api/now") send(res, 200, await now(config, db))
 		else if (url.pathname === "/api/runs") send(res, 200, await runs(db, url))
 		else if (parts.length === 4 && parts[1] === "runs") {
@@ -695,17 +717,17 @@ export async function handle(config: Config, db: Db, req: IncomingMessage, res: 
 			send(res, detail ? 200 : 404, detail ?? { error: "no such run" })
 		} else if (url.pathname === "/api/agents") send(res, 200, await agents(config, db))
 		else if (url.pathname === "/api/issues") send(res, 200, await issues(config, db))
-		else if (url.pathname === "/api/templates") send(res, 200, await templates(config, db))
-		else if (url.pathname === "/api/projects") send(res, 200, await projects(config, db))
-		else if (parts.length === 5 && parts[1] === "projects" && parts[3] === "issues") {
-			const entry = readRegistry(config.registry).find((p) => p.name === parts[2])
+		else if (issueRoute) {
+			const entry = readRegistry(config.registry).find((p) => p.name === issueRoute.project)
 			if (!entry) send(res, 404, { error: "no such project" })
-			else if (!ISSUE_ID_RE.test(parts[4]!)) send(res, 404, { error: "no such issue" })
+			else if (!ISSUE_ID_RE.test(issueRoute.id)) send(res, 404, { error: "no such issue" })
 			else {
-				const detail = readIssueDetail(entry, parts[4]!)
+				const detail = await issue(config, db, issueRoute.project, issueRoute.id)
 				send(res, detail ? 200 : 404, detail ?? { error: "no such issue" })
 			}
 		}
+		else if (url.pathname === "/api/templates") send(res, 200, await templates(config, db))
+		else if (url.pathname === "/api/projects") send(res, 200, await projects(config, db))
 		else if (parts.length === 5 && parts[1] === "projects" && parts[3] === "agents") {
 			const entry = readRegistry(config.registry).find((p) => p.name === parts[2])
 			if (!entry) send(res, 404, { error: "no such project" })

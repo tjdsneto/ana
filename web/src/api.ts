@@ -209,12 +209,47 @@ export interface IssueRow extends IssueIndexEntry {
 	lastRun: IssueLastRun | null
 }
 
+export interface IssueRelated {
+	id: string
+	title: string | null
+	state: string | null
+	assignee: string | null
+	closed: boolean
+	closedAs: string | null
+	missing: boolean
+}
+
+export interface IssueDetailDependency extends IssueDependency {
+	state: string | null
+	assignee: string | null
+	closed: boolean
+	closedAs: string | null
+}
+
+export interface IssueShipMode {
+	effective: "ship" | "human"
+	source: "project" | "project-default" | "item"
+}
+
 export interface IssueDetail {
+	project: string
 	id: string
 	file: string
 	closed: boolean
 	meta: Record<string, string>
 	body: string
+	blocked: boolean
+	dependencies: IssueDetailDependency[]
+	blocks: IssueRelated[]
+	parent: IssueRelated | null
+	children: IssueRelated[]
+	parked: boolean
+	dispatchAfter: string | null
+	waitsOnTiago: boolean
+	inbox: string | null
+	oddAssignee: boolean
+	shipMode: IssueShipMode
+	runs: RunRow[]
 }
 
 export interface AgentDetail {

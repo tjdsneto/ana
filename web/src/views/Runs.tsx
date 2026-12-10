@@ -156,7 +156,7 @@ export function RunsTable({ rows, now }: { rows: RunRow[]; now?: Date }) {
 									? r.items.map((id, i) => (
 											<Fragment key={id}>
 												{i > 0 && ", "}
-												<a className="nowrap" href={href("projects", r.project, "issues", id)}>{id}</a>
+												<a className="nowrap" href={href("issues", r.project, id)}>{id}</a>
 											</Fragment>
 										))
 									: <span className="muted">—</span>}

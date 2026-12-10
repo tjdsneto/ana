@@ -329,7 +329,7 @@ export function IssueList({
 							<li key={`${item.project}/${item.file}`}>
 								<div className="row-static issue-row">
 									<div className="row-main">
-										<a className="row-title row-title-wrap issue-title-link" href={href("projects", item.project, "issues", item.id)}>
+										<a className="row-title row-title-wrap issue-title-link" href={href("issues", item.project, item.id)}>
 											<span className="mono muted">{item.id}</span> {item.meta.title ?? item.file}
 										</a>
 										<div className="row-sub issue-sub">
@@ -354,7 +354,7 @@ export function IssueList({
 																<span className="mono">{dep.id} (missing)</span>
 															) : (
 																<>
-																	<a className="mono" href={href("projects", item.project, "issues", dep.id)} title={dep.title ?? undefined}>
+																	<a className="mono" href={href("issues", item.project, dep.id)} title={dep.title ?? undefined}>
 																		{dep.id}
 																	</a>{" "}
 																	({dep.status})
@@ -370,7 +370,7 @@ export function IssueList({
 													{completeDeps.map((dep, i) => (
 														<span key={dep.id}>
 															{i > 0 && ", "}
-															<a className="mono" href={href("projects", item.project, "issues", dep.id)} title={dep.title ?? undefined}>
+															<a className="mono" href={href("issues", item.project, dep.id)} title={dep.title ?? undefined}>
 																{dep.id}
 															</a>
 														</span>

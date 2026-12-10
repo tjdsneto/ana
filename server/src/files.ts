@@ -873,12 +873,46 @@ export interface EnrichedIssue extends IssueIndexEntry {
 	lastRun: IssueLastRun | null
 }
 
+export interface IssueRelated {
+	id: string
+	title: string | null
+	state: string | null
+	assignee: string | null
+	closed: boolean
+	closedAs: string | null
+	missing: boolean
+}
+
+export interface IssueDetailDependency extends IssueDependency {
+	state: string | null
+	assignee: string | null
+	closed: boolean
+	closedAs: string | null
+}
+
+export interface IssueShipMode {
+	effective: "ship" | "human"
+	source: "project" | "project-default" | "item"
+}
+
 export interface IssueDetail {
+	project: string
 	id: string
 	file: string
 	closed: boolean
 	meta: Record<string, string>
 	body: string
+	blocked: boolean
+	dependencies: IssueDetailDependency[]
+	blocks: IssueRelated[]
+	parent: IssueRelated | null
+	children: IssueRelated[]
+	parked: boolean
+	dispatchAfter: string | null
+	waitsOnTiago: boolean
+	inbox: string | null
+	oddAssignee: boolean
+	shipMode: IssueShipMode
 }
 
 export interface TextFile {
@@ -1171,8 +1205,43 @@ export function compareIssues(a: EnrichedIssue, b: EnrichedIssue): number {
 	return a.id.localeCompare(b.id) || a.project.localeCompare(b.project)
 }
 
+function toRelated(id: string, entry: IssueIndexEntry | undefined): IssueRelated {
+	if (!entry) {
+		return { id, title: null, state: null, assignee: null, closed: false, closedAs: null, missing: true }
+	}
+	return {
+		id: entry.id,
+		title: entry.meta.title ?? null,
+		state: entry.meta.state ?? null,
+		assignee: entry.meta.assignee ?? null,
+		closed: entry.closed || entry.meta.state === "done",
+		closedAs: entry.meta.closedAs?.trim() || null,
+		missing: false,
+	}
+}
+
+function effectiveShipMode(project: Project, itemMode: string | undefined): IssueShipMode {
+	const settings = readSettingsFile(join(project.path, ".ana", "settings.json"))
+	const raw =
+		settings && settings.ok && settings.json && typeof settings.json === "object" && !Array.isArray(settings.json)
+			? (settings.json as Record<string, unknown>).shipMode
+			: undefined
+	const projectMode = typeof raw === "string" ? raw.trim() : ""
+	if (projectMode !== "ship") {
+		return { effective: "human", source: projectMode ? "project" : "project-default" }
+	}
+	if ((itemMode ?? "").trim() === "human") {
+		return { effective: "human", source: "item" }
+	}
+	return { effective: "ship", source: "project" }
+}
+
 // One issue by its four-digit id. Looks in the open folder, then closed/, then a closed-NNNN prefix.
-export function readIssueDetail(project: Project, id: string): IssueDetail | null {
+export function readIssueDetail(
+	project: Project,
+	id: string,
+	options: { at?: Date; localWallMs?: number } = {},
+): IssueDetail | null {
 	if (!ISSUE_ID_RE.test(id)) return null
 	const issues = join(project.path, ".ana", "issues")
 	const candidates: { file: string; path: string; closed: boolean }[] = []
@@ -1194,8 +1263,55 @@ export function readIssueDetail(project: Project, id: string): IssueDetail | nul
 	const text = readText(hit.path, DOC_LIMIT)
 	if (text === null) return null
 	const { meta, body } = parseFrontmatter(text)
+	const issueId = meta.id ?? id
 	const closed = hit.closed || meta.state === "done"
-	return { id: meta.id ?? id, file: hit.file, closed, meta, body }
+	const at = options.at ?? new Date()
+	const localWallMs = options.localWallMs ?? localWallTimeMs(at)
+	const index = readIssueIndex(project)
+	const byId = new Map<string, IssueIndexEntry>()
+	for (const entry of index) {
+		if (!byId.has(entry.id)) byId.set(entry.id, entry)
+	}
+	const dependencies: IssueDetailDependency[] = resolveDependencies(meta, byId).map((dep) => {
+		const other = byId.get(dep.id)
+		return {
+			...dep,
+			state: other?.meta.state ?? null,
+			assignee: other?.meta.assignee ?? null,
+			closed: other ? other.closed || other.meta.state === "done" : false,
+			closedAs: other?.meta.closedAs?.trim() || null,
+		}
+	})
+	const blocks = index
+		.filter((entry) => entry.id !== issueId && parseIdList(entry.meta.dependsOn).includes(issueId))
+		.map((entry) => toRelated(entry.id, entry))
+	const parentId = meta.parent?.trim()
+	const parent = parentId ? toRelated(parentId, byId.get(parentId)) : null
+	const children = index
+		.filter((entry) => entry.id !== issueId && entry.meta.parent?.trim() === issueId)
+		.map((entry) => toRelated(entry.id, entry))
+	const state = meta.state ?? ""
+	const assignee = meta.assignee ?? ""
+	const dispatchAfter = meta.dispatchAfter?.trim() || null
+	return {
+		project: project.name,
+		id: issueId,
+		file: hit.file,
+		closed,
+		meta,
+		body,
+		blocked: dependencies.some((d) => !d.complete),
+		dependencies,
+		blocks,
+		parent,
+		children,
+		parked: !closed && isTimestampFuture(dispatchAfter, at, localWallMs),
+		dispatchAfter,
+		waitsOnTiago: !closed && state === "ready" && assignee === "human",
+		inbox: meta.inbox?.trim() || null,
+		oddAssignee: !closed && state === "backlog" && assignee === "human",
+		shipMode: effectiveShipMode(project, meta.shipMode),
+	}
 }
 
 // A project's own documents, for its page: boundaries, learnings and mistakes as written, and its
