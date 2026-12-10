@@ -115,9 +115,15 @@ def test_templates_dependency_rule() -> None:
 		meta = frontmatter((TEMPLATES / name / "agent.md").read_text())
 		check("waitsForDependencies" not in meta, f"template {name} still lists waitsForDependencies")
 	worker = (TEMPLATES / "worker" / "agent.md").read_text()
+	step3 = worker[worker.index("3. "):worker.index("4. Create the worktree")]
+	claim = step3.index('`ana issue take <id>`')
+	preflight = step3[:claim]
+	check("Re-read" in preflight and "reviewVerdict: pass" in preflight and "leave the item `ready`" in preflight,
+		  "worker template does not check dependency eligibility before claiming")
 	step4 = worker[worker.index("4. Create the worktree"):worker.index("5. Do the work")]
-	check("passed review (`reviewVerdict: pass`) or closed as completed" in step4 and "baseBranch" in step4,
-		  "worker template step 4 does not explain the past-review hold and baseBranch")
+	check("state: done" in step4 and "closedAs: completed" in step4 and "absent or empty" in step4
+		  and "default branch" in step4 and "baseBranch" in step4 and "no `shippedAs`" not in step4,
+		  "worker template does not choose the base from the dependency's completed state")
 	pm = (TEMPLATES / "project-manager" / "agent.md").read_text()
 	deps = pm[pm.index("6. **Dependencies:**"):pm.index("7. **Shape:**")]
 	check("passed review (`reviewVerdict: pass`) or closed as completed" in deps and "holds the shipper until it ships" in deps,
