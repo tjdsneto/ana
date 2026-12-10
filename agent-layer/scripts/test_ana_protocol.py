@@ -14,14 +14,13 @@ APPLY = ROOT / "scripts" / "apply-ana-project"
 
 SKILL_NEEDLES = [
     "These files are separate from the session-start read.",
-    ".ana/todo.md",
+    "`.ana/todo.md` is retired",
     ".ana/done.md",
     ".ana/notes/YYYY-MM-DD.md",
     "date +%Y-%m-%d",
-    "Groups are `##` headings.",
-    "the line under `# Todo` is the count of each group",
     "Put the newest line directly under the heading",
-    "A GitHub issue that was never a todo does not get a line.",
+    "Work that finishes with no issue does not get a line.",
+    "Open work lives in `.ana/issues/`, and nowhere else.",
     "Suggest a GitHub issue",
     "File it only after a yes",
     ".ana/issues/NNNN-short-kebab.md",
@@ -35,7 +34,6 @@ SKILL_NEEDLES = [
 ]
 
 README_NEEDLES = [
-    ".ana/todo.md",
     ".ana/done.md",
     ".ana/notes/YYYY-MM-DD.md",
     ".ana/issues/",
@@ -43,7 +41,6 @@ README_NEEDLES = [
 ]
 
 STUB_NEEDLES = [
-    ".ana/todo.md",
     ".ana/done.md",
     ".ana/notes/",
     ".ana/issues/",
@@ -51,6 +48,10 @@ STUB_NEEDLES = [
 ]
 
 FORBIDDEN = [
+    "Add one dated line to `todo.md`",
+    "Read `todo.md` before changing it",
+    "Personal open work is `.ana/todo.md`",
+    "`.ana/todo.md` — personal open work",
     "A to-do list and other ana-project behavior will be properties here.",
     "A to-do list and further behavior are future properties, not separate protocols.",
 ]
@@ -83,7 +84,7 @@ def main() -> None:
         if needle not in apply:
             fail(f"apply stub missing: {needle}")
     for needle in FORBIDDEN:
-        if needle in skill or needle in readme:
+        if needle in skill or needle in readme or needle in apply:
             fail(f"old future-property sentence still present: {needle}")
 
     start = section(skill, "## On every session")
