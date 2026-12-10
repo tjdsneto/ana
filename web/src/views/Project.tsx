@@ -500,7 +500,7 @@ function LessonsPane({ project }: { project: ProjectDetail }) {
 				<p className="empty">No lessons match.</p>
 			) : (
 				<ul className="list">
-					{filtered.map((l) => <LessonRow key={l.slug ?? l.date ?? l.title} lesson={l} />)}
+					{filtered.map((l) => <LessonRow key={l.id} lesson={l} />)}
 				</ul>
 			)}
 		</div>

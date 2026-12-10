@@ -146,6 +146,7 @@ export interface AgentDetail {
 }
 
 export interface Lesson {
+	id: number
 	slug: string | null
 	date: string | null
 	title: string
