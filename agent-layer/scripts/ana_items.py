@@ -449,7 +449,11 @@ def changelog_reminder(issues_dir: Path, closed_path: Path, closed_as: str = "co
         return None
     item_id = meta.get("id") or FILE_PREFIX_RE.sub("", closed_path.name)[:4]
     changelog_path = issues_dir.parent / "changelog.md"
-    if changelog_path.is_file() and changelog_lists_item(changelog_path.read_text(), item_id):
+    try:
+        changelog_text = changelog_path.read_text(encoding="utf-8") if changelog_path.is_file() else ""
+    except (OSError, UnicodeError) as error:
+        return f"warning: could not read {changelog_path.name} to check the entry for {item_id}: {error}"
+    if changelog_lists_item(changelog_text, item_id):
         return None
     return (
         f"reminder: {item_id} has a ## Changelog section not yet in {changelog_path.name}; "

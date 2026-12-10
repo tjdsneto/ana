@@ -788,6 +788,23 @@ def test_close_changelog_reminder() -> None:
         out = close_cli("0005", "--as", "discarded")
         check(out.returncode == 0 and out.stderr == "", f"unexpected reminder on discarded close: {out.stderr!r}")
 
+        # A corrupt changelog must not interrupt closure of the last part or index regeneration.
+        changelog.write_bytes(b"\xff")
+        (issues / "0006-parent.md").write_text(ana_items.dump(
+            {"id": "0006", "title": "Parent", "state": "split"},
+            "\n## Changelog\n\nFinished parent.\n",
+        ))
+        (issues / "0007-part.md").write_text(ana_items.dump(
+            {"id": "0007", "title": "Part", "state": "ready", "parent": "0006"},
+            "\n## Changelog\n\nFinished part.\n",
+        ))
+        out = close_cli("0007")
+        check(out.returncode == 0 and "could not read changelog.md" in out.stderr,
+              f"close did not finish with an advisory warning: {out.stderr!r}")
+        for name in ("0006-parent.md", "0007-part.md"):
+            check((issues / "closed" / name).is_file(), f"{name} was not closed")
+            check(f"(closed/{name})" in (issues / "index.md").read_text(), f"{name} missing from index")
+
 
 def main() -> None:
     test_ship_mode()
