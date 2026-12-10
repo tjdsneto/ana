@@ -71,5 +71,6 @@
   },
   "helperPort": 8802,
   "dispatchLog": "state/dispatch.jsonl",
-  "driftFile": "state/drift.json"
+  "driftFile": "state/drift.json",
+  "validateFile": "state/validate.json"
 }

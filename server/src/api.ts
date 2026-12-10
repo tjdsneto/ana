@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http"
 import type { Config } from "./config.js"
 import type { Db } from "./db.js"
 import { notify } from "./db.js"
-import { AGENT_NAME_RE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, projectEnabled, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE } from "./files.js"
+import { AGENT_NAME_RE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, projectEnabled, type ProjectValidation, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE, type ValidationProblem } from "./files.js"
 
 import { ingestOnce } from "./ingest.js"
 import { callLever, isLeverAction, leverOriginAllowed, leverPayload } from "./levers.js"
@@ -277,6 +277,22 @@ export async function agents(config: Config, db: Db): Promise<Json> {
 	)
 }
 
+interface DriftRow {
+	project: string
+	agent: string
+	template: string | null
+	copied: string | null
+	sha256: string | null
+	original: string | null
+	state: DriftState
+	template_changed: boolean
+	local_changed: boolean
+	template_diff: string | null
+	local_diff: string | null
+	error: string | null
+	checked_at: Date | null
+}
+
 export interface TemplateCopyView {
 	project: string
 	agent: string
@@ -307,22 +323,6 @@ export interface UntrackedAgentView {
 	project: string
 	agent: string
 	reason: string
-}
-
-interface DriftRow {
-	project: string
-	agent: string
-	template: string | null
-	copied: string | null
-	sha256: string | null
-	original: string | null
-	state: DriftState
-	template_changed: boolean
-	local_changed: boolean
-	template_diff: string | null
-	local_diff: string | null
-	error: string | null
-	checked_at: Date | null
 }
 
 interface DriftCheckRow {
@@ -516,6 +516,24 @@ export async function templates(config: Config, db: Db): Promise<Json> {
 	}
 }
 
+interface ValidationRow {
+	project: string
+	ok: boolean
+	problems: ValidationProblem[]
+	error: string | null
+	checked_at: Date | null
+}
+
+function toValidation(row: ValidationRow | undefined): ProjectValidation | null {
+	if (!row) return null
+	return {
+		ok: row.ok,
+		problems: row.problems,
+		error: row.error,
+		checkedAt: row.checked_at ? row.checked_at.toISOString() : null,
+	}
+}
+
 export async function projects(config: Config, db: Db): Promise<Json> {
 	const { protocolVersion, projects: entries } = readRegistryFull(config.registry)
 	// The latest run of each project, whatever started it.
@@ -524,10 +542,22 @@ export async function projects(config: Config, db: Db): Promise<Json> {
 			"SELECT DISTINCT ON (project) project, agent, name, started, outcome FROM runs ORDER BY project, started DESC NULLS LAST, name DESC",
 		)).rows.map((r) => [r.project, { agent: r.agent, name: r.name, started: r.started, outcome: r.outcome }]),
 	)
+	const validations = new Map(
+		(await db.query<ValidationRow>(
+			"SELECT project, ok, problems, error, checked_at FROM project_validation",
+		)).rows.map((r) => [r.project, toValidation(r)!]),
+	)
 	return entries.map((entry) => {
 		const info = readProjectInfo(entry)
 		const status = !info.present ? "missing" : protocolVersion !== null && entry.appliedVersion < protocolVersion ? "behind" : "current"
-		return { ...entry, protocolVersion, status, ...info, lastRun: last.get(entry.name) ?? null }
+		return {
+			...entry,
+			protocolVersion,
+			status,
+			...info,
+			lastRun: last.get(entry.name) ?? null,
+			validation: validations.get(entry.name) ?? null,
+		}
 	})
 }
 
@@ -603,7 +633,7 @@ export async function project(config: Config, db: Db, name: string, at: Date = n
 	if (!entry) return null
 	const info = readProjectInfo(entry)
 	const status = !info.present ? "missing" : protocolVersion !== null && entry.appliedVersion < protocolVersion ? "behind" : "current"
-	const [local, byProject, runsRes] = await Promise.all([
+	const [local, byProject, runsRes, validationRes] = await Promise.all([
 		localNow(db, at),
 		lastRunsByIssue(db, name),
 		db.query(
@@ -611,14 +641,20 @@ export async function project(config: Config, db: Db, name: string, at: Date = n
 			FROM runs WHERE project = $1 ORDER BY started DESC NULLS LAST, name DESC LIMIT 10`,
 			[name],
 		),
+		db.query<ValidationRow>(
+			"SELECT project, ok, problems, error, checked_at FROM project_validation WHERE project = $1",
+			[name],
+		),
 	])
 	const lastRuns = byProject.get(name)
 	const runs = runsRes.rows
+	const validationRow = validationRes.rows[0]
 	return {
 		...entry, protocolVersion, status, ...info, ...readProjectDetail(entry, { at, localWallMs: local.wallMs, lastRuns }),
 		agentList: readAgents(entry).map((a) => ({ name: a.name, description: a.description, enabled: a.enabled, problem: a.problem })),
 		recentRuns: runs,
 		lastRun: runs[0] ? { agent: runs[0].agent, name: runs[0].name, started: runs[0].started, outcome: runs[0].outcome } : null,
+		validation: toValidation(validationRow),
 	}
 }
 
@@ -705,7 +741,7 @@ type Refresh = (fullScan: boolean) => Promise<boolean>
 // Returns false when the request is not an API route, so the caller can serve the web app.
 export async function handle(
 	config: Config, db: Db, req: IncomingMessage, res: ServerResponse,
-	refresh: Refresh = (fullScan) => ingestOnce(db, config.dispatchLog, config.registry, fullScan, config.driftFile),
+	refresh: Refresh = (fullScan) => ingestOnce(db, config.dispatchLog, config.registry, fullScan, config.driftFile, config.validateFile),
 ): Promise<boolean> {
 	const url = new URL(req.url ?? "/", "http://localhost")
 	if (!url.pathname.startsWith("/api/")) return false

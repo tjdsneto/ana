@@ -1738,6 +1738,94 @@ def drift_projects(config: dict | None, registry: Path, now: datetime, path: Pat
     return payload
 
 
+def validate_path(config: dict | None) -> Path | None:
+    """Where `validate_projects` writes its observations (`validateFile`, or sibling of `dispatchLog`)."""
+    if not config:
+        return None
+    raw = config.get("validateFile")
+    if raw:
+        path = Path(raw)
+        return path if path.is_absolute() else HERE / path
+    if config.get("dispatchLog"):
+        path = Path(config["dispatchLog"])
+        path = path if path.is_absolute() else HERE / path
+        return path.with_name("validate.json")
+    return None
+
+
+def _validate_one(base_cmd: list[str], project: str, root: Path, registry: Path, checked_at: str) -> dict:
+    import subprocess
+
+    cmd = [*base_cmd, "validate", "--dir", str(root), "--registry", str(registry), "--json"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return {
+            "project": project,
+            "root": str(root),
+            "ok": False,
+            "problems": [],
+            "error": str(err),
+            "checkedAt": checked_at,
+        }
+    if proc.returncode not in (0, 1):
+        detail = (proc.stderr or proc.stdout or "").strip()
+        tail = f": {detail.splitlines()[-1]}" if detail else ""
+        return {
+            "project": project,
+            "root": str(root),
+            "ok": False,
+            "problems": [],
+            "error": f"validate exited {proc.returncode}{tail}",
+            "checkedAt": checked_at,
+        }
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as err:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        msg = f"invalid validate output: {err}" + (f" ({detail.splitlines()[-1]})" if detail else "")
+        return {
+            "project": project,
+            "root": str(root),
+            "ok": False,
+            "problems": [],
+            "error": msg,
+            "checkedAt": checked_at,
+        }
+    if not isinstance(data, dict) or not isinstance(data.get("problems"), list) or not isinstance(data.get("ok"), bool):
+        return {
+            "project": project,
+            "root": str(root),
+            "ok": False,
+            "problems": [],
+            "error": "validate output missed expected fields",
+            "checkedAt": checked_at,
+        }
+    return {
+        "project": project,
+        "root": data.get("root", str(root)),
+        "ok": bool(data["ok"]),
+        "problems": data["problems"],
+        "checkedAt": checked_at,
+    }
+
+
+def validate_projects(config: dict | None, registry: Path, now: datetime, path: Path | None = None) -> dict | None:
+    """Run `ana validate --json` for every registered project and save the results to `validate.json`."""
+    target = path or validate_path(config)
+    if target is None:
+        return None
+    checked_at = now.isoformat(timespec="seconds")
+    raw_cmd = config.get("validateCmd") if config else None
+    base_cmd = list(raw_cmd) if raw_cmd else [sys.executable, str(ANA_BIN / "ana")]
+    projects = {}
+    for project, root in registry_projects(registry):
+        projects[project] = _validate_one(base_cmd, project, root, registry, checked_at)
+    payload = {"checkedAt": checked_at, "projects": projects}
+    save_json(target, payload)
+    return payload
+
+
 _WINDOW_ERRORS = frozenset({"rate_limit", "rate_limit_error"})
 _TOO_LONG = ("prompt_too_long", "prompt is too long", "context_length", "maximum context", "token limit", "too many tokens")
 _RESET = re.compile(r"resets ([A-Za-z]+ \d+ at \d+(?::\d+)?[ap]m)", re.IGNORECASE)
@@ -2614,7 +2702,7 @@ def project_last_fired(state: dict, project: str) -> str:
 
 
 def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool = False,
-         drift_out: Path | None = None) -> list[Decision]:
+         drift_out: Path | None = None, validate_out: Path | None = None) -> list[Decision]:
     """One pass: adopt lost runs, reap, collect every agent that is due, then share the free slots. Mutates state.
 
     Slots are shared, not first-come in registry order: each round gives the next slot to the waiting project
@@ -2739,6 +2827,7 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
     if not dry_run:
         log_tick(config, state, intensity, decisions)
         drift_projects(config, registry, now, drift_out)
+        validate_projects(config, registry, now, validate_out)
     return decisions
 
 

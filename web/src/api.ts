@@ -157,6 +157,19 @@ export interface AnaSlot extends AnaNode {
 	present: boolean
 }
 
+export interface ValidationProblem {
+	area: string
+	message: string
+	ref: string | null
+}
+
+export interface ProjectValidation {
+	ok: boolean
+	problems: ValidationProblem[]
+	error: string | null
+	checkedAt: string | null
+}
+
 export interface ProjectRow {
 	name: string
 	path: string
@@ -174,6 +187,7 @@ export interface ProjectRow {
 	rulesFile: boolean
 	layer: { slots: AnaSlot[]; extra: AnaNode[] }
 	lastRun: { agent: string; name: string; started: string | null; outcome: Outcome } | null
+	validation: ProjectValidation | null
 }
 
 export interface IssueIndexEntry {

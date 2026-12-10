@@ -4320,6 +4320,60 @@ def test_drift_on_tick() -> None:
         check(failed["agents"] == [] and "boom" in failed.get("error", ""), f"failed drift not recorded: {failed}")
 
 
+def test_validate_on_tick() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        bad_root, _, base_cfg = make_world(tmp / "bad", {"worker": {"triggerAssigned": "true", "takesUnassigned": "true"}})
+        core.ana_rules.ensure_boundaries(bad_root)
+        core.ana_rules.ensure(bad_root)
+        (bad_root / ".ana" / "issues" / "0082-bad.md").write_text(
+            '---\nid: "0082"\ntitle: bad assignee\nstate: ready\nassignee: lead\n---\nbody\n'
+        )
+        # Second project is disabled in autopilot, yet still validated on tick.
+        clean_root, _, _ = make_world(tmp / "clean", {"worker": {"triggerAssigned": "true"}}, settings={"enabled": False})
+        core.ana_rules.ensure_boundaries(clean_root)
+        core.ana_rules.ensure(clean_root)
+
+        registry = tmp / "registry.json"
+        registry.write_text(json.dumps({
+            "protocolVersion": 1,
+            "projects": [
+                {"path": str(bad_root), "name": "agent-tools", "layout": "local", "appliedVersion": 1, "appliedAt": "2026-12-09"},
+                {"path": str(clean_root), "name": "clean-proj", "layout": "local", "appliedVersion": 1, "appliedAt": "2026-12-09"},
+            ],
+        }))
+        validate_file = tmp / "validate.json"
+        config = {**base_cfg, "validateFile": str(validate_file)}
+        now = at(0, "10:00")
+
+        core.tick(config, core.empty_state(), registry, now, dry_run=True)
+        check(not validate_file.exists(), "dry-run tick wrote validate.json")
+
+        core.tick(config, core.empty_state(), registry, now)
+        check(validate_file.exists(), "tick did not write validate.json")
+        data = json.loads(validate_file.read_text())
+        check(data["checkedAt"] == now.isoformat(timespec="seconds"), f"wrong checkedAt: {data}")
+        projects = data["projects"]
+        check(set(projects.keys()) == {"agent-tools", "clean-proj"}, f"missing projects: {projects}")
+
+        bad = projects["agent-tools"]
+        check(bad["ok"] is False and bad["checkedAt"] == now.isoformat(timespec="seconds"), f"bad entry wrong: {bad}")
+        check(any(p["area"] == "issues" and p["ref"] == "0082" and "lead" in p["message"] for p in bad["problems"]),
+              f"bad assignee problem missing: {bad['problems']}")
+
+        clean = projects["clean-proj"]
+        check(clean["ok"] is True and clean["problems"] == [] and "error" not in clean, f"clean entry wrong: {clean}")
+
+        # A failing validate command records an error instead of "no problems".
+        broken_cmd = tmp / "broken-validate"
+        broken_cmd.write_text(f"#!{sys.executable}\nimport sys\nprint('boom', file=sys.stderr)\nsys.exit(2)\n")
+        broken_cmd.chmod(0o755)
+        core.tick({**config, "validateCmd": [str(broken_cmd)]}, core.empty_state(), registry, now)
+        failed = json.loads(validate_file.read_text())["projects"]["clean-proj"]
+        check(failed["ok"] is False and failed["problems"] == [] and "boom" in failed.get("error", ""),
+              f"failed validate not recorded as error: {failed}")
+
+
 def main() -> None:
     test_cron()
     test_trigger_schedule_aliases_load()
@@ -4395,6 +4449,7 @@ def main() -> None:
     test_dispatch_manual()
     test_dispatch_run_command()
     test_validate_command()
+    test_validate_on_tick()
     test_unreadable_item_is_skipped_and_reported()
     test_dependency_gate()
     test_daemon_stops_cleanly()

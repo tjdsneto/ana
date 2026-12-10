@@ -36,7 +36,7 @@ async function main(): Promise<void> {
 	// The periodic tick and HTTP writes share the log cursor and run rows.
 	let pending = Promise.resolve()
 	const refresh = (fullScan: boolean): Promise<boolean> => {
-		const result = pending.then(() => ingestOnce(db, config.dispatchLog, config.registry, fullScan, config.driftFile))
+		const result = pending.then(() => ingestOnce(db, config.dispatchLog, config.registry, fullScan, config.driftFile, config.validateFile))
 		pending = result.then(() => undefined, () => undefined)
 		return result
 	}

@@ -43,11 +43,30 @@ function isAnaException(project: ProjectRow): boolean {
 	return project.layer.slots.some((s) => required.has(s.id) && !s.present)
 }
 
+function ValidationBadge({ project }: { project: ProjectRow }) {
+	const v = project.validation
+	if (!v) return null
+	const target = href("projects", project.name, "validate")
+	if (v.error) {
+		return <a className="badge badge-lost" href={target} title={v.error}>could not check</a>
+	}
+	const count = v.problems.length
+	if (count === 0) return null
+	return (
+		<a className="badge badge-failed" href={target} title="ana validate problems">
+			{count} {count === 1 ? "problem" : "problems"}
+		</a>
+	)
+}
+
 export function Projects() {
 	const projects = useData<ProjectRow[]>("/api/projects")
 	if (projects.error) return <Problem error={projects.error} />
 	if (!projects.data) return <Skeleton rows={8} />
-	const rows = projects.data
+	return <ProjectsList rows={projects.data} />
+}
+
+export function ProjectsList({ rows }: { rows: ProjectRow[] }) {
 	const protocol = rows[0]?.protocolVersion
 	const autopilotOn = rows.filter((p) => p.autopilot.enabled).length
 	const showProtocol = rows.some(isProtocolException)
@@ -74,6 +93,7 @@ export function Projects() {
 							<th scope="col">Autopilot</th>
 							<th scope="col">Agents</th>
 							<th scope="col">Open items</th>
+							<th scope="col">Problems</th>
 							{showAna && <th scope="col">.ana</th>}
 							<th scope="col">Last run</th>
 						</tr>
@@ -137,6 +157,7 @@ export function Projects() {
 											</div>
 										)}
 									</td>
+									<td data-label="Problems"><ValidationBadge project={p} /></td>
 									{showAna && (
 										<td data-label=".ana">
 											{anaException ? <span className="muted small">{anaGlance(p)}</span> : <span className="muted">—</span>}
