@@ -13,6 +13,8 @@
   ana agent set <name> <key> <value>                          set one frontmatter key on that agent's file
   ana issue take <id>                                         start on a ready item (in-progress, yours)
   ana issue start <id>                                        interactive session: start on any open item now
+  ana issue ready <id> [--assignee worker]                    move a backlog item to ready, waiting for assignee
+  ana issue backlog <id>                                      move a ready (or stale in-progress) item to backlog
   ana issue working <id>                                      record the issue this run is on, without taking it
   ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…]   hand it on; human needs the question's id
   ana issue review <id>                                       send an item you hold to review (assignee reviewer)
@@ -235,6 +237,18 @@ def cmd_verdict(args) -> int:
     meta = ana_items.verdict(issues_dir(args.dir), args.id, _as(args), args.value, approve=args.approve)
     _note_this_run(meta["id"])
     print(f"{meta['id']} {meta['reviewVerdict']}; state {meta['state']}, waiting for {meta['assignee']}")
+    return 0
+
+
+def cmd_ready(args) -> int:
+    meta = ana_items.ready(issues_dir(args.dir), args.id, assignee=args.assignee)
+    print(f"{meta['id']} ready, waiting for {meta['assignee']}")
+    return 0
+
+
+def cmd_backlog(args) -> int:
+    meta = ana_items.backlog(issues_dir(args.dir), args.id)
+    print(f"{meta['id']} moved to backlog")
     return 0
 
 
@@ -1194,6 +1208,15 @@ def main() -> int:
     p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_verdict)
+    p = issue.add_parser("ready", help="move a backlog item to ready, waiting for assignee (default: worker)")
+    p.add_argument("id")
+    p.add_argument("--assignee", default=ana_items.WORKER, help="who it waits for (default: worker)")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_ready)
+    p = issue.add_parser("backlog", help="move a ready (or stale in-progress) item back to backlog")
+    p.add_argument("id")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_backlog)
     p = issue.add_parser("approve", help="Tiago approves a passed item: approvedBy human, ready for the shipper")
     p.add_argument("id")
     p.add_argument("--dir", type=Path)

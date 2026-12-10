@@ -432,6 +432,9 @@ def test_review_and_ship_path() -> None:
         meta = ana_items.approve(d, "0001", today="2026-11-30")
         check((meta["state"], meta["assignee"], meta["approved"], meta["approvedBy"], meta["reviewVerdict"])
               == ("ready", "shipper", "2026-11-30", "human", "pass"), f"approve: {meta}")
+        check("- 2026-11-30 — human — approved (ready for shipper)" in (d / "0001-x.md").read_text(),
+              "approve did not append a Log line")
+        check("[0001](0001-x.md)" in (d / "index.md").read_text(), "approve did not update index.md")
         check("assigned to shipper" in refused(ana_items.take, "0001", "worker", "r3"), "the worker took the shipper's item")
         check("only a passed review" in refused(ana_items.approve, "0001"), "approved twice")
         # A reviewer that took its item still gives the verdict.
@@ -477,6 +480,8 @@ def test_review_and_ship_path() -> None:
         item("0007", reviewVerdict="pass", assignee="human")
         out = cli("approve", "7", who="")
         check(out.returncode == 0 and "by human" in out.stdout and "waiting for shipper" in out.stdout, f"cli approve: {out}")
+        check("approved (ready for shipper)" in (d / "0007-x.md").read_text(), "cli approve wrote no Log line")
+        check("[0007](0007-x.md)" in (d / "index.md").read_text(), "cli approve did not update index.md")
 
 
 def test_defer() -> None:
@@ -730,6 +735,147 @@ def test_migrate_in_place_plain_heading() -> None:
         check(len(list((root / "tmp").glob("issues-backup-*"))) == 1, "in-place run made no backup")
 
 
+def test_append_log() -> None:
+    created = ana_items.append_log("\n# 0001 — T\n\n**Summary:** s.\n", "human", "marked ready", today="2026-12-10")
+    check(created == "\n# 0001 — T\n\n**Summary:** s.\n\n## Log\n\n- 2026-12-10 — human — marked ready\n",
+          f"missing Log created wrong: {created!r}")
+    appended = ana_items.append_log(created, "worker", "finished", today="2026-12-11")
+    check(appended.endswith("- 2026-12-10 — human — marked ready\n- 2026-12-11 — worker — finished\n"),
+          f"append to end wrong: {appended!r}")
+    empty_section = ana_items.append_log("\n# 0001 — T\n\n## Log\n\n", "human", "first", today="2026-12-10")
+    check(empty_section == "\n# 0001 — T\n\n## Log\n\n- 2026-12-10 — human — first\n",
+          f"append to empty Log wrong: {empty_section!r}")
+    middle = ana_items.append_log(
+        "\n# 0001 — T\n\n## Log\n\n- 2026-12-09 — pm — split\n\n## Hand-over to worker (2026-12-09)\n\nDo it.\n",
+        "human",
+        "marked ready",
+        today="2026-12-10",
+    )
+    expected = (
+        "\n# 0001 — T\n\n## Log\n\n- 2026-12-09 — pm — split\n- 2026-12-10 — human — marked ready\n\n"
+        "## Hand-over to worker (2026-12-09)\n\nDo it.\n"
+    )
+    check(middle == expected, f"append to middle Log wrong: {middle!r}")
+
+
+def test_ready_and_backlog() -> None:
+    import json
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        d = root / ".ana" / "issues"
+        runs = root / ".ana" / "runs"
+        d.mkdir(parents=True)
+        runs.mkdir(parents=True)
+
+        def write(number: str, state: str, **extra) -> Path:
+            p = d / f"{number}-item.md"
+            p.write_text(ana_items.dump({"id": number, "title": f"Item {number}", "state": state, **extra}, "\n**Summary:** s.\n"))
+            return p
+
+        def refused(fn, *args, **kwargs) -> str:
+            try:
+                fn(d, *args, **kwargs)
+            except ana_items.ItemError as err:
+                return err.message
+            fail(f"{fn.__name__}{args} was not refused")
+
+        # ready: backlog -> ready (default worker), clears stale fields, writes Log and index.md.
+        write(
+            "0001", "backlog", priority="2", takenBy="old-run",
+            dispatchAfter="2026-12-01T00:00:00", dispatchAttempts="2",
+            dispatchDeferReason="busy", resumeState="review",
+        )
+        meta = ana_items.ready(d, "1", today="2026-12-10")
+        check((meta["state"], meta["assignee"], meta["priority"]) == ("ready", "worker", "2"), f"ready wrong: {meta}")
+        for key in ("takenBy", "dispatchAfter", "dispatchAttempts", "dispatchDeferReason", "resumeState"):
+            check(key not in meta, f"ready kept stale {key}: {meta}")
+        text = (d / "0001-item.md").read_text()
+        check("- 2026-12-10 — human — marked ready (assignee: worker)" in text, f"ready Log missing: {text}")
+        check("| [0001](0001-item.md) | Item 0001 | ready | worker |" in (d / "index.md").read_text(),
+              "ready did not update index.md")
+
+        # ready refusals: ready, in-progress, split, done (open or in closed/), empty assignee.
+        check("not backlog" in refused(ana_items.ready, "0001"), "ready accepted already-ready item")
+        write("0002", "in-progress", assignee="worker", takenBy="r1")
+        check("not backlog" in refused(ana_items.ready, "0002"), "ready accepted in-progress item")
+        write("0003", "split")
+        check("not backlog" in refused(ana_items.ready, "0003"), "ready accepted split item")
+        write("0004", "done")
+        check("not backlog" in refused(ana_items.ready, "0004"), "ready accepted done item")
+        write("0005", "backlog")
+        ana_items.close_item(d, "0005")
+        check("no open file" in refused(ana_items.ready, "0005"), "ready accepted closed/ item")
+        write("0006", "backlog")
+        check("non-empty assignee" in refused(ana_items.ready, "0006", assignee="  "), "ready accepted empty assignee")
+
+        # backlog: ready -> backlog, clears assignee, handedBy, takenBy, defer/resume fields, writes Log and index.md.
+        write(
+            "0007", "ready", assignee="reviewer", handedBy="worker", takenBy="old-run",
+            dispatchAfter="2026-12-01T00:00:00", dispatchAttempts="1",
+            dispatchDeferReason="dirty", resumeState="ready", priority="1",
+        )
+        meta = ana_items.backlog(d, "7", today="2026-12-10")
+        check((meta["state"], meta["priority"]) == ("backlog", "1"), f"backlog wrong: {meta}")
+        for key in ("assignee", "handedBy", "takenBy", "dispatchAfter", "dispatchAttempts",
+                    "dispatchDeferReason", "resumeState"):
+            check(key not in meta, f"backlog kept {key}: {meta}")
+        check("- 2026-12-10 — human — moved to backlog" in (d / "0007-item.md").read_text(), "backlog Log missing")
+        check("| [0007](0007-item.md) | Item 0007 | backlog |  |" in (d / "index.md").read_text(),
+              "backlog did not update index.md")
+
+        # backlog refusals: split, done, backlog, interactive session, live run.
+        check("not ready or in-progress" in refused(ana_items.backlog, "0003"), "backlog accepted split")
+        check("not ready or in-progress" in refused(ana_items.backlog, "0004"), "backlog accepted done")
+        check("no open file" in refused(ana_items.backlog, "0005"), "backlog accepted closed/")
+        check("not ready or in-progress" in refused(ana_items.backlog, "0007"), "backlog accepted backlog")
+
+        write("0008", "in-progress", assignee="interactive-session", takenBy="sess-1")
+        check("interactive session" in refused(ana_items.backlog, "0008"), "backlog moved interactive-session item")
+
+        live_run = "20261210-0100-worker"
+        (runs / live_run).mkdir()
+        (runs / live_run / "meta.json").write_text(json.dumps({"pid": os.getpid()}))
+        write("0009", "in-progress", assignee="worker", takenBy=live_run)
+        check("live run" in refused(ana_items.backlog, "0009"), "backlog moved live-run item")
+
+        # backlog allows stale in-progress: run exited (exit_code), ended in meta, dead pid, or missing run dir.
+        (runs / live_run / "exit_code").write_text("0\n")
+        meta = ana_items.backlog(d, "0009", today="2026-12-10")
+        check(meta["state"] == "backlog" and "takenBy" not in meta, f"exited run item stayed in-progress: {meta}")
+
+        ended_run = "20261210-0101-worker"
+        (runs / ended_run).mkdir()
+        (runs / ended_run / "meta.json").write_text(json.dumps({"pid": os.getpid(), "ended": "2026-12-10T01:02:00"}))
+        write("0010", "in-progress", assignee="worker", takenBy=ended_run)
+        check(ana_items.backlog(d, "0010", today="2026-12-10")["state"] == "backlog", "ended run item refused")
+
+        dead_run = "20261210-0102-worker"
+        (runs / dead_run).mkdir()
+        (runs / dead_run / "meta.json").write_text(json.dumps({"pid": 99999999}))
+        write("0011", "in-progress", assignee="worker", takenBy=dead_run)
+        check(ana_items.backlog(d, "0011", today="2026-12-10")["state"] == "backlog", "dead-pid run item refused")
+
+        write("0012", "in-progress", assignee="worker", takenBy="missing-run")
+        check(ana_items.backlog(d, "0012", today="2026-12-10")["state"] == "backlog", "missing-run item refused")
+
+        # Through the command line.
+        def cli(*words: str):
+            return subprocess.run([sys.executable, str(BIN / "ana"), "issue", *words, "--dir", str(root)],
+                                  capture_output=True, text=True)
+
+        out = cli("ready", "6", "--assignee", "reviewer")
+        check(out.returncode == 0 and "0006 ready, waiting for reviewer" in out.stdout, f"cli ready failed: {out}")
+        check(ana_items.read(d / "0006-item.md")["assignee"] == "reviewer", "cli ready assignee wrong")
+        out = cli("ready", "6")
+        check(out.returncode == 1 and "not backlog" in out.stderr, f"cli ready twice not refused: {out}")
+        out = cli("backlog", "6")
+        check(out.returncode == 0 and "0006 moved to backlog" in out.stdout, f"cli backlog failed: {out}")
+        check("assignee" not in ana_items.read(d / "0006-item.md"), "cli backlog left assignee")
+        out = cli("backlog", "8")
+        check(out.returncode == 1 and "interactive session" in out.stderr, f"cli backlog live session not refused: {out}")
+
+
 def main() -> None:
     test_ship_mode()
     test_review_mode()
@@ -747,6 +893,8 @@ def main() -> None:
     test_review_and_ship_path()
     test_migrate_states()
     test_defer()
+    test_append_log()
+    test_ready_and_backlog()
     test_split_and_close()
     test_close_moves_into_closed_dir()
     test_move_closed()
