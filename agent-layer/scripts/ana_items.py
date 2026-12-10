@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
@@ -567,9 +568,17 @@ def find(issues_dir: Path, item_id: str) -> Path:
     return found[0]
 
 
-def update(issues_dir: Path, item_id: str, change) -> dict[str, str]:
+def update(
+    issues_dir: Path,
+    item_id: str,
+    change,
+    *,
+    body_change=None,
+    reindex: bool = False,
+) -> dict[str, str]:
     """Apply `change(meta)` to one item under the lock and write it back. `change` edits `meta` in place and
-    may raise ItemError to refuse; a key set to None is removed. Returns the new frontmatter."""
+    may raise ItemError to refuse; a key set to None is removed. Optionally transform the body and regenerate
+    index.md under the same lock. Returns the new frontmatter."""
     with _locked(issues_dir):
         path = find(issues_dir, item_id)
         meta, body = parse(path.read_text())
@@ -578,8 +587,83 @@ def update(issues_dir: Path, item_id: str, change) -> dict[str, str]:
         reason = invalid_reason(meta)
         if reason:
             raise ItemError(f"{path.name}: {reason}")
+        if body_change is not None:
+            body = body_change(body, meta)
         path.write_text(dump(meta, body))
+        if reindex:
+            write_index(issues_dir)
     return meta
+
+
+LOG_HEADING_RE = re.compile(r"^## Log[ \t]*$", re.MULTILINE)
+STALE_TRANSITION_KEYS = (
+    "takenBy",
+    "dispatchAfter",
+    "dispatchAttempts",
+    "dispatchDeferReason",
+    "resumeState",
+)
+
+
+def append_log(body: str, who: str, what: str, today: str | None = None) -> str:
+    """Append `- YYYY-MM-DD — <who> — <what>` to `## Log` (creating it if missing, newest line last)."""
+    today = today or date.today().isoformat()
+    entry = f"- {today} — {who} — {what}"
+    match = LOG_HEADING_RE.search(body or "")
+    if match is None:
+        base = (body or "").rstrip("\n")
+        return (base + f"\n\n## Log\n\n{entry}\n") if base else f"\n## Log\n\n{entry}\n"
+    next_heading = re.search(r"^## ", body[match.end():], re.MULTILINE)
+    if next_heading is None:
+        base = body.rstrip("\n")
+        header_only = body[:match.end()].rstrip("\n")
+        sep = "\n\n" if base == header_only else "\n"
+        return base + sep + entry + "\n"
+    section_end = match.end() + next_heading.start()
+    before = body[:section_end].rstrip("\n")
+    after = body[section_end:].lstrip("\n")
+    header_only = body[:match.end()].rstrip("\n")
+    sep = "\n\n" if before == header_only else "\n"
+    return before + sep + entry + "\n\n" + after
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _live_holder(issues_dir: Path, meta: dict[str, str]) -> str | None:
+    """Why an `in-progress` item is still held by a live run or interactive session, or None when stale."""
+    taken_by = (meta.get("takenBy") or "").strip()
+    if meta.get("assignee") == INTERACTIVE:
+        return f"interactive session ({taken_by})" if taken_by else "interactive session"
+    if not taken_by or "/" in taken_by or "\\" in taken_by or taken_by in (".", ".."):
+        return None
+    run_dir = issues_dir.parent / "runs" / taken_by
+    if not run_dir.is_dir() or (run_dir / "exit_code").is_file():
+        return None
+    meta_path = run_dir / "meta.json"
+    try:
+        run_meta = json.loads(meta_path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(run_meta, dict) or "ended" in run_meta or run_meta.get("exitCode") is not None:
+        return None
+    pid = run_meta.get("pid")
+    if isinstance(pid, bool):
+        return None
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid_int <= 0 or not _pid_alive(pid_int):
+        return None
+    return f"live run {taken_by} (pid {pid_int})"
 
 
 def take(issues_dir: Path, item_id: str, agent: str, run: str) -> dict[str, str]:
@@ -727,9 +811,70 @@ def verdict(issues_dir: Path, item_id: str, by: str, value: str, approve: bool =
     return update(issues_dir, item_id, change)
 
 
+def ready(
+    issues_dir: Path,
+    item_id: str,
+    assignee: str = WORKER,
+    by: str = HUMAN,
+    today: str | None = None,
+) -> dict[str, str]:
+    """Move a `backlog` item to `ready` for `assignee`, clear stale run/defer fields, log, and reindex."""
+    target = (assignee or "").strip()
+    if not target:
+        raise ItemError("ready needs a non-empty assignee")
+    today = today or date.today().isoformat()
+
+    def change(meta: dict) -> None:
+        state = meta.get("state")
+        if state != "backlog":
+            raise ItemError(f"item {meta.get('id')} is {state}, not backlog")
+        meta.update(state="ready", assignee=target, **{key: None for key in STALE_TRANSITION_KEYS})
+
+    return update(
+        issues_dir,
+        item_id,
+        change,
+        body_change=lambda body, _meta: append_log(body, by, f"marked ready (assignee: {target})", today=today),
+        reindex=True,
+    )
+
+
+def backlog(
+    issues_dir: Path,
+    item_id: str,
+    by: str = HUMAN,
+    today: str | None = None,
+) -> dict[str, str]:
+    """Move a `ready` (or stale `in-progress`) item to `backlog`, clear assignment/run fields, log, and reindex."""
+    today = today or date.today().isoformat()
+
+    def change(meta: dict) -> None:
+        state = meta.get("state")
+        if state not in ("ready", "in-progress"):
+            raise ItemError(f"item {meta.get('id')} is {state}, not ready or in-progress")
+        if state == "in-progress":
+            holder = _live_holder(issues_dir, meta)
+            if holder:
+                raise ItemError(f"item {meta.get('id')} is in-progress, held by {holder}")
+        meta.update(
+            state="backlog",
+            assignee=None,
+            handedBy=None,
+            **{key: None for key in STALE_TRANSITION_KEYS},
+        )
+
+    return update(
+        issues_dir,
+        item_id,
+        change,
+        body_change=lambda body, _meta: append_log(body, by, "moved to backlog", today=today),
+        reindex=True,
+    )
+
+
 def approve(issues_dir: Path, item_id: str, by: str = HUMAN, today: str | None = None) -> dict[str, str]:
     """Tiago approves an item that passed review: `approved` today, `approvedBy: human`, ready for the
-    shipper."""
+    shipper, with a Log entry and regenerated index under the lock."""
     today = today or date.today().isoformat()
 
     def change(meta: dict) -> None:
@@ -738,7 +883,13 @@ def approve(issues_dir: Path, item_id: str, by: str = HUMAN, today: str | None =
             raise ItemError(f"item {meta.get('id')} is {meta.get('state')} for {meta.get('assignee') or 'the worker'} "
                             f"with {verdict_text}; only a passed review waiting for Tiago is approved")
         _to_shipper(meta, by, HUMAN, today)
-    return update(issues_dir, item_id, change)
+    return update(
+        issues_dir,
+        item_id,
+        change,
+        body_change=lambda body, _meta: append_log(body, by, "approved (ready for shipper)", today=today),
+        reindex=True,
+    )
 
 
 def defer(
