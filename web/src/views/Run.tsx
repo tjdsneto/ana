@@ -64,6 +64,19 @@ export function Run({ project, name }: { project: string; name: string }) {
 				<div><dt>Model</dt><dd className="mono">{m.model ?? "default"}</dd></div>
 				<div><dt>Exit code</dt><dd className="num">{r.exitCode ?? "—"}</dd></div>
 				<div>
+					<dt>Issue</dt>
+					<dd>
+						{m.items && m.items.length
+							? m.items.map((id, i) => (
+									<span key={id}>
+										{i > 0 && ", "}
+										<a href={href("projects", r.project, "issues", id)}>{id}</a>
+									</span>
+								))
+							: <span className="muted">none</span>}
+					</dd>
+				</div>
+				<div>
 					<dt>Inbox</dt>
 					<dd>{inbox ? <a href={`${INBOX_URL}/e/${inbox}`} target="_blank" rel="noreferrer">{inbox}</a> : <span className="muted">{m.inboxPost ?? "not posted"}</span>}</dd>
 				</div>

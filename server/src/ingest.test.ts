@@ -93,4 +93,34 @@ describe.skipIf(!url)("ingestOnce", () => {
 		expect(ended).toEqual({ outcome: "finished", usage: { costUsd: 4.52 } })
 		expect((await db.query("SELECT count(*)::int AS n FROM events")).rows[0].n).toBe(3)
 	})
+
+	it("stores a failure reason and the item each failed run worked on", async () => {
+		const root = mkdtempSync(join(tmpdir(), "ana-cause-"))
+		const project = join(root, "proj")
+		mkdirSync(join(project, ".ana", "runs"), { recursive: true })
+		const write = (name: string, meta: Record<string, unknown>, files: Record<string, string>): void => {
+			const dir = join(project, ".ana", "runs", name)
+			mkdirSync(dir)
+			writeFileSync(join(dir, "meta.json"), JSON.stringify(meta))
+			for (const [file, text] of Object.entries(files)) writeFileSync(join(dir, file), text)
+		}
+		// A 402 in the final message (the engine's JSON result) is the reason.
+		write("20261209-100000-worker", { agent: "worker", items: ["0073"] }, { exit_code: "0\n", "output.json": JSON.stringify({ result: "API Error: 402 Insufficient Balance" }) })
+		// A stderr-only failure takes its last meaningful line.
+		write("20261209-101000-worker", { agent: "worker", items: ["0073"] }, { exit_code: "0\n", "stderr.log": "noise\nDeepSeek key read failed\n" })
+		// A run with no output falls back to the exit code.
+		write("20261209-102000-reviewer", { agent: "reviewer", items: ["0067"] }, { exit_code: "1\n" })
+		const registry = join(root, "registry.json")
+		writeFileSync(registry, JSON.stringify({ projects: [{ name: "proj", path: project }] }))
+		const log = join(root, "dispatch.jsonl")
+		writeFileSync(log, "")
+
+		expect(await ingestOnce(db, log, registry, true)).toBe(true)
+		const runs = (await db.query("SELECT name, cause, items FROM runs WHERE name LIKE '20261209-%' ORDER BY name")).rows
+		expect(runs).toEqual([
+			{ name: "20261209-100000-worker", cause: "API Error: 402 Insufficient Balance", items: ["0073"] },
+			{ name: "20261209-101000-worker", cause: "DeepSeek key read failed", items: ["0073"] },
+			{ name: "20261209-102000-reviewer", cause: "exit 1, ended with no output", items: ["0067"] },
+		])
+	})
 })

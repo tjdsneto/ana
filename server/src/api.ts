@@ -12,6 +12,7 @@ interface DaemonState {
 	lastFired?: Record<string, string>
 	lastDecision?: Record<string, string>
 	running?: { project: string; agent: string; runDir: string; started: string; trigger?: string; essential?: boolean }[]
+	failures?: Record<string, { count: number; at: string }>
 }
 
 interface ScheduleRule {
@@ -146,19 +147,85 @@ export async function now(config: Config, db: Db, at: Date = new Date()): Promis
 		slotsUsed: running.filter((r) => !r.essential).length,
 		last24h: { runs: stats.runs_24h, costUsd: stats.cost_24h },
 		running: running.map((r) => ({ ...r, name: r.runDir.split("/").at(-1) })),
-		needsLook: await needsLook(db, at),
+		needsLook: await needsLook(db, at, state.failures ?? {}),
 	}
 }
 
+export interface NeedLookRow {
+	// The item ids this run was started for (meta.json `items`); null for a run with no items (schedule, question).
+	items: string[] | null
+	// Why it failed or was lost, from the latest attempt (files.ts runCause).
+	reason: string | null
+	// Every run folder folded into this row, so "Looked" can mark them all at once.
+	runDirs: string[]
+	name: string
+	started: string | null
+	outcome: "failed" | "lost"
+	// How many failed or lost attempts are folded into this row.
+	attempts: number
+}
+
+export interface NeedLookGroup {
+	project: string
+	agent: string
+	// The agent's failure count from the daemon state (`state.failures`), so a group shows how often it has failed.
+	failures: number | null
+	rows: NeedLookRow[]
+}
+
 // The same window as `ana runs` (`list_runs`): failed or lost, started within the last day, not marked looked.
-// No limit, so a failure behind many newer runs still counts.
-export async function needsLook(db: Db, at: Date = new Date()): Promise<unknown[]> {
-	return (await db.query(
-		`SELECT run_dir, project, agent, name, session_id, trig, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at
+// No limit, so a failure behind many newer runs still counts. Groups the rows by project and agent, and folds
+// retries of one item into a single row ("failed 3 of 3"), so Tiago sees why each failed instead of a trigger line.
+export async function needsLook(db: Db, at: Date = new Date(), failures: Record<string, { count: number }> = {}): Promise<NeedLookGroup[]> {
+	const rows = (await db.query<{
+		run_dir: string
+		project: string
+		agent: string
+		name: string
+		started: string | null
+		outcome: "failed" | "lost"
+		cause: string | null
+		items: string[] | null
+	}>(
+		`SELECT run_dir, project, agent, name, started, outcome, cause, items
 		FROM runs WHERE outcome IN ('failed', 'lost') AND looked_at IS NULL AND started <= $1 AND started > $1::timestamptz - interval '1 day'
 		ORDER BY started DESC, name DESC`,
 		[at],
 	)).rows
+
+	const groups: NeedLookGroup[] = []
+	const byKey = new Map<string, NeedLookGroup>()
+	const byIssue = new Map<string, NeedLookRow>()
+	for (const row of rows) {
+		const groupKey = `${row.project}\u0000${row.agent}`
+		let group = byKey.get(groupKey)
+		if (!group) {
+			group = { project: row.project, agent: row.agent, failures: failures[`${row.project}/${row.agent}`]?.count ?? null, rows: [] }
+			byKey.set(groupKey, group)
+			groups.push(group)
+		}
+		// Retries of one item share its id list; a run with no items is its own row. Fold identical item lists.
+		const items = row.items && row.items.length ? row.items : null
+		const issueKey = items ? items.join("\u0000") : row.run_dir
+		const folded = byIssue.get(`${groupKey}\u0000${issueKey}`)
+		if (folded) {
+			folded.attempts += 1
+			folded.runDirs.push(row.run_dir)
+			continue
+		}
+		const needle: NeedLookRow = {
+			items,
+			reason: row.cause,
+			runDirs: [row.run_dir],
+			name: row.name,
+			started: row.started,
+			outcome: row.outcome,
+			attempts: 1,
+		}
+		byIssue.set(`${groupKey}\u0000${issueKey}`, needle)
+		group.rows.push(needle)
+	}
+	return groups
 }
 
 export async function runs(db: Db, url: URL): Promise<Json> {
