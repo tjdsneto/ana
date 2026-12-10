@@ -753,15 +753,15 @@ def test_close_changelog_reminder() -> None:
         check("0001" in out.stderr and "changelog.md" in out.stderr and "Plain summary for Tiago." in out.stderr,
               f"missing changelog reminder on stderr: {out.stderr!r}")
 
-        # 2. Completed item with ## Changelog when changelog.md exists without it -> prints reminder.
-        changelog.write_text("## 2026-W50\n\n- **2026-12-09** — Already listed. (0099)\n")
+        # 2. Completed item with ## Changelog with a malformed bullet for it -> prints reminder.
+        changelog.write_text("## 2026-W50\n\n- **2026-12-09** — Already listed. (0099)\n- Broken entry (0002)\n")
         (issues / "0002-two.md").write_text(ana_items.dump(
             {"id": "0002", "title": "Two", "state": "ready"},
             "\n## Changelog\n\nSecond change.\n",
         ))
         out = close_cli("0002")
         check(out.returncode == 0 and "0002" in out.stderr and "Second change." in out.stderr,
-              f"missing reminder when item absent from changelog.md: {out.stderr!r}")
+              f"missing reminder when item has only a malformed entry: {out.stderr!r}")
 
         # 3. Completed item already listed in changelog.md -> no reminder.
         changelog.write_text("## 2026-W50\n\n- **2026-12-09** — Already there. (0003)\n")

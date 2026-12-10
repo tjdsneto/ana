@@ -414,9 +414,29 @@ def changelog_entry(body: str) -> str | None:
     return " ".join(lines) if lines else None
 
 
+CHANGELOG_WEEK_RE = re.compile(r"##\s+[0-9]{4}-W(0[1-9]|[1-4][0-9]|5[0-3])")
+CHANGELOG_ENTRY_RE = re.compile(r"-\s+\*\*([0-9]{4}-[0-9]{2}-[0-9]{2})\*\*\s+—\s+(.+)\s+\(([0-9]{4})\)")
+
+
 def changelog_lists_item(changelog_text: str, item_id: str) -> bool:
-    """True when `.ana/changelog.md` already has a bullet ending with `(<item_id>)`."""
-    return bool(re.search(rf"^\s*-\s+.*\({re.escape(item_id)}\)\s*$", changelog_text, re.MULTILINE))
+    """Recognize published entries using the web changelog's week and entry format."""
+    in_week = False
+    for raw in changelog_text.split("\n"):
+        line = raw.strip()
+        if line.startswith("##"):
+            in_week = bool(CHANGELOG_WEEK_RE.fullmatch(line))
+        if not in_week:
+            continue
+        match = CHANGELOG_ENTRY_RE.fullmatch(line)
+        if not match or match[3] != item_id:
+            continue
+        try:
+            # The server uses Date.UTC, which treats years below 100 as 1900–1999.
+            if date.fromisoformat(match[1]).year >= 100:
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def changelog_reminder(issues_dir: Path, closed_path: Path, closed_as: str = "completed") -> str | None:
