@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react"
-import type { AgentDetail, AnaSlot, IssueDetail, ProjectDetail } from "../api"
+import type { AgentDetail, AnaSlot, IssueDetail, Lesson, ProjectDetail } from "../api"
 import { ago, href, Markdown, Problem, Skeleton, useData } from "../lib"
 import { RunList } from "./Now"
 import { STATUS, anaExtraLabel } from "./Projects"
@@ -9,8 +9,8 @@ const DEFAULT_SECTION = "issues"
 const SECTION_LABEL: Record<string, string> = {
 	settings: "Settings",
 	memory: "Memory",
-	mistakes: "Mistakes",
-	learnings: "Learnings",
+	mistakes: "Lessons",
+	learnings: "Lessons",
 	boundaries: "Boundaries",
 	issues: "Issues",
 	notes: "Daily notes",
@@ -363,36 +363,50 @@ function AgentPane({ name, agentName }: { name: string; agentName: string }) {
 }
 
 function MemoryPane({ project }: { project: ProjectDetail }) {
+	const [q, setQ] = useState("")
+	const blurb = (
+		<p className="pane-blurb">
+			Claude auto-memory for this project. Files live in <code>.ana/memory/</code>, pointed at by <code>autoMemoryDirectory</code> in the project's Claude settings. Sessions read <code>MEMORY.md</code> as the index and open a topic file only when that index says it is relevant. Cursor and Codex do not load this folder by themselves.
+		</p>
+	)
 	if (project.layer.slots.find((s) => s.id === "memory")?.present === false) {
 		return (
 			<>
-				<p className="pane-blurb">
-					Claude auto-memory for this project. Files live in <code>.ana/memory/</code>, pointed at by <code>autoMemoryDirectory</code> in the project's Claude settings. Sessions read <code>MEMORY.md</code> as the index and open a topic file only when that index says it is relevant. Cursor and Codex do not load this folder by themselves.
-				</p>
+				{blurb}
 				<p className="empty">No memory yet. Sessions write it under <code>.ana/memory/</code>.</p>
 			</>
 		)
 	}
 	if (project.memoryFiles.length === 0) return <p className="empty">The memory folder is empty.</p>
+	const needle = q.trim().toLowerCase()
+	const files = needle
+		? project.memoryFiles.filter((f) => f.name.toLowerCase().includes(needle) || (f.text ?? "").toLowerCase().includes(needle))
+		: project.memoryFiles
 	const totalBytes = project.memoryFiles.reduce((sum, f) => sum + f.bytes, 0)
 	return (
 		<div className="stack-tight">
-			<p className="pane-blurb">
-				Claude auto-memory for this project. Files live in <code>.ana/memory/</code>, pointed at by <code>autoMemoryDirectory</code> in the project's Claude settings. Sessions read <code>MEMORY.md</code> as the index and open a topic file only when that index says it is relevant. Cursor and Codex do not load this folder by themselves.
-			</p>
+			{blurb}
+			<label className="filter-search">
+				<span className="muted small">Find a topic</span>
+				<input value={q} onChange={(e) => setQ(e.target.value)} placeholder="name or text" />
+			</label>
 			<p className="muted small">Shown files · {sizeLabel(totalBytes)}</p>
-			{project.memoryFiles.map((file) =>
-				file.text == null ? (
-					<p key={file.name} className="muted"><code>{file.name}</code> · {sizeLabel(file.bytes)} · not text</p>
-				) : (
-					<details key={file.name} open={file.name === "MEMORY.md" && file.text.length < 1500}>
-						<summary className="summary-row">
-							<span className="summary-main">{file.name}</span>
-							<span className="summary-meta">{sizeLabel(file.bytes)}</span>
-						</summary>
-						<Markdown text={file.text} />
-					</details>
-				),
+			{files.length === 0 ? (
+				<p className="empty">No memory matches.</p>
+			) : (
+				files.map((file) =>
+					file.text == null ? (
+						<p key={file.name} className="muted"><code>{file.name}</code> · {sizeLabel(file.bytes)} · not text</p>
+					) : (
+						<details key={file.name} open={file.name === "MEMORY.md" && file.text.length < 1500}>
+							<summary className="summary-row">
+								<span className="summary-main">{file.name}</span>
+								<span className="summary-meta">{sizeLabel(file.bytes)}</span>
+							</summary>
+							<Markdown text={file.text} />
+						</details>
+					),
+				)
 			)}
 			{project.memoryOmitted > 0 && <p className="muted small">{project.memoryOmitted} more files are not shown.</p>}
 		</div>
@@ -421,69 +435,74 @@ function NotesPane({ project }: { project: ProjectDetail }) {
 	)
 }
 
-function MistakesPane({ project }: { project: ProjectDetail }) {
-	const blurb = (
-		<p className="pane-blurb">
-			Counted lessons for this project in <code>.ana/mistakes.json</code>. A stop hook (<code>extract-learnings</code>) writes them when a session records a non-obvious failure; the same slug increments the count. At Claude session start, <code>inject-mistakes</code> prints the highest counts into context so they bind the work. Cursor and Codex do not get that inject — they must read this file (and learnings) themselves. Ranked text is the rule; open the matching learning for the story.
-		</p>
-	)
-	if (project.mistakes.length === 0) {
-		return (
-			<>
-				{blurb}
-				<p className="empty">None recorded for this project. Sessions record recurring mistakes in <code>.ana/mistakes.json</code>.</p>
-			</>
-		)
-	}
+function LessonRow({ lesson }: { lesson: Lesson }) {
+	const title = lesson.mistakeText ?? lesson.title
+	const meta = [
+		lesson.slug,
+		lesson.date,
+		lesson.mistakeLastSeen ? `seen ${lesson.mistakeLastSeen}` : null,
+		lesson.mistakeCount != null ? (lesson.body ? "has story" : "no story yet") : "no rule",
+	].filter((v): v is string => Boolean(v))
 	return (
-		<div className="stack-tight">
-			{blurb}
-			<details open={project.mistakes.length <= 8}>
-				<summary className="summary-row">
-					<span className="summary-main">.ana/mistakes.json · {project.mistakes.length}</span>
-					<span className="summary-meta">{project.mistakesBytes != null ? sizeLabel(project.mistakesBytes) : "size unknown"}</span>
-				</summary>
-				<ul className="list">
-					{project.mistakes.map((m) => (
-						<li key={m.slug || m.text} className="row-static">
-							<span className="row-main">
-								<span>{m.text}</span>
-								{m.lastSeen && <span className="row-sub">last seen {m.lastSeen}</span>}
-							</span>
-							<span className="row-side num muted">×{m.count}</span>
-						</li>
-					))}
-				</ul>
-			</details>
-		</div>
+		<li className="row-static lesson">
+			<span className="row-main">
+				<span className="row-title row-title-wrap">{title}</span>
+				{meta.length > 0 && <span className="row-sub mono muted">{meta.join(" · ")}</span>}
+				{lesson.body ? (
+					<details className="lesson-body">
+						<summary className="muted small">{lesson.excerpt ?? "Open"}</summary>
+						<Markdown text={lesson.body} />
+					</details>
+				) : null}
+			</span>
+			{lesson.mistakeCount != null && <span className="row-side num muted">×{lesson.mistakeCount}</span>}
+		</li>
 	)
 }
 
-function LearningsPane({ project }: { project: ProjectDetail }) {
+function LessonsPane({ project }: { project: ProjectDetail }) {
+	const [q, setQ] = useState("")
 	const blurb = (
 		<p className="pane-blurb">
-			The story form of each lesson in <code>.ana/learnings.md</code>. Sessions append when they learn the hard way (same event as a mistakes entry, same slug). Every session in this project is told to read this file when it exists; Claude also gets the top mistakes injected at start. Cross-project lessons stay in <code>~/.claude/learnings.md</code>, not here.
+			Every lesson a session learned the hard way, in one list: the counted rule (<code>.ana/mistakes.json</code>) joined by slug to its story (<code>.ana/learnings.md</code>). A row with a story expands to it; a rule with no story is short on its own. Memory lives beside this, under its own tab.
 		</p>
 	)
-	const learnings = project.learnings?.trim() ?? ""
-	if (!(learnings && learnings.split("\n").filter((l) => l.trim() && !l.startsWith("#")).length > 1)) {
+	const lessons = project.lessons ?? []
+	if (lessons.length === 0) {
 		return (
 			<>
 				{blurb}
-				<p className="empty">None yet. Sessions add what they learn the hard way to <code>.ana/learnings.md</code>.</p>
+				<p className="empty">No lessons yet. Sessions record them in <code>.ana/mistakes.json</code> and <code>.ana/learnings.md</code>.</p>
 			</>
 		)
 	}
+	const needle = q.trim().toLowerCase()
+	const filtered = needle
+		? lessons.filter((l) => [l.slug, l.title, l.excerpt, l.body, l.mistakeText]
+			.filter((v): v is string => typeof v === "string")
+			.some((v) => v.toLowerCase().includes(needle)))
+		: lessons
 	return (
-		<div className="stack-tight">
+		<div className="stack">
 			{blurb}
-			<details open={learnings.length < 1500}>
-				<summary className="summary-row">
-					<span className="summary-main">.ana/learnings.md</span>
-					<span className="summary-meta">{project.learningsBytes != null ? sizeLabel(project.learningsBytes) : "size unknown"}</span>
-				</summary>
-				<Markdown text={learnings} />
-			</details>
+			<div className="filters">
+				<label className="filter-search">
+					<span className="muted small">Search</span>
+					<input value={q} onChange={(e) => setQ(e.target.value)} placeholder="slug, rule or story" />
+				</label>
+			</div>
+			<p className="muted small">
+				{filtered.length} of {lessons.length} lessons
+				{project.mistakesBytes != null ? ` · rules ${sizeLabel(project.mistakesBytes)}` : ""}
+				{project.learningsBytes != null ? ` · stories ${sizeLabel(project.learningsBytes)}` : ""}
+			</p>
+			{filtered.length === 0 ? (
+				<p className="empty">No lessons match.</p>
+			) : (
+				<ul className="list">
+					{filtered.map((l) => <LessonRow key={l.id} lesson={l} />)}
+				</ul>
+			)}
 		</div>
 	)
 }
@@ -540,8 +559,8 @@ function Pane({ project, name, section, focusId }: { project: ProjectDetail; nam
 			</>
 		)
 		case "boundaries": return <BoundariesPane project={project} />
-		case "mistakes": return <MistakesPane project={project} />
-		case "learnings": return <LearningsPane project={project} />
+		case "mistakes": return <LessonsPane project={project} />
+		case "learnings": return <LessonsPane project={project} />
 		case "also": return <AlsoPane project={project} />
 		default: return <p className="empty">Unknown section.</p>
 	}
@@ -564,12 +583,15 @@ export function Project({ name, section, focusId }: { name: string; section?: st
 	if (!project.data) return <Skeleton rows={8} />
 	const p = project.data
 	const status = STATUS[p.status]
-	const active = section && (SECTION_LABEL[section] || section === "also") ? section : DEFAULT_SECTION
+	const rawActive = section && (SECTION_LABEL[section] || section === "also") ? section : DEFAULT_SECTION
+	// Mistakes and learnings are one surface now: both route to the Lessons pane.
+	const active = rawActive === "mistakes" ? "learnings" : rawActive
 	const title = SECTION_LABEL[active] ?? active
 	const navIds = [
 		...p.layer.slots.map((s) => s.id),
 		...(p.layer.extra.length > 0 ? ["also"] : []),
 	]
+	const navSlots = p.layer.slots.filter((s) => s.id !== "mistakes")
 	const focusParent = active === "issues" || active === "agents" ? active : null
 
 	return (
@@ -612,7 +634,7 @@ export function Project({ name, section, focusId }: { name: string; section?: st
 								window.location.hash = sectionHref(p.name, e.target.value).slice(1)
 							}}
 						>
-							{p.layer.slots.map((slot) => (
+							{navSlots.map((slot) => (
 								<option key={slot.id} value={slot.id}>
 									{navLabel(slot)}{slot.present ? "" : " (missing)"}
 								</option>
@@ -621,7 +643,7 @@ export function Project({ name, section, focusId }: { name: string; section?: st
 						</select>
 					</label>
 					<ul className="project-side-list">
-						{p.layer.slots.map((slot) => (
+						{navSlots.map((slot) => (
 							<li key={slot.id}>
 								<a
 									href={sectionHref(p.name, slot.id)}
