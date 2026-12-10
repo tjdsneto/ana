@@ -857,6 +857,8 @@ def format_runs(snapshot: dict) -> str:
             f"  {run['agent']}  {run['project']}  {run['outcome']}  {run.get('trigger') or 'run'}"
             f"  {run.get('started') or ''}–{run.get('ended') or ''}{_issue_suffix(run)}"
         )
+        if run.get("cause"):
+            lines.append(f"    {run['cause']}")
     lines.append("running")
     if not snapshot["running"]:
         lines.append("  none")
@@ -898,6 +900,15 @@ def cmd_runs(args) -> int:
     if not isinstance(state, dict):
         state = autopilot_core.empty_state()
     emit(autopilot_core.list_runs(registry, state, args.limit))
+    return 0
+
+
+def cmd_runs_checkout_dirt(args) -> int:
+    matches = autopilot_core.checkout_dirt_runs(project_root(args.dir))
+    if not matches:
+        print("No tracked edits match a recorded worker run.")
+    for path, run in sorted(matches.items()):
+        print(f"{run}  {json.dumps(path)}")
     return 0
 
 
@@ -1445,6 +1456,9 @@ def main() -> int:
     p.add_argument("--state", type=Path, help="daemon state (default: this repo's)")
     p.set_defaults(handler=cmd_runs)
     runs_sub = p.add_subparsers(dest="runs_cmd")
+    checkout_dirt = runs_sub.add_parser("checkout-dirt", help="match tracked edits to recorded worker runs")
+    checkout_dirt.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
+    checkout_dirt.set_defaults(handler=cmd_runs_checkout_dirt)
     look = runs_sub.add_parser("look", help="mark runs as looked at, so they leave needs a look")
     look.add_argument("run", nargs="*", help="a run folder, or project/name")
     look.add_argument("--all", action="store_true", help="every run that currently needs a look")

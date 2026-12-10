@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http"
 import type { Config } from "./config.js"
 import type { Db } from "./db.js"
 import { notify } from "./db.js"
-import { AGENT_NAME_RE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, type ProjectValidation, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE, type ValidationProblem } from "./files.js"
+import { AGENT_NAME_RE, CHECKOUT_DIRT_CAUSE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, type ProjectValidation, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE, type ValidationProblem } from "./files.js"
 
 import { ingestOnce } from "./ingest.js"
 import { callLever, isLeverAction, leverOriginAllowed, leverPayload } from "./levers.js"
@@ -206,9 +206,10 @@ export async function needsLook(db: Db, at: Date = new Date(), failures: Record<
 			byKey.set(groupKey, group)
 			groups.push(group)
 		}
-		// Retries of one item share its id list; a run with no items is its own row. Fold identical item lists.
+		// Keep checkout alerts visible even when a newer attempt at the same item fails for another reason.
 		const items = row.items && row.items.length ? row.items : null
-		const issueKey = items ? items.join("\u0000") : row.run_dir
+		const checkoutAlert = row.cause?.startsWith(CHECKOUT_DIRT_CAUSE)
+		const issueKey = items && !checkoutAlert ? items.join("\u0000") : row.run_dir
 		const folded = byIssue.get(`${groupKey}\u0000${issueKey}`)
 		if (folded) {
 			folded.attempts += 1

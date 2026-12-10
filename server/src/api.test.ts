@@ -230,6 +230,37 @@ describe.skipIf(!url)("api", () => {
 		expect(names).toEqual(["old-failed", "old-lost"])
 	})
 
+	it("shows a checkout alert beside a later failure for the same issue", async () => {
+		const root = join(home, "checkout-alert-project")
+		const alert = "20261209-150000-worker"
+		const retry = "20261209-160000-worker"
+		const cause = "Main checkout changed during worker run: server/src/api.ts"
+		for (const [name, started, paths] of [
+			[alert, hoursAgo(2), ["server/src/api.ts"]],
+			[retry, hoursAgo(1), undefined],
+		] as const) {
+			const folder = join(root, ".ana", "runs", name)
+			mkdirSync(folder, { recursive: true })
+			writeFileSync(join(folder, "meta.json"), JSON.stringify({
+				agent: "worker", started, items: ["0042"], dirtiedMainCheckout: paths,
+			}))
+			writeFileSync(join(folder, "exit_code"), paths ? "0\n" : "1\n")
+			if (paths) writeFileSync(join(folder, "report.md"), "Worker report.")
+		}
+		writeFileSync(config.registry, JSON.stringify({ projects: [{ name: "proj", path: root }] }))
+		try {
+			await ingestOnce(db, config.dispatchLog, config.registry, true)
+			const groups = await needsLook(db, at)
+			expect(groups[0]?.rows).toMatchObject([
+				{ name: retry, attempts: 1 },
+				{ name: alert, reason: cause, outcome: "failed", attempts: 1 },
+			])
+		} finally {
+			writeFileSync(config.registry, JSON.stringify({ projects: [] }))
+			rmSync(root, { recursive: true })
+		}
+	})
+
 	it("groups needs-look by project and agent, folds retries of one item, and links each row to its issue", async () => {
 		const ins = async (runDir: string, project: string, agent: string, name: string, started: Date, outcome: string, cause: string, items: string[] | null): Promise<void> => {
 			await db.query(

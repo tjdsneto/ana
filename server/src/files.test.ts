@@ -227,6 +227,20 @@ describe("readRun", () => {
 		expect(readRun(p, "20261209-040000-worker")?.cause).toBeNull()
 	})
 
+	it("flags a worker run with main checkout edits even when it wrote a report and exited zero", () => {
+		const p = project()
+		const name = "20261209-040001-worker"
+		runDir(p, name, {
+			"meta.json": JSON.stringify({ agent: "worker", dirtiedMainCheckout: ["server/src/api.ts"] }),
+			exit_code: "0\n",
+			"report.md": "# Done\n",
+		})
+		expect(readRun(p, name)).toMatchObject({
+			outcome: "failed",
+			cause: "Main checkout changed during worker run: server/src/api.ts",
+		})
+	})
+
 	it("mirrors the daemon's engine-specific cause paths", () => {
 		const p = project()
 		// dsh (newline-delimited output.json): the final event wins over an unrelated stderr line.
