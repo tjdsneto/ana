@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
 import type { AgentRow, LogEvent, RunRow } from "../api"
-import { readHashSearch } from "../lib"
+import { readHashSearch, selectLoaded } from "../lib"
 import { AgentsTable, agentLogHref, agentLogLabel } from "./Agents"
 import { LogList, filterLogEvents, logHash, parseLogFilters } from "./Log"
 import {
@@ -9,9 +9,11 @@ import {
 	dayLabel,
 	groupRunsByDay,
 	mergeRunPages,
+	mergeRunsIntoOlder,
 	parseRunsFilters,
 	runsHash,
 	shortTrigger,
+	visibleRunRows,
 } from "./Runs"
 
 function makeRun(overrides: Partial<RunRow> & { name: string }): RunRow {
@@ -77,9 +79,8 @@ describe("Runs view helpers and rendering", () => {
 
 		const html = renderToStaticMarkup(<RunsTable rows={rows} now={now} />)
 		expect(html).toContain(">Issue<")
-		expect(html).toContain('href="#/projects/ana/issues/0080">0080</a>')
-		expect(html).toContain('href="#/projects/ana/issues/0073">0073</a>')
-		expect(html).toContain('href="#/projects/ana/issues/0074">0074</a>')
+		expect(html).toContain('<td data-label="Issue"><a class="nowrap" href="#/projects/ana/issues/0080">0080</a></td>')
+		expect(html).toContain('<td data-label="Issue"><a class="nowrap" href="#/projects/ana/issues/0073">0073</a>, <a class="nowrap" href="#/projects/ana/issues/0074">0074</a></td>')
 		expect(html).toContain('title="2 ready items (assigned to it or unassigned); claude/opus">assigned</td>')
 		expect(html).toContain('title="retry 2 of 3 after a failed run; deepseek/v4">retry 2/3</td>')
 		expect(html).toContain('title="schedule 0 20 * * 0 due 2026-12-05 20:00; claude/opus">schedule</td>')
@@ -122,6 +123,46 @@ describe("Runs view helpers and rendering", () => {
 			agent: "",
 			outcome: "",
 		})
+	})
+
+	it("drops stale rows across Runs filter transitions before and after the new query resolves", () => {
+		const unfiltered = [makeRun({ name: "r-all-1" }), makeRun({ name: "r-all-2", project: "other" })]
+		const pathAll = "/api/runs?limit=200"
+		const keyAll = "\0\0"
+		const stateAll = { data: unfiltered, error: null, loading: false, path: pathAll }
+
+		const loadedAll = selectLoaded(stateAll, pathAll)
+		const olderAll = mergeRunsIntoOlder({ key: keyAll, rows: [] }, keyAll, loadedAll.data)
+		expect(visibleRunRows(loadedAll.data, olderAll, keyAll).map((r) => r.name)).toEqual(["r-all-1", "r-all-2"])
+
+		// Transition commit: filter changes to outcome=failed before useData's effect runs.
+		const pathFailed = "/api/runs?outcome=failed&limit=200"
+		const keyFailed = "\0\0failed"
+		const transitionLoaded = selectLoaded(stateAll, pathFailed)
+		expect(transitionLoaded).toEqual({ data: null, error: null, loading: true })
+
+		const resetOlder = { key: keyFailed, rows: [] as RunRow[] }
+		const afterEffectOlder = mergeRunsIntoOlder(resetOlder, keyFailed, transitionLoaded.data)
+		expect(afterEffectOlder).toEqual({ key: keyFailed, rows: [] })
+		expect(visibleRunRows(transitionLoaded.data, afterEffectOlder, keyFailed)).toEqual([])
+
+		// Empty filtered response: shows 0 rows rather than leaking previous unfiltered rows.
+		const stateEmpty = { data: [] as RunRow[], error: null, loading: false, path: pathFailed }
+		const emptyLoaded = selectLoaded(stateEmpty, pathFailed)
+		const olderEmpty = mergeRunsIntoOlder(afterEffectOlder, keyFailed, emptyLoaded.data)
+		expect(visibleRunRows(emptyLoaded.data, olderEmpty, keyFailed)).toEqual([])
+
+		// Non-empty filtered response: only filtered rows appear and paging offset uses filtered count.
+		const filtered = [makeRun({ name: "r-fail-1", outcome: "failed" })]
+		const stateFiltered = { data: filtered, error: null, loading: false, path: pathFailed }
+		const filteredLoaded = selectLoaded(stateFiltered, pathFailed)
+		const olderFiltered = mergeRunsIntoOlder(afterEffectOlder, keyFailed, filteredLoaded.data)
+		const page1 = visibleRunRows(filteredLoaded.data, olderFiltered, keyFailed)
+		expect(page1.map((r) => r.name)).toEqual(["r-fail-1"])
+
+		const page2 = [makeRun({ name: "r-fail-2", outcome: "failed" })]
+		const afterLoadOlder = mergeRunsIntoOlder(olderFiltered, keyFailed, page2)
+		expect(visibleRunRows(filteredLoaded.data, afterLoadOlder, keyFailed).map((r) => r.name)).toEqual(["r-fail-1", "r-fail-2"])
 	})
 })
 

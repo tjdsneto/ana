@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { Fragment, useEffect, useRef, useState } from "react"
 import { get, query, type AgentRow, type Outcome, type RunRow } from "../api"
 import { cost, costTitle, duration, href, hrefQuery, OutcomeBadge, Problem, Skeleton, tokens, useData, useHashQuery } from "../lib"
 
@@ -105,6 +105,24 @@ export function mergeRunPages(first: RunRow[], older: RunRow[]): RunRow[] {
 	return merged
 }
 
+export interface OlderRunsState {
+	key: string
+	rows: RunRow[]
+}
+
+export function mergeRunsIntoOlder(prev: OlderRunsState, key: string, fresh: RunRow[] | null): OlderRunsState {
+	if (!fresh) return prev.key === key ? prev : { key, rows: [] }
+	return {
+		key,
+		rows: prev.key !== key || prev.rows.length === 0 ? fresh : mergeRunPages(fresh, prev.rows),
+	}
+}
+
+export function visibleRunRows(fresh: RunRow[] | null, older: OlderRunsState, filterKey: string): RunRow[] {
+	if (!fresh) return []
+	return mergeRunPages(fresh, older.key === filterKey ? older.rows : [])
+}
+
 export function RunsTable({ rows, now }: { rows: RunRow[]; now?: Date }) {
 	const groups = groupRunsByDay(rows, now)
 	return (
@@ -133,13 +151,13 @@ export function RunsTable({ rows, now }: { rows: RunRow[]; now?: Date }) {
 									<span className="muted">{r.project} /</span> {r.agent}
 								</a>
 							</td>
-							<td className="nowrap" data-label="Issue">
+							<td data-label="Issue">
 								{r.items && r.items.length
 									? r.items.map((id, i) => (
-											<span key={id}>
+											<Fragment key={id}>
 												{i > 0 && ", "}
-												<a href={href("projects", r.project, "issues", id)}>{id}</a>
-											</span>
+												<a className="nowrap" href={href("projects", r.project, "issues", id)}>{id}</a>
+											</Fragment>
 										))
 									: <span className="muted">—</span>}
 							</td>
@@ -174,10 +192,13 @@ export function Runs({ pageSize = RUNS_PAGE_SIZE }: { pageSize?: number }) {
 		agents: [],
 	})
 
+	const epochRef = useRef(0)
+
 	const agentMeta = useData<AgentRow[]>("/api/agents")
 	const runs = useData<RunRow[]>(`/api/runs${query({ project, agent, outcome, limit: String(pageSize) })}`)
 
 	useEffect(() => {
+		epochRef.current += 1
 		setOlder({ key: filterKey, rows: [] })
 		setHasMore(null)
 		setLoadingOlder(false)
@@ -186,10 +207,7 @@ export function Runs({ pageSize = RUNS_PAGE_SIZE }: { pageSize?: number }) {
 
 	useEffect(() => {
 		if (!runs.data) return
-		setOlder((prev) => ({
-			key: filterKey,
-			rows: prev.key !== filterKey || prev.rows.length === 0 ? runs.data! : mergeRunPages(runs.data!, prev.rows),
-		}))
+		setOlder((prev) => mergeRunsIntoOlder(prev, filterKey, runs.data))
 		setSeenOptions((prev) => {
 			const projSet = new Set(prev.projects)
 			const agentMap = new Map(prev.agents.map((a) => [`${a.project}\0${a.name}`, a]))
@@ -224,7 +242,7 @@ export function Runs({ pageSize = RUNS_PAGE_SIZE }: { pageSize?: number }) {
 		})
 	}
 
-	const rows = runs.data ? mergeRunPages(runs.data, older.key === filterKey ? older.rows : []) : []
+	const rows = visibleRunRows(runs.data, older, filterKey)
 	const projectSet = new Set<string>([
 		...seenOptions.projects,
 		...(agentMeta.data ?? []).map((a) => a.project),
@@ -243,21 +261,21 @@ export function Runs({ pageSize = RUNS_PAGE_SIZE }: { pageSize?: number }) {
 	const canShowMore = Boolean(runs.data && (hasMore ?? runs.data.length >= pageSize))
 
 	async function loadOlder(): Promise<void> {
+		const reqKey = filterKey
+		const reqEpoch = epochRef.current
+		const reqPath = `/api/runs${query({ project, agent, outcome, limit: String(pageSize), offset: String(rows.length) })}`
 		setLoadingOlder(true)
 		setOlderError(null)
 		try {
-			const next = await get<RunRow[]>(
-				`/api/runs${query({ project, agent, outcome, limit: String(pageSize), offset: String(rows.length) })}`,
-			)
-			setOlder((prev) => ({
-				key: filterKey,
-				rows: mergeRunPages(prev.key === filterKey ? prev.rows : [], next),
-			}))
+			const next = await get<RunRow[]>(reqPath)
+			if (epochRef.current !== reqEpoch) return
+			setOlder((prev) => mergeRunsIntoOlder(prev, reqKey, next))
 			setHasMore(next.length >= pageSize)
 		} catch (err) {
+			if (epochRef.current !== reqEpoch) return
 			setOlderError(err instanceof Error ? err.message : "could not load older runs")
 		} finally {
-			setLoadingOlder(false)
+			if (epochRef.current === reqEpoch) setLoadingOlder(false)
 		}
 	}
 

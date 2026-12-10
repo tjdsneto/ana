@@ -103,13 +103,20 @@ export interface Loaded<T> {
 	loading: boolean
 }
 
+export function selectLoaded<T>(state: Loaded<T> & { path: string | null }, path: string | null): Loaded<T> {
+	return state.path === path ? state : { data: null, error: null, loading: Boolean(path) }
+}
+
 // Fetch `path`, again whenever it changes or the server announces a change. Keeps showing the last
 // data while a refetch is in flight, so live updates never flash an empty screen.
 export function useData<T>(path: string | null): Loaded<T> {
 	const { version } = useLive()
-	const [state, setState] = useState<Loaded<T> & { path: string | null }>({ data: null, error: null, loading: true, path })
+	const [state, setState] = useState<Loaded<T> & { path: string | null }>({ data: null, error: null, loading: Boolean(path), path })
 	useEffect(() => {
-		if (!path) return
+		if (!path) {
+			setState({ data: null, error: null, loading: false, path: null })
+			return
+		}
 		let current = true
 		setState((s) => (s.path === path ? { ...s, loading: true } : { data: null, error: null, loading: true, path }))
 		get<T>(path).then(
@@ -120,7 +127,7 @@ export function useData<T>(path: string | null): Loaded<T> {
 			current = false
 		}
 	}, [path, version])
-	return state
+	return selectLoaded(state, path)
 }
 
 // ---------- formatting ----------
