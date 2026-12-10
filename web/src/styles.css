@@ -99,7 +99,8 @@ a:hover {
 }
 
 h1,
-h2 {
+h2,
+.issue-section-heading {
 	margin: 0;
 	letter-spacing: -0.015em;
 	text-wrap: balance;
@@ -109,7 +110,8 @@ h1 {
 	font-weight: 650;
 	line-height: 1.25;
 }
-h2 {
+h2,
+.issue-section-heading {
 	font-size: 0.9375rem;
 	font-weight: 600;
 	line-height: 1.3;
@@ -859,7 +861,7 @@ select:hover {
 	gap: 6px;
 	min-width: 0;
 }
-.issue-relation-block h3 {
+.issue-relation-block :is(h3, h4) {
 	margin: 0;
 	font-size: 0.8125rem;
 	font-weight: 600;

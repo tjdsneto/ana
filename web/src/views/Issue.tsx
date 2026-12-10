@@ -199,6 +199,8 @@ function RelatedRow({ project, rel, note }: { project: string; rel: IssueRelated
 
 export function IssueDetailView({ item, embedded = false }: { item: IssueDetail; embedded?: boolean }) {
 	const Heading = embedded ? "h2" : "h1"
+	const SectionHeading = embedded ? "h3" : "h2"
+	const RelationHeading = embedded ? "h4" : "h3"
 	const turn = issueTurnSummary(item)
 	const closedAs = item.meta.closedAs || "completed"
 
@@ -276,10 +278,10 @@ export function IssueDetailView({ item, embedded = false }: { item: IssueDetail;
 			</section>
 
 			<section className="stack-tight" aria-labelledby="issue-relations-heading">
-				<h2 id="issue-relations-heading">Dependencies</h2>
+				<SectionHeading className="issue-section-heading" id="issue-relations-heading">Dependencies</SectionHeading>
 				<div className="issue-relations">
 					<div className="issue-relation-block">
-						<h3>Depends on</h3>
+						<RelationHeading>Depends on</RelationHeading>
 						{item.dependencies.length === 0 ? (
 							<p className="muted small">None</p>
 						) : (
@@ -313,7 +315,7 @@ export function IssueDetailView({ item, embedded = false }: { item: IssueDetail;
 					</div>
 
 					<div className="issue-relation-block">
-						<h3>Blocks</h3>
+						<RelationHeading>Blocks</RelationHeading>
 						{item.blocks.length === 0 ? (
 							<p className="muted small">None</p>
 						) : (
@@ -342,7 +344,7 @@ export function IssueDetailView({ item, embedded = false }: { item: IssueDetail;
 
 					{item.parent && (
 						<div className="issue-relation-block">
-							<h3>Parent</h3>
+							<RelationHeading>Parent</RelationHeading>
 							<ul className="list">
 								<RelatedRow project={item.project} rel={item.parent} />
 							</ul>
@@ -351,7 +353,7 @@ export function IssueDetailView({ item, embedded = false }: { item: IssueDetail;
 
 					{(item.children.length > 0 || item.meta.state === "split") && (
 						<div className="issue-relation-block">
-							<h3>Children</h3>
+							<RelationHeading>Children</RelationHeading>
 							{item.children.length === 0 ? (
 								<p className="muted small">No child items yet.</p>
 							) : (
@@ -368,7 +370,7 @@ export function IssueDetailView({ item, embedded = false }: { item: IssueDetail;
 
 			<section aria-labelledby="issue-runs-heading">
 				<div className="section-head">
-					<h2 id="issue-runs-heading">Runs</h2>
+					<SectionHeading className="issue-section-heading" id="issue-runs-heading">Runs</SectionHeading>
 					{item.runs.length > 0 && <span className="muted small num">{item.runs.length}</span>}
 				</div>
 				{item.runs.length === 0 ? (
@@ -402,7 +404,7 @@ export function IssueDetailView({ item, embedded = false }: { item: IssueDetail;
 			</section>
 
 			<section>
-				<h2>Body</h2>
+				<SectionHeading className="issue-section-heading">Body</SectionHeading>
 				{item.body.trim() ? <Markdown text={item.body} /> : <p className="empty">No body.</p>}
 			</section>
 		</article>

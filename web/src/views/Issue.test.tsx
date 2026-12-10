@@ -147,6 +147,17 @@ describe("Issue detail view", () => {
 		if (note !== "unblocked") expect(html).not.toContain("unblocked")
 	})
 
+	it("nests the legacy route's sections below its issue heading", () => {
+		const item = makeDetail({ id: "0069" })
+		const html = renderToStaticMarkup(<IssueDetailView item={item} embedded />)
+
+		expect(html).toContain("<h2>Issue 0069</h2>")
+		expect(html).toMatch(/<h3 [^>]*>Dependencies<\/h3>/)
+		expect(html).toContain("<h4>Blocks</h4>")
+		expect(html).toMatch(/<h3 [^>]*>Runs<\/h3>/)
+		expect(html).toMatch(/<h3 [^>]*>Body<\/h3>/)
+	})
+
 	it("renders every frontmatter key, parent/children, inbox links, and runs newest first", () => {
 		const meta: Record<string, string> = {
 			id: "0077",
