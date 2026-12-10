@@ -2,8 +2,10 @@
 """ana: the command line for an ana project and for the daemon that runs them.
 
   ana issues [--state ready,in-progress] [--tag bug,cli] [--group tag]   this project's issues; open ones unless a state is named
+  ana issues --status [--since 7] [--json]                    read-only counts by who items wait on, plus recent ships
   ana issue new <slug> "<title>" [--state S] [--severity X]   create the next item file, print its path
   ana issue index                                             regenerate .ana/issues/index.md
+  ana issue status [--since 7] [--json]                       same read-only issue status counts and recent ships
   ana issue new … --parent <id> [--assignee worker]           file a part; the parent becomes `split`
   ana issue close <id>                                        close it; a split whose parts are all done closes too
   ana agent templates | ana agent add <name>                  list templates; copy one into this project, off
@@ -67,6 +69,7 @@ import ana_items  # noqa: E402
 import ana_registry  # noqa: E402
 import ana_report  # noqa: E402
 import ana_rules  # noqa: E402
+import ana_status  # noqa: E402
 import autopilot_core  # noqa: E402
 
 
@@ -104,8 +107,49 @@ def _issue_line(meta: dict) -> str:
     return f"{meta['id']}  {meta['state']}{who}  {meta['title']}"
 
 
+def _inbox_command(explicit: list[str] | None) -> list[str]:
+    inbox = explicit or autopilot_core.load_json(ROOT / "autopilot" / "config.json", {}).get("inbox") or ["agt", "inbox"]
+    if isinstance(inbox, str):
+        return inbox.split()
+    return list(inbox)
+
+
+def _status_paths(given: Path | None) -> tuple[Path, Path]:
+    if given is None:
+        root = project_root()
+        return root, root / ".ana" / "issues"
+    if (given / ".ana").is_dir():
+        return given, given / ".ana" / "issues"
+    if given.name == "issues" and given.parent.name == ".ana":
+        return given.parent.parent, given
+    return given, given
+
+
+def cmd_issue_status(args) -> int:
+    """Print read-only counts of open issues by who they wait on, plus recent ships."""
+    root, folder = _status_paths(args.dir)
+    report = ana_status.collect_status(
+        root,
+        folder,
+        since=args.since,
+        today=args.today,
+        inbox_cmd=_inbox_command(args.inbox),
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(ana_status.format_status(report))
+    return 0
+
+
 def cmd_issues(args) -> int:
     """List this project's issues. With no --state, the open ones (not done)."""
+    if args.status:
+        if args.state or args.tag or args.group is not None:
+            raise ana_items.ItemError("--status cannot be combined with --state, --tag, or --group")
+        return cmd_issue_status(args)
+    if args.since is not None or args.today is not None or args.inbox is not None or args.json:
+        raise ana_items.ItemError("--since, --today, --inbox, and --json on `ana issues` require --status")
     states = [part.strip() for part in _flag_pieces(args.state) if part.strip()]
     unknown = [state for state in states if state not in ana_items.STATES]
     if unknown:
@@ -288,14 +332,12 @@ def cmd_report_post(args) -> int:
     """Publish the item's latest ## Work as a readable inbox info post for the tested commit."""
     folder = issues_dir(args.dir)
     root = folder.parent.parent if folder.name == "issues" else project_root(args.dir)
-    inbox = args.inbox or autopilot_core.load_json(ROOT / "autopilot" / "config.json", {}).get("inbox") or ["agt", "inbox"]
-    if isinstance(inbox, str):
-        inbox = inbox.split()
+    inbox = _inbox_command(args.inbox)
     result = ana_report.publish_completion(
         folder,
         args.id,
         commit=args.commit,
-        inbox=list(inbox),
+        inbox=inbox,
         project=args.project or root.name,
         pr_url=args.pr_url,
         attach=args.attach,
@@ -1282,6 +1324,11 @@ def main() -> int:
     p.add_argument("--state", action="append", help="only these states (repeat, or comma-separated); default is the open ones")
     p.add_argument("--tag", action="append", help="only issues with any of these tags (repeat, or comma-separated)")
     p.add_argument("--group", help="print a heading per tag; the only name is tag")
+    p.add_argument("--status", action="store_true", help="report read-only counts by who open issues wait on, plus recent ships")
+    p.add_argument("--since", default=None, help="with --status: recent ships window in days (e.g. 7, 14d) or YYYY-MM-DD (default: 7)")
+    p.add_argument("--today", help="with --status: override today's date as YYYY-MM-DD")
+    p.add_argument("--inbox", nargs="+", help="with --status: inbox command words (default: autopilot config, else agt inbox)")
+    p.add_argument("--json", action="store_true", help="with --status: print JSON output")
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
     p.set_defaults(handler=cmd_issues)
     issue = sub.add_parser("issue", help="the project's items (.ana/issues)").add_subparsers(dest="action", required=True)
@@ -1303,6 +1350,13 @@ def main() -> int:
     p = issue.add_parser("index", help="regenerate index.md; fails when two files share an id")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_index)
+    p = issue.add_parser("status", help="read-only counts of open issues by who they wait on, plus recent ships")
+    p.add_argument("--since", default=None, help="recent ships window: days (e.g. 7, 14d) or YYYY-MM-DD (default: 7)")
+    p.add_argument("--today", help="override today's date as YYYY-MM-DD")
+    p.add_argument("--inbox", nargs="+", help="inbox command words (default: autopilot config, else agt inbox)")
+    p.add_argument("--json", action="store_true", help="print JSON output")
+    p.add_argument("--dir", type=Path, help="project root or its .ana/issues folder")
+    p.set_defaults(handler=cmd_issue_status)
     p = issue.add_parser("take", help="start on a ready item: in-progress, assigned to you, taken by this run")
     p.add_argument("id")
     p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
