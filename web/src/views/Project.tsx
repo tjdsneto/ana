@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react"
+import { useState } from "react"
 import type { AgentDetail, AnaSlot, IssueDetail, Lesson, ProjectDetail } from "../api"
 import { ago, href, Markdown, Problem, Skeleton, useData } from "../lib"
+import { IssueList, stateBadge, stateLabel } from "./Issues"
 import { RunList } from "./Now"
 import { STATUS, anaExtraLabel } from "./Projects"
 
@@ -46,107 +47,11 @@ function noteDateLabel(name: string): string {
 	return date.toLocaleDateString(undefined, { weekday: "short", year: "numeric", month: "short", day: "numeric" })
 }
 
-// Whose turn the item is shows on its badge: a ready item assigned to human waits on Tiago, and a closed one
-// says how it closed when that was not as completed.
-function stateBadge(meta: Record<string, string>): string {
-	const state = meta.state ?? ""
-	if (state === "ready" && meta.assignee === "human") return "badge-failed"
-	if (state === "ready" || state === "in-progress") return "badge-running"
-	if (state === "done") return "badge-finished"
-	return "badge-muted"
-}
-
-function stateLabel(meta: Record<string, string>): string {
-	const state = meta.state ?? "unknown"
-	if (state === "ready" && meta.assignee === "human") return "for you"
-	if (state === "ready" && meta.assignee) return `ready · ${meta.assignee}`
-	if (state === "in-progress" && meta.assignee) return `in progress · ${meta.assignee}`
-	if (state === "done" && meta.closedAs && meta.closedAs !== "completed") return `done · ${meta.closedAs}`
-	return state
-}
-
 function IssuesPane({ project, name, focusId }: { project: ProjectDetail; name: string; focusId?: string }) {
-	const [state, setState] = useState("open")
-	const [assignee, setAssignee] = useState("")
-	const [severity, setSeverity] = useState("")
-	const [q, setQ] = useState("")
-
-	const states = useMemo(() => [...new Set(project.issues.map((i) => i.meta.state).filter(Boolean))].sort(), [project.issues])
-	const assignees = useMemo(() => [...new Set(project.issues.map((i) => i.meta.assignee).filter(Boolean))].sort(), [project.issues])
-	const severities = useMemo(() => [...new Set(project.issues.map((i) => i.meta.severity).filter(Boolean))].sort(), [project.issues])
-
-	const filtered = useMemo(() => {
-		const needle = q.trim().toLowerCase()
-		return project.issues.filter((item) => {
-			if (state === "open" && item.closed) return false
-			if (state && state !== "open" && (item.meta.state ?? "") !== state) return false
-			if (assignee && (item.meta.assignee ?? "") !== assignee) return false
-			if (severity && (item.meta.severity ?? "") !== severity) return false
-			if (!needle) return true
-			const title = (item.meta.title ?? "").toLowerCase()
-			return item.id.includes(needle) || title.includes(needle) || item.file.toLowerCase().includes(needle)
-		})
-	}, [project.issues, state, assignee, severity, q])
-
 	if (focusId) {
 		return <IssuePane name={name} issueId={focusId} />
 	}
-
-	return (
-		<div className="stack">
-			<div className="filters">
-				<label>
-					<span className="muted small">State</span>
-					<select value={state} onChange={(e) => setState(e.target.value)}>
-						<option value="open">Open</option>
-						<option value="">All</option>
-						{states.map((s) => <option key={s} value={s}>{s}</option>)}
-					</select>
-				</label>
-				<label>
-					<span className="muted small">Assignee</span>
-					<select value={assignee} onChange={(e) => setAssignee(e.target.value)}>
-						<option value="">All</option>
-						{assignees.map((s) => <option key={s} value={s}>{s}</option>)}
-					</select>
-				</label>
-				<label>
-					<span className="muted small">Severity</span>
-					<select value={severity} onChange={(e) => setSeverity(e.target.value)}>
-						<option value="">All</option>
-						{severities.map((s) => <option key={s} value={s}>{s}</option>)}
-					</select>
-				</label>
-				<label className="filter-search">
-					<span className="muted small">Search</span>
-					<input value={q} onChange={(e) => setQ(e.target.value)} placeholder="id or title" />
-				</label>
-			</div>
-			{filtered.length === 0 ? (
-				<p className="empty">No issues match. Items live in <code>.ana/issues/</code>.</p>
-			) : (
-				<ul className="list">
-					{filtered.map((item) => (
-						<li key={item.file}>
-							<a className="row-link" href={href("projects", name, "issues", item.id)}>
-								<span className="row-main">
-									<span className="row-title row-title-wrap">
-										<span className="mono muted">{item.id}</span> {item.meta.title ?? item.file}
-									</span>
-									<span className="row-sub mono">{item.file}</span>
-								</span>
-								<span className="row-side">
-									<span className={`badge ${stateBadge(item.meta)}`}>{stateLabel(item.meta)}</span>
-									{item.meta.priority && <span className="muted small num">P{item.meta.priority}</span>}
-								</span>
-							</a>
-						</li>
-					))}
-				</ul>
-			)}
-			<p className="muted small">{filtered.length} shown · {project.openItems.length} open · {project.issues.length} total</p>
-		</div>
-	)
+	return <IssueList key={name} issues={project.issues} fixedProject={name} />
 }
 
 function IssuePane({ name, issueId }: { name: string; issueId: string }) {
