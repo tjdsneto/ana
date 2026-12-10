@@ -110,6 +110,41 @@ export interface AgentRow {
 	lastDecision: { action: string; reason: string } | null
 }
 
+export type DriftState = "current" | "behind" | "local" | "both" | "unknown"
+
+export interface TemplateCopyView {
+	project: string
+	agent: string
+	copied: string | null
+	sha256: string | null
+	original: string | null
+	state: DriftState
+	templateChanged: boolean
+	localChanged: boolean
+	templateDiff: string | null
+	localDiff: string | null
+	error: string | null
+	checkedAt: string | null
+}
+
+export interface TemplateView {
+	name: string
+	description: string
+	meta: Record<string, string>
+	body: string
+	text: string
+	sha256: string
+	missing: boolean
+	copies: TemplateCopyView[]
+}
+
+export interface TemplatesResponse {
+	checkedAt: string | null
+	projectErrors: { project: string; error: string; checkedAt: string | null }[]
+	templates: TemplateView[]
+	untracked: { project: string; agent: string; reason: string }[]
+}
+
 export interface AnaNode {
 	name: string
 	kind: "file" | "dir"
@@ -207,7 +242,7 @@ export interface LogEvent {
 }
 
 // On the tailnet the inbox is served on port 8444 of the same host (`tailscale serve`, set up in agent-tools).
-export const INBOX_URL = location.hostname.endsWith(".ts.net") ? `https://${location.hostname}:8444` : "http://127.0.0.1:8797"
+export const INBOX_URL = typeof location !== "undefined" && location.hostname.endsWith(".ts.net") ? `https://${location.hostname}:8444` : "http://127.0.0.1:8797"
 
 export async function get<T>(path: string): Promise<T> {
 	const res = await fetch(path, { headers: { accept: "application/json" } })
