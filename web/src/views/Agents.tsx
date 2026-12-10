@@ -120,9 +120,9 @@ function TemplateSection({ tpl }: { tpl: TemplateView }) {
 						{tpl.name}
 						{tpl.missing && <span className="badge badge-failed">Missing template</span>}
 					</h2>
-					{tpl.description && <p className="muted small">{tpl.description}</p>}
+					{tpl.description && <p className="muted small template-desc">{tpl.description}</p>}
 				</div>
-				<span className="muted small num">{templateSummary(tpl.copies)}</span>
+				<span className="muted small num nowrap">{templateSummary(tpl.copies)}</span>
 			</div>
 			{!tpl.missing && (
 				<details>

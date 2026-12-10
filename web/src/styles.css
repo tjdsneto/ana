@@ -192,6 +192,9 @@ code,
 	background: var(--surface);
 	box-shadow: var(--shadow);
 }
+.template-desc {
+	margin: 2px 0 0;
+}
 .subtabs {
 	display: inline-flex;
 	gap: 2px;
