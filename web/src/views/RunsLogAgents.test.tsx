@@ -181,6 +181,12 @@ describe("Agents to Log decision flow", () => {
 				takesUnassigned: true,
 				problem: null,
 				projectEnabled: true,
+				projectMaxAgents: 2,
+				engine: "claude",
+				fallbacks: ["codex/default"],
+				scheduleLabel: null,
+				nextDue: null,
+				failureCount: 1,
 				lastFired: null,
 				lastRun: null,
 				lastDecision: { action: "wait", reason: "intensity high has no free agent slot" },
@@ -197,6 +203,12 @@ describe("Agents to Log decision flow", () => {
 				takesUnassigned: false,
 				problem: null,
 				projectEnabled: true,
+				projectMaxAgents: 2,
+				engine: "claude",
+				fallbacks: ["codex/default"],
+				scheduleLabel: null,
+				nextDue: null,
+				failureCount: 1,
 				lastFired: null,
 				lastRun: null,
 				lastDecision: { action: "fire", reason: "1 ready item assigned to it" },
@@ -207,7 +219,15 @@ describe("Agents to Log decision flow", () => {
 		expect(agentLogHref("am-videos", "worker")).toBe("#/log?project=am-videos&agent=worker")
 		expect(agentLogLabel(agents[1]!)).toBe("Recent decisions")
 
-		const html = renderToStaticMarkup(<AgentsTable project="am-videos" rows={[agents[0]!]} />)
+		const scheduled = {
+			...agents[0]!, schedule: "0 20 * * sun", scheduleLabel: "Sundays at 20:00", nextDue: "2026-12-13T20:00",
+		}
+		const html = renderToStaticMarkup(<AgentsTable project="am-videos" rows={[scheduled]} refresh={() => {}} />)
+		expect(html).toContain('aria-label="am-videos autopilot"')
+		expect(html).toContain('aria-label="worker in am-videos"')
+		expect(html).toContain('title="0 20 * * sun">Sundays at 20:00')
+		expect(html).toContain('dateTime="2026-12-13T20:00"')
+		expect(html).toContain('codex/default')
 		expect(html).toContain('href="#/log?project=am-videos&amp;agent=worker">Why is this waiting?</a>')
 
 		const parsed = parseLogFilters(readHashSearch(agentLogHref("am-videos", "worker")))

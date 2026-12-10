@@ -4,10 +4,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
-import { handle, issue as issueApi, issues, log, needsLook, now, project as projectApi, projects, runs, templates, type TemplateCopyView, type TemplateView } from "./api.js"
+import { agents, handle, issue as issueApi, issues, log, needsLook, now, project as projectApi, projects, runs, templates, type TemplateCopyView, type TemplateView } from "./api.js"
 import { loadConfig, type Config } from "./config.js"
 import { CHANNEL, connect, migrate, type Db } from "./db.js"
-import { ingestOnce } from "./ingest.js"
+import { ingestLog, ingestOnce } from "./ingest.js"
 
 // Against a real Postgres: DATABASE_URL_TEST (the toolbox sets it to the ana_test database).
 const url = process.env.DATABASE_URL_TEST
@@ -61,6 +61,62 @@ describe.skipIf(!url)("api", () => {
 		if (!address || typeof address === "string") throw new Error("Expected a TCP address")
 		return `http://127.0.0.1:${address.port}`
 	}
+
+	it("shows daemon schedule metadata only for the current agent schedule", async () => {
+		const root = join(home, "schedule-project")
+		const ana = join(root, ".ana")
+		const folder = join(ana, "agents", "daily")
+		mkdirSync(folder, { recursive: true })
+		writeFileSync(join(ana, "settings.json"), JSON.stringify({ autopilot: { enabled: true, maxAgents: 2 } }))
+		writeFileSync(config.registry, JSON.stringify({ projects: [{ name: "schedule", path: root }] }))
+		const file = join(folder, "agent.md")
+		const agentFile = (schedule: string) =>
+			`---\nengine: codex\nfallbacks: claude/sonnet, cursor/auto\ntriggerSchedule: ${schedule}\n---\nRun the fixture.\n`
+		writeFileSync(file, agentFile("daily"))
+		writeFileSync(config.state, JSON.stringify({
+			agentSchedules: { "schedule/daily": { raw: "daily", label: "Daily at 09:00", nextDue: "2026-12-11T09:00" } },
+			failures: { "schedule/daily": { count: 2 } },
+		}))
+		try {
+			expect(await agents(config, db)).toMatchObject([{
+				projectMaxAgents: 2, engine: "codex", fallbacks: ["claude/sonnet", "cursor/auto"],
+				scheduleLabel: "Daily at 09:00", nextDue: "2026-12-11T09:00", failureCount: 2,
+			}])
+			writeFileSync(file, agentFile("weekly"))
+			expect(await agents(config, db)).toMatchObject([{ scheduleLabel: null, nextDue: null }])
+		} finally {
+			writeFileSync(config.registry, JSON.stringify({ projects: [] }))
+			writeFileSync(config.state, JSON.stringify({}))
+		}
+	})
+
+	it("shows a run start for an item-triggered agent and no launch for a schedule baseline", async () => {
+		const root = join(home, "dispatch-project")
+		for (const [name, trigger] of [["daily", "triggerSchedule: daily"], ["worker", "triggerAssigned: true"]]) {
+			const folder = join(root, ".ana", "agents", name)
+			mkdirSync(folder, { recursive: true })
+			writeFileSync(join(folder, "agent.md"), `---\n${trigger}\n---\nRun the fixture.\n`)
+		}
+		writeFileSync(config.registry, JSON.stringify({ projects: [{ name: "proj", path: root }] }))
+		writeFileSync(config.state, JSON.stringify({ lastFired: { "proj/daily": at.toISOString() } }))
+		const dispatch = join(home, "fixture-dispatch.jsonl")
+		writeFileSync(dispatch, [
+			{ event: "decision", action: "baseline", project: "proj", agent: "daily", ts: at.toISOString() },
+			{ event: "run.start", trigger: "issue ready", project: "proj", agent: "worker", ts: hoursAgo(2).toISOString() },
+			{ event: "run.start", trigger: "issue ready", project: "proj", agent: "worker", ts: hoursAgo(1).toISOString() },
+			{ event: "run.end", project: "proj", agent: "worker", ts: at.toISOString() },
+		].map((event) => JSON.stringify(event)).join("\n") + "\n")
+		try {
+			await ingestLog(db, dispatch)
+			expect(await agents(config, db)).toEqual(expect.arrayContaining([
+				expect.objectContaining({ name: "daily", lastFired: null }),
+				expect.objectContaining({ name: "worker", lastFired: hoursAgo(1).toISOString() }),
+			]))
+		} finally {
+			writeFileSync(config.registry, JSON.stringify({ projects: [] }))
+			writeFileSync(config.state, JSON.stringify({}))
+		}
+	})
 
 	it("proxies only valid lever requests, refreshes the log, and relays helper refusals", async () => {
 		const calls: unknown[] = []

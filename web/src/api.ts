@@ -99,6 +99,8 @@ export interface AgentRow {
 	name: string
 	description: string
 	schedule: string | null
+	engine: string
+	fallbacks: string[]
 	model: string | null
 	enabled: boolean
 	essential: boolean
@@ -106,6 +108,10 @@ export interface AgentRow {
 	takesUnassigned: boolean
 	problem: string | null
 	projectEnabled: boolean
+	projectMaxAgents: number
+	scheduleLabel: string | null
+	nextDue: string | null
+	failureCount: number
 	lastFired: string | null
 	lastRun: { name: string; started: string | null; trigger: string | null; outcome: Outcome } | null
 	lastDecision: { action: string; reason: string } | null
@@ -339,8 +345,8 @@ export async function post<T>(path: string, body: unknown): Promise<T> {
 		body: JSON.stringify(body),
 	})
 	if (!res.ok) {
-		const payload = (await res.json().catch(() => ({}))) as { error?: string }
-		throw new Error(payload.error ?? `${res.status} ${res.statusText}`)
+		const payload = (await res.json().catch(() => ({}))) as { error?: string; stderr?: string; auditError?: string }
+		throw new Error(payload.error || payload.auditError || payload.stderr?.trim() || `${res.status} ${res.statusText}`)
 	}
 	return (await res.json()) as T
 }

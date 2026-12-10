@@ -2,14 +2,14 @@ import type { IncomingMessage, ServerResponse } from "node:http"
 import type { Config } from "./config.js"
 import type { Db } from "./db.js"
 import { notify } from "./db.js"
-import { AGENT_NAME_RE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, projectEnabled, type ProjectValidation, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE, type ValidationProblem } from "./files.js"
+import { AGENT_NAME_RE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, type ProjectValidation, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE, type ValidationProblem } from "./files.js"
 
 import { ingestOnce } from "./ingest.js"
 import { callLever, isLeverAction, leverOriginAllowed, leverPayload } from "./levers.js"
 
 interface DaemonState {
 	override?: { intensity: string; until: string | null } | null
-	lastFired?: Record<string, string>
+	agentSchedules?: Record<string, { raw: string; label: string; nextDue: string | null }>
 	lastDecision?: Record<string, string>
 	running?: { project: string; agent: string; runDir: string; started: string; trigger?: string; essential?: boolean }[]
 	failures?: Record<string, { count: number; at: string }>
@@ -256,25 +256,42 @@ export function run(config: Config, project: string, name: string): Json | null 
 
 export async function agents(config: Config, db: Db): Promise<Json> {
 	const state = readJson<DaemonState>(config.state, {})
-	// The latest run of each agent, whatever started it (schedule, by hand, or a question).
-	const last = new Map(
-		(await db.query<{ project: string; agent: string; name: string; started: Date | null; trig: string | null; outcome: string }>(
+	// A run folder can exist before a launch, and the scheduler's lastFired is a cursor.
+	const [starts, runs] = await Promise.all([
+		db.query<{ project: string; agent: string; started: Date }>(
+			"SELECT project, agent, max(ts) AS started FROM events WHERE event = 'run.start' GROUP BY project, agent",
+		),
+		db.query<{ project: string; agent: string; name: string; started: Date | null; trig: string | null; outcome: string }>(
 			"SELECT DISTINCT ON (project, agent) project, agent, name, started, trig, outcome FROM runs ORDER BY project, agent, started DESC NULLS LAST, name DESC",
-		)).rows.map((r) => [`${r.project}/${r.agent}`, { name: r.name, started: r.started, trigger: r.trig, outcome: r.outcome }]),
-	)
-	return readRegistry(config.registry).flatMap((project) =>
-		readAgents(project).map((agent) => {
+		),
+	])
+	const lastFired = new Map(starts.rows.map((r) => [`${r.project}/${r.agent}`, r.started.toISOString()]))
+	const lastRun = new Map(runs.rows.map((r) => [
+		`${r.project}/${r.agent}`, { name: r.name, started: r.started, trigger: r.trig, outcome: r.outcome },
+	]))
+	return readRegistry(config.registry).flatMap((project) => {
+		const settings = readJson<{ autopilot?: { enabled?: boolean; maxAgents?: number } }>(
+			`${project.path}/.ana/settings.json`, {},
+		).autopilot
+		const enabled = settings?.enabled === true
+		return readAgents(project).map((agent) => {
 			const key = `${project.name}/${agent.name}`
 			const [action, ...reason] = (state.lastDecision?.[key] ?? "").split("|")
+			const observed = state.agentSchedules?.[key]
+			const schedule = observed?.raw === agent.schedule ? observed : undefined
 			return {
 				...agent,
-				projectEnabled: projectEnabled(project),
-				lastFired: state.lastFired?.[key] ?? null,
-				lastRun: last.get(key) ?? null,
+				projectEnabled: enabled,
+				projectMaxAgents: settings?.maxAgents ?? 1,
+				scheduleLabel: schedule?.label ?? null,
+				nextDue: enabled && agent.enabled ? schedule?.nextDue ?? null : null,
+				failureCount: state.failures?.[key]?.count ?? 0,
+				lastFired: lastFired.get(key) ?? null,
+				lastRun: lastRun.get(key) ?? null,
 				lastDecision: action ? { action, reason: reason.join("|") } : null,
 			}
-		}),
-	)
+		})
+	})
 }
 
 interface DriftRow {

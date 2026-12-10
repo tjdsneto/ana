@@ -527,6 +527,8 @@ export interface AgentInfo {
 	name: string
 	description: string
 	schedule: string | null
+	engine: string
+	fallbacks: string[]
 	model: string | null
 	enabled: boolean
 	essential: boolean
@@ -591,6 +593,8 @@ export function readAgents(project: Project): AgentInfo[] {
 			name,
 			description: meta.description ?? "",
 			schedule: meta.triggerSchedule ?? null,
+			engine: meta.engine?.trim().toLowerCase() || "claude",
+			fallbacks: (meta.fallbacks ?? "").split(",").map((entry) => entry.trim()).filter(Boolean),
 			model: meta.model ?? null,
 			enabled: (meta.enabled ?? "true").toLowerCase() !== "false",
 			essential: isTrue(meta.essential),

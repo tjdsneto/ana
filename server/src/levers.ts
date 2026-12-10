@@ -7,6 +7,7 @@ const FIELDS = {
 	"issue.approve": ["id"],
 	"runs.look": ["run"],
 	"agent.set": ["agent", "key", "value"],
+	"project.set": ["key", "value"],
 } as const
 
 export type LeverAction = keyof typeof FIELDS
@@ -22,6 +23,8 @@ export function leverPayload(action: LeverAction, body: unknown): body is Record
 	return Object.keys(payload).length === fields.length && fields.every((field) => {
 		const value = payload[field]
 		if (typeof value !== "string" || /[\0\r\n]/.test(value)) return false
+		if (action === "project.set" && field === "key") return value === "autopilot.enabled"
+		if (action === "project.set" && field === "value") return value === "true" || value === "false"
 		if (field === "id") return /^[0-9]{4}$/.test(value)
 		if (field === "project") return value.length > 0
 		return field === "value" || /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(value)
