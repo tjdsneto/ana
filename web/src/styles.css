@@ -829,6 +829,45 @@ select:hover {
 	color: var(--text-2);
 	opacity: 0.75;
 }
+.issue-turn {
+	font-weight: 500;
+	color: var(--text);
+}
+.issue-subline {
+	font-size: 0.8125rem;
+}
+.prop-group {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+.prop-group-title {
+	margin: 0;
+	font-size: 0.8125rem;
+	font-weight: 600;
+	color: var(--text-2);
+}
+.issue-relations {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+	gap: 16px;
+	align-items: start;
+}
+.issue-relation-block {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	min-width: 0;
+}
+.issue-relation-block h3 {
+	margin: 0;
+	font-size: 0.8125rem;
+	font-weight: 600;
+	color: var(--text-2);
+}
+.issue-relation-block p {
+	margin: 0;
+}
 
 /* ---------- tables ---------- */
 

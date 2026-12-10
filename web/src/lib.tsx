@@ -3,7 +3,7 @@ import { marked } from "marked"
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react"
 import { get, query, type Outcome } from "./api"
 
-// ---------- routing: #/now, #/issues, #/runs/…, #/agents, #/projects/:name/:section, #/projects/:name/issues/:id, #/log ----------
+// ---------- routing: #/now, #/issues, #/issues/:project/:id, #/runs/…, #/agents, #/projects/:name/:section, #/log ----------
 
 export function useRoute(): string[] {
 	const read = (): string[] => {

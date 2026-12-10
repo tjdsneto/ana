@@ -79,8 +79,8 @@ describe("Runs view helpers and rendering", () => {
 
 		const html = renderToStaticMarkup(<RunsTable rows={rows} now={now} />)
 		expect(html).toContain(">Issue<")
-		expect(html).toContain('<td data-label="Issue"><a class="nowrap" href="#/projects/ana/issues/0080">0080</a></td>')
-		expect(html).toContain('<td data-label="Issue"><a class="nowrap" href="#/projects/ana/issues/0073">0073</a>, <a class="nowrap" href="#/projects/ana/issues/0074">0074</a></td>')
+		expect(html).toContain('<td data-label="Issue"><a class="nowrap" href="#/issues/ana/0080">0080</a></td>')
+		expect(html).toContain('<td data-label="Issue"><a class="nowrap" href="#/issues/ana/0073">0073</a>, <a class="nowrap" href="#/issues/ana/0074">0074</a></td>')
 		expect(html).toContain('title="2 ready items (assigned to it or unassigned); claude/opus">assigned</td>')
 		expect(html).toContain('title="retry 2 of 3 after a failed run; deepseek/v4">retry 2/3</td>')
 		expect(html).toContain('title="schedule 0 20 * * 0 due 2026-12-05 20:00; claude/opus">schedule</td>')

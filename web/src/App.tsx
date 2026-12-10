@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { href, LiveProvider, useLive, useRoute } from "./lib"
 import { Agents } from "./views/Agents"
+import { Issue } from "./views/Issue"
 import { Issues } from "./views/Issues"
 import { Log } from "./views/Log"
 import { Now } from "./views/Now"
@@ -69,6 +70,7 @@ function Shell() {
 	let page
 	if (view === "runs" && project && sectionOrName) page = <Run project={project} name={sectionOrName} />
 	else if (view === "runs") page = <Runs />
+	else if (view === "issues" && project && sectionOrName) page = <Issue project={project} id={sectionOrName} />
 	else if (view === "issues") page = <Issues />
 	else if (view === "agents" && project === "templates") page = <Agents tab="templates" />
 	else if (view === "agents") page = <Agents tab="installed" />

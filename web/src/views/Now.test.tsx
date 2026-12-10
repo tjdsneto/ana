@@ -149,10 +149,10 @@ describe("Now waiting-on-you view", () => {
 		expect(html).toContain("Questions")
 		expect(html).toContain("Approvals")
 		expect(html).toContain("Other")
-		expect(html).toContain('href="#/projects/agent-tools/issues/0014"')
+		expect(html).toContain('href="#/issues/agent-tools/0014"')
 		expect(html).toContain(`href="${INBOX_URL}/e/ib-uw6y"`)
-		expect(html).toContain('href="#/projects/ana/issues/0084"')
-		expect(html).toContain('href="#/projects/tray/issues/0099"')
+		expect(html).toContain('href="#/issues/ana/0084"')
+		expect(html).toContain('href="#/issues/tray/0099"')
 	})
 
 	it("renders empty state and All clear when nothing waits and no runs need a look", () => {

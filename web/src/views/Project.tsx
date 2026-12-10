@@ -1,7 +1,8 @@
 import { useState } from "react"
 import type { AgentDetail, AnaSlot, IssueDetail, Lesson, ProjectDetail } from "../api"
 import { ago, href, Markdown, Problem, Skeleton, useData } from "../lib"
-import { IssueList, stateBadge, stateLabel } from "./Issues"
+import { IssueDetailView } from "./Issue"
+import { IssueList } from "./Issues"
 import { RunList } from "./Now"
 import { STATUS, anaExtraLabel } from "./Projects"
 
@@ -55,41 +56,10 @@ function IssuesPane({ project, name, focusId }: { project: ProjectDetail; name: 
 }
 
 function IssuePane({ name, issueId }: { name: string; issueId: string }) {
-	const issue = useData<IssueDetail>(`/api/projects/${encodeURIComponent(name)}/issues/${encodeURIComponent(issueId)}`)
+	const issue = useData<IssueDetail>(`/api/issues/${encodeURIComponent(name)}/${encodeURIComponent(issueId)}`)
 	if (issue.error) return <Problem error={issue.error} />
 	if (!issue.data) return <Skeleton rows={6} />
-	const item = issue.data
-	const props = Object.entries(item.meta).filter(([k]) => k !== "title")
-
-	return (
-		<article className="stack">
-			<nav className="crumbs" aria-label="Issue">
-				<a href={href("projects", name, "issues")}>Issues</a> <span aria-hidden="true">/</span>{" "}
-				<span className="mono">{item.id}</span>
-			</nav>
-			<header className="run-head">
-				<div>
-					<h2>{item.meta.title ?? item.file}</h2>
-					<p className="muted mono">{item.file}{item.closed ? " · closed" : ""}</p>
-				</div>
-				{item.meta.state && <span className={`badge ${stateBadge(item.meta)}`}>{stateLabel(item.meta)}</span>}
-			</header>
-			{props.length > 0 && (
-				<dl className="facts facts-wide">
-					{props.map(([key, value]) => (
-						<div key={key}>
-							<dt>{key}</dt>
-							<dd className={key === "id" || key === "branch" || key === "worktree" ? "mono" : undefined}>{value}</dd>
-						</div>
-					))}
-				</dl>
-			)}
-			<section>
-				<h3>Body</h3>
-				{item.body.trim() ? <Markdown text={item.body} /> : <p className="empty">No body.</p>}
-			</section>
-		</article>
-	)
+	return <IssueDetailView item={issue.data} embedded />
 }
 
 function fieldValue(value: unknown): string {
