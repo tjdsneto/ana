@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { basename, join } from "node:path"
+import { estimateUsageCost, type PricingTable } from "./pricing.js"
 
 // The only code that reads project folders. Everything it opens is built from a registered project's
 // root plus a name that matches a strict pattern, so a request can never walk outside `.ana/`.
@@ -409,7 +410,7 @@ export function usageFromOutput(runDir: string): Record<string, unknown> | null 
 	}
 }
 
-export function readRun(project: Project, name: string): RunRecord | null {
+export function readRun(project: Project, name: string, options?: { pricing?: PricingTable | null }): RunRecord | null {
 	if (!RUN_NAME_RE.test(name)) return null
 	const runDir = join(project.path, ".ana", "runs", name)
 	const meta = readJson<RunMeta | null>(join(runDir, "meta.json"), null)
@@ -452,6 +453,9 @@ export function readRun(project: Project, name: string): RunRecord | null {
 		if (total !== null && before !== null) {
 			meta.usage = { ...meta.usage, costUsd: Math.round((total - before) * 1e6) / 1e6, sessionCostUsd: total }
 		}
+	}
+	if (meta.usage && options?.pricing) {
+		meta.usage = estimateUsageCost(meta.usage, meta.engine, meta.model, options.pricing)
 	}
 	const exitText = readText(join(runDir, "exit_code"))
 	const exitCode = exitText === null ? null : exitText.trim()
@@ -508,8 +512,8 @@ export interface RunDetail extends RunRecord {
 	result: string | null
 }
 
-export function readRunDetail(project: Project, name: string): RunDetail | null {
-	const run = readRun(project, name)
+export function readRunDetail(project: Project, name: string, options?: { pricing?: PricingTable | null }): RunDetail | null {
+	const run = readRun(project, name, options)
 	if (!run) return null
 	const stderr = readText(join(run.runDir, "stderr.log"))
 	let result: string | null = null

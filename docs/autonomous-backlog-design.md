@@ -158,7 +158,7 @@ This setup needs a web app of its own: the place to see what the daemon is doing
   - **`codex`** (`codex exec --json` NDJSON): reports `turn.completed` token counts (`input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`), with no dollar cost (`costUsd` stays `null`).
   - **`agy`** (`agy --output-format json --print`): reports token counts (`input_tokens`, `output_tokens`, `cache_read_tokens`), `num_turns`, and `duration_seconds`, with no dollar cost (`costUsd` stays `null`).
   - **`dsh`** (`dsh --profile headless --json` NDJSON): reports `step_end` camelCase token counts and `turn_end` counts, with no dollar cost (`costUsd` stays `null`).
-  - When `meta.usage` has `costUsd: null` (or zeroed camelCase tokens from older reaps) while `output.json` contains a recorded dollar amount or tokens, `readRun` fills them from `output.json`. When no engine-recorded cost exists (non-Claude engines, or runs killed/failed before writing output), `costUsd` stays `null` and the UI displays `—` (meaning unknown, not free).
+  - When `meta.usage` has `costUsd: null` (or zeroed camelCase tokens from older reaps) while `output.json` contains a recorded dollar amount or tokens, `readRun` fills them from `output.json`. When no engine-recorded cost exists (token-only engines) and `meta.usage` has token counts for a model listed in `autopilot/pricing.json`, `readRun` computes an estimated `costUsd` at API prices and marks `costEstimated: true`; `costUsd` stays `null` and the UI displays `—` (with the reason in its tooltip) only when there are no tokens or the model has no price.
 
 **What it shows:**
 
