@@ -264,9 +264,7 @@ def invalid_reason(meta: dict[str, str], old_ok: bool = False) -> str | None:
             if old_ok and key == "priority":
                 raw = meta[key]
                 if not isinstance(raw, bool):
-                    text = str(raw).strip()
-                    if text.isascii() and text.isdigit():
-                        continue
+                    continue  # any legacy value: the priority migration rewrites it
             problem = _optional_enum_problem(key, meta[key], allowed, allow_int)
             if problem:
                 return problem
@@ -595,7 +593,7 @@ def changelog_reminder(issues_dir: Path, closed_path: Path, closed_as: str = "co
     )
 
 
-def move_closed(issues_dir: Path, dry: bool = False) -> list[str]:
+def move_closed(issues_dir: Path, dry: bool = False, reindex: bool = True) -> list[str]:
     """Move each `closed-NNNN-….md` left in the issues folder to `closed/NNNN-….md`, then regenerate an
     existing index so its links follow. Returns what it did, or with `dry` what it would do. A file whose
     destination is taken stays, with a WARNING."""
@@ -618,33 +616,33 @@ def move_closed(issues_dir: Path, dry: bool = False) -> list[str]:
         for path, target in moves:
             if path.exists() and not target.exists():
                 path.rename(target)
-    if (issues_dir / "index.md").is_file():
-        try:
-            write_index(issues_dir)
-        except ItemError as err:
-            actions.append(f"WARNING: {issues_dir / 'index.md'} not regenerated: {err.message}")
+    if reindex:
+        actions += regenerate_index(issues_dir)
     return actions
 
 
-def _priority_fix(raw: object) -> str | None:
-    """The canonical value for a legacy numeric `priority`, or None when it needs no change. Above 4 is
-    clamped to 4; padding or leading zeros ( ' 5 ', '03') are dropped, since validation reads the text as written."""
-    if raw is None or isinstance(raw, bool):
+def _priority_fix(raw: object) -> tuple[str, str, str] | None:
+    """How to make a legacy `priority` valid under 0-4 validation, or None when it already is: a value in
+    decimal digits (padded, zero-led, `３`, above 4) becomes `("clamp" | "normalize", "priority", "<0-4>")`;
+    anything else the old sort put last (`high`, `P1`, a blank) moves to `("keep", "legacyPriority", raw)`,
+    so nothing is lost and the item reads."""
+    if raw is None:
+        return None
+    if isinstance(raw, str) and not _optional_enum_problem("priority", raw, PRIORITIES, True):
         return None
     text = str(raw).strip()
-    if not (text.isascii() and text.isdigit()):
-        return None
-    canonical = str(min(int(text), 4))
-    return None if canonical == str(raw) else canonical
+    if text.isdecimal():
+        number = int(text)
+        canonical = str(min(number, 4))
+        return ("clamp" if number > 4 else "normalize", "priority", canonical)
+    return ("keep", "legacyPriority", str(raw))
 
 
-_PRIORITY_LINE = re.compile(r"^(priority:[ \t]*)(['\"]?)[ \t]*([0-9]+)[ \t]*\2")
-
-
-def migrate_priorities(issues_dir: Path, dry: bool = False) -> list[str]:
-    """Make every legacy numeric `priority` readable under 0-4 validation, across open and closed items:
-    clamp values above 4 to `4`, and drop padding or leading zeros. Only the value changes; the quotes and
-    the rest of the file stay as written."""
+def migrate_priorities(issues_dir: Path, dry: bool = False, reindex: bool = True) -> list[str]:
+    """Make every legacy `priority` valid under 0-4 validation, across open and closed items (`_priority_fix`).
+    Only the `priority:` line changes, rewritten as `dump` writes it; the rest of the file stays as written.
+    With `reindex=False` an existing index is left for the caller to regenerate once its other migrations are
+    done (`regenerate_index`)."""
     if not issues_dir.is_dir():
         return []
     actions: list[str] = []
@@ -655,11 +653,15 @@ def migrate_priorities(issues_dir: Path, dry: bool = False) -> list[str]:
         except (OSError, ItemError) as err:
             actions.append(f"WARNING: {path} not migrated: {err}")
             continue
-        fixed = _priority_fix(meta.get("priority"))
-        if fixed is not None:
-            verb = "clamp" if int(str(meta["priority"]).strip()) > 4 else "normalize"
-            actions.append(f"{verb} {path} priority {meta['priority']!r} -> {fixed!r}")
-            targets.append(path)
+        fix = _priority_fix(meta.get("priority"))
+        if fix is None:
+            continue
+        verb, key, value = fix
+        if key == "priority":
+            actions.append(f"{verb} {path} priority {meta['priority']!r} -> {value!r}")
+        else:
+            actions.append(f"move {path} priority {meta['priority']!r} to legacyPriority (not a 0-4 urgency)")
+        targets.append(path)
     if dry or not targets:
         return actions
     with _locked(issues_dir):
@@ -669,27 +671,50 @@ def migrate_priorities(issues_dir: Path, dry: bool = False) -> list[str]:
             with path.open(newline="") as source:
                 lines = source.readlines()
             meta, _ = parse("".join(lines).replace("\r\n", "\n").replace("\r", "\n"))
-            fixed = _priority_fix(meta.get("priority"))
-            if fixed is None:
+            fix = _priority_fix(meta.get("priority"))
+            if fix is None:
                 continue
+            _, key, value = fix
             end = next(i for i in range(1, len(lines)) if lines[i].rstrip("\r\n") == "---")
-            # The parser uses the last occurrence of a key.
-            index = next(i for i in range(end - 1, 0, -1) if lines[i].startswith("priority:"))
-            line, matched = _PRIORITY_LINE.subn(lambda m: f"{m[1]}{m[2]}{fixed}{m[2]}", lines[index], count=1)
-            if not matched:
-                actions.append(f"WARNING: {path} priority line not rewritten: {lines[index].rstrip()!r}")
-                continue
-            lines[index] = line
+            found = [i for i in range(1, end) if lines[i].startswith("priority:")]
+            # The parser uses the last occurrence of a key, so earlier `priority:` lines were never read: they go.
+            index = found[-1]
+            ending = lines[index][len(lines[index].rstrip("\r\n")):]
+            if key == "priority":
+                # The whole line is rewritten, so no padding of the old value (spaces, tabs, U+00A0) survives.
+                lines[index] = f"priority: {_quote(value)}{ending}"
+            else:
+                # Archived as written: only the key changes, so the parsed value stays the same. A key name an
+                # earlier archive took gets a number.
+                key = next(k for k in ("legacyPriority", *(f"legacyPriority{n}" for n in range(2, 100))) if k not in meta)
+                lines[index] = key + lines[index][len("priority"):]
+            for i in reversed(found[:-1]):
+                del lines[i]
             with path.open("w", newline="") as destination:
                 destination.writelines(lines)
-            if read(path, old_ok=False).get("priority") != fixed:
+            # Read back the priority alone: the state migration runs after this one, so an older state
+            # must not fail the check. Any other problem with the item is not this migration's to report.
+            try:
+                after = parse(path.read_text())[0]
+            except (OSError, ItemError) as err:
+                actions.append(f"WARNING: {path} unreadable after the priority migration: {err}")
+                continue
+            if after.get(key) != value or ("priority" in after and _optional_enum_problem("priority", after["priority"], PRIORITIES, True)):
                 actions.append(f"WARNING: {path} priority still unreadable after migration")
-    if (issues_dir / "index.md").is_file():
-        try:
-            write_index(issues_dir)
-        except ItemError as err:
-            actions.append(f"WARNING: {issues_dir / 'index.md'} not regenerated: {err.message}")
+    if reindex:
+        actions += regenerate_index(issues_dir)
     return actions
+
+
+def regenerate_index(issues_dir: Path) -> list[str]:
+    """Rewrite an existing `index.md`; [] when there is none or it was rewritten, else one WARNING."""
+    if not (issues_dir / "index.md").is_file():
+        return []
+    try:
+        write_index(issues_dir)
+    except ItemError as err:
+        return [f"WARNING: {issues_dir / 'index.md'} not regenerated: {err.message}"]
+    return []
 
 
 def migrated_state(meta: dict[str, str]) -> dict[str, str | None] | None:
