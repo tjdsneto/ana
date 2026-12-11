@@ -626,43 +626,6 @@ def migrate_states(issues_dir: Path, dry: bool = False) -> list[str]:
     return actions
 
 
-def migrate_priorities(issues_dir: Path, dry: bool = False) -> list[str]:
-    """Clamp legacy numeric `priority` values above 4 to `4` across open and closed items."""
-    if not issues_dir.is_dir():
-        return []
-    actions: list[str] = []
-    targets: list[tuple[Path, str]] = []
-    for path in item_paths(issues_dir):
-        try:
-            meta, _ = parse(path.read_text())
-        except (OSError, ItemError) as err:
-            actions.append(f"WARNING: {path} not migrated: {err}")
-            continue
-        raw = meta.get("priority")
-        text = str(raw).strip() if raw is not None else ""
-        if text.isascii() and text.isdigit() and int(text) > 4:
-            actions.append(f"clamp {path} priority {text!r} -> '4'")
-            targets.append((path, text))
-    if dry or not targets:
-        return actions
-    with _locked(issues_dir):
-        for path, _ in targets:
-            if not path.is_file():
-                continue
-            meta, body = parse(path.read_text())
-            raw = meta.get("priority")
-            text = str(raw).strip() if raw is not None else ""
-            if text.isascii() and text.isdigit() and int(text) > 4:
-                meta["priority"] = "4"
-                path.write_text(dump(meta, body))
-    if (issues_dir / "index.md").is_file():
-        try:
-            write_index(issues_dir)
-        except ItemError as err:
-            actions.append(f"WARNING: {issues_dir / 'index.md'} not regenerated: {err.message}")
-    return actions
-
-
 def parts(entries: list[tuple[Path, dict[str, str]]], item_id: str) -> list[dict[str, str]]:
     return [m for _, m in entries if m.get("parent") == item_id]
 
