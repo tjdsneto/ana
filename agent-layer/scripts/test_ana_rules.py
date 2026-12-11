@@ -154,6 +154,16 @@ def test_sort_boundaries() -> None:
                 check(len(actions) == 1 and actions[0].startswith("WARNING:") and path.read_text() == legacy,
                       f"a file naming a section in an example was sorted, or not flagged: {actions}")
 
+        # A comment or a fence in the body is not plain: the file is flagged and left as written.
+        path.write_text(old)
+        for dry in (True, False):
+            actions = ana_rules.sort_boundaries(root, dry=dry)
+            check(len(actions) == 1 and actions[0].startswith("WARNING:") and path.read_text() == old,
+                  f"a file with a comment or fence was sorted, or not flagged: {actions}")
+
+        # A plain legacy file: headings, paragraphs, lists (with a continuation line), a quote and a table.
+        old = ("# Boundaries\n\nIntro line.\n\n## Never\n\n- Never push.\n  Not even a branch.\n\n"
+               "### Detail\n\n> Quoted.\n\n| a | b |\n\n## Shipper\n\n1. Merge.\n")
         path.write_text(old)
         dry = ana_rules.sort_boundaries(root, dry=True)
         check(len(dry) == 1 and dry[0].startswith(f"sort {path}") and path.read_text() == old, f"dry run wrote, or did not report: {dry}")
@@ -161,7 +171,7 @@ def test_sort_boundaries() -> None:
         new = path.read_text()
         check(new.startswith("# Boundaries\n\n## Every session\n\nIntro line."), f"title or section head wrong: {new!r}")
         check("\n### Never\n" in new and "\n#### Detail\n" in new and "\n### Shipper\n" in new, f"headings not moved down: {new!r}")
-        check("\n## kept as is\n" in new and "\n## in a fence\n" in new, f"a commented or fenced line was changed: {new!r}")
+        check("  Not even a branch.\n" in new and "> Quoted." in new and "| a | b |" in new, f"a plain line was changed: {new!r}")
         check(new.rstrip().endswith(f"## {ana_rules.UNATTENDED}"), f"no Unattended runs section: {new!r}")
         check(ana_rules.has_sections(new) and ana_rules.sort_boundaries(root) == [], "a sorted file was sorted again")
         check("- Never push." in ana_rules.boundaries_text(root), "a rule was lost")
@@ -254,6 +264,16 @@ def test_apply_creates_it() -> None:
                 result = subprocess.run([*update, *args], capture_output=True, text=True)
                 check("WARNING" in result.stdout and boundaries.read_bytes() == odd,
                       f"an odd or half-split file was changed, or not flagged: {odd!r} {result.stdout}")
+
+        # Review of 2026-12-11: an empty or unspaced heading, or an indented code line outside a list, is not
+        # plain: flagged and left byte for byte.
+        for odd in (b"# Boundaries\n\n#\n\n- Never deploy.\n", b"# Boundaries\n\n#Deploy\n\n- Never deploy.\n",
+                    b"# Boundaries\n\n    ## Deploy\n\n- Never deploy.\n", b"# Boundaries\n\n***\n\n- Never deploy.\n",
+                    b"# Boundaries\n\n## ##\n\n- Never deploy.\n"):
+            boundaries.write_bytes(odd)
+            for args in ([], ["--apply"]):
+                result = subprocess.run([*update, *args], capture_output=True, text=True)
+                check("WARNING" in result.stdout and boundaries.read_bytes() == odd, f"odd line sorted or not flagged: {odd!r} {result.stdout}")
 
         # Review of 2026-12-11: a second level-one heading in a legacy file lands below the scopes, with
         # its rule, and so does anything nested under it.

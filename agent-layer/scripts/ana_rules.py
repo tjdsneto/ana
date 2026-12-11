@@ -149,6 +149,24 @@ def _odd_headings(text: str) -> bool:
     return re.search(r"<h[1-6][\s>]", text, flags=re.IGNORECASE) is not None
 
 
+def _plain_line(line: str, in_list: bool) -> bool:
+    """True for a line whose Markdown role this migration is sure of: blank, an ATX heading (`#`s, a space,
+    text), a list item or its indented continuation, a blockquote, a table row, or a paragraph line."""
+    if not line.strip():
+        return True
+    heading = _heading(line)
+    if heading and heading[1].strip():
+        return True
+    if line.lstrip().startswith(("#", "<", "```", "~~~")) or re.fullmatch(r" {0,3}([=\-*_] *){3,}", line):
+        return False  # an odd heading, HTML or a comment, a fence, or a setext underline / thematic break
+    if re.match(r" {0,3}([-*+]|\d{1,9}[.)])( |$)", line) or re.match(r" {0,3}[>|]", line):
+        return True
+    if line.startswith((" ", "\t")):
+        # Indented: a list item's continuation inside a list, otherwise maybe a code block.
+        return in_list
+    return True
+
+
 def has_sections(text: str) -> bool:
     """True when the boundaries carry either level-two section heading."""
     return any(level == 2 and title in (EVERY, UNATTENDED)
@@ -203,6 +221,15 @@ def sort_boundaries(root: Path, dry: bool = False) -> list[str]:
         lines = head + rest[len(OLD_STARTER_COMMENT):].split("\n")
         i = len(head)
     body = lines[i:]
+    # Only a file made of lines whose role is plain is rewritten; anything else (an empty or unspaced heading,
+    # HTML, a comment, a fence, an underline, an indented code line) is left for Tiago.
+    in_list = False
+    for line in body:
+        if not _plain_line(line, in_list):
+            return [f"WARNING: {path} not sorted: line {line.strip()[:40]!r} is not a plain heading, list or "
+                    f"paragraph; put its rules under '## {EVERY}' and '## {UNATTENDED}' by hand"]
+        if line.strip():
+            in_list = bool(re.match(r" {0,3}([-*+]|\d{1,9}[.)])( |$)", line)) or (in_list and line.startswith((" ", "\t")))
     # Every body heading moves below the scope headings, keeping their relative levels: a file whose
     # top body heading is `#` or `##` has it at `###`.
     found_headings = list(_headings(body))
