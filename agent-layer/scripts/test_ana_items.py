@@ -1254,6 +1254,9 @@ def test_migrate_priorities() -> None:
         (root / ".ana" / "settings.json").write_text(json.dumps({"version": 1}))
         both = issues / "0001-legacy.md"
         both.write_text("---\nid: \"0001\"\ntitle: Legacy\nstate: proposed\npriority: ' 5 '\n---\n\n# 0001 — Legacy\n")
+        # Review of 2026-12-11: with an existing index, in a git project, the one run also advances the registry.
+        (issues / "index.md").write_text("# Issues\n")
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
         registry = Path(tmp_str) / "registry.json"
         registry.write_text(json.dumps({"protocolVersion": 1, "projects": []}))
         proc = subprocess.run(
@@ -1261,10 +1264,13 @@ def test_migrate_priorities() -> None:
              "--root", str(root), "--layout", "local", "--registry", str(registry)],
             capture_output=True, text=True,
         )
-        check(proc.returncode == 0, f"combined upgrade failed: {proc.stdout}{proc.stderr}")
+        check(proc.returncode == 0 and "WARNING" not in proc.stdout, f"combined upgrade failed or warned: {proc.stdout}{proc.stderr}")
         meta = ana_items.read(both)
         check(meta["priority"] == "4" and meta["state"] not in ana_items.OLD_STATES,
               f"combined upgrade left the item half migrated: {both.read_text()}")
+        check("0001" in (issues / "index.md").read_text(), "index not regenerated after the migrations")
+        entries = json.loads(registry.read_text())["projects"]
+        check(entries and entries[0]["appliedVersion"] == 1, f"registry not advanced: {entries}")
 
 
 def test_label_catalog_validation_and_cli() -> None:

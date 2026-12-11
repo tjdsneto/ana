@@ -641,10 +641,11 @@ def _priority_fix(raw: object) -> str | None:
 _PRIORITY_LINE = re.compile(r"^(priority:[ \t]*)(['\"]?)[ \t]*([0-9]+)[ \t]*\2")
 
 
-def migrate_priorities(issues_dir: Path, dry: bool = False) -> list[str]:
+def migrate_priorities(issues_dir: Path, dry: bool = False, reindex: bool = True) -> list[str]:
     """Make every legacy numeric `priority` readable under 0-4 validation, across open and closed items:
     clamp values above 4 to `4`, and drop padding or leading zeros. Only the value changes; the quotes and
-    the rest of the file stay as written."""
+    the rest of the file stay as written. With `reindex=False` an existing index is left for the caller to
+    regenerate once its other migrations are done (`regenerate_index`)."""
     if not issues_dir.is_dir():
         return []
     actions: list[str] = []
@@ -691,12 +692,20 @@ def migrate_priorities(issues_dir: Path, dry: bool = False) -> list[str]:
                 continue
             if after != fixed or _optional_enum_problem("priority", after, PRIORITIES, True):
                 actions.append(f"WARNING: {path} priority still unreadable after migration")
-    if (issues_dir / "index.md").is_file():
-        try:
-            write_index(issues_dir)
-        except ItemError as err:
-            actions.append(f"WARNING: {issues_dir / 'index.md'} not regenerated: {err.message}")
+    if reindex:
+        actions += regenerate_index(issues_dir)
     return actions
+
+
+def regenerate_index(issues_dir: Path) -> list[str]:
+    """Rewrite an existing `index.md`; [] when there is none or it was rewritten, else one WARNING."""
+    if not (issues_dir / "index.md").is_file():
+        return []
+    try:
+        write_index(issues_dir)
+    except ItemError as err:
+        return [f"WARNING: {issues_dir / 'index.md'} not regenerated: {err.message}"]
+    return []
 
 
 def migrated_state(meta: dict[str, str]) -> dict[str, str | None] | None:
