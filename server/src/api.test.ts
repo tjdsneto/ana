@@ -392,6 +392,7 @@ describe.skipIf(!url)("api", () => {
 		writeFileSync(join(alpha, ".ana", "issues", "0005-odd.md"), '---\nid: "0005"\ntitle: "Backlog human"\nstate: backlog\nassignee: human\nseverity: high\n---\n')
 		writeFileSync(join(beta, ".ana", "issues", "0010-parked.md"), '---\nid: "0010"\ntitle: "Parked"\nstate: ready\nassignee: worker\nseverity: medium\npriority: "1"\ndispatchAfter: "2026-12-10T14:00:00"\n---\n')
 		writeFileSync(join(beta, ".ana", "issues", "0011-due.md"), '---\nid: "0011"\ntitle: "Past due"\nstate: ready\nassignee: worker\nseverity: medium\npriority: "2"\ndispatchAfter: "2026-12-10T10:00:00"\n---\n')
+		writeFileSync(join(beta, ".ana", "issues", "0012-tagged.md"), '---\nid: "0012"\ntitle: "Tagged"\nstate: ready\nassignee: worker\ntype: bug\ntags: "component-web, visual,component-web"\npriority: "0"\nsize: "13"\n---\n')
 
 		writeFileSync(
 			config.registry,
@@ -425,6 +426,7 @@ describe.skipIf(!url)("api", () => {
 			"alpha/0005",
 			"beta/0010",
 			"beta/0011",
+			"beta/0012",
 		])
 		expect(list[0]).toMatchObject({ project: "alpha", id: "0004", waitsOnTiago: true, inbox: "ib-tiago", blocked: false, parked: false, lastRun: null })
 		expect(list[1]).toMatchObject({
@@ -447,10 +449,17 @@ describe.skipIf(!url)("api", () => {
 		expect(list[3]).toMatchObject({ project: "alpha", id: "0005", waitsOnTiago: false, oddAssignee: true })
 		expect(list[4]).toMatchObject({ project: "beta", id: "0010", parked: true, lastRun: { name: "20261210-070000-worker" } })
 		expect(list[5]).toMatchObject({ project: "beta", id: "0011", parked: false })
+		// 0099's metadata and the existing tags ride on each summary; an item without them reads as unset.
+		expect(list[6]).toMatchObject({ project: "beta", id: "0012", type: "bug", tags: ["component-web", "visual"], priority: 0, size: 13 })
+		expect(list[4]).toMatchObject({ id: "0010", type: null, tags: [], priority: 1, size: null })
+		for (const item of list.slice(0, 4)) expect(item).toMatchObject({ type: null, tags: [], priority: null, size: null })
 
 		const alphaDetail = (await projectApi(config, db, "alpha", noon)) as { issues: typeof list }
 		expect(alphaDetail.issues.find((i) => i.id === "0003")?.blocked).toBe(true)
 		expect(alphaDetail.issues.find((i) => i.id === "0003")?.lastRun?.name).toBe("20261210-090000-worker")
+		const betaDetail = (await projectApi(config, db, "beta", noon)) as { issues: typeof list }
+		expect(betaDetail.issues.find((i) => i.id === "0012")).toMatchObject({ type: "bug", tags: ["component-web", "visual"], priority: 0, size: 13 })
+		expect(betaDetail.issues.find((i) => i.id === "0011")).toMatchObject({ type: null, tags: [], priority: 2, size: null })
 	})
 
 	it("returns items and pages past 500 runs via offset", async () => {

@@ -226,7 +226,15 @@ export interface IssueLastRun {
 	outcome: Outcome
 }
 
-export interface IssueRow extends IssueIndexEntry {
+// Read off the frontmatter by the server; unset on an item that does not carry the key.
+export interface IssueMetadata {
+	type: string | null
+	tags: string[]
+	priority: number | null
+	size: number | null
+}
+
+export interface IssueRow extends IssueIndexEntry, IssueMetadata {
 	project: string
 	blocked: boolean
 	dependencies: IssueDependency[]

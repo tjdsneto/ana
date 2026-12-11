@@ -902,6 +902,22 @@ select:hover {
 .issue-flag-odd {
 	color: var(--warn);
 }
+.issue-type {
+	color: var(--text-2);
+}
+.issue-tags {
+	display: inline-flex;
+	flex-wrap: wrap;
+	gap: 4px;
+}
+.issue-tag {
+	font-size: 0.75rem;
+	line-height: 1.4;
+	color: var(--text-2);
+	border: 1px solid var(--line-strong);
+	border-radius: 999px;
+	padding: 0 7px;
+}
 .issue-side {
 	flex-wrap: wrap;
 	justify-content: flex-end;
@@ -1504,6 +1520,16 @@ details[open] > summary {
 	}
 	.issue-side {
 		justify-content: flex-start;
+	}
+	/* The badges, priority and size take their own line under the title, so the title keeps the width. */
+	.issue-row .issue-side {
+		grid-column: 1 / -1;
+		grid-row: 2;
+		justify-self: start;
+	}
+	.issue-row .row-main > .issue-sub {
+		grid-row: 3;
+		white-space: normal;
 	}
 }
 

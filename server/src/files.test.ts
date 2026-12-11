@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, expect, it } from "vitest"
-import { compareIssues, enrichIssues, hasRules, parseChangelog, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readChangelog, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, readValidateFile, renderTemplate, resolveRunDir, runOutcome } from "./files.js"
+import { compareIssues, enrichIssues, hasRules, issueMetadata, parseChangelog, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readChangelog, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, readValidateFile, renderTemplate, resolveRunDir, runOutcome } from "./files.js"
 import { readPricing } from "./pricing.js"
 
 function project(): { name: string; path: string } {
@@ -666,6 +666,27 @@ describe("readProjectDetail", () => {
 
 		const openSorted = enriched.filter((i) => !i.closed).sort(compareIssues)
 		expect(openSorted.map((i) => i.id)).toEqual(["0005", "0004", "0003", "0006", "0007"])
+	})
+
+	it("reads type, tags, priority and size off an issue, and leaves them unset on older items", () => {
+		expect(issueMetadata({ type: "feature", tags: " component-web ,, scope-daemon,component-web", priority: "0", size: "5" })).toEqual({
+			type: "feature",
+			tags: ["component-web", "scope-daemon"],
+			priority: 0,
+			size: 5,
+		})
+		// An item from before 0099: none of the keys.
+		expect(issueMetadata({ id: "0001", title: "Old", state: "ready" })).toEqual({ type: null, tags: [], priority: null, size: null })
+		// Blank values and a priority from before the 0-4 range read as unset; the raw text stays in meta.
+		expect(issueMetadata({ type: " ", tags: "", priority: "high", size: "" })).toEqual({ type: null, tags: [], priority: null, size: null })
+
+		const p = project()
+		mkdirSync(join(p.path, ".ana", "issues", "closed"), { recursive: true })
+		writeFileSync(join(p.path, ".ana", "issues", "0001-new.md"), '---\nid: "0001"\ntitle: "New"\nstate: ready\ntype: bug\ntags: visual\npriority: "0"\nsize: "3"\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "closed", "0002-old.md"), '---\nid: "0002"\ntitle: "Old"\nstate: done\n---\n')
+		const byId = new Map(enrichIssues("proj", readIssueIndex(p)).map((i) => [i.id, i]))
+		expect(byId.get("0001")).toMatchObject({ type: "bug", tags: ["visual"], priority: 0, size: 3, meta: expect.objectContaining({ priority: "0" }) })
+		expect(byId.get("0002")).toMatchObject({ type: null, tags: [], priority: null, size: null })
 	})
 
 	it("reads agent templates, project template.json origins, and drift.json", () => {
