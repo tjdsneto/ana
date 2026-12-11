@@ -904,7 +904,6 @@ select:hover {
 }
 .issue-type {
 	color: var(--text-2);
-	font-weight: 500;
 }
 .issue-tags {
 	display: inline-flex;
