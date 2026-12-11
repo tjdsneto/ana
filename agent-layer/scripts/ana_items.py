@@ -415,9 +415,7 @@ def new_item(
     if state not in STATES or state == "done":
         raise ItemError(f"state {state!r} is not one of {', '.join(s for s in STATES if s != 'done')}")
     meta = {"id": "0000", "title": title, "state": state}
-    if severity is not None:
-        if not isinstance(severity, str) or not severity.strip():
-            raise ItemError("severity must not be blank")
+    if severity:
         meta["severity"] = severity
     if item_type is not None:
         meta["type"] = item_type

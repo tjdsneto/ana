@@ -1004,8 +1004,18 @@ def test_metadata_cli_and_validation() -> None:
             "\n# 0001 — Legacy\n",
         ))
 
+        for command in (
+            [str(ana_cli), "issue", "new", "empty-severity", "Empty severity", "--dir", str(root)],
+            [str(SCRIPTS / "ana_items.py"), "new", str(issues), "empty-direct", "Empty severity"],
+        ):
+            proc = subprocess.run(
+                [sys.executable, *command, "--severity", ""], capture_output=True, text=True,
+            )
+            check(proc.returncode == 0, f"empty severity failed: {proc.stderr}")
+            check("severity" not in ana_items.read(Path(proc.stdout.strip())), "empty severity was stored")
+
         # Every valid type, priority (0-4), and size (1, 2, 3, 5, 8, 13) creates, reads, and validates.
-        for item_type in ana_items.TYPES:
+        for item_type in ("bug", "enhancement", "feature", "task", "epic"):
             proc = subprocess.run(
                 [sys.executable, str(ana_cli), "issue", "new", f"t-{item_type}", f"Type {item_type}",
                  "--type", item_type, "--severity", "low", "--dir", str(root)],
