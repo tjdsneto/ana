@@ -203,17 +203,27 @@ def sort_boundaries(root: Path, dry: bool = False) -> list[str]:
         lines = head + rest[len(OLD_STARTER_COMMENT):].split("\n")
         i = len(head)
     body = lines[i:]
-    for index, level, _ in _headings(body):
-        if level < 6 and _heading(body[index]):
+    # Every body heading moves below the scope headings, keeping their relative levels: a file whose
+    # top body heading is `#` or `##` has it at `###`.
+    found_headings = list(_headings(body))
+    shift = max(0, 3 - min((level for _, level, _ in found_headings), default=3)) or (1 if found_headings else 0)
+    if any(level + shift > 6 for _, level, _ in found_headings):
+        return [f"WARNING: {path} not sorted: its headings are too deep to move below '## {EVERY}'; "
+                f"put its rules under '## {EVERY}' and '## {UNATTENDED}' by hand"]
+    for index, level, _ in found_headings:
+        if _heading(body[index]):
             indent = len(body[index]) - len(body[index].lstrip(" "))
-            body[index] = body[index][:indent] + "#" + body[index][indent:]
+            body[index] = body[index][:indent] + "#" * shift + body[index][indent:]
     while body and not body[0].strip():
         body.pop(0)
     while body and not body[-1].strip():
         body.pop()
     sorted_text = "\n".join(head + ([""] if head else []) + [f"## {EVERY}", ""] + body + ["", f"## {UNATTENDED}", ""])
-    found = [title for _, level, title in _headings(sorted_text.splitlines()) if level == 2 and title in (EVERY, UNATTENDED)]
-    if found != [EVERY, UNATTENDED]:
+    # The only headings at level one or two are the title and the two scopes, in that order, so every
+    # rule sits under a scope.
+    top = [(level, title) for _, level, title in _headings(sorted_text.splitlines()) if level <= 2]
+    want = [(1, _heading(head[0])[1])] if head else []
+    if top != want + [(2, EVERY), (2, UNATTENDED)]:
         # The file is laid out in a way this scan misreads; writing could duplicate a heading or bury a
         # rule under the wrong scope, so leave it for Tiago.
         return [f"WARNING: {path} not sorted: its layout hides where the sections would go; "

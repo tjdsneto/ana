@@ -255,6 +255,20 @@ def test_apply_creates_it() -> None:
                 check("WARNING" in result.stdout and boundaries.read_bytes() == odd,
                       f"an odd or half-split file was changed, or not flagged: {odd!r} {result.stdout}")
 
+        # Review of 2026-12-11: a second level-one heading in a legacy file lands below the scopes, with
+        # its rule, and so does anything nested under it.
+        boundaries.write_text("# Boundaries\n\n# Deploy\n\nNever deploy.\n\n## Detail\n\n- Never on Friday.\n")
+        result = subprocess.run([*update, "--apply"], capture_output=True, text=True)
+        out = boundaries.read_text()
+        check("WARNING" not in result.stdout and out == (
+            "# Boundaries\n\n## Every session\n\n### Deploy\n\nNever deploy.\n\n#### Detail\n\n- Never on Friday.\n\n"
+            "## Unattended runs\n"), f"a level-one legacy heading escaped the scopes: {out!r} {result.stdout}")
+        # Headings that would go past level six are left for Tiago.
+        deep = b"# Boundaries\n\n# A\n\n###### Deep\n\n- x\n"
+        boundaries.write_bytes(deep)
+        result = subprocess.run([*update, "--apply"], capture_output=True, text=True)
+        check("WARNING" in result.stdout and boundaries.read_bytes() == deep, f"too-deep file changed: {result.stdout}")
+
         # A legacy heading indented by a space keeps its indent when it moves down a level.
         boundaries.write_text("# Boundaries\n\n ## Never\n\n- Never push.\n")
         ana_rules.sort_boundaries(root)
