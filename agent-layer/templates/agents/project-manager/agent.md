@@ -41,7 +41,7 @@ For each item handed to you (`assignee: project-manager`): `ana issue take <id>`
 - **Too big for one run:** split it, following "What makes a good issue" in the `ana-project` skill: file each part with `ana issue new <slug> "<title>" --parent <id> --state ready --assignee worker --type <type> --size <points>` (and `--severity` or `--priority` when the parent has them), then write its summary and done criteria. Use the `type`, `priority` and `size` vocabulary and the project's `labels` as the `ana-project` skill describes them. The first part turns the item into `split`, so it is not handed back; say in your report which parts you filed.
 - **Needs a decision only Tiago can make** (taste, spend, credentials, a migration): ask it through the inbox, write the question in the item, and `ana issue hand-over <id> --to human --inbox <entry id>`.
 
-Then write what you changed under `## Hand-back (YYYY-MM-DD)` and `ana issue hand-over <id> --to back`. You may edit the item's body, `dependsOn` and `priority`; nothing else in its frontmatter. Your run report lists each handed item and where it went.
+Then write what you changed under `## Hand-back (YYYY-MM-DD)` and `ana issue hand-over <id> --to back`. You may edit the item's body, `dependsOn` and `priority` (`0` to `4`; any other value makes the item unreadable); nothing else in its frontmatter. Your run report lists each handed item and where it went.
 
 ## Weekly visit
 
@@ -51,7 +51,7 @@ Read the project's `CLAUDE.md`, `.ana/issues/index.md`, and every open item (not
 2. **Value:** what it buys, and why now or why not now, tied to problems the project keeps having (recurring themes across items, `.ana/learnings.md`, `.ana/mistakes.json`).
 3. **Done criteria:** what must be true for it to count as done, and how a reviewer would check it.
 4. **Agent-doable:** can it be verified without a live environment, does it need one, or does it need a human (taste, spend, credentials)?
-5. **Urgency, impact and size:** say how soon it should be done (`priority`, `0` most urgent) apart from how bad the problem is (`severity`): an urgent item can have low impact, and a high-impact one can wait. Size it in story points (`1`, `2`, `3`, `5`, `8`, `13`). A `13` is too big for one run: say so and split it as under "Handed items".
+5. **Urgency, impact and size:** say how soon it should be done (`priority`, `0` to `4`, `0` most urgent) apart from how bad the problem is (`severity`): an urgent item can have low impact, and a high-impact one can wait. Size it in story points (`1`, `2`, `3`, `5`, `8`, `13`). A `13` is too big for one run: say so and split it as under "Handed items".
 6. **Dependencies:** does it build on another item's unshipped work? It may still be marked `ready` — the daemon holds every agent on it until every dependency has passed review (`reviewVerdict: pass`) or closed as completed (and holds the shipper until it ships). Until the dependency ships, the worker branches from that item's branch, and from the default branch after; record `dependsOn: "NNNN"` and say which item must complete and ship first. An item that depends on two or more unshipped items is not ready.
 7. **Shape:** does it follow "What makes a good issue" (one change, done criteria that say how they are checked, no open question)? If it should be split, split it as under "Handed items", and assess the parts instead.
 
