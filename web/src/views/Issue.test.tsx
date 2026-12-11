@@ -140,6 +140,10 @@ describe("Issue detail view", () => {
 						inbox: null,
 						oddAssignee: false,
 						lastRun: null,
+						type: null,
+						tags: [],
+						priority: null,
+						size: null,
 					},
 				]}
 			/>,

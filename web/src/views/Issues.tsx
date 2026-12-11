@@ -11,7 +11,25 @@ export interface IssueFilters {
 	state: string
 	assignee: string
 	severity: string
+	type: string
+	tag: string
+	// Kept as the text in the URL, so priority 0 is the string "0" and never reads as unset.
+	priority: string
+	size: string
 	q: string
+}
+
+export const EMPTY_FILTERS: Omit<IssueFilters, "openOnly"> = {
+	quick: "",
+	project: "",
+	state: "",
+	assignee: "",
+	severity: "",
+	type: "",
+	tag: "",
+	priority: "",
+	size: "",
+	q: "",
 }
 
 const QUICK_OPTIONS: { id: Exclude<QuickFilter, "">; label: string }[] = [
@@ -28,6 +46,31 @@ const SEVERITY_RANK: Record<string, number> = {
 	high: 1,
 	medium: 2,
 	low: 3,
+}
+
+// The order of `ana_items.TYPES`; a type outside it sorts after, by name.
+const TYPE_ORDER = ["bug", "enhancement", "feature", "task", "epic"]
+
+// Each distinct value on the issues, for a filter's options: what the files carry, so a tag from the
+// project's label catalog and an older tag outside it are both offered when an issue has them.
+export function metadataOptions(issues: IssueRow[]): { types: string[]; tags: string[]; priorities: string[]; sizes: string[] } {
+	const types = new Set<string>()
+	const tags = new Set<string>()
+	const priorities = new Set<number>()
+	const sizes = new Set<number>()
+	for (const item of issues) {
+		if (item.type) types.add(item.type)
+		for (const tag of item.tags) tags.add(tag)
+		if (item.priority !== null) priorities.add(item.priority)
+		if (item.size !== null) sizes.add(item.size)
+	}
+	const typeRank = (t: string) => (TYPE_ORDER.indexOf(t) + 1 || TYPE_ORDER.length + 1)
+	return {
+		types: [...types].sort((a, b) => typeRank(a) - typeRank(b) || a.localeCompare(b)),
+		tags: [...tags].sort((a, b) => a.localeCompare(b)),
+		priorities: [...priorities].sort((a, b) => a - b).map(String),
+		sizes: [...sizes].sort((a, b) => a - b).map(String),
+	}
 }
 
 // Whose turn the item is shows on its badge: a ready item assigned to human waits on Tiago, and a closed one
@@ -100,6 +143,10 @@ export function filterIssues(issues: IssueRow[], filters: IssueFilters): IssueRo
 		if (filters.state && (item.meta.state ?? "") !== filters.state) return false
 		if (filters.assignee && (item.meta.assignee ?? "") !== filters.assignee) return false
 		if (filters.severity && (item.meta.severity ?? "").toLowerCase() !== filters.severity) return false
+		if (filters.type && item.type !== filters.type) return false
+		if (filters.tag && !item.tags.includes(filters.tag)) return false
+		if (filters.priority && (item.priority === null || String(item.priority) !== filters.priority)) return false
+		if (filters.size && (item.size === null || String(item.size) !== filters.size)) return false
 		if (!needle) return true
 		const title = (item.meta.title ?? "").toLowerCase()
 		return item.id.toLowerCase().includes(needle) || title.includes(needle)
@@ -119,6 +166,10 @@ export function parseIssueFilters(hash: string, defaultOpenOnly: boolean, fixedP
 		state: legacyState === "open" || legacyState === "all" ? "" : legacyState ?? "",
 		assignee: params.get("assignee") ?? "",
 		severity: params.get("severity") ?? "",
+		type: params.get("type") ?? "",
+		tag: params.get("tag") ?? "",
+		priority: params.get("priority") ?? "",
+		size: params.get("size") ?? "",
 		q: params.get("q") ?? "",
 	}
 }
@@ -133,12 +184,21 @@ export function buildFilterParams(filters: IssueFilters, defaultOpenOnly: boolea
 	}
 	if (filters.assignee) params.set("assignee", filters.assignee)
 	if (filters.severity) params.set("severity", filters.severity)
+	if (filters.type) params.set("type", filters.type)
+	if (filters.tag) params.set("tag", filters.tag)
+	if (filters.priority) params.set("priority", filters.priority)
+	if (filters.size) params.set("size", filters.size)
 	if (filters.q) params.set("q", filters.q)
 	return params
 }
 
 export function formatIssueHash(baseHash: string, filters: IssueFilters, defaultOpenOnly: boolean, fixedProject?: string): string {
 	return formatHashWithQuery(baseHash, buildFilterParams(filters, defaultOpenOnly, fixedProject))
+}
+
+// A value from the URL stays in the list while no issue carries it, so the select shows what is filtered.
+function withSelected(values: string[], selected: string): string[] {
+	return selected && !values.includes(selected) ? [...values, selected] : values
 }
 
 export function severityClass(severity: string | undefined): string {
@@ -182,7 +242,7 @@ export function IssueList({
 	}
 
 	function clearFilters(): void {
-		const next: IssueFilters = { quick: "", project: "", openOnly: hasClosed, state: "", assignee: "", severity: "", q: "" }
+		const next: IssueFilters = { ...EMPTY_FILTERS, openOnly: hasClosed }
 		setFilters(next)
 		replaceHashQuery(buildFilterParams(next, hasClosed, fixedProject))
 	}
@@ -205,6 +265,7 @@ export function IssueList({
 		const values = [...new Set(issues.map((i) => (i.meta.severity ?? "").toLowerCase()).filter(Boolean))]
 		return values.sort((a, b) => (SEVERITY_RANK[a] ?? 4) - (SEVERITY_RANK[b] ?? 4) || a.localeCompare(b))
 	}, [issues])
+	const options = useMemo(() => metadataOptions(issues), [issues])
 
 	const quickScope = useMemo(
 		() => sorted.filter(isOpenIssue),
@@ -234,6 +295,10 @@ export function IssueList({
 			filters.state ||
 			filters.assignee ||
 			filters.severity ||
+			filters.type ||
+			filters.tag ||
+			filters.priority ||
+			filters.size ||
 			filters.q,
 	)
 
@@ -326,6 +391,50 @@ export function IssueList({
 							))}
 						</select>
 					</label>
+					{(options.types.length > 0 || filters.type) && (
+						<label>
+							<span className="muted small">Type</span>
+							<select value={filters.type} onChange={(e) => updateFilters({ type: e.target.value })}>
+								<option value="">All</option>
+								{withSelected(options.types, filters.type).map((t) => (
+									<option key={t} value={t}>{t}</option>
+								))}
+							</select>
+						</label>
+					)}
+					{(options.tags.length > 0 || filters.tag) && (
+						<label>
+							<span className="muted small">Tag</span>
+							<select value={filters.tag} onChange={(e) => updateFilters({ tag: e.target.value })}>
+								<option value="">All</option>
+								{withSelected(options.tags, filters.tag).map((t) => (
+									<option key={t} value={t}>{t}</option>
+								))}
+							</select>
+						</label>
+					)}
+					{(options.priorities.length > 0 || filters.priority) && (
+						<label>
+							<span className="muted small">Priority</span>
+							<select value={filters.priority} onChange={(e) => updateFilters({ priority: e.target.value })}>
+								<option value="">All</option>
+								{withSelected(options.priorities, filters.priority).map((p) => (
+									<option key={p} value={p}>P{p}</option>
+								))}
+							</select>
+						</label>
+					)}
+					{(options.sizes.length > 0 || filters.size) && (
+						<label>
+							<span className="muted small">Size</span>
+							<select value={filters.size} onChange={(e) => updateFilters({ size: e.target.value })}>
+								<option value="">All</option>
+								{withSelected(options.sizes, filters.size).map((n) => (
+									<option key={n} value={n}>{n}</option>
+								))}
+							</select>
+						</label>
+					)}
 					<label className="filter-search">
 						<span className="muted small">Search</span>
 						<input
@@ -359,6 +468,14 @@ export function IssueList({
 										<div className="row-sub issue-sub">
 											{!fixedProject && (
 												<a className="issue-project" href={href("projects", item.project, "issues")}>{item.project}</a>
+											)}
+											{item.type && <span className="issue-type">{item.type}</span>}
+											{item.tags.length > 0 && (
+												<span className="issue-tags">
+													{item.tags.map((tag) => (
+														<span key={tag} className="issue-tag">{tag}</span>
+													))}
+												</span>
 											)}
 											{item.inbox && (
 												<a href={`${INBOX_URL}/e/${item.inbox}`} target="_blank" rel="noreferrer">
@@ -430,7 +547,8 @@ export function IssueList({
 										{item.meta.severity && (
 											<span className={severityClass(item.meta.severity)}>{item.meta.severity}</span>
 										)}
-										{item.meta.priority && <span className="muted small num">P{item.meta.priority}</span>}
+										{item.priority !== null && <span className="muted small num" title="priority (0 most urgent)">P{item.priority}</span>}
+										{item.size !== null && <span className="muted small num" title="size (story points)">{item.size} pt</span>}
 									</div>
 								</div>
 							</li>

@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
 import type { IssueRow } from "../api"
 import {
+	EMPTY_FILTERS,
 	IssueList,
 	filterIssues,
 	formatIssueHash,
@@ -26,18 +27,17 @@ function row(overrides: Partial<IssueRow> & { id: string; project?: string; meta
 		inbox: null,
 		oddAssignee: false,
 		lastRun: null,
+		type: null,
+		tags: [],
+		priority: null,
+		size: null,
 		...rest,
 	}
 }
 
 const emptyFilters = (overrides: Partial<IssueFilters> = {}): IssueFilters => ({
-	quick: "",
-	project: "",
+	...EMPTY_FILTERS,
 	openOnly: false,
-	state: "",
-	assignee: "",
-	severity: "",
-	q: "",
 	...overrides,
 })
 
@@ -101,27 +101,11 @@ describe("Issues list logic and rendering", () => {
 	it("round-trips filters in the URL hash across navigation and reload", () => {
 		const saved = formatIssueHash("#/issues", emptyFilters({ quick: "for-me", project: "agent-tools", q: "a/b" }), false)
 		expect(saved).toBe("#/issues?quick=for-me&project=agent-tools&q=a%2Fb")
-		expect(parseIssueFilters(saved, false)).toEqual({
-			quick: "for-me",
-			project: "agent-tools",
-			openOnly: false,
-			state: "",
-			assignee: "",
-			severity: "",
-			q: "a/b",
-		})
+		expect(parseIssueFilters(saved, false)).toEqual(emptyFilters({ quick: "for-me", project: "agent-tools", q: "a/b" }))
 
 		const projectHash = formatIssueHash("#/projects/ana/issues", emptyFilters({ quick: "blocked", state: "", project: "ignored" }), true, "ana")
 		expect(projectHash).toBe("#/projects/ana/issues?quick=blocked&open=0")
-		expect(parseIssueFilters(projectHash, true, "ana")).toEqual({
-			quick: "blocked",
-			project: "",
-			openOnly: false,
-			state: "",
-			assignee: "",
-			severity: "",
-			q: "",
-		})
+		expect(parseIssueFilters(projectHash, true, "ana")).toEqual(emptyFilters({ quick: "blocked" }))
 	})
 
 	it("preserves old scope links and combines Open only with a real state", () => {
@@ -168,5 +152,87 @@ describe("Issues list logic and rendering", () => {
 		expect(projectHtml).not.toContain(">Project<")
 		expect(projectHtml).toContain("0001")
 		expect(projectHtml).toContain("0004")
+	})
+})
+
+describe("Issues metadata: type, tags, priority and size", () => {
+	// 0101 has a tag from a project's label catalog (component-web) and an older one outside it (visual).
+	const meta: IssueRow[] = [
+		row({ id: "0101", project: "ana", type: "feature", tags: ["component-web", "visual"], priority: 0, size: 5, meta: { priority: "0", size: "5" } }),
+		row({ id: "0102", project: "ana", type: "bug", tags: ["visual"], priority: 2, size: 13, meta: { priority: "2", size: "13" } }),
+		row({ id: "0103", project: "am-videos", type: "task", tags: ["desktop"], priority: 4, size: 1, meta: { priority: "4", size: "1" } }),
+		// An item from before 0099: none of the fields.
+		row({ id: "0104", project: "am-videos", meta: { severity: "low" } }),
+	]
+
+	it("renders each field on the row, priority 0 included, and nothing for an item without them", () => {
+		const html = renderToStaticMarkup(<IssueList issues={meta} initialFilters={emptyFilters()} />)
+		expect(html).toContain('<span class="issue-type">feature</span>')
+		expect(html).toContain('<span class="issue-tag">component-web</span>')
+		expect(html).toContain('<span class="issue-tag">visual</span>')
+		expect(html).toContain(">P0</span>")
+		expect(html).toContain(">5 pt</span>")
+		expect(html).toContain(">13 pt</span>")
+
+		const old = renderToStaticMarkup(<IssueList issues={[meta[3]!]} initialFilters={emptyFilters()} />)
+		expect(old).not.toContain("issue-type")
+		expect(old).not.toContain("issue-tag")
+		expect(old).not.toMatch(/>P\d/)
+		expect(old).not.toContain(" pt</span>")
+		// No metadata on any issue: the four selects stay out of the way.
+		expect(old).not.toContain(">Type<")
+		expect(old).not.toContain(">Tag<")
+		expect(old).not.toContain(">Priority<")
+		expect(old).not.toContain(">Size<")
+	})
+
+	it("offers what the issues carry: catalog and legacy tags, priorities from 0, sizes in order", () => {
+		const html = renderToStaticMarkup(<IssueList issues={meta} initialFilters={emptyFilters()} />)
+		for (const label of [">Type<", ">Tag<", ">Priority<", ">Size<"]) expect(html).toContain(label)
+		expect(html).toContain('<option value="component-web">component-web</option>')
+		expect(html).toContain('<option value="visual">visual</option>')
+		expect(html).toContain('<option value="desktop">desktop</option>')
+		expect(html).toContain('<option value="0">P0</option>')
+		const priorities = [...html.matchAll(/<option value="(\d)">P\d<\/option>/g)].map((m) => m[1])
+		expect(priorities).toEqual(["0", "2", "4"])
+		const types = [...html.matchAll(/<option value="(bug|enhancement|feature|task|epic)">/g)].map((m) => m[1])
+		expect(types).toEqual(["bug", "feature", "task"])
+	})
+
+	it("filters by each field, priority 0 included, and leaves an item without the field out", () => {
+		const ids = (patch: Partial<IssueFilters>) => filterIssues(meta, emptyFilters(patch)).map((i) => i.id)
+		expect(ids({ type: "bug" })).toEqual(["0102"])
+		expect(ids({ tag: "component-web" })).toEqual(["0101"])
+		expect(ids({ tag: "visual" })).toEqual(["0101", "0102"])
+		expect(ids({ priority: "0" })).toEqual(["0101"])
+		expect(ids({ priority: "4" })).toEqual(["0103"])
+		expect(ids({ size: "13" })).toEqual(["0102"])
+		expect(ids({ size: "1" })).toEqual(["0103"])
+		expect(ids({ tag: "visual", priority: "2", project: "ana" })).toEqual(["0102"])
+		expect(ids({ tag: "visual", type: "task" })).toEqual([])
+
+		const html = renderToStaticMarkup(<IssueList issues={meta} initialFilters={emptyFilters({ priority: "0" })} />)
+		expect(html).toContain("0101")
+		expect(html).not.toContain("0102")
+		expect(html).toContain('<option value="0" selected="">P0</option>')
+		expect(html).toContain("Clear filters")
+	})
+
+	it("round-trips the new filters through the URL beside the existing ones", () => {
+		const filters = emptyFilters({ quick: "blocked", project: "ana", state: "ready", severity: "high", type: "bug", tag: "component-web", priority: "0", size: "13", q: "x" })
+		const hash = formatIssueHash("#/issues", filters, false)
+		expect(hash).toBe("#/issues?quick=blocked&project=ana&state=ready&severity=high&type=bug&tag=component-web&priority=0&size=13&q=x")
+		expect(parseIssueFilters(hash, false)).toEqual(filters)
+
+		const projectFilters = emptyFilters({ openOnly: true, tag: "visual", priority: "0" })
+		const projectHash = formatIssueHash("#/projects/ana/issues", projectFilters, true, "ana")
+		expect(projectHash).toBe("#/projects/ana/issues?tag=visual&priority=0")
+		expect(parseIssueFilters(projectHash, true, "ana")).toEqual(projectFilters)
+		// A link without them parses to unset, so older links keep their meaning.
+		expect(parseIssueFilters("#/issues?severity=low", false)).toMatchObject({ type: "", tag: "", priority: "", size: "" })
+		// A tag in the URL that no issue carries stays selected rather than silently dropped.
+		const html = renderToStaticMarkup(<IssueList issues={meta} initialFilters={emptyFilters({ tag: "scope-gone" })} />)
+		expect(html).toContain('<option value="scope-gone" selected="">scope-gone</option>')
+		expect(html).toContain("No issues match.")
 	})
 })

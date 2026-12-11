@@ -928,7 +928,16 @@ export interface IssueLastRun {
 	outcome: Outcome
 }
 
-export interface EnrichedIssue extends IssueIndexEntry {
+// The planning metadata from 0099 and the existing tags, read off the frontmatter. Each is absent on older
+// items: type null, tags [], priority and size null.
+export interface IssueMetadata {
+	type: string | null
+	tags: string[]
+	priority: number | null
+	size: number | null
+}
+
+export interface EnrichedIssue extends IssueIndexEntry, IssueMetadata {
 	project: string
 	blocked: boolean
 	dependencies: IssueDependency[]
@@ -1210,6 +1219,33 @@ export function resolveDependencies(meta: Record<string, string>, byId: Map<stri
 	return deps
 }
 
+// Same split as agent-layer/scripts/ana_items.py (`tag_list`): comma-separated, trimmed, empties dropped,
+// the first of a duplicate kept, the text as written.
+export function tagList(value: string | undefined): string[] {
+	const found: string[] = []
+	for (const piece of (value ?? "").split(",")) {
+		const tag = piece.trim()
+		if (tag && !found.includes(tag)) found.push(tag)
+	}
+	return found
+}
+
+// A whole number as written (`"0"`, `"13"`), else null, like `ana_items.priority_sort_key`: a legacy
+// value such as `high` reads as unset here and stays visible in `meta`.
+function wholeNumber(value: string | undefined): number | null {
+	const text = (value ?? "").trim()
+	return /^\d+$/.test(text) ? Number(text) : null
+}
+
+export function issueMetadata(meta: Record<string, string>): IssueMetadata {
+	return {
+		type: meta.type?.trim() || null,
+		tags: tagList(meta.tags),
+		priority: wholeNumber(meta.priority),
+		size: wholeNumber(meta.size),
+	}
+}
+
 export function enrichIssues(
 	projectName: string,
 	entries: IssueIndexEntry[],
@@ -1235,6 +1271,7 @@ export function enrichIssues(
 		const lastRun = options.lastRuns?.get(entry.id) ?? null
 		return {
 			...entry,
+			...issueMetadata(meta),
 			project: projectName,
 			blocked,
 			dependencies,
