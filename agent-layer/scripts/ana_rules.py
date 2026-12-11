@@ -73,6 +73,24 @@ Empty until a rule is written under one of the headings below.
 """
 
 
+# The comment the starter carried before the split; `sort_boundaries` swaps it for the current one.
+OLD_STARTER_COMMENT = """<!--
+What every agent and session working in this project must never do, or must do only with Tiago.
+Every Claude session here loads these lines (through .claude/rules/ana.md), and they beat any task.
+For example:
+
+- Never push, merge into main, or deploy.
+- Never read or change secrets (.env, 1Password).
+- Ask before anything that costs money or contacts anyone.
+
+Empty until a rule is written below this comment.
+-->"""
+
+
+def _starter_comment() -> str:
+    return STARTER[STARTER.index("<!--"):STARTER.index("-->") + 3]
+
+
 def boundaries_text(root: Path) -> str:
     """The project's boundaries, or "" when it has none yet: no file, or only headings and comments."""
     try:
@@ -122,6 +140,12 @@ def sort_boundaries(root: Path, dry: bool = False) -> list[str]:
     if i < len(lines) and (_heading(lines[i]) or (0, ""))[0] == 1:
         head.append(lines[i])
         i += 1
+    rest = "\n".join(lines[i:]).lstrip("\n")
+    if rest.startswith(OLD_STARTER_COMMENT):
+        # The old starter's note says what the file is for: it stays above the sections, in its current words.
+        head += ["", _starter_comment()]
+        lines = head + rest[len(OLD_STARTER_COMMENT):].split("\n")
+        i = len(head)
     body: list[str] = []
     in_comment = in_fence = False
     for line in lines[i:]:

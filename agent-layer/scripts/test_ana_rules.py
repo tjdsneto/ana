@@ -155,6 +155,14 @@ def test_sort_boundaries() -> None:
         check(ana_rules.has_sections(new) and ana_rules.sort_boundaries(root) == [], "a sorted file was sorted again")
         check("- Never push." in ana_rules.boundaries_text(root), "a rule was lost")
 
+        # A file that kept the old starter's comment gets the current one, above the sections.
+        path.write_text("# Boundaries\n\n" + ana_rules.OLD_STARTER_COMMENT + "\n\n## Review\n\n- The reviewer may approve.\n")
+        ana_rules.sort_boundaries(root)
+        new = path.read_text()
+        check(ana_rules.OLD_STARTER_COMMENT not in new and new.startswith("# Boundaries\n\n<!--"), f"old starter comment kept: {new!r}")
+        check(new.index("-->") < new.index(f"## {ana_rules.EVERY}") < new.index("### Review") < new.index(f"## {ana_rules.UNATTENDED}"),
+              f"comment or sections out of order: {new!r}")
+
         # A file with no title and bare rules.
         path.write_text("- Never push.\n")
         ana_rules.sort_boundaries(root)
