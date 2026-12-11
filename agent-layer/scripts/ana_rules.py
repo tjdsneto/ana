@@ -138,6 +138,17 @@ def _headings(lines: list[str]) -> Iterator[tuple[int, int, str]]:
             yield index, *heading
 
 
+def _odd_headings(text: str) -> bool:
+    """True when the text has a heading `_headings` does not see: a setext one (a line of `=` or `-` under
+    text) or an HTML `<h1>`-`<h6>`. Read loosely, so a thematic break under a list counts too; a false
+    positive only leaves the file for Tiago."""
+    lines = text.splitlines()
+    for prev, line in zip(lines, lines[1:]):
+        if prev.strip() and re.fullmatch(r" {0,3}(=+|-+)[ \t]*", line) and not re.fullmatch(r" {0,3}(=+|-+)[ \t]*", prev):
+            return True
+    return re.search(r"<h[1-6][\s>]", text, flags=re.IGNORECASE) is not None
+
+
 def has_sections(text: str) -> bool:
     """True when the boundaries carry either level-two section heading."""
     return any(level == 2 and title in (EVERY, UNATTENDED)
@@ -160,8 +171,18 @@ def sort_boundaries(root: Path, dry: bool = False) -> list[str]:
         text = path.read_text()
     except OSError:
         return []
-    if not boundaries_text(root) or has_sections(text):
+    if not boundaries_text(root):
         return []
+    scopes = {title for _, level, title in _headings(text.splitlines()) if level == 2 and title in (EVERY, UNATTENDED)}
+    if scopes == {EVERY, UNATTENDED}:
+        return []
+    if scopes:
+        missing = UNATTENDED if EVERY in scopes else EVERY
+        return [f"WARNING: {path} has '## {next(iter(scopes))}' but no '## {missing}': add the missing heading "
+                f"by hand, so each rule sits under the scope you mean"]
+    if _odd_headings(text):
+        return [f"WARNING: {path} not sorted: it has a heading this update cannot move down a level (underlined "
+                f"or HTML); put its rules under '## {EVERY}' and '## {UNATTENDED}' by hand"]
     if re.search(rf"{EVERY}|{UNATTENDED}", text, flags=re.IGNORECASE):
         # The file names a section but this scan sees no heading for it: an indented, setext or HTML heading,
         # or one in an example. Sorting could double a heading or put a rule under the wrong scope.

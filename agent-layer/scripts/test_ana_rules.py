@@ -242,6 +242,19 @@ def test_apply_creates_it() -> None:
                 check("not sorted" in result.stdout and boundaries.read_bytes() == odd,
                       f"an odd heading was sorted, or not flagged: {result.stdout}")
 
+        # Review of 2026-12-11: an underlined heading in a legacy file cannot be moved down, and a file with
+        # only one of the two headings is half split; both are flagged and left byte for byte.
+        for odd in (b"# Boundaries\n\nDeploy\n------\n\nNever deploy.\n",
+                    b"# Boundaries\n\nDeploy\n======\n\nNever deploy.\n",
+                    b"# Boundaries\n\n<h3>Deploy</h3>\n\nNever deploy.\n",
+                    b"# Boundaries\n\n## Every session\n\n- Never push.\n",
+                    b"# Boundaries\n\n## Unattended runs\n\n- Never push.\n"):
+            boundaries.write_bytes(odd)
+            for args in ([], ["--apply"]):
+                result = subprocess.run([*update, *args], capture_output=True, text=True)
+                check("WARNING" in result.stdout and boundaries.read_bytes() == odd,
+                      f"an odd or half-split file was changed, or not flagged: {odd!r} {result.stdout}")
+
         # A legacy heading indented by a space keeps its indent when it moves down a level.
         boundaries.write_text("# Boundaries\n\n ## Never\n\n- Never push.\n")
         ana_rules.sort_boundaries(root)
