@@ -1246,6 +1246,26 @@ def test_migrate_priorities() -> None:
             check("severity: low\n" in path.read_text(), "migration changed another key")
         check(ana_items.migrate_priorities(issues, dry=True) == [], "padded migration not idempotent")
 
+    # Review of 2026-12-11: one upgrade migrates an item that needs both the priority and the state fixed.
+    with tempfile.TemporaryDirectory() as tmp_str:
+        root = Path(tmp_str) / "proj"
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        (root / ".ana" / "settings.json").write_text(json.dumps({"version": 1}))
+        both = issues / "0001-legacy.md"
+        both.write_text("---\nid: \"0001\"\ntitle: Legacy\nstate: proposed\npriority: ' 5 '\n---\n\n# 0001 — Legacy\n")
+        registry = Path(tmp_str) / "registry.json"
+        registry.write_text(json.dumps({"protocolVersion": 1, "projects": []}))
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS / "apply-ana-project"),
+             "--root", str(root), "--layout", "local", "--registry", str(registry)],
+            capture_output=True, text=True,
+        )
+        check(proc.returncode == 0, f"combined upgrade failed: {proc.stdout}{proc.stderr}")
+        meta = ana_items.read(both)
+        check(meta["priority"] == "4" and meta["state"] not in ana_items.OLD_STATES,
+              f"combined upgrade left the item half migrated: {both.read_text()}")
+
 
 def test_label_catalog_validation_and_cli() -> None:
     ana_cli = BIN / "ana"

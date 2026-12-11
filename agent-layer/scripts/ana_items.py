@@ -682,7 +682,14 @@ def migrate_priorities(issues_dir: Path, dry: bool = False) -> list[str]:
             lines[index] = line
             with path.open("w", newline="") as destination:
                 destination.writelines(lines)
-            if read(path, old_ok=False).get("priority") != fixed:
+            # Read back the priority alone: the state migration runs after this one, so an older state
+            # must not fail the check. Any other problem with the item is not this migration's to report.
+            try:
+                after = parse(path.read_text())[0].get("priority")
+            except (OSError, ItemError) as err:
+                actions.append(f"WARNING: {path} unreadable after the priority migration: {err}")
+                continue
+            if after != fixed or _optional_enum_problem("priority", after, PRIORITIES, True):
                 actions.append(f"WARNING: {path} priority still unreadable after migration")
     if (issues_dir / "index.md").is_file():
         try:
