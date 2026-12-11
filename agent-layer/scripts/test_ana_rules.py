@@ -269,7 +269,8 @@ def test_apply_creates_it() -> None:
         # plain: flagged and left byte for byte.
         for odd in (b"# Boundaries\n\n#\n\n- Never deploy.\n", b"# Boundaries\n\n#Deploy\n\n- Never deploy.\n",
                     b"# Boundaries\n\n    ## Deploy\n\n- Never deploy.\n", b"# Boundaries\n\n***\n\n- Never deploy.\n",
-                    b"# Boundaries\n\n## ##\n\n- Never deploy.\n"):
+                    b"# Boundaries\n\n## ##\n\n- Never deploy.\n",
+                    b"# Boundaries\n\n## Every session#\n\n- a\n\n## Unattended runs#\n\n- b\n"):
             boundaries.write_bytes(odd)
             for args in ([], ["--apply"]):
                 result = subprocess.run([*update, *args], capture_output=True, text=True)

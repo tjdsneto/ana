@@ -105,8 +105,12 @@ def boundaries_text(root: Path) -> str:
 
 def _heading(line: str) -> tuple[int, str] | None:
     """(level, title) of a markdown heading line, or None."""
-    m = re.match(r"^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*(?:#+[ \t]*)?$", line)
-    return (len(m.group(1)), m.group(2)) if m else None
+    m = re.match(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$", line)
+    if not m:
+        return None
+    # A closing run of `#` counts only after a space (CommonMark): `## Every session#` keeps the `#`.
+    title = re.sub(r"(?:^|[ \t]+)#+$", "", m.group(2) or "")
+    return len(m.group(1)), title
 
 
 def _headings(lines: list[str]) -> Iterator[tuple[int, int, str]]:
