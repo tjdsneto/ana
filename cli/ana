@@ -440,20 +440,27 @@ def cmd_agent_add(args) -> int:
 
 
 def _committed_template_versions(source: Path):
-    """(label, text) for every committed revision of source in git history, newest first."""
+    """(label, text) for every committed revision of source in git history, newest first.
+
+    `-m` includes merge commits: when both sides of a merge edited the template, its text exists only in
+    the merge, and without them `caught-up` refuses it and `drift` never finds that baseline."""
     import subprocess
 
     git = ["git", "-C", str(source.parent)]
     top = subprocess.run([*git, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
     if top.returncode != 0:
         return
-    log = subprocess.run([*git, "log", "--follow", "--format=%x00%H %cs", "--name-only", "--", source.name],
+    log = subprocess.run([*git, "log", "-m", "--follow", "--format=%x00%H %cs", "--name-only", "--", source.name],
                          capture_output=True, text=True)
+    seen: set[str] = set()
     for entry in log.stdout.split("\0")[1:]:
         lines = [line for line in entry.splitlines() if line.strip()]
         if len(lines) < 2:
             continue
         sha, day = lines[0].split(" ", 1)
+        if sha in seen:
+            continue
+        seen.add(sha)
         shown = subprocess.run([*git, "show", f"{sha}:{lines[-1]}"], capture_output=True, text=True)
         if shown.returncode == 0:
             yield f"commit {sha[:10]} ({day})", shown.stdout
