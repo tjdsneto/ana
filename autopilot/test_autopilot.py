@@ -1046,6 +1046,23 @@ def test_codex_fallback_pastes_boundaries() -> None:
               f"ask resumed the Codex thread: {out.get('args')}")
 
 
+def test_boundaries_sections_in_preambles() -> None:
+    """A two-section boundaries file: a dispatched run is told both sections bind it; a chat subagent is
+    told whom each binds and how to tell."""
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t)
+        (root / ".ana").mkdir()
+        (root / ".ana" / "boundaries.md").write_text(
+            "# Boundaries\n\n## Every session\n\n- Never read secrets.\n\n## Unattended runs\n\n- Never push.\n")
+        run = core.boundaries_section(root, paste=True)
+        check("You are an unattended run" in run and "- Never push." in run, f"run preamble: {run}")
+        chat = core.boundaries_section(root, paste=False, unattended=False)
+        check("You are an unattended run" not in chat and "ANA_RUN_DIR" in chat, f"chat preamble: {chat}")
+        (root / ".ana" / "boundaries.md").write_text("# Boundaries\n\n- Never push.\n")
+        old = core.boundaries_section(root, paste=True)
+        check("unattended" not in old and "- Never push." in old, f"pre-split file got section text: {old}")
+
+
 def test_window_failure_tries_the_next_model() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -4653,6 +4670,7 @@ def main() -> None:
     test_choose_launch()
     test_dispatch_uses_fallback()
     test_codex_fallback_pastes_boundaries()
+    test_boundaries_sections_in_preambles()
     test_window_failure_tries_the_next_model()
     test_exhausted_mark()
     test_try_again_reset()
