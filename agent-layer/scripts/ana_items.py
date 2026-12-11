@@ -473,8 +473,18 @@ def changelog_entry(body: str) -> str | None:
     return " ".join(lines) if lines else None
 
 
-CHANGELOG_WEEK_RE = re.compile(r"##\s+[0-9]{4}-W(0[1-9]|[1-4][0-9]|5[0-3])")
-CHANGELOG_ENTRY_RE = re.compile(r"-\s+\*\*([0-9]{4}-[0-9]{2}-[0-9]{2})\*\*\s+—\s+(.+)\s+\(([0-9]{4})\)")
+# The server reads the changelog with JavaScript's `trim()` and `\s`, whose whitespace set differs from
+# Python's (Python adds U+001C–U+001F and U+0085; JavaScript adds the byte-order mark). Use the server's set
+# so the close reminder and the page agree on every line.
+JS_WHITESPACE = (
+    "\t\n\v\f\r \u00a0\u1680" + "".join(chr(c) for c in range(0x2000, 0x200B))
+    + "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+_JS_WS = "[" + re.escape(JS_WHITESPACE) + "]"
+CHANGELOG_WEEK_RE = re.compile(rf"##{_JS_WS}+[0-9]{{4}}-W(0[1-9]|[1-4][0-9]|5[0-3]){_JS_WS}*")
+CHANGELOG_ENTRY_RE = re.compile(
+    rf"-{_JS_WS}+\*\*([0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})\*\*{_JS_WS}+—{_JS_WS}+(.+){_JS_WS}+\(([0-9]{{4}})\){_JS_WS}*"
+)
 
 
 def changelog_lists_item(changelog_text: str, item_id: str) -> bool:
@@ -483,13 +493,13 @@ def changelog_lists_item(changelog_text: str, item_id: str) -> bool:
     for raw in changelog_text.split("\n"):
         line = raw.removesuffix("\r")
         single_line = not re.search(r"[\r\u2028\u2029]", line)
-        line = line.strip()
+        line = line.strip(JS_WHITESPACE)
         if line.startswith("##"):
             in_week = single_line and bool(CHANGELOG_WEEK_RE.fullmatch(line))
         if not in_week or not single_line:
             continue
         match = CHANGELOG_ENTRY_RE.fullmatch(line)
-        if not match or not match[2].strip() or match[3] != item_id:
+        if not match or not match[2].strip(JS_WHITESPACE) or match[3] != item_id:
             continue
         try:
             # The server uses Date.UTC, which treats years below 100 as 1900–1999.

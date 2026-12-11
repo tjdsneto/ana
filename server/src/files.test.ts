@@ -840,6 +840,16 @@ describe("cost estimation from pricing table", () => {
 })
 
 describe("readChangelog", () => {
+	it("rejects control separators the close reminder also rejects, and accepts a byte-order mark", () => {
+		const base = "## 2026-W50\n- **2026-12-09** — A. (0001)"
+		expect(parseChangelog(base).weeks[0]!.entries).toHaveLength(1)
+		for (const ch of ["\x1c", "\x1f", "\x85"]) {
+			expect(parseChangelog(base + ch).weeks).toEqual([])
+			expect(parseChangelog(base.replace(" — ", " —" + ch)).weeks).toEqual([])
+		}
+		expect(parseChangelog("\ufeff" + base).weeks[0]!.entries).toHaveLength(1)
+	})
+
 	it("omits heading-only weeks", () => {
 		expect(parseChangelog("## 2026-W50").weeks).toEqual([])
 	})

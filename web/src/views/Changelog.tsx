@@ -13,7 +13,7 @@ export function ChangelogContent({ name, data }: { name: string; data: ProjectCh
 			<div className="stack-tight">
 				{blurb}
 				<p className="empty">
-					No changelog yet. Finished items appear in <code>.ana/changelog.md</code> when the shipper publishes them or when an item is closed as completed.
+					No changelog yet. Finished items appear in <code>.ana/changelog.md</code> when the shipper publishes them. Closing an item by hand reminds you to add its line.
 				</p>
 			</div>
 		)

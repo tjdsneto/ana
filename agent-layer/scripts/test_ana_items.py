@@ -1131,6 +1131,20 @@ def test_label_catalog_validation_and_cli() -> None:
               f"legacy --group tag failed: {leg_group.stdout}{leg_group.stderr}")
 
 
+def test_changelog_lists_item_matches_server_whitespace() -> None:
+    # The server trims and matches with JavaScript's whitespace set; Python's is wider (U+001C, U+0085)
+    # and narrower (no BOM). Each case must agree with the server's reading of the same line.
+    base = "## 2026-W50\n- **2026-12-09** — A. (0001)"
+    check(ana_items.changelog_lists_item(base, "0001"), "plain entry not recognized")
+    for ch in ("\x1c", "\x1f", "\x85"):
+        check(not ana_items.changelog_lists_item(base + ch, "0001"),
+              f"entry ending in {ch!r} counted as published, but the server rejects it")
+        check(not ana_items.changelog_lists_item(base.replace(" — ", " —" + ch, 1), "0001"),
+              f"entry with {ch!r} inside its spacing counted as published, but the server rejects it")
+    check(ana_items.changelog_lists_item("\ufeff" + base, "0001"),
+          "entry under a heading with a byte-order mark not recognized, but the server accepts it")
+
+
 def test_close_changelog_reminder() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1249,6 +1263,7 @@ def main() -> None:
     test_migrate_in_place_plain_heading()
     test_dependencies()
     test_label_catalog_validation_and_cli()
+    test_changelog_lists_item_matches_server_whitespace()
     test_close_changelog_reminder()
     print("ok: ana items")
 
