@@ -45,7 +45,7 @@ Then publish the same report as a readable inbox info post (summary + detail, ar
 
 ### Corrections (missed intent)
 
-A completed-work report is historical. If Tiago (or a chat session) decides the delivery missed the intent, file a **new** linked ana issue that cites the inbox entry id (`reportInbox`), the original issue/PR, the tested commit (`reportCommit`), and **What missed the intent** — see `agent-layer/templates/corrective-issue.md`. Do not edit prior `## Work` sections, the inbox completion post, or `reportInbox` / `reportCommit` to “fix” the story. **v1** filing is chat or `ana issue new` with that template; an inbox “file correction” action (agent-tools) is deferred.
+A completed-work report is historical. If Tiago (or a chat session) decides the delivery missed the intent, file a **new** linked ana issue that cites the inbox entry id (`reportInbox`), the original issue/PR, the tested commit (`reportCommit`), and **What missed the intent** — see `agent-layer/templates/corrective-issue.md`. Do not edit prior `## Work` sections, the inbox completion post, or `reportInbox` / `reportCommit` to “fix” the story. **v1** filing is chat or `ana issue new` with that template (`--type bug` when the delivery was wrong, `--type enhancement` when it was right but not what was meant; leave `priority` and `size` to the project manager); an inbox “file correction” action (agent-tools) is deferred.
 
 ## Steps
 
