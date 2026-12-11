@@ -1228,21 +1228,30 @@ def test_migrate_priorities() -> None:
         )
         check(proc.returncode == 0, f"apply-ana-project failed: {proc.stdout}{proc.stderr}")
         check(ana_items.read(issues / "0001-open-legacy.md")["priority"] == "4", "open legacy not clamped")
-        check(open_legacy.read_bytes() == original.replace(b"priority:  '5'", b"priority:  '4'"),
-              "migration changed text outside the priority value")
+        check(open_legacy.read_bytes() == original.replace("priority:  '5'  \r\n".encode(), 'priority: "4"\r\n'.encode()),
+              f"migration changed text outside the priority line: {open_legacy.read_bytes()!r}")
         check(ana_items.read(closed / "0002-closed-legacy.md")["priority"] == "4", "closed legacy not clamped")
         check(ana_items.read(issues / "0003-valid.md")["priority"] == "4", "valid priority altered")
         check(ana_items.migrate_priorities(issues, dry=True) == [], "migrate_priorities not idempotent")
 
         # Review of 2026-12-11: padding inside the quotes, and leading zeros, must come out readable.
-        for n, (written, want) in enumerate([("' 5 '", "4"), ("\" 3\"", "3"), ("'07'", "4"), ("02", "2"), ("'4 '", "4")], start=10):
+        for n, (written, want) in enumerate([("' 5 '", "4"), ("\" 3\"", "3"), ("'07'", "4"), ("02", "2"), ("'4 '", "4"),
+                                             ("'\u00a03\u00a0'", "3"), ("\t'5'\t", "4"), ("'+3'", "+3"), ("high", "high"),
+                                             ("''", ""), ("'3_0'", "3_0"), ("'²'", "²")], start=10):
             path = issues / f"00{n}-padded.md"
             path.write_text(f"---\nid: \"00{n}\"\ntitle: Padded\nstate: backlog\npriority: {written}\nseverity: low\n---\n\n# 00{n} — Padded\n")
         actions = ana_items.migrate_priorities(issues)
         check(not any(a.startswith("WARNING") for a in actions), f"padded migration warned: {actions}")
-        for n, (written, want) in enumerate([("' 5 '", "4"), ("\" 3\"", "3"), ("'07'", "4"), ("02", "2"), ("'4 '", "4")], start=10):
+        for n, (written, want) in enumerate([("' 5 '", "4"), ("\" 3\"", "3"), ("'07'", "4"), ("02", "2"), ("'4 '", "4"),
+                                             ("'\u00a03\u00a0'", "3"), ("\t'5'\t", "4"), ("'+3'", "+3"), ("high", "high"),
+                                             ("''", ""), ("'3_0'", "3_0"), ("'²'", "²")], start=10):
             path = issues / f"00{n}-padded.md"
-            check(ana_items.read(path)["priority"] == want, f"{written} did not become readable {want}: {path.read_text()}")
+            meta = ana_items.read(path)
+            if want.isascii() and want.isdigit() and want in ana_items.PRIORITIES:
+                check(meta.get("priority") == want, f"{written} did not become readable {want}: {path.read_text()}")
+            else:
+                check("priority" not in meta and meta.get("legacyPriority") == want,
+                      f"{written} not kept as legacyPriority {want!r}: {path.read_text()}")
             check("severity: low\n" in path.read_text(), "migration changed another key")
         check(ana_items.migrate_priorities(issues, dry=True) == [], "padded migration not idempotent")
 
