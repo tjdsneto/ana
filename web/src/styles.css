@@ -1521,6 +1521,16 @@ details[open] > summary {
 	.issue-side {
 		justify-content: flex-start;
 	}
+	/* The badges, priority and size take their own line under the title, so the title keeps the width. */
+	.issue-row .issue-side {
+		grid-column: 1 / -1;
+		grid-row: 2;
+		justify-self: start;
+	}
+	.issue-row .row-main > .issue-sub {
+		grid-row: 3;
+		white-space: normal;
+	}
 }
 
 .agent-switch, .agent-project-filter {
