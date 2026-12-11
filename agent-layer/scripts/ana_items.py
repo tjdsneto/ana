@@ -526,12 +526,17 @@ def migrate_priorities(issues_dir: Path, dry: bool = False) -> list[str]:
         for path, _ in targets:
             if not path.is_file():
                 continue
-            meta, body = parse(path.read_text())
-            raw = meta.get("priority")
-            text = str(raw).strip() if raw is not None else ""
+            with path.open(newline="") as source:
+                lines = source.readlines()
+            meta, _ = parse("".join(lines).replace("\r\n", "\n").replace("\r", "\n"))
+            text = meta.get("priority", "").strip()
             if text.isascii() and text.isdigit() and int(text) > 4:
-                meta["priority"] = "4"
-                path.write_text(dump(meta, body))
+                end = next(i for i in range(1, len(lines)) if lines[i].rstrip("\r\n") == "---")
+                # The parser uses the last occurrence of a key.
+                index = next(i for i in range(end - 1, 0, -1) if lines[i].startswith("priority:"))
+                lines[index] = re.sub(r"[0-9]+", "4", lines[index], count=1)
+                with path.open("w", newline="") as destination:
+                    destination.writelines(lines)
     if (issues_dir / "index.md").is_file():
         try:
             write_index(issues_dir)

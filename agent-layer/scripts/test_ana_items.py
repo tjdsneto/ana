@@ -1197,10 +1197,13 @@ def test_migrate_priorities() -> None:
         closed.mkdir(parents=True)
         (root / ".ana" / "settings.json").write_text(json.dumps({"version": 1}))
 
-        (issues / "0001-open-legacy.md").write_text(ana_items.dump(
-            {"id": "0001", "title": "Open legacy", "state": "backlog", "priority": "5"},
-            "\n# 0001 — Open legacy\n",
-        ))
+        open_legacy = issues / "0001-open-legacy.md"
+        original = (
+            "---\r\ntitle: 'Open legacy'\r\nid: 0001\r\nstate: backlog\r\n"
+            "\r\n# Historical priority\r\npriority:  '5'  \r\n"
+            "---\r\n\r\n# 0001 — Open legacy\r\npriority: 5\r\n"
+        ).encode()
+        open_legacy.write_bytes(original)
         (closed / "0002-closed-legacy.md").write_text(ana_items.dump(
             {"id": "0002", "title": "Closed legacy", "state": "done", "priority": "7"},
             "\n# 0002 — Closed legacy\n",
@@ -1225,6 +1228,8 @@ def test_migrate_priorities() -> None:
         )
         check(proc.returncode == 0, f"apply-ana-project failed: {proc.stdout}{proc.stderr}")
         check(ana_items.read(issues / "0001-open-legacy.md")["priority"] == "4", "open legacy not clamped")
+        check(open_legacy.read_bytes() == original.replace(b"priority:  '5'", b"priority:  '4'"),
+              "migration changed text outside the priority value")
         check(ana_items.read(closed / "0002-closed-legacy.md")["priority"] == "4", "closed legacy not clamped")
         check(ana_items.read(issues / "0003-valid.md")["priority"] == "4", "valid priority altered")
         check(ana_items.migrate_priorities(issues, dry=True) == [], "migrate_priorities not idempotent")
