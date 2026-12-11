@@ -8,6 +8,7 @@ export interface Usage {
 	cacheReadTokens?: number
 	outputTokens?: number
 	costUsd?: number | null
+	costEstimated?: boolean
 	turns?: number | null
 	durationMs?: number | null
 }
@@ -19,6 +20,7 @@ export interface RunRow {
 	name: string
 	session_id: string | null
 	trig: string | null
+	engine?: string | null
 	model: string | null
 	started: string | null
 	ended: string | null
@@ -27,25 +29,51 @@ export interface RunRow {
 	usage: Usage | null
 	inbox_post: string | null
 	looked_at: string | null
+	items?: string[] | null
+	goal?: string | null
 }
 
 export interface RunningRun {
 	project: string
 	agent: string
 	name: string
+	runDir?: string
 	started: string
 	trigger?: string
 	essential?: boolean
+	engine?: string | null
+	model?: string | null
+	items?: string[] | null
+	goal?: string | null
 }
 
 export interface Now {
 	intensity: string | null
+	intensityReason: string | null
 	intensitySince: string | null
 	override: { intensity: string; until: string | null } | null
 	slots: number | null
 	slotsUsed: number
+	last24h: { runs: number; costUsd: number; costEstimated?: boolean }
 	running: RunningRun[]
-	needsLook: RunRow[]
+	needsLook: NeedLookGroup[]
+}
+
+export interface NeedLookRow {
+	items: string[] | null
+	reason: string | null
+	runDirs: string[]
+	name: string
+	started: string | null
+	outcome: Outcome
+	attempts: number
+}
+
+export interface NeedLookGroup {
+	project: string
+	agent: string
+	failures: number | null
+	rows: NeedLookRow[]
 }
 
 export interface RunDetail {
@@ -55,15 +83,18 @@ export interface RunDetail {
 	name: string
 	exitCode: string | null
 	outcome: Outcome
+	cause: string | null
 	meta: {
 		sessionId?: string
 		trigger?: string
+		engine?: string | null
 		model?: string | null
 		started?: string
 		ended?: string
 		usage?: Usage | null
 		inboxPost?: string
 		resumedFrom?: string
+		items?: string[]
 		[key: string]: unknown
 	}
 	prompt: string | null
@@ -77,6 +108,8 @@ export interface AgentRow {
 	name: string
 	description: string
 	schedule: string | null
+	engine: string
+	fallbacks: string[]
 	model: string | null
 	enabled: boolean
 	essential: boolean
@@ -84,9 +117,48 @@ export interface AgentRow {
 	takesUnassigned: boolean
 	problem: string | null
 	projectEnabled: boolean
+	projectMaxAgents: number
+	scheduleLabel: string | null
+	nextDue: string | null
+	failureCount: number
 	lastFired: string | null
 	lastRun: { name: string; started: string | null; trigger: string | null; outcome: Outcome } | null
 	lastDecision: { action: string; reason: string } | null
+}
+
+export type DriftState = "current" | "behind" | "local" | "both" | "unknown"
+
+export interface TemplateCopyView {
+	project: string
+	agent: string
+	copied: string | null
+	sha256: string | null
+	original: string | null
+	state: DriftState
+	templateChanged: boolean
+	localChanged: boolean
+	templateDiff: string | null
+	localDiff: string | null
+	error: string | null
+	checkedAt: string | null
+}
+
+export interface TemplateView {
+	name: string
+	description: string
+	meta: Record<string, string>
+	body: string
+	text: string
+	sha256: string
+	missing: boolean
+	copies: TemplateCopyView[]
+}
+
+export interface TemplatesResponse {
+	checkedAt: string | null
+	projectErrors: { project: string; error: string; checkedAt: string | null }[]
+	templates: TemplateView[]
+	untracked: { project: string; agent: string; reason: string }[]
 }
 
 export interface AnaNode {
@@ -98,6 +170,19 @@ export interface AnaNode {
 export interface AnaSlot extends AnaNode {
 	id: string
 	present: boolean
+}
+
+export interface ValidationProblem {
+	area: string
+	message: string
+	ref: string | null
+}
+
+export interface ProjectValidation {
+	ok: boolean
+	problems: ValidationProblem[]
+	error: string | null
+	checkedAt: string | null
 }
 
 export interface ProjectRow {
@@ -117,6 +202,7 @@ export interface ProjectRow {
 	rulesFile: boolean
 	layer: { slots: AnaSlot[]; extra: AnaNode[] }
 	lastRun: { agent: string; name: string; started: string | null; outcome: Outcome } | null
+	validation: ProjectValidation | null
 }
 
 export interface IssueIndexEntry {
@@ -126,12 +212,73 @@ export interface IssueIndexEntry {
 	meta: Record<string, string>
 }
 
+export interface IssueDependency {
+	id: string
+	complete: boolean
+	status: string
+	title: string | null
+}
+
+export interface IssueLastRun {
+	agent: string
+	name: string
+	started: string | null
+	outcome: Outcome
+}
+
+export interface IssueRow extends IssueIndexEntry {
+	project: string
+	blocked: boolean
+	dependencies: IssueDependency[]
+	parked: boolean
+	dispatchAfter: string | null
+	waitsOnTiago: boolean
+	inbox: string | null
+	oddAssignee: boolean
+	lastRun: IssueLastRun | null
+}
+
+export interface IssueRelated {
+	id: string
+	title: string | null
+	state: string | null
+	assignee: string | null
+	closed: boolean
+	closedAs: string | null
+	missing: boolean
+}
+
+export interface IssueDetailDependency extends IssueDependency {
+	state: string | null
+	assignee: string | null
+	closed: boolean
+	closedAs: string | null
+}
+
+export interface IssueShipMode {
+	effective: "ship" | "human"
+	source: "project" | "project-default" | "item"
+}
+
 export interface IssueDetail {
+	project: string
 	id: string
 	file: string
 	closed: boolean
 	meta: Record<string, string>
 	body: string
+	blocked: boolean
+	dependencies: IssueDetailDependency[]
+	blocks: IssueRelated[]
+	parent: IssueRelated | null
+	children: IssueRelated[]
+	parked: boolean
+	dispatchAfter: string | null
+	waitsOnTiago: boolean
+	inbox: string | null
+	oddAssignee: boolean
+	shipMode: IssueShipMode
+	runs: RunRow[]
 }
 
 export interface ChangelogEntry {
@@ -166,14 +313,27 @@ export interface AgentDetail {
 	files: { name: string; kind: "file" | "dir"; bytes: number | null; count: number | null; text: string | null }[]
 }
 
+export interface Lesson {
+	id: number
+	slug: string | null
+	date: string | null
+	title: string
+	excerpt: string | null
+	body: string | null
+	mistakeText: string | null
+	mistakeCount: number | null
+	mistakeLastSeen: string | null
+}
+
 export interface ProjectDetail extends Omit<ProjectRow, "boundaries"> {
 	boundaries: { text: string; hasRules: boolean } | null
 	learnings: string | null
 	learningsBytes: number | null
 	mistakes: { slug: string; text: string; count: number; firstSeen: string | null; lastSeen: string | null }[]
 	mistakesBytes: number | null
+	lessons: Lesson[]
 	openItems: { id: string; title: string; state: string; priority: string | null; file: string }[]
-	issues: IssueIndexEntry[]
+	issues: IssueRow[]
 	agentList: { name: string; description: string; enabled: boolean; problem: string | null }[]
 	recentRuns: RunRow[]
 	settingsFile: { ok: true; json: unknown } | { ok: false; raw: string } | null
@@ -193,10 +353,15 @@ export interface LogEvent {
 	data: Record<string, unknown>
 	// The run's own usage from the runs table (run events only); a resumed run's log line carries the session total.
 	runUsage?: Usage | null
+	runEngine?: string | null
+	runModel?: string | null
 }
 
 // On the tailnet the inbox is served on port 8444 of the same host (`tailscale serve`, set up in agent-tools).
-export const INBOX_URL = typeof location !== "undefined" && location.hostname.endsWith(".ts.net") ? `https://${location.hostname}:8444` : "http://127.0.0.1:8797"
+export const INBOX_URL =
+	typeof location !== "undefined" && location.hostname.endsWith(".ts.net")
+		? `https://${location.hostname}:8444`
+		: "http://127.0.0.1:8797"
 
 export async function get<T>(path: string): Promise<T> {
 	const res = await fetch(path, { headers: { accept: "application/json" } })
@@ -214,10 +379,16 @@ export async function post<T>(path: string, body: unknown): Promise<T> {
 		body: JSON.stringify(body),
 	})
 	if (!res.ok) {
-		const payload = (await res.json().catch(() => ({}))) as { error?: string }
-		throw new Error(payload.error ?? `${res.status} ${res.statusText}`)
+		const payload = (await res.json().catch(() => ({}))) as { error?: string; stderr?: string; auditError?: string }
+		throw new Error(payload.error || payload.auditError || payload.stderr?.trim() || `${res.status} ${res.statusText}`)
 	}
 	return (await res.json()) as T
+}
+
+export type IssueLever = "ready" | "backlog" | "approve"
+
+export function postIssueLever(action: IssueLever, project: string, id: string) {
+	return post<{ stdout: string }>(`/api/levers/issue.${action}`, { project, id })
 }
 
 export function query(params: Record<string, string | undefined>): string {

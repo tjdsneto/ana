@@ -1,8 +1,9 @@
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { describe, expect, it } from "vitest"
-import { hasRules, markLooked, parseChangelog, parseFrontmatter, readAgentDetail, readAgents, readChangelog, readIssueDetail, readIssueIndex, readProjectDetail, readProjectInfo, readRun, readRunDetail, resolveRunDir, runOutcome } from "./files.js"
+import { compareIssues, enrichIssues, hasRules, parseChangelog, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readChangelog, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, readValidateFile, renderTemplate, resolveRunDir, runOutcome } from "./files.js"
+import { readPricing } from "./pricing.js"
 
 function project(): { name: string; path: string } {
 	const path = mkdtempSync(join(tmpdir(), "ana-files-"))
@@ -75,12 +76,229 @@ describe("readRun", () => {
 		expect(detail?.stderrTail?.split("\n")).toHaveLength(40)
 		for (const bad of ["../../etc", "20261124-100006-../x", "x", ""]) expect(readRun(p, bad)).toBeNull()
 		expect(readRun(p, "20261124-100006-project-manager")?.lookedAt).toBeNull()
-		const stamp = markLooked(join(p.path, ".ana", "runs", "20261124-100006-project-manager"))
+		const stamp = "2026-11-24T12:00:00Z"
+		writeFileSync(join(p.path, ".ana", "runs", "20261124-100006-project-manager", "looked"), stamp + "\n")
 		expect(readRun(p, "20261124-100006-project-manager")?.lookedAt).toBe(stamp)
-		expect(resolveRunDir([p], join(p.path, ".ana", "runs", "20261124-100006-project-manager"))).toBe(
-			realpathSync(join(p.path, ".ana", "runs", "20261124-100006-project-manager")),
-		)
+		expect(resolveRunDir([p], join(p.path, ".ana", "runs", "20261124-100006-project-manager"))).toEqual({
+			dir: realpathSync(join(p.path, ".ana", "runs", "20261124-100006-project-manager")),
+			project: p,
+			name: "20261124-100006-project-manager",
+		})
 		expect(resolveRunDir([p], join(p.path, ".ana"))).toBeNull()
+	})
+
+	it("backfills null costUsd and zeroed tokens from output.json across engines and resumed sessions", () => {
+		const p = project()
+		// 1. Null costUsd in meta.usage is filled from output.json total_cost_usd.
+		runDir(p, "20261201-100000-worker", {
+			"meta.json": JSON.stringify({
+				agent: "worker",
+				usage: { inputTokens: 10, outputTokens: 20, cacheReadTokens: 30, cacheCreationTokens: 0, costUsd: null, turns: 2 },
+			}),
+			exit_code: "0\n",
+			"report.md": "# Done\n",
+			"output.json": JSON.stringify({
+				result: "ok",
+				total_cost_usd: 1.42,
+				duration_ms: 4200,
+				usage: { input_tokens: 10, output_tokens: 20 },
+			}),
+		})
+		const backfilled = readRun(p, "20261201-100000-worker")
+		expect(backfilled?.outcome).toBe("finished")
+		expect(backfilled?.meta.usage).toMatchObject({ costUsd: 1.42, outputTokens: 20, turns: 2, durationMs: 4200 })
+
+		// 2. modelUsage sum fills costUsd when total_cost_usd is absent/null.
+		runDir(p, "20261201-110000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker", usage: { outputTokens: 50, costUsd: null } }),
+			exit_code: "0\n",
+			"report.md": "# Done\n",
+			"output.json": JSON.stringify({
+				result: "ok",
+				total_cost_usd: null,
+				modelUsage: { a: { costUSD: 0.25 }, b: { costUSD: 0.5 } },
+				usage: { output_tokens: 50 },
+			}),
+		})
+		expect(readRun(p, "20261201-110000-worker")?.meta.usage?.costUsd).toBe(0.75)
+
+		// 3. Cursor camelCase output: zeroed tokens in meta.json are backfilled, costUsd stays null.
+		runDir(p, "20261204-180714-worker", {
+			"meta.json": JSON.stringify({
+				agent: "worker",
+				engine: "cursor",
+				usage: { inputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0, outputTokens: 0, costUsd: null, turns: null, durationMs: 197200 },
+			}),
+			exit_code: "0\n",
+			"report.md": "# Done\n",
+			"output.json": JSON.stringify({
+				type: "result",
+				duration_ms: 197200,
+				usage: { inputTokens: 135748, outputTokens: 18307, cacheReadTokens: 3159552, cacheWriteTokens: 0 },
+			}),
+		})
+		expect(readRun(p, "20261204-180714-worker")?.meta.usage).toEqual({
+			inputTokens: 135748,
+			cacheCreationTokens: 0,
+			cacheReadTokens: 3159552,
+			outputTokens: 18307,
+			costUsd: null,
+			turns: null,
+			durationMs: 197200,
+		})
+
+		// 4. Codex NDJSON without dollar cost leaves costUsd null even when usage is absent from meta.json.
+		runDir(p, "20261204-190000-reviewer", {
+			"meta.json": JSON.stringify({ agent: "reviewer", engine: "codex" }),
+			exit_code: "0\n",
+			"report.md": "# Pass\n",
+			"output.json": [
+				JSON.stringify({ type: "thread.started", thread_id: "t1" }),
+				JSON.stringify({ type: "turn.completed", usage: { input_tokens: 300, cached_input_tokens: 100, output_tokens: 45 } }),
+			].join("\n"),
+		})
+		expect(readRun(p, "20261204-190000-reviewer")?.meta.usage).toEqual({
+			inputTokens: 300,
+			cacheCreationTokens: 0,
+			cacheReadTokens: 100,
+			outputTokens: 45,
+			costUsd: null,
+			turns: 1,
+			durationMs: null,
+		})
+
+		// 5. Resumed session with null costUsd in meta.usage computes delta when output.json records dollars,
+		//    and leaves costUsd null when dollars are missing.
+		runDir(p, "20261204-200000-project-manager", {
+			"meta.json": JSON.stringify({
+				agent: "project-manager",
+				trigger: "question from Tiago",
+				resumedFrom: "20261201-100000-worker",
+				usage: { outputTokens: 12, costUsd: null },
+			}),
+			exit_code: "0\n",
+			"output.json": JSON.stringify({ result: "ok", total_cost_usd: 1.95, usage: { output_tokens: 12 } }),
+		})
+		expect(readRun(p, "20261204-200000-project-manager")?.meta.usage).toMatchObject({
+			costUsd: 0.53,
+			sessionCostUsd: 1.95,
+			outputTokens: 12,
+		})
+
+		runDir(p, "20261204-201000-project-manager", {
+			"meta.json": JSON.stringify({
+				agent: "project-manager",
+				trigger: "question from Tiago",
+				resumedFrom: "20261204-190000-reviewer",
+				usage: { outputTokens: 8, costUsd: null },
+			}),
+			exit_code: "0\n",
+			"output.json": JSON.stringify({ result: "ok", usage: { output_tokens: 8 } }),
+		})
+		expect(readRun(p, "20261204-201000-project-manager")?.meta.usage?.costUsd).toBeNull()
+	})
+
+	it("says why a failed or lost run ended (cause), mirroring the daemon", () => {
+		const p = project()
+		runDir(p, "20261209-000000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "0\n",
+		})
+		expect(readRun(p, "20261209-000000-worker")?.cause).toBe("exit 0 without report.md")
+		runDir(p, "20261209-010000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "1\n",
+		})
+		expect(readRun(p, "20261209-010000-worker")?.cause).toBe("exit 1, ended with no output")
+		runDir(p, "20261209-020000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker", ended: "2026-12-09T02:00:00" }),
+		})
+		expect(readRun(p, "20261209-020000-worker")?.cause).toBe("lost (ended with no exit code)")
+		runDir(p, "20261209-030000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "0\n",
+			"stderr.log": "noise\nAPI Error: 402 Insufficient Balance\n",
+		})
+		expect(readRun(p, "20261209-030000-worker")?.cause).toBe("API Error: 402 Insufficient Balance")
+		runDir(p, "20261209-040000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "0\n",
+			"report.md": "# Done\n",
+		})
+		expect(readRun(p, "20261209-040000-worker")?.cause).toBeNull()
+	})
+
+	it("flags a worker run with main checkout edits even when it wrote a report and exited zero", () => {
+		const p = project()
+		const name = "20261209-040001-worker"
+		runDir(p, name, {
+			"meta.json": JSON.stringify({ agent: "worker", dirtiedMainCheckout: ["server/src/api.ts"] }),
+			exit_code: "0\n",
+			"report.md": "# Done\n",
+		})
+		expect(readRun(p, name)).toMatchObject({
+			outcome: "failed",
+			cause: "Main checkout changed during worker run: server/src/api.ts",
+		})
+	})
+
+	it("mirrors the daemon's engine-specific cause paths", () => {
+		const p = project()
+		// dsh (newline-delimited output.json): the final event wins over an unrelated stderr line.
+		runDir(p, "20261209-050000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "0\n",
+			"output.json": '{"type":"start","text":"hi"}\n{"type":"final","text":"ANA-DSH-OK"}\n',
+			"stderr.log": "[llm-deepseek-api-key] model listing loaded 2 model(s)\n",
+		})
+		expect(readRun(p, "20261209-050000-worker")?.cause).toBe("ANA-DSH-OK")
+		// Codex: last_message.md is the engine's final message.
+		runDir(p, "20261209-060000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "0\n",
+			"last_message.md": "the plan\n",
+		})
+		expect(readRun(p, "20261209-060000-worker")?.cause).toBe("the plan")
+		// A JSON result with only a `response` field (not `result`) still reads.
+		runDir(p, "20261209-070000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "0\n",
+			"output.json": JSON.stringify({ response: "answered the question" }),
+		})
+		expect(readRun(p, "20261209-070000-worker")?.cause).toBe("answered the question")
+		// A top-level `errors` array is joined, as the daemon does.
+		runDir(p, "20261209-080000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "0\n",
+			"output.json": JSON.stringify({ errors: ["first error", "second error"] }),
+		})
+		expect(readRun(p, "20261209-080000-worker")?.cause).toBe("first error; second error")
+		// An `error` field in a JSONL line is read even when the whole file is not a single JSON doc.
+		runDir(p, "20261209-090000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "1\n",
+			"output.json": '{"error":"API Error: 402 Insufficient Balance"}\n',
+		})
+		expect(readRun(p, "20261209-090000-worker")?.cause).toBe("API Error: 402 Insufficient Balance")
+	})
+
+	it("extracts the cause from the first non-heading paragraph, like the daemon", () => {
+		const p = project()
+		// A heading on the first line of the only paragraph block means there is no summary paragraph,
+		// so the daemon falls through to the exit fallback rather than reading the line after the heading.
+		runDir(p, "20261209-100000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "1\n",
+			"report.md": "# Heading\ntext after heading\n",
+		})
+		expect(readRun(p, "20261209-100000-worker")?.cause).toBe("exit 1, ended with no output")
+		// A blank-line-separated paragraph that is not a heading is the summary.
+		runDir(p, "20261209-110000-worker", {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "1\n",
+			"report.md": "# Heading\n\nthe actual summary\n",
+		})
+		expect(readRun(p, "20261209-110000-worker")?.cause).toBe("the actual summary")
 	})
 })
 
@@ -230,6 +448,84 @@ describe("readProjectDetail", () => {
 		expect(detail.mistakesBytes).toBeGreaterThan(0)
 	})
 
+	it("joins learnings and mistakes by slug into lessons, with capped excerpts", () => {
+		const p = project()
+		writeFileSync(join(p.path, ".ana", "learnings.md"), [
+			"# Learnings",
+			"",
+			"## 2026-11-20 — the daemon keeps old code",
+			"**Project:** `/x`",
+			"**Task:** fix it",
+			"",
+			"**[autopilot-restart · project]**: edit then `ana service install`.",
+			"",
+			"## 2026-11-21 — an old label form",
+			"**Project:** `/x`",
+			"**Task:** other",
+			"",
+			"**a plain label**: no slug here.",
+			"",
+		].join("\n"))
+		writeFileSync(join(p.path, ".ana", "mistakes.json"), JSON.stringify({ mistakes: [
+			{ slug: "autopilot-restart", text: "restart after edit", count: 3, last_seen: "2026-11-20" },
+			{ slug: "orphan", text: "no learning yet", count: 1, last_seen: "2026-11-01" },
+		] }))
+		const detail = readProjectDetail(p)
+		expect(detail.lessons.map((l) => l.slug)).toEqual(["autopilot-restart", "orphan", null])
+		const joined = detail.lessons[0]
+		expect(joined).toMatchObject({
+			slug: "autopilot-restart",
+			date: "2026-11-20",
+			title: "the daemon keeps old code",
+			mistakeText: "restart after edit",
+			mistakeCount: 3,
+		})
+		expect(joined?.excerpt).toContain("edit then")
+		expect(joined?.excerpt?.length).toBeLessThanOrEqual(321)
+		expect(detail.lessons[1]).toMatchObject({ slug: "orphan", mistakeText: "no learning yet", body: null })
+		expect(detail.lessons[2]).toMatchObject({ slug: null, title: "an old label form", mistakeCount: null })
+	})
+
+	it("joins every slug in a multi-slug section to its mistake", () => {
+		const p = project()
+		writeFileSync(join(p.path, ".ana", "learnings.md"), [
+			"# Learnings",
+			"",
+			"## 2026-11-22 — two mistakes, one story",
+			"**Project:** `/x`",
+			"",
+			"**[stale-dist · project]**: rebuild dist after merge.",
+			"**[cd-repo]**: cd into the worktree first.",
+			"",
+		].join("\n"))
+		writeFileSync(join(p.path, ".ana", "mistakes.json"), JSON.stringify({ mistakes: [
+			{ slug: "stale-dist", text: "rebuild after merge", count: 5, last_seen: "2026-11-22" },
+			{ slug: "cd-repo", text: "cd into the worktree", count: 2, last_seen: "2026-11-22" },
+		] }))
+		const detail = readProjectDetail(p)
+		const stale = detail.lessons.find((l) => l.slug === "stale-dist")
+		const cd = detail.lessons.find((l) => l.slug === "cd-repo")
+		expect(stale).toMatchObject({ slug: "stale-dist", mistakeText: "rebuild after merge", mistakeCount: 5 })
+		expect(stale?.body).toContain("rebuild dist")
+		expect(cd).toMatchObject({ slug: "cd-repo", mistakeText: "cd into the worktree", mistakeCount: 2 })
+		expect(cd?.body).toContain("rebuild dist")
+		// Neither slug is an orphan: the shared story reaches both rows.
+		expect(detail.lessons.some((l) => l.slug === "stale-dist" && l.body === null)).toBe(false)
+		expect(detail.lessons.some((l) => l.slug === "cd-repo" && l.body === null)).toBe(false)
+	})
+
+	it("keeps the newest lesson when learnings is larger than the old read limit", () => {
+		const p = project()
+		// 205 KB of filler, then the real (newest) lesson at the tail. The old head-truncated read dropped it.
+		writeFileSync(join(p.path, ".ana", "learnings.md"), "x".repeat(205_000) + "\n## 2026-12-09 — newest\n\n**[newest]**: the tail story.\n")
+		writeFileSync(join(p.path, ".ana", "mistakes.json"), JSON.stringify({ mistakes: [
+			{ slug: "newest", text: "the newest rule", count: 1, last_seen: "2026-12-09" },
+		] }))
+		const detail = readProjectDetail(p)
+		const newest = detail.lessons.find((l) => l.slug === "newest")
+		expect(newest?.body).toContain("the tail story")
+	})
+
 	it("indexes closed/ and deferred issues, and reads one issue's body", () => {
 		const p = project()
 		mkdirSync(join(p.path, ".ana", "issues"))
@@ -251,11 +547,47 @@ describe("readProjectDetail", () => {
 		expect(open).toMatchObject({ id: "0001", closed: false, file: "0001-open.md" })
 		expect(open?.body).toContain("Do the thing.")
 		expect(open?.meta.title).toBe("Open")
+		expect(open?.shipMode).toEqual({ effective: "human", source: "project-default" })
 		expect(readIssueDetail(p, "0003")).toMatchObject({ id: "0003", closed: true, file: "closed/0003-shipped.md" })
 		expect(readIssueDetail(p, "0003")?.body).toContain("Done.")
 		expect(readIssueDetail(p, "9999")).toBeNull()
 		expect(readIssueDetail(p, "../x")).toBeNull()
 		expect(readIssueDetail(p, "1")).toBeNull()
+	})
+
+	it("returns dependencies, reverse blocks, parent/children, and effective shipMode for issue detail", () => {
+		const p = project()
+		writeFileSync(join(p.path, ".ana", "settings.json"), JSON.stringify({ version: 1, shipMode: "ship" }))
+		mkdirSync(join(p.path, ".ana", "issues", "closed"), { recursive: true })
+		writeFileSync(join(p.path, ".ana", "issues", "0050-epic.md"), '---\nid: "0050"\ntitle: "Parent"\nstate: split\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0069-base.md"), '---\nid: "0069"\ntitle: "Base"\nstate: ready\nassignee: worker\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0070-next.md"), '---\nid: "0070"\ntitle: "Next"\nstate: ready\nassignee: worker\ndependsOn: "0069"\nparent: "0050"\nshipMode: human\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "closed", "0071-old.md"), '---\nid: "0071"\ntitle: "Old"\nstate: done\ndependsOn: "0069"\n---\n')
+
+		const d70 = readIssueDetail(p, "0070")
+		expect(d70).toMatchObject({
+			project: "proj",
+			id: "0070",
+			blocked: true,
+			shipMode: { effective: "human", source: "item" },
+			parent: { id: "0050", title: "Parent", state: "split", missing: false },
+			dependencies: [
+				{ id: "0069", complete: false, status: "open", title: "Base", state: "ready", assignee: "worker", closed: false },
+			],
+		})
+
+		const d69 = readIssueDetail(p, "0069")
+		expect(d69).toMatchObject({
+			blocked: false,
+			shipMode: { effective: "ship", source: "project" },
+		})
+		expect(d69?.blocks.map((b) => [b.id, b.state, b.closed])).toEqual([
+			["0070", "ready", false],
+			["0071", "done", true],
+		])
+
+		const d50 = readIssueDetail(p, "0050")
+		expect(d50?.children.map((c) => c.id)).toEqual(["0070"])
 	})
 
 	it("reads settings, memory, notes and any other prose file, and caps a long notes directory", () => {
@@ -294,6 +626,216 @@ describe("readProjectDetail", () => {
 	it("tells a rule from the starter's comments and headings", () => {
 		expect(hasRules("# Boundaries\n\n<!-- - not yet -->\n")).toBe(false)
 		expect(hasRules("# Boundaries\n\n- Never push.\n")).toBe(true)
+	})
+
+	it("parses dependsOn lists, enriches dependency and human states, and sorts waits-on-Tiago first", () => {
+		expect(parseIdList(undefined)).toEqual([])
+		expect(parseIdList("0001, 0002")).toEqual(["0001", "0002"])
+		expect(parseIdList('["0233", "0235"]')).toEqual(["0233", "0235"])
+
+		const p = project()
+		mkdirSync(join(p.path, ".ana", "issues", "closed"), { recursive: true })
+		writeFileSync(join(p.path, ".ana", "issues", "closed", "0001-shipped.md"), '---\nid: "0001"\ntitle: "Shipped"\nstate: done\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "closed", "0002-dropped.md"), '---\nid: "0002"\ntitle: "Dropped"\nstate: done\nclosedAs: discarded\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0003-unblocked.md"), '---\nid: "0003"\ntitle: "Unblocked"\nstate: ready\nassignee: worker\nseverity: high\ndependsOn: "0001"\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0004-blocked.md"), '---\nid: "0004"\ntitle: "Blocked"\nstate: ready\nassignee: worker\nseverity: critical\ndependsOn: ["0001", "0002", "0003", "0099"]\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0005-tiago.md"), '---\nid: "0005"\ntitle: "Ask Tiago"\nstate: ready\nassignee: human\nseverity: low\ninbox: ib-1234\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0006-odd.md"), '---\nid: "0006"\ntitle: "Odd backlog"\nstate: backlog\nassignee: human\nseverity: high\n---\n')
+		writeFileSync(join(p.path, ".ana", "issues", "0007-parked.md"), '---\nid: "0007"\ntitle: "Parked"\nstate: ready\nassignee: worker\nseverity: medium\npriority: "1"\ndispatchAfter: "2099-01-01T00:00:00Z"\n---\n')
+
+		const at = new Date("2026-12-09T12:00:00Z")
+		const enriched = enrichIssues("proj", readIssueIndex(p), { at })
+		const byId = new Map(enriched.map((i) => [i.id, i]))
+
+		expect(byId.get("0003")).toMatchObject({
+			blocked: false,
+			dependencies: [{ id: "0001", complete: true, status: "completed", title: "Shipped" }],
+		})
+		expect(byId.get("0004")).toMatchObject({
+			blocked: true,
+			dependencies: [
+				{ id: "0001", complete: true, status: "completed", title: "Shipped" },
+				{ id: "0002", complete: false, status: "discarded", title: "Dropped" },
+				{ id: "0003", complete: false, status: "open", title: "Unblocked" },
+				{ id: "0099", complete: false, status: "missing", title: null },
+			],
+		})
+		expect(byId.get("0005")).toMatchObject({ waitsOnTiago: true, oddAssignee: false, inbox: "ib-1234" })
+		expect(byId.get("0006")).toMatchObject({ waitsOnTiago: false, oddAssignee: true, inbox: null })
+		expect(byId.get("0007")).toMatchObject({ parked: true })
+
+		const openSorted = enriched.filter((i) => !i.closed).sort(compareIssues)
+		expect(openSorted.map((i) => i.id)).toEqual(["0005", "0004", "0003", "0006", "0007"])
+	})
+
+	it("reads agent templates, project template.json origins, and drift.json", () => {
+		const root = mkdtempSync(join(tmpdir(), "ana-tpl-"))
+		const tplDir = join(root, "templates")
+		mkdirSync(join(tplDir, "worker"), { recursive: true })
+		mkdirSync(join(tplDir, "empty"), { recursive: true })
+		writeFileSync(join(tplDir, "worker", "agent.md"), "---\nname: worker\ndescription: Builds things\n---\n\nWork on $project and ${project} ($$).\n")
+
+		const tpls = readTemplates(tplDir)
+		expect(tpls).toHaveLength(1)
+		expect(tpls[0]).toMatchObject({ name: "worker", description: "Builds things" })
+		expect(tpls[0]?.sha256).toMatch(/^[0-9a-f]{64}$/)
+		expect(renderTemplate(tpls[0]!.text, "demo")).toContain("Work on demo and demo ($).")
+
+		const p = project()
+		mkdirSync(join(p.path, ".ana", "agents", "worker"), { recursive: true })
+		writeFileSync(join(p.path, ".ana", "agents", "worker", "agent.md"), "Work on proj.\n")
+		writeFileSync(join(p.path, ".ana", "agents", "worker", "template.json"), JSON.stringify({ template: "worker", sha256: "abc", copied: "2026-12-01" }))
+		mkdirSync(join(p.path, ".ana", "agents", "bare"), { recursive: true })
+		writeFileSync(join(p.path, ".ana", "agents", "bare", "agent.md"), "Bare.\n")
+		mkdirSync(join(p.path, ".ana", "agents", "bad"), { recursive: true })
+		writeFileSync(join(p.path, ".ana", "agents", "bad", "agent.md"), "Bad.\n")
+		writeFileSync(join(p.path, ".ana", "agents", "bad", "template.json"), "{not json")
+
+		expect(readProjectAgentOrigins(p)).toEqual([
+			{ project: "proj", agent: "bad", agentText: "Bad.\n", hasTemplateJson: true, malformed: true, template: null, sha256: null, copied: null },
+			{ project: "proj", agent: "bare", agentText: "Bare.\n", hasTemplateJson: false, malformed: false, template: null, sha256: null, copied: null },
+			{ project: "proj", agent: "worker", agentText: "Work on proj.\n", hasTemplateJson: true, malformed: false, template: "worker", sha256: "abc", copied: "2026-12-01" },
+		])
+
+		const driftPath = join(root, "drift.json")
+		writeFileSync(driftPath, JSON.stringify({
+			checkedAt: "2026-12-10T00:00:00",
+			projects: {
+				proj: {
+					checkedAt: "2026-12-10T00:00:00",
+					agents: [{ agent: "worker", template: "worker", copied: "2026-12-01", sha256: "abc", original: "commit 1234", state: "behind", templateChanged: true, localChanged: false, templateDiff: "+line", localDiff: null, error: null }],
+				},
+				broken: { checkedAt: "2026-12-10T00:00:00", agents: [], error: "drift exited 2" },
+			},
+		}))
+		const drift = readDriftFile(driftPath)
+		expect(drift?.checks).toHaveLength(2)
+		expect(drift?.entries[0]).toMatchObject({ project: "proj", agent: "worker", state: "behind", templateDiff: "+line" })
+	})
+})
+
+describe("readValidateFile", () => {
+	it("parses clean, problem, and failed-check entries, and returns null when missing", () => {
+		const dir = mkdtempSync(join(tmpdir(), "ana-validate-"))
+		const file = join(dir, "validate.json")
+		expect(readValidateFile(file)).toBeNull()
+		writeFileSync(file, JSON.stringify({
+			checkedAt: "2026-12-09T18:55:00",
+			projects: {
+				clean: { project: "clean", root: "/clean", ok: true, problems: [] },
+				broken: {
+					project: "broken",
+					root: "/broken",
+					ok: false,
+					problems: [{ area: "issues", ref: "0082", message: "assignee 'lead' is not an agent here" }],
+				},
+				errored: { project: "errored", root: "/errored", ok: false, problems: [], error: "validate exited 2" },
+			},
+		}))
+		expect(readValidateFile(file)).toEqual([
+			{ project: "clean", root: "/clean", ok: true, problems: [], error: null, checkedAt: "2026-12-09T18:55:00" },
+			{
+				project: "broken",
+				root: "/broken",
+				ok: false,
+				problems: [{ area: "issues", ref: "0082", message: "assignee 'lead' is not an agent here" }],
+				error: null,
+				checkedAt: "2026-12-09T18:55:00",
+			},
+			{ project: "errored", root: "/errored", ok: false, problems: [], error: "validate exited 2", checkedAt: "2026-12-09T18:55:00" },
+		])
+	})
+})
+
+describe("cost estimation from pricing table", () => {
+	it("estimates cost for token-only engines, keeps recorded Claude cost, and leaves unpriced or zero-token runs null", () => {
+		const pricingPath = resolve(import.meta.dirname, "..", "..", "autopilot", "pricing.json")
+		const pricing = readPricing(pricingPath)
+		expect(pricing).not.toBeNull()
+
+		const p = project()
+		// 1. Codex run with tokens and priced model: subtracts cached_input_tokens from input_tokens.
+		runDir(p, "20261210-152100-reviewer", {
+			"meta.json": JSON.stringify({
+				agent: "reviewer",
+				engine: "codex",
+				model: "gpt-6.2-sol",
+				usage: { inputTokens: 883492, cacheCreationTokens: 0, cacheReadTokens: 815104, outputTokens: 3555, costUsd: null, turns: 1 },
+			}),
+			exit_code: "0\n",
+			"report.md": "# Pass\n",
+		})
+		const codexRun = readRun(p, "20261210-152100-reviewer", { pricing })
+		// (883492 - 815104)*2.0/1e6 + 815104*0.1/1e6 + 3555*10.0/1e6 = 0.136776 + 0.0815104 + 0.03555 = 0.2538364
+		expect(codexRun?.meta.usage).toMatchObject({
+			costUsd: 0.253836,
+			costEstimated: true,
+			inputTokens: 883492,
+			cacheReadTokens: 815104,
+			outputTokens: 3555,
+		})
+
+		// 2. Antigravity run: inputTokens does not include cacheReadTokens.
+		runDir(p, "20261210-190605-reviewer", {
+			"meta.json": JSON.stringify({
+				agent: "reviewer",
+				engine: "agy",
+				model: "gemini-4-hydrogen-high",
+				usage: { inputTokens: 251910, cacheCreationTokens: 0, cacheReadTokens: 2018026, outputTokens: 15354, costUsd: null, turns: 1 },
+			}),
+			exit_code: "0\n",
+			"report.md": "# Pass\n",
+		})
+		const agyRun = readRun(p, "20261210-190605-reviewer", { pricing })
+		// 251910*1.5/1e6 + 2018026*0.075/1e6 + 15354*7.5/1e6 = 0.377865 + 0.15135195 + 0.115155 = 0.64437195
+		expect(agyRun?.meta.usage).toMatchObject({
+			costUsd: 0.644372,
+			costEstimated: true,
+		})
+
+		// 3. Claude run with recorded cost keeps its reported cost untouched.
+		runDir(p, "20261210-182236-shipper", {
+			"meta.json": JSON.stringify({
+				agent: "shipper",
+				engine: "claude",
+				model: "claude-opus-5-5",
+				usage: { inputTokens: 56, cacheCreationTokens: 84186, cacheReadTokens: 2424656, outputTokens: 8542, costUsd: 1.33 },
+			}),
+			exit_code: "0\n",
+			"report.md": "# Shipped\n",
+		})
+		const claudeRun = readRun(p, "20261210-182236-shipper", { pricing })
+		expect(claudeRun?.meta.usage?.costUsd).toBe(1.33)
+		expect(claudeRun?.meta.usage?.costEstimated).toBeUndefined()
+
+		// 4. Unpriced model (cursor/auto) leaves costUsd null.
+		runDir(p, "20261203-164121-shipper", {
+			"meta.json": JSON.stringify({
+				agent: "shipper",
+				engine: "cursor",
+				model: "auto",
+				usage: { inputTokens: 77700, cacheCreationTokens: 0, cacheReadTokens: 265856, outputTokens: 4047, costUsd: null },
+			}),
+			exit_code: "0\n",
+			"report.md": "# Done\n",
+		})
+		const autoRun = readRun(p, "20261203-164121-shipper", { pricing })
+		expect(autoRun?.meta.usage?.costUsd).toBeNull()
+		expect(autoRun?.meta.usage?.costEstimated).toBeUndefined()
+
+		// 5. Zero tokens on a priced model leaves costUsd null (no $0.00 estimate).
+		runDir(p, "20261210-150000-worker", {
+			"meta.json": JSON.stringify({
+				agent: "worker",
+				engine: "codex",
+				model: "gpt-6.2-sol",
+				usage: { inputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0, outputTokens: 0, costUsd: null },
+			}),
+			exit_code: "1\n",
+		})
+		const emptyRun = readRun(p, "20261210-150000-worker", { pricing })
+		expect(emptyRun?.meta.usage?.costUsd).toBeNull()
+		expect(emptyRun?.meta.usage?.costEstimated).toBeUndefined()
 	})
 })
 

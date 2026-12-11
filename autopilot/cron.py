@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from itertools import groupby
 
 RANGES = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 6))
 DOW_NAMES = {"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}
@@ -87,9 +88,9 @@ def _field(text: str, field: int) -> set[int]:
     values: set[int] = set()
     for part in text.split(","):
         base, _, step_text = part.partition("/")
-        step = int(step_text) if step_text else 1
-        if step_text and not step_text.isdigit() or step < 1:
+        if step_text and (not step_text.isdigit() or int(step_text) < 1):
             raise CronError(f"bad step in {part!r}")
+        step = int(step_text) if step_text else 1
         if base == "*":
             start, end = low, high
         elif "-" in base:
@@ -102,6 +103,19 @@ def _field(text: str, field: int) -> set[int]:
             raise CronError(f"{part!r} is out of range {low}-{high}")
         values.update(range(start, end + 1, step))
     return values
+
+
+WEEKDAYS = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+MONTHS = ("January", "February", "March", "April", "May", "June",
+          "July", "August", "September", "October", "November", "December")
+
+
+def _describe_values(values: set[int], label=str) -> str:
+    parts = []
+    for _, group in groupby(enumerate(sorted(values)), key=lambda pair: pair[1] - pair[0]):
+        run = [label(value) for _, value in group]
+        parts.extend(run if len(run) < 3 else [f"{run[0]}–{run[-1]}"])
+    return ", ".join(parts)
 
 
 class Cron:
@@ -124,6 +138,57 @@ class Cron:
         if self._dom_any or self._dow_any:
             return dom_ok and dow_ok
         return dom_ok or dow_ok
+
+    def description(self) -> str:
+        fixed_time = len(self.minute) == len(self.hour) == 1
+        if fixed_time:
+            time = f"At {min(self.hour):02d}:{min(self.minute):02d}"
+        elif len(self.minute) == 60:
+            time = "Every minute"
+        else:
+            minutes = _describe_values(self.minute, lambda minute: f":{minute:02d}")
+            time = f"At {minutes} past the hour"
+        if len(self.hour) != 24 and not fixed_time:
+            hours = _describe_values(self.hour, lambda hour: f"{hour:02d}:00")
+            time += f" during the hours starting at {hours}"
+
+        if fixed_time and self._dom_any and len(self.month) == 12:
+            if self._dow_any:
+                return f"Daily {time.lower()}"
+            if self.dow == {1, 2, 3, 4, 5}:
+                return f"Weekdays {time.lower()}"
+            if len(self.dow) == 1:
+                return f"{WEEKDAYS[min(self.dow)]}s {time.lower()}"
+
+        days = []
+        # Cron joins restricted day-of-month and day-of-week fields with OR.
+        if not self._dom_any:
+            unit = "day" if len(self.dom) == 1 else "days"
+            days.append(f"{unit} {_describe_values(self.dom)} of the month")
+        if not self._dow_any:
+            days.append(_describe_values(self.dow, WEEKDAYS.__getitem__))
+        if days:
+            time += " on " + " or ".join(days)
+        if len(self.month) != 12:
+            time += " in " + _describe_values(self.month, lambda month: MONTHS[month - 1])
+        return time
+
+    def next_after(self, now: datetime) -> datetime | None:
+        """Next matching wall-clock minute, including leap day across a skipped century."""
+        day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        times = [(hour, minute) for hour in sorted(self.hour) for minute in sorted(self.minute)]
+        if not times:
+            return None
+        for _ in range(8 * 366 + 1):
+            if day.month in self.month:
+                first = day.replace(hour=times[0][0], minute=times[0][1])
+                if self.matches(first):
+                    for hour, minute in times:
+                        candidate = day.replace(hour=hour, minute=minute)
+                        if candidate > now:
+                            return candidate
+            day += timedelta(days=1)
+        return None
 
     def last_at_or_before(self, now: datetime, floor: datetime) -> datetime | None:
         """Most recent matching minute in (floor, now], or None."""

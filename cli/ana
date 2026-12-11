@@ -2,22 +2,27 @@
 """ana: the command line for an ana project and for the daemon that runs them.
 
   ana issues [--state ready,in-progress] [--tag bug,cli] [--group tag]   this project's issues; open ones unless a state is named
+  ana issues --status [--since 7] [--json]                    read-only counts by who items wait on, plus recent ships
   ana issue new <slug> "<title>" [--state S] [--severity X]   create the next item file, print its path
   ana issue index                                             regenerate .ana/issues/index.md
+  ana issue status [--since 7] [--json]                       same read-only issue status counts and recent ships
   ana issue new … --parent <id> [--assignee worker]           file a part; the parent becomes `split`
   ana issue close <id>                                        close it; a split whose parts are all done closes too
   ana agent templates | ana agent add <name>                  list templates; copy one into this project, off
-  ana agent drift <name> [--project P]                        read-only: template changes since the copy, and local edits
+  ana agent drift [<name> | --all] [--project P] [--json]    read-only: template changes since the copy, and local edits
   ana agent caught-up <name>                                  mark the copy caught up to its current template
   ana agent export <name> --baseline F [--select 1,3]         read-only: list the copy's changes; print chosen ones as a template patch
   ana agent set <name> <key> <value>                          set one frontmatter key on that agent's file
   ana issue take <id>                                         start on a ready item (in-progress, yours)
   ana issue start <id>                                        interactive session: start on any open item now
+  ana issue ready <id> [--assignee worker]                    move a backlog item to ready, waiting for assignee
+  ana issue backlog <id>                                      move a ready (or stale in-progress) item to backlog
   ana issue working <id>                                      record the issue this run is on, without taking it
   ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…]   hand it on; human needs the question's id
   ana issue review <id>                                       send an item you hold to review (assignee reviewer)
   ana issue verdict <id> pass|fail [--approve]                fail: to the worker; pass: waits on Tiago, or approved, to the shipper
   ana issue approve <id>                                      Tiago approves a passed item: ready for the shipper
+  ana issue log <id> "<what happened>" [--as <who>]          append a timed line at the end of the item's ## Log
   ana issue defer <id> --minutes <n>|--after <ISO> --reason <text>  arm a later re-dispatch (soft stop)
   ana issue report-post <id> --commit <sha> [--attach …]      publish the latest ## Work as an inbox info post
   ana project set <key> <value>                               write one value in .ana/settings.json (dotted key)
@@ -26,6 +31,7 @@
   ana mistake add --slug <slug> --text "<sentence>"           count a mistake and append its learning
   ana runs [--poll] [--json]                                  needs a look, running, then the newest finished runs
   ana runs look [project/name | path] [--all]                 mark runs looked at, so they leave needs a look
+  ana runs digest [--project P] [--dry-run] [--json]          post one inbox summary for new needs-a-look runs
   ana run <project> <agent> [--issue ID | --goal TEXT] [--dry-run]  launch now; pin one item or set a goal
   ana status | tick | ask | intensity | scan | service         the daemon's verbs
   ana dispatch test <project> <agent> [--probe --model E/M]    diagnose a launch, or probe via `agt models probe`
@@ -63,6 +69,7 @@ import ana_items  # noqa: E402
 import ana_registry  # noqa: E402
 import ana_report  # noqa: E402
 import ana_rules  # noqa: E402
+import ana_status  # noqa: E402
 import autopilot_core  # noqa: E402
 
 
@@ -100,8 +107,49 @@ def _issue_line(meta: dict) -> str:
     return f"{meta['id']}  {meta['state']}{who}  {meta['title']}"
 
 
+def _inbox_command(explicit: list[str] | None) -> list[str]:
+    inbox = explicit or autopilot_core.load_json(ROOT / "autopilot" / "config.json", {}).get("inbox") or ["agt", "inbox"]
+    if isinstance(inbox, str):
+        return inbox.split()
+    return list(inbox)
+
+
+def _status_paths(given: Path | None) -> tuple[Path, Path]:
+    if given is None:
+        root = project_root()
+        return root, root / ".ana" / "issues"
+    if (given / ".ana").is_dir():
+        return given, given / ".ana" / "issues"
+    if given.name == "issues" and given.parent.name == ".ana":
+        return given.parent.parent, given
+    return given, given
+
+
+def cmd_issue_status(args) -> int:
+    """Print read-only counts of open issues by who they wait on, plus recent ships."""
+    root, folder = _status_paths(args.dir)
+    report = ana_status.collect_status(
+        root,
+        folder,
+        since=args.since,
+        today=args.today,
+        inbox_cmd=_inbox_command(args.inbox),
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(ana_status.format_status(report))
+    return 0
+
+
 def cmd_issues(args) -> int:
     """List this project's issues. With no --state, the open ones (not done)."""
+    if args.status:
+        if args.state or args.tag or args.group is not None:
+            raise ana_items.ItemError("--status cannot be combined with --state, --tag, or --group")
+        return cmd_issue_status(args)
+    if args.since is not None or args.today is not None or args.inbox is not None or args.json:
+        raise ana_items.ItemError("--since, --today, --inbox, and --json on `ana issues` require --status")
     states = [part.strip() for part in _flag_pieces(args.state) if part.strip()]
     unknown = [state for state in states if state not in ana_items.STATES]
     if unknown:
@@ -243,9 +291,27 @@ def cmd_verdict(args) -> int:
     return 0
 
 
+def cmd_ready(args) -> int:
+    meta = ana_items.ready(issues_dir(args.dir), args.id, assignee=args.assignee)
+    print(f"{meta['id']} ready, waiting for {meta['assignee']}")
+    return 0
+
+
+def cmd_backlog(args) -> int:
+    meta = ana_items.backlog(issues_dir(args.dir), args.id)
+    print(f"{meta['id']} moved to backlog")
+    return 0
+
+
 def cmd_approve(args) -> int:
     meta = ana_items.approve(issues_dir(args.dir), args.id)
     print(f"{meta['id']} approved {meta['approved']} by {meta['approvedBy']}; state {meta['state']}, waiting for {meta['assignee']}")
+    return 0
+
+
+def cmd_log(args) -> int:
+    """Append a timed line at the end of the item's ## Log."""
+    print(ana_items.log(issues_dir(args.dir), args.id, _as(args), " ".join(args.text)))
     return 0
 
 
@@ -272,14 +338,12 @@ def cmd_report_post(args) -> int:
     """Publish the item's latest ## Work as a readable inbox info post for the tested commit."""
     folder = issues_dir(args.dir)
     root = folder.parent.parent if folder.name == "issues" else project_root(args.dir)
-    inbox = args.inbox or autopilot_core.load_json(ROOT / "autopilot" / "config.json", {}).get("inbox") or ["agt", "inbox"]
-    if isinstance(inbox, str):
-        inbox = inbox.split()
+    inbox = _inbox_command(args.inbox)
     result = ana_report.publish_completion(
         folder,
         args.id,
         commit=args.commit,
-        inbox=list(inbox),
+        inbox=inbox,
         project=args.project or root.name,
         pr_url=args.pr_url,
         attach=args.attach,
@@ -410,51 +474,160 @@ def _diff(before: str, after: str, before_name: str, after_name: str) -> str:
     return text or "none\n"
 
 
-def cmd_agent_drift(args) -> int:
-    """Read-only: what changed in an agent's template since the project copied it, next to the project's own edits."""
+def _agent_drift_entry(
+    root: Path,
+    agent_name: str,
+    templates: Path,
+    project: str,
+    committed_cache: dict[Path, list[tuple[str, str]]] | None = None,
+) -> dict:
+    """Compute three-way template drift for one installed agent without modifying anything."""
     import hashlib
     from string import Template
 
-    root = project_root(args.dir)
-    folder = root / ".ana" / "agents" / args.name
+    def err_entry(
+        message: str,
+        *,
+        template: str | None = None,
+        copied: str | None = None,
+        sha256: str | None = None,
+    ) -> dict:
+        return {
+            "project": project,
+            "agent": agent_name,
+            "template": template,
+            "copied": copied,
+            "sha256": sha256,
+            "original": None,
+            "state": "unknown",
+            "templateChanged": False,
+            "localChanged": False,
+            "templateDiff": None,
+            "localDiff": None,
+            "error": message,
+        }
+
+    folder = root / ".ana" / "agents" / agent_name
     copy = folder / "agent.md"
     if not copy.is_file():
-        raise ana_items.ItemError(f"{copy} does not exist")
+        return err_entry(f"{copy} does not exist")
     origin_file = folder / "template.json"
     if not origin_file.is_file():
-        raise ana_items.ItemError(
-            f"{args.name} has no template.json, so where its copy started is not recorded (it may predate the templates); "
-            "no baseline is guessed, so no drift is shown")
+        return err_entry(
+            f"{agent_name} has no template.json, so where its copy started is not recorded (it may predate the templates); "
+            "no baseline is guessed, so no drift is shown"
+        )
     try:
         origin = json.loads(origin_file.read_text())
         name, digest = origin["template"], origin["sha256"]
+        if not isinstance(name, str) or not name or not isinstance(digest, str) or not digest:
+            raise ValueError("empty template or sha256")
     except (ValueError, KeyError, TypeError):
-        raise ana_items.ItemError(f"{origin_file} does not name a template and its sha256; no baseline is guessed")
-    templates = args.templates or TEMPLATES
+        return err_entry(f"{origin_file} does not name a template and its sha256; no baseline is guessed")
+    copied = origin.get("copied") if isinstance(origin.get("copied"), str) else None
     source = templates / name / "agent.md"
     original = None
-    for label, text in _template_versions(source):
-        if hashlib.sha256(text.encode()).hexdigest() == digest:
-            original = (label, text)
-            break
+    if source.is_file():
+        current_text = source.read_text()
+        if hashlib.sha256(current_text.encode()).hexdigest() == digest:
+            original = ("the current template", current_text)
     if original is None:
-        raise ana_items.ItemError(
-            f"no version of template {name!r} ({source}, now or in its git history) has the sha256 {digest} that "
-            f"{origin_file} recorded; the original is unknown, so no baseline is guessed and no drift is shown")
+        if committed_cache is not None:
+            history = committed_cache.get(source)
+            if history is None:
+                history = list(_committed_template_versions(source))
+                committed_cache[source] = history
+        else:
+            history = _committed_template_versions(source)
+        for label, text in history:
+            if hashlib.sha256(text.encode()).hexdigest() == digest:
+                original = (label, text)
+                break
     if not source.is_file():
-        raise ana_items.ItemError(f"template {name!r} no longer exists at {source}")
-    project = args.project or root.name
+        return err_entry(f"template {name!r} no longer exists at {source}", template=name, copied=copied, sha256=digest)
+    if original is None:
+        return err_entry(
+            f"no version of template {name!r} ({source}, now or in its git history) has the sha256 {digest} that "
+            f"{origin_file} recorded; the original is unknown, so no baseline is guessed and no drift is shown",
+            template=name,
+            copied=copied,
+            sha256=digest,
+        )
 
     def render(text: str) -> str:
         return Template(text).safe_substitute(project=project)
 
     base = render(original[1])
-    print(f"{args.name}: template {name}, copied {origin.get('copied', 'on an unrecorded date')}; "
-          f"original is {original[0]}, rendered for {project}")
+    template_diff = _diff(base, render(source.read_text()), f"template {name} (original)", f"template {name} (current)")
+    local_diff = _diff(base, copy.read_text(), f"template {name} (original)", f"{agent_name} (project copy)")
+    template_changed = template_diff != "none\n"
+    local_changed = local_diff != "none\n"
+    if template_changed and local_changed:
+        state = "both"
+    elif template_changed:
+        state = "behind"
+    elif local_changed:
+        state = "local"
+    else:
+        state = "current"
+    return {
+        "project": project,
+        "agent": agent_name,
+        "template": name,
+        "copied": copied,
+        "sha256": digest,
+        "original": original[0],
+        "state": state,
+        "templateChanged": template_changed,
+        "localChanged": local_changed,
+        "templateDiff": template_diff if template_changed else None,
+        "localDiff": local_diff if local_changed else None,
+        "error": None,
+    }
+
+
+def cmd_agent_drift(args) -> int:
+    """Read-only: what changed in an agent's template since the project copied it, next to the project's own edits."""
+    if args.all and args.name:
+        raise ana_items.ItemError("pass an agent name or --all, not both")
+    if not args.all and not args.name:
+        raise ana_items.ItemError("name an agent, or pass --all")
+
+    root = project_root(args.dir)
+    templates = args.templates or TEMPLATES
+    project = args.project or root.name
+
+    if args.all:
+        agents_dir = root / ".ana" / "agents"
+        names = []
+        if agents_dir.is_dir():
+            for p in sorted(agents_dir.iterdir()):
+                if p.is_dir() and ((p / "agent.md").is_file() or (p / "template.json").is_file() or (p / f"{p.name}.md").is_file()):
+                    names.append(p.name)
+        cache: dict[Path, list[tuple[str, str]]] = {}
+        entries = [_agent_drift_entry(root, n, templates, project, cache) for n in names]
+        if args.json:
+            print(json.dumps({"project": project, "root": str(root), "agents": entries}, indent=2))
+            return 0
+        for e in entries:
+            if e["error"]:
+                print(f"{e['agent']}: unknown ({e['error']})")
+            else:
+                print(f"{e['agent']}: {e['state']} (template {e['template']}, copied {e['copied'] or 'unrecorded'})")
+        return 0
+
+    entry = _agent_drift_entry(root, args.name, templates, project)
+    if args.json:
+        print(json.dumps(entry, indent=2))
+        return 0
+    if entry["error"]:
+        raise ana_items.ItemError(entry["error"])
+    print(f"{entry['agent']}: template {entry['template']}, copied {entry['copied'] or 'on an unrecorded date'}; "
+          f"original is {entry['original']}, rendered for {project}")
     print("\n== Template changes since the copy (original template -> current template)")
-    print(_diff(base, render(source.read_text()), f"template {name} (original)", f"template {name} (current)"), end="")
+    print(entry["templateDiff"] or "none\n", end="")
     print("\n== Project edits (original template -> project copy)")
-    print(_diff(base, copy.read_text(), f"template {name} (original)", f"{args.name} (project copy)"), end="")
+    print(entry["localDiff"] or "none\n", end="")
     return 0
 
 
@@ -580,6 +753,8 @@ def set_frontmatter(text: str, key: str, value: str) -> str:
 
 
 def cmd_agent_set(args) -> int:
+    if args.key == "enabled" and args.value not in ("true", "false"):
+        raise ana_items.ItemError("enabled must be true or false")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.name):
         raise ana_items.ItemError(f"{args.name!r} is not an agent name")
     path = project_root(args.dir) / ".ana" / "agents" / args.name / "agent.md"
@@ -730,6 +905,8 @@ def format_runs(snapshot: dict) -> str:
             f"  {run['agent']}  {run['project']}  {run['outcome']}  {run.get('trigger') or 'run'}"
             f"  {run.get('started') or ''}–{run.get('ended') or ''}{_issue_suffix(run)}"
         )
+        if run.get("cause"):
+            lines.append(f"    {run['cause']}")
     lines.append("running")
     if not snapshot["running"]:
         lines.append("  none")
@@ -774,6 +951,15 @@ def cmd_runs(args) -> int:
     return 0
 
 
+def cmd_runs_checkout_dirt(args) -> int:
+    matches = autopilot_core.checkout_dirt_runs(project_root(args.dir))
+    if not matches:
+        print("No tracked edits match a recorded worker run.")
+    for path, run in sorted(matches.items()):
+        print(f"{run}  {json.dumps(path)}")
+    return 0
+
+
 def cmd_runs_look(args) -> int:
     """Mark runs as looked at, so they leave 'needs a look' and stay in the history."""
     registry = args.registry or DEFAULT_REGISTRY
@@ -799,6 +985,40 @@ def cmd_runs_look(args) -> int:
     for run_dir in dirs:
         stamp = autopilot_core.mark_looked(run_dir)
         print(f"{run_dir.name} looked {stamp}")
+    return 0
+
+
+def cmd_runs_digest(args) -> int:
+    """Post one inbox summary for undigested runs that currently need a look."""
+    registry = args.registry or DEFAULT_REGISTRY
+    state_path = args.state or DEFAULT_STATE
+    config = autopilot_core.load_json(args.config, {})
+    if args.inbox:
+        config = {**config, "inbox": list(args.inbox)}
+    state = autopilot_core.load_json(state_path, autopilot_core.empty_state())
+    if not isinstance(state, dict):
+        state = autopilot_core.empty_state()
+    result = autopilot_core.digest_needs_a_look(
+        config, state, registry, projects=args.projects or None, dry_run=args.dry_run,
+    )
+    if args.json:
+        print(json.dumps(result))
+        return 1 if result.get("error") else 0
+    if result.get("error"):
+        print(f"ana runs digest: {result['error']}", file=sys.stderr)
+        return 1
+    if result.get("dryRun"):
+        payload = result["entryPayload"]
+        print(payload["title"])
+        print()
+        print(payload["summary"])
+        print()
+        print(payload["detail"].rstrip())
+        return 0
+    if not result.get("posted"):
+        print("nothing new to digest")
+        return 0
+    print(f"digested {result['count']} run(s) -> {result['entry']}")
     return 0
 
 
@@ -965,33 +1185,37 @@ def _id_list(value: str | None) -> list[str]:
     return ana_items.id_list(value)
 
 
-def _validate_settings(root: Path, problems: list) -> None:
+def _validate_settings(root: Path, problems: list) -> dict[str, str] | None:
     path = root / ".ana" / "settings.json"
     if not path.is_file():
-        return
+        return None
     try:
         data = json.loads(path.read_text())
     except ValueError as err:
         problems.append({"area": "settings", "ref": str(path), "message": f"not JSON: {err}"})
-        return
+        return None
     if not isinstance(data, dict):
         problems.append({"area": "settings", "ref": str(path), "message": "not a JSON object"})
-        return
+        return None
+    catalog, label_problems = ana_items.labels_catalog(data)
+    for ref, message in label_problems:
+        problems.append({"area": "settings", "ref": ref, "message": message})
     auto = data.get("autopilot")
     if auto is None:
-        return
+        return catalog
     if not isinstance(auto, dict):
         problems.append({"area": "settings", "ref": "autopilot", "message": "autopilot is not an object"})
-        return
-    if "maxAgents" in auto and not (isinstance(auto["maxAgents"], int) and not isinstance(auto["maxAgents"], bool)
-                                    and auto["maxAgents"] >= 0):
-        problems.append({"area": "settings", "ref": "autopilot.maxAgents",
-                         "message": f"not a non-negative integer: {auto['maxAgents']!r}"})
+        return catalog
+    for key in ("maxAgents", "maxAgentsWhenContended"):
+        if key in auto and not (isinstance(auto[key], int) and not isinstance(auto[key], bool) and auto[key] >= 0):
+            problems.append({"area": "settings", "ref": f"autopilot.{key}",
+                             "message": f"not a non-negative integer: {auto[key]!r}"})
     if "engines" in auto and not (isinstance(auto["engines"], list)
                                   and all(isinstance(e, str) for e in auto["engines"])):
         problems.append({"area": "settings", "ref": "autopilot.engines", "message": "not a list of strings"})
     if "enabled" in auto and not isinstance(auto["enabled"], bool):
         problems.append({"area": "settings", "ref": "autopilot.enabled", "message": f"not a boolean: {auto['enabled']!r}"})
+    return catalog
 
 
 def _validate_agents(root: Path, problems: list) -> set[str]:
@@ -1003,7 +1227,14 @@ def _validate_agents(root: Path, problems: list) -> set[str]:
     return names
 
 
-def _validate_issues(root: Path, agent_names: set[str], problems: list) -> None:
+def _validate_issues(
+    root: Path,
+    agent_names: set[str],
+    problems: list,
+    *,
+    catalog: dict[str, str] | None = None,
+    warnings: list | None = None,
+) -> None:
     issues = root / ".ana" / "issues"
     if not issues.is_dir():
         return
@@ -1023,6 +1254,8 @@ def _validate_issues(root: Path, agent_names: set[str], problems: list) -> None:
         reason = ana_items.invalid_reason(meta)
         if reason:
             problems.append({"area": "issues", "ref": path.name, "message": reason})
+        if warnings is not None:
+            warnings.extend(ana_items.unknown_tag_warnings(meta, catalog, ref=path.name))
         ids.add(meta["id"])
     for item_id, names in ana_items.duplicate_ids(issues).items():
         problems.append({"area": "issues", "ref": item_id, "message": f"duplicate id used by {', '.join(names)}"})
@@ -1085,21 +1318,29 @@ def cmd_validate(args) -> int:
     """Check this project's .ana/ is sound: settings, agents, issues, boundaries, registry."""
     root = args.dir or project_root()
     problems: list[dict] = []
-    _validate_settings(root, problems)
+    warnings: list[dict] = []
+    catalog = _validate_settings(root, problems)
     agent_names = _validate_agents(root, problems)
-    _validate_issues(root, agent_names, problems)
+    _validate_issues(root, agent_names, problems, catalog=catalog, warnings=warnings)
     _validate_boundaries(root, problems)
     _validate_registry(root, args.registry or DEFAULT_REGISTRY, problems)
     if args.json:
-        print(json.dumps({"project": root.name, "root": str(root), "ok": not problems, "problems": problems},
-                         ensure_ascii=False, indent=2))
+        print(json.dumps(
+            {"project": root.name, "root": str(root), "ok": not problems, "problems": problems, "warnings": warnings},
+            ensure_ascii=False, indent=2,
+        ))
     elif not problems:
-        print(f"{root.name}: ok")
+        suffix = f" ({len(warnings)} warning{'s' if len(warnings) != 1 else ''})" if warnings else ""
+        print(f"{root.name}: ok{suffix}")
     else:
         print(f"{root.name}: {len(problems)} problem{'s' if len(problems) != 1 else ''}")
         for p in problems:
             ref = f" ({p['ref']})" if p.get("ref") else ""
             print(f"  {p['area']}: {p['message']}{ref}")
+    if not args.json:
+        for w in warnings:
+            ref = f" ({w['ref']})" if w.get("ref") else ""
+            print(f"  warning: {w['area']}: {w['message']}{ref}")
     return 0 if not problems else 1
 
 
@@ -1110,6 +1351,11 @@ def main() -> int:
     p.add_argument("--state", action="append", help="only these states (repeat, or comma-separated); default is the open ones")
     p.add_argument("--tag", action="append", help="only issues with any of these tags (repeat, or comma-separated)")
     p.add_argument("--group", help="print a heading per tag; the only name is tag")
+    p.add_argument("--status", action="store_true", help="report read-only counts by who open issues wait on, plus recent ships")
+    p.add_argument("--since", default=None, help="with --status: recent ships window in days (e.g. 7, 14d) or YYYY-MM-DD (default: 7)")
+    p.add_argument("--today", help="with --status: override today's date as YYYY-MM-DD")
+    p.add_argument("--inbox", nargs="+", help="with --status: inbox command words (default: autopilot config, else agt inbox)")
+    p.add_argument("--json", action="store_true", help="with --status: print JSON output")
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
     p.set_defaults(handler=cmd_issues)
     issue = sub.add_parser("issue", help="the project's items (.ana/issues)").add_subparsers(dest="action", required=True)
@@ -1131,6 +1377,13 @@ def main() -> int:
     p = issue.add_parser("index", help="regenerate index.md; fails when two files share an id")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_index)
+    p = issue.add_parser("status", help="read-only counts of open issues by who they wait on, plus recent ships")
+    p.add_argument("--since", default=None, help="recent ships window: days (e.g. 7, 14d) or YYYY-MM-DD (default: 7)")
+    p.add_argument("--today", help="override today's date as YYYY-MM-DD")
+    p.add_argument("--inbox", nargs="+", help="inbox command words (default: autopilot config, else agt inbox)")
+    p.add_argument("--json", action="store_true", help="print JSON output")
+    p.add_argument("--dir", type=Path, help="project root or its .ana/issues folder")
+    p.set_defaults(handler=cmd_issue_status)
     p = issue.add_parser("take", help="start on a ready item: in-progress, assigned to you, taken by this run")
     p.add_argument("id")
     p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
@@ -1165,10 +1418,25 @@ def main() -> int:
     p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_verdict)
+    p = issue.add_parser("ready", help="move a backlog item to ready, waiting for assignee (default: worker)")
+    p.add_argument("id")
+    p.add_argument("--assignee", default=ana_items.WORKER, help="who it waits for (default: worker)")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_ready)
+    p = issue.add_parser("backlog", help="move a ready (or stale in-progress) item back to backlog")
+    p.add_argument("id")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_backlog)
     p = issue.add_parser("approve", help="Tiago approves a passed item: approvedBy human, ready for the shipper")
     p.add_argument("id")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_approve)
+    p = issue.add_parser("log", help="append `- YYYY-MM-DD HH:MM — <who> — <what>` at the end of the item's ## Log")
+    p.add_argument("id")
+    p.add_argument("text", nargs="+", help="what happened, one line")
+    p.add_argument("--as", "--by", dest="who", help="who is logging (default: $ANA_AGENT; a session Tiago drives: interactive session)")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_log)
     p = issue.add_parser("defer", help="arm a later re-dispatch: dispatchAfter + attempt count (soft stop)")
     p.add_argument("id")
     p.add_argument("--minutes", type=int, help="defer this many minutes from now")
@@ -1204,7 +1472,9 @@ def main() -> int:
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
     p.set_defaults(handler=cmd_agent_add)
     p = agent.add_parser("drift", help="read-only: template changes since the copy, next to the project's edits")
-    p.add_argument("name")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--all", action="store_true", help="check every installed agent in this project")
+    p.add_argument("--json", action="store_true", help="print JSON output")
     p.add_argument("--project", help="the name the copy was rendered with (default: the project folder's name)")
     p.add_argument("--templates", type=Path, help="the templates folder (default: this repo's)")
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
@@ -1266,12 +1536,25 @@ def main() -> int:
     p.add_argument("--registry", type=Path, help="project registry (default: this repo's)")
     p.add_argument("--state", type=Path, help="daemon state (default: this repo's)")
     p.set_defaults(handler=cmd_runs)
-    look = p.add_subparsers(dest="runs_cmd").add_parser("look", help="mark runs as looked at, so they leave needs a look")
+    runs_sub = p.add_subparsers(dest="runs_cmd")
+    checkout_dirt = runs_sub.add_parser("checkout-dirt", help="match tracked edits to recorded worker runs")
+    checkout_dirt.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
+    checkout_dirt.set_defaults(handler=cmd_runs_checkout_dirt)
+    look = runs_sub.add_parser("look", help="mark runs as looked at, so they leave needs a look")
     look.add_argument("run", nargs="*", help="a run folder, or project/name")
     look.add_argument("--all", action="store_true", help="every run that currently needs a look")
     look.add_argument("--registry", type=Path, help="project registry (default: this repo's)")
     look.add_argument("--state", type=Path, help="daemon state, with --all (default: this repo's)")
     look.set_defaults(handler=cmd_runs_look)
+    digest = runs_sub.add_parser("digest", help="post one inbox summary for new needs-a-look runs")
+    digest.add_argument("--project", action="append", dest="projects", help="only these project names (repeat; default: all)")
+    digest.add_argument("--dry-run", action="store_true", help="print the digest without posting or marking runs digested")
+    digest.add_argument("--json", action="store_true", help="print JSON output")
+    digest.add_argument("--inbox", nargs="+", help="inbox command words (default: autopilot config, else agt inbox)")
+    digest.add_argument("--config", type=Path, default=ROOT / "autopilot" / "config.json")
+    digest.add_argument("--registry", type=Path, help="project registry (default: this repo's)")
+    digest.add_argument("--state", type=Path, help="daemon state (default: this repo's)")
+    digest.set_defaults(handler=cmd_runs_digest)
     p = sub.add_parser("status", help="intensity, running runs, enabled projects and agents")
     add_daemon_paths(p)
     p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_status")
@@ -1331,10 +1614,16 @@ def main() -> int:
     p.add_argument("project")
     add_daemon_paths(p)
     p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_index")
+    p = sub.add_parser("helper", help="serve allowlisted levers on IPv4 loopback")
+    p.add_argument("--port", type=int)
+    add_daemon_paths(p)
+    p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_helper")
+
     p = sub.add_parser("service", help="run the daemon at login (macOS LaunchAgent)")
     p.add_argument("action", choices=["install", "uninstall", "print"])
     p.add_argument("--interval", type=int, default=60)
     add_daemon_paths(p)
+    p.add_argument("--helper", action="store_true", help="manage the companion host lever helper")
     p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_service")
     dispatch = sub.add_parser("dispatch", help="inspect or probe how an agent would be launched").add_subparsers(dest="action", required=True)
     t = dispatch.add_parser("test", help="show the candidates in order and why each is skipped; --probe runs one for real")

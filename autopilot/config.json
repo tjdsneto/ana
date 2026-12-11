@@ -10,7 +10,7 @@
       "maxAgents": 1
     },
     "high": {
-      "maxAgents": 2
+      "maxAgents": 4
     }
   },
   "schedule": [
@@ -63,5 +63,14 @@
     "agt",
     "inbox"
   ],
-  "dispatchLog": "state/dispatch.jsonl"
+  "digest": {
+    "schedule": "0 8,20 * * *",
+    "projects": [
+      "ana"
+    ]
+  },
+  "helperPort": 8802,
+  "dispatchLog": "state/dispatch.jsonl",
+  "driftFile": "state/drift.json",
+  "validateFile": "state/validate.json"
 }

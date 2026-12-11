@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 LABEL = "com.tjdsneto.autopilot"
+HELPER_LABEL = f"{LABEL}.helper"
 HERE = Path(__file__).resolve().parent
 PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 LOG = HERE / "state" / "daemon.log"
@@ -57,7 +58,7 @@ def choose_python(path: str | None = None, check=python_ok) -> str:
                        f"too old: {', '.join(tried) or 'none on PATH'}. Install one with `brew install python`")
 
 
-def plist_data(interval: int, python: str | None = None) -> dict:
+def plist_data(interval: int, python: str | None = None, *, helper: bool = False) -> dict:
     """launchd starts jobs with a minimal PATH, so carry the engine's directory explicitly. The chosen
     Python's folder comes first, so a run's `python3` (and the `#!/usr/bin/env python3` of ana and
     autopilot) resolves to it and not to an older one in /usr/bin."""
@@ -70,9 +71,12 @@ def plist_data(interval: int, python: str | None = None) -> dict:
         if os.sep in found and str(Path(found).parent) not in path:
             path.append(str(Path(found).parent))
     path += [p for p in SYSTEM_PATH if p not in path]
+    label = HELPER_LABEL if helper else LABEL
+    log = HERE / "state" / "helper.log" if helper else LOG
+    command = ["helper"] if helper else ["daemon", "--interval", str(interval)]
     return {
-        "Label": LABEL,
-        "ProgramArguments": [python, str(HERE / "autopilot"), "daemon", "--interval", str(interval)],
+        "Label": label,
+        "ProgramArguments": [python, str(HERE / "autopilot"), *command],
         "RunAtLoad": True,
         "KeepAlive": True,
         "ThrottleInterval": 30,
@@ -81,24 +85,24 @@ def plist_data(interval: int, python: str | None = None) -> dict:
         "ExitTimeOut": 120,
         "WorkingDirectory": str(HERE),
         "EnvironmentVariables": {"PATH": ":".join(path), "HOME": str(Path.home())},
-        "StandardOutPath": str(LOG),
-        "StandardErrorPath": str(LOG),
+        "StandardOutPath": str(log),
+        "StandardErrorPath": str(log),
     }
 
 
 def check_start(data: dict) -> None:
     """Start the daemon's program as launchd would (its interpreter, its PATH) far enough to import
     autopilot_core, so a broken install fails here and not silently overnight."""
-    python, program = data["ProgramArguments"][:2]
+    python, program, command, *_ = data["ProgramArguments"]
     env = {**os.environ, **data["EnvironmentVariables"]}
     try:
-        result = subprocess.run([python, program, "--help"], capture_output=True, text=True, env=env,
+        result = subprocess.run([python, program, command, "--help"], capture_output=True, text=True, env=env,
                                 cwd=data["WorkingDirectory"], timeout=60)
     except (OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError(f"the daemon would not start on {python}: {error}") from error
+        raise RuntimeError(f"the {command} would not start on {python}: {error}") from error
     if result.returncode != 0:
         last = (result.stderr.strip() or result.stdout.strip()).splitlines()[-1:] or ["no output"]
-        raise RuntimeError(f"the daemon would not start on {python}: {last[0]}; the service was left as it was")
+        raise RuntimeError(f"the {command} would not start on {python}: {last[0]}; the service was left as it was")
 
 
 def _launchctl(*args: str) -> subprocess.CompletedProcess[str]:
@@ -109,53 +113,56 @@ def domain() -> str:
     return f"gui/{os.getuid()}"
 
 
-def loaded() -> bool:
-    return _launchctl("print", f"{domain()}/{LABEL}").returncode == 0
+def loaded(label: str = LABEL) -> bool:
+    return _launchctl("print", f"{domain()}/{label}").returncode == 0
 
 
-def bootstrap(attempts: int = 10, pause: float = 1.0) -> subprocess.CompletedProcess[str]:
+def bootstrap(attempts: int = 10, pause: float = 1.0, *, label: str = LABEL, plist: Path = PLIST) -> subprocess.CompletedProcess[str]:
     """launchctl bootout returns before launchd has let the job go, and a bootstrap in that window
     fails with "5: Input/output error", leaving no daemon at all (2026-12-09). Wait for the old job
     to be gone, and retry the bootstrap while it fails."""
     for _ in range(attempts):
-        if not loaded():
+        if not loaded(label):
             break
         time.sleep(pause)
-    result = _launchctl("bootstrap", domain(), str(PLIST))
+    result = _launchctl("bootstrap", domain(), str(plist))
     for _ in range(attempts - 1):
-        if result.returncode == 0 or loaded():
+        if result.returncode == 0 or loaded(label):
             break
         time.sleep(pause)
-        result = _launchctl("bootstrap", domain(), str(PLIST))
+        result = _launchctl("bootstrap", domain(), str(plist))
     return result
 
 
-def install(interval: int) -> str:
+def install(interval: int, *, helper: bool = False) -> str:
     import autopilot_core as core
 
-    if os.sep not in core.resolve_tool("claude"):
+    if not helper and os.sep not in core.resolve_tool("claude"):
         raise RuntimeError("claude is not on PATH; the daemon could not launch agents")
-    data = plist_data(interval)
-    # Before the running service is touched: the daemon must start on this interpreter and PATH.
+    data = plist_data(interval, helper=helper)
     check_start(data)
-    LOG.parent.mkdir(parents=True, exist_ok=True)
-    PLIST.parent.mkdir(parents=True, exist_ok=True)
-    if loaded():
-        _launchctl("bootout", f"{domain()}/{LABEL}")
-    PLIST.write_bytes(plistlib.dumps(data))
-    result = bootstrap()
+    label = data["Label"]
+    plist = PLIST.with_name(f"{label}.plist")
+    log = Path(data["StandardOutPath"])
+    log.parent.mkdir(parents=True, exist_ok=True)
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    if loaded(label):
+        _launchctl("bootout", f"{domain()}/{label}")
+    plist.write_bytes(plistlib.dumps(data))
+    result = bootstrap(label=label, plist=plist)
     if result.returncode != 0:
         raise RuntimeError(f"launchctl bootstrap failed: {result.stderr.strip() or result.stdout.strip()}")
-    return f"installed {PLIST}; log {LOG}"
+    return f"installed {plist}; log {log}"
 
 
-def uninstall() -> str:
-    if loaded():
-        _launchctl("bootout", f"{domain()}/{LABEL}")
-    if PLIST.exists():
-        PLIST.unlink()
-    return f"removed {LABEL}"
+def uninstall(*, helper: bool = False) -> str:
+    label = HELPER_LABEL if helper else LABEL
+    plist = PLIST.with_name(f"{label}.plist")
+    if loaded(label):
+        _launchctl("bootout", f"{domain()}/{label}")
+    plist.unlink(missing_ok=True)
+    return f"removed {label}"
 
 
-def describe() -> str:
-    return plistlib.dumps(plist_data(60)).decode()
+def describe(*, helper: bool = False) -> str:
+    return plistlib.dumps(plist_data(60, helper=helper)).decode()

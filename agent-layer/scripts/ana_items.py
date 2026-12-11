@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
@@ -81,6 +82,54 @@ def tag_list(value: str | None) -> list[str]:
         seen.add(tag)
         found.append(tag)
     return found
+
+
+def labels_catalog(settings: dict) -> tuple[dict[str, str] | None, list[tuple[str, str]]]:
+    """Validate an optional `labels` map (`tag -> description`) in `.ana/settings.json`.
+
+    Returns `(catalog, problems)`. `catalog` is None when `labels` is absent or malformed.
+    """
+    if "labels" not in settings:
+        return None, []
+    raw = settings["labels"]
+    if not isinstance(raw, dict):
+        return None, [("labels", "labels is not an object")]
+    problems: list[tuple[str, str]] = []
+    catalog: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key.strip() or key != key.strip() or "," in key:
+            ref = f"labels.{key}" if isinstance(key, str) and key.strip() else "labels"
+            problems.append((ref, f"label name {key!r} must be non-empty, trimmed, and contain no commas"))
+            continue
+        if not isinstance(value, str) or not value.strip():
+            problems.append((f"labels.{key}", f"label {key!r} description must be a non-empty string"))
+            continue
+        catalog[key] = value
+    if problems:
+        return None, problems
+    return catalog, []
+
+
+def unknown_tag_warnings(
+    meta: dict[str, str],
+    catalog: dict[str, str] | None,
+    *,
+    ref: str | None = None,
+) -> list[dict[str, str]]:
+    """Return validation warnings for any tag on `meta` that is outside `catalog`."""
+    if catalog is None:
+        return []
+    issue_id = meta.get("id") or ref or "?"
+    target_ref = ref or issue_id
+    return [
+        {
+            "area": "issues",
+            "ref": target_ref,
+            "message": f"issue {issue_id} has unknown tag {tag!r} (not in settings.labels)",
+        }
+        for tag in tag_list(meta.get("tags"))
+        if tag not in catalog
+    ]
 
 
 def effective_ship_mode(project_mode: str | None, item_mode: str | None) -> str:
@@ -215,29 +264,39 @@ def id_list(value: str | None) -> list[str]:
     return [part.strip().strip("\"'") for part in raw.split(",") if part.strip().strip("\"'")]
 
 
-def unshipped_dependencies(meta: dict[str, str], by_id: dict[str, dict[str, str]]) -> list[tuple[str, str]]:
-    """The items named in `dependsOn` that have not shipped, each with why: `open` (it may still ship),
-    `missing` (no such item), or how it closed when that was not as completed (it never will). `by_id`
-    holds every item, closed ones included."""
+def unshipped_dependencies(meta: dict[str, str], by_id: dict[str, dict[str, str]], *,
+                           past_review: bool = False) -> list[tuple[str, str]]:
+    """The items named in `dependsOn` that are not complete yet, each with why: `open` (not shipped yet;
+    when `past_review` is False), `unreviewed` (open and not yet `reviewVerdict: pass`; when `past_review`
+    is True), `missing` (no such item), or how it closed when that was not as completed (it never will).
+    `by_id` holds every item, closed ones included."""
     held = []
     for dep in id_list(meta.get("dependsOn")):
         other = by_id.get(dep)
         if other is None:
             held.append((dep, "missing"))
-        elif other.get("state") != "done":
+        elif other.get("state") == "done":
+            if (other.get("closedAs") or "completed") != "completed":
+                held.append((dep, other["closedAs"]))
+        elif past_review:
+            if other.get("reviewVerdict") != "pass":
+                held.append((dep, "unreviewed"))
+        else:
             held.append((dep, "open"))
-        elif (other.get("closedAs") or "completed") != "completed":
-            held.append((dep, other["closedAs"]))
     return held
 
 
 def dependency_reason(item: str, held: list[tuple[str, str]]) -> str:
     """One line for the log or a problem list: what an item waits on, and what will never ship."""
     waits = [dep for dep, why in held if why == "open"]
-    never = [f"{dep} ({'has no file' if why == 'missing' else 'closed as ' + why})" for dep, why in held if why != "open"]
+    unreviewed = [dep for dep, why in held if why == "unreviewed"]
+    never = [f"{dep} ({'has no file' if why == 'missing' else 'closed as ' + why})"
+             for dep, why in held if why not in ("open", "unreviewed")]
     parts = []
     if waits:
         parts.append(f"{item} waits on {', '.join(waits)}")
+    if unreviewed:
+        parts.append(f"{item} waits on {', '.join(unreviewed)} (not yet past review)")
     if never:
         parts.append(f"{item} depends on {', '.join(never)}, which will not ship")
     return "; ".join(parts)
@@ -632,9 +691,64 @@ def find(issues_dir: Path, item_id: str) -> Path:
     return found[0]
 
 
-def update(issues_dir: Path, item_id: str, change) -> dict[str, str]:
+LOG_HEADING = "## Log"
+
+
+def with_log_line(body: str, line: str) -> str:
+    """The body with `line` added as the newest line of `## Log`: after the section's last line, before the
+    next `##` heading. A body with no `## Log` gets one at the end."""
+    lines = body.split("\n")
+    start = next((i for i, text in enumerate(lines) if text.rstrip() == LOG_HEADING), None)
+    if start is None:
+        kept = body.rstrip("\n")
+        return f"{kept}\n\n{LOG_HEADING}\n\n{line}\n"
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+    last = end - 1
+    while last > start and not lines[last].strip():
+        last -= 1
+    lines[last + 1:last + 1] = [line] if last > start else ["", line]
+    if lines[-1] != "":
+        lines.append("")  # the file ends with a newline
+    return "\n".join(lines)
+
+
+def log(issues_dir: Path, item_id: str, by: str, text: str, now: datetime | None = None) -> str:
+    """Append `- YYYY-MM-DD HH:MM — <by> — <text>` (local time, 24-hour) at the end of the item's `## Log`,
+    under the lock, creating the section when it is missing. A closed item (in `closed/`) is found too, so a
+    line written right after `ana issue close` still lands. Returns the line."""
+    by, text = (by or "").strip(), (text or "").strip()
+    if not by:
+        raise ItemError("say who is logging with --as <who>")
+    if not text:
+        raise ItemError("say what happened")
+    if "\n" in text or "\n" in by:
+        raise ItemError("a Log line is one line; leave newlines out")
+    stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M")
+    line = f"- {stamp} — {by} — {text}"
+    with _locked(issues_dir):
+        try:
+            path = find(issues_dir, item_id)
+        except ItemError:
+            closed = sorted((issues_dir / CLOSED_DIR).glob(f"{item_id.zfill(4)}-*.md")) if (issues_dir / CLOSED_DIR).is_dir() else []
+            if len(closed) != 1:
+                raise
+            path = closed[0]
+        meta, body = parse(path.read_text())
+        path.write_text(dump(meta, with_log_line(body, line)))
+    return line
+
+
+def update(
+    issues_dir: Path,
+    item_id: str,
+    change,
+    *,
+    body_change=None,
+    reindex: bool = False,
+) -> dict[str, str]:
     """Apply `change(meta)` to one item under the lock and write it back. `change` edits `meta` in place and
-    may raise ItemError to refuse; a key set to None is removed. Returns the new frontmatter."""
+    may raise ItemError to refuse; a key set to None is removed. Optionally transform the body and regenerate
+    index.md under the same lock. Returns the new frontmatter."""
     with _locked(issues_dir):
         path = find(issues_dir, item_id)
         meta, body = parse(path.read_text())
@@ -643,8 +757,83 @@ def update(issues_dir: Path, item_id: str, change) -> dict[str, str]:
         reason = invalid_reason(meta)
         if reason:
             raise ItemError(f"{path.name}: {reason}")
+        if body_change is not None:
+            body = body_change(body, meta)
         path.write_text(dump(meta, body))
+        if reindex:
+            write_index(issues_dir)
     return meta
+
+
+LOG_HEADING_RE = re.compile(r"^## Log[ \t]*$", re.MULTILINE)
+STALE_TRANSITION_KEYS = (
+    "takenBy",
+    "dispatchAfter",
+    "dispatchAttempts",
+    "dispatchDeferReason",
+    "resumeState",
+)
+
+
+def append_log(body: str, who: str, what: str, today: str | None = None) -> str:
+    """Append `- YYYY-MM-DD — <who> — <what>` to `## Log` (creating it if missing, newest line last)."""
+    today = today or date.today().isoformat()
+    entry = f"- {today} — {who} — {what}"
+    match = LOG_HEADING_RE.search(body or "")
+    if match is None:
+        base = (body or "").rstrip("\n")
+        return (base + f"\n\n## Log\n\n{entry}\n") if base else f"\n## Log\n\n{entry}\n"
+    next_heading = re.search(r"^## ", body[match.end():], re.MULTILINE)
+    if next_heading is None:
+        base = body.rstrip("\n")
+        header_only = body[:match.end()].rstrip("\n")
+        sep = "\n\n" if base == header_only else "\n"
+        return base + sep + entry + "\n"
+    section_end = match.end() + next_heading.start()
+    before = body[:section_end].rstrip("\n")
+    after = body[section_end:].lstrip("\n")
+    header_only = body[:match.end()].rstrip("\n")
+    sep = "\n\n" if before == header_only else "\n"
+    return before + sep + entry + "\n\n" + after
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _live_holder(issues_dir: Path, meta: dict[str, str]) -> str | None:
+    """Why an `in-progress` item is still held by a live run or interactive session, or None when stale."""
+    taken_by = (meta.get("takenBy") or "").strip()
+    if meta.get("assignee") == INTERACTIVE:
+        return f"interactive session ({taken_by})" if taken_by else "interactive session"
+    if not taken_by or "/" in taken_by or "\\" in taken_by or taken_by in (".", ".."):
+        return None
+    run_dir = issues_dir.parent / "runs" / taken_by
+    if not run_dir.is_dir() or (run_dir / "exit_code").is_file():
+        return None
+    meta_path = run_dir / "meta.json"
+    try:
+        run_meta = json.loads(meta_path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(run_meta, dict) or "ended" in run_meta or run_meta.get("exitCode") is not None:
+        return None
+    pid = run_meta.get("pid")
+    if isinstance(pid, bool):
+        return None
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid_int <= 0 or not _pid_alive(pid_int):
+        return None
+    return f"live run {taken_by} (pid {pid_int})"
 
 
 def take(issues_dir: Path, item_id: str, agent: str, run: str) -> dict[str, str]:
@@ -792,9 +981,70 @@ def verdict(issues_dir: Path, item_id: str, by: str, value: str, approve: bool =
     return update(issues_dir, item_id, change)
 
 
+def ready(
+    issues_dir: Path,
+    item_id: str,
+    assignee: str = WORKER,
+    by: str = HUMAN,
+    today: str | None = None,
+) -> dict[str, str]:
+    """Move a `backlog` item to `ready` for `assignee`, clear stale run/defer fields, log, and reindex."""
+    target = (assignee or "").strip()
+    if not target:
+        raise ItemError("ready needs a non-empty assignee")
+    today = today or date.today().isoformat()
+
+    def change(meta: dict) -> None:
+        state = meta.get("state")
+        if state != "backlog":
+            raise ItemError(f"item {meta.get('id')} is {state}, not backlog")
+        meta.update(state="ready", assignee=target, **{key: None for key in STALE_TRANSITION_KEYS})
+
+    return update(
+        issues_dir,
+        item_id,
+        change,
+        body_change=lambda body, _meta: append_log(body, by, f"marked ready (assignee: {target})", today=today),
+        reindex=True,
+    )
+
+
+def backlog(
+    issues_dir: Path,
+    item_id: str,
+    by: str = HUMAN,
+    today: str | None = None,
+) -> dict[str, str]:
+    """Move a `ready` (or stale `in-progress`) item to `backlog`, clear assignment/run fields, log, and reindex."""
+    today = today or date.today().isoformat()
+
+    def change(meta: dict) -> None:
+        state = meta.get("state")
+        if state not in ("ready", "in-progress"):
+            raise ItemError(f"item {meta.get('id')} is {state}, not ready or in-progress")
+        if state == "in-progress":
+            holder = _live_holder(issues_dir, meta)
+            if holder:
+                raise ItemError(f"item {meta.get('id')} is in-progress, held by {holder}")
+        meta.update(
+            state="backlog",
+            assignee=None,
+            handedBy=None,
+            **{key: None for key in STALE_TRANSITION_KEYS},
+        )
+
+    return update(
+        issues_dir,
+        item_id,
+        change,
+        body_change=lambda body, _meta: append_log(body, by, "moved to backlog", today=today),
+        reindex=True,
+    )
+
+
 def approve(issues_dir: Path, item_id: str, by: str = HUMAN, today: str | None = None) -> dict[str, str]:
     """Tiago approves an item that passed review: `approved` today, `approvedBy: human`, ready for the
-    shipper."""
+    shipper, with a Log entry and regenerated index under the lock."""
     today = today or date.today().isoformat()
 
     def change(meta: dict) -> None:
@@ -803,7 +1053,13 @@ def approve(issues_dir: Path, item_id: str, by: str = HUMAN, today: str | None =
             raise ItemError(f"item {meta.get('id')} is {meta.get('state')} for {meta.get('assignee') or 'the worker'} "
                             f"with {verdict_text}; only a passed review waiting for Tiago is approved")
         _to_shipper(meta, by, HUMAN, today)
-    return update(issues_dir, item_id, change)
+    return update(
+        issues_dir,
+        item_id,
+        change,
+        body_change=lambda body, _meta: append_log(body, by, "approved (ready for shipper)", today=today),
+        reindex=True,
+    )
 
 
 def defer(

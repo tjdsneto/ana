@@ -10,6 +10,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -50,7 +51,16 @@ def test_cron() -> None:
     last = weekly.last_at_or_before(at(2, "12:00"), at(-1, "00:00"))
     check(last == at(0, "09:00"), f"last match wrong: {last}")
     check(weekly.last_at_or_before(at(2, "12:00"), at(0, "09:00")) is None, "floor is not exclusive")
-    for bad in ("* * * *", "61 * * * *", "*/0 * * * *", "x * * * *"):
+    descriptions = {
+        "0 12 15 * mon": "At 12:00 on day 15 of the month or Monday",
+        "0 9 29 2 *": "At 09:00 on day 29 of the month in February",
+        "*/20 9-11 * 12 mon,wed": "At :00, :20, :40 past the hour during the hours starting at 09:00–11:00 on Monday, Wednesday in December",
+        "* * * * *": "Every minute",
+    }
+    for expr, expected in descriptions.items():
+        label = Cron(expr).description()
+        check(label == expected, f"wrong description for {expr}: {label}")
+    for bad in ("* * * *", "61 * * * *", "*/0 * * * *", "*/no * * * *", "x * * * *"):
         try:
             Cron(bad)
         except CronError:
@@ -92,6 +102,9 @@ CONFIG = {
         {"days": "*", "from": "03:00", "to": "08:00", "intensity": "off"},
     ],
     "defaultIntensity": "high",
+    # Every engine has budget, so a test never reads the host's real `agt budget`: when Tiago's Claude
+    # window is spent, that answered `unavailable` and due agents waited instead of firing.
+    "budget": [sys.executable, "-c", "print('available')"],
 }
 
 
@@ -146,7 +159,7 @@ def test_tick_schedule_and_capacity() -> None:
             "project-manager": {"triggerSchedule": "0 * * * *"},
             "digest": {"triggerSchedule": "30 7 * * *", "essential": "true"},
             "nightly": {"triggerSchedule": "0 4 * * *"},
-        })
+        }, settings={"enabled": True, "maxAgents": 2})  # room for both held agents; a dry run counts the cap too
         state = core.empty_state()
         first = core.tick(config, state, registry, at(-1, "20:00"), dry_run=True)
         check(set(actions(first).values()) == {"baseline"}, f"first sight did not baseline: {first}")
@@ -169,6 +182,41 @@ def test_tick_schedule_and_capacity() -> None:
         check(len(fires) == 1, f"missed runs did not fire exactly once: {decisions}")
         # The 04:00 run held at 05:00 has no later slot today; it must still fire once.
         check(actions(decisions).get("proj/nightly") == "fire", f"a held run was dropped instead of deferred: {decisions}")
+
+
+def test_agent_schedule_display() -> None:
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        _, registry, config = make_world(tmp, {
+            "daily": {"triggerSchedule": "daily"},
+            "weekly": {"triggerSchedule": "0 20 * * sun"},
+            "paused": {"triggerSchedule": "daily", "enabled": "false"},
+        })
+        state = core.empty_state()
+        config["dispatchLog"] = str(tmp / "dispatch.jsonl")
+        with patch.object(core, "drift_projects"):
+            core.tick(config, state, registry, at(0, "08:30"))
+            schedules = state["agentSchedules"]
+            check(schedules["proj/daily"] == {
+                "raw": "daily", "label": "Daily at 09:00", "nextDue": "2026-11-23T09:00",
+            }, f"wrong next daily schedule: {schedules}")
+            check(schedules["proj/weekly"] == {
+                "raw": "0 20 * * sun", "label": "Sundays at 20:00", "nextDue": "2026-11-29T20:00",
+            }, f"wrong next cron schedule: {schedules}")
+            check(schedules["proj/paused"]["nextDue"] is None, "disabled agent has a next due time")
+            decisions = actions(core.tick(config, state, registry, at(0, "09:05")))
+            check(decisions.get("proj/daily") == "wait" and
+                  state["agentSchedules"]["proj/daily"]["nextDue"] == "2026-11-23T09:00",
+                  f"pending schedule diverged from dispatch decision: {decisions}")
+
+    leap = Cron("0 9 29 2 *")
+    check(leap.next_after(datetime(2096, 2, 29, 9)) == datetime(2104, 2, 29, 9),
+          "next schedule lost a leap-day match across a century")
+    combined = Cron("0 12 15 * mon")
+    check(combined.next_after(datetime(2026, 12, 14, 12)) == datetime(2026, 12, 15, 12),
+          "next schedule did not use cron's day-of-month or weekday rule")
 
 
 def test_project_cap_and_disabled() -> None:
@@ -529,6 +577,102 @@ def test_item_project_cap() -> None:
         check(got.get("proj/c") == "fire", f"held agent did not fire once a slot freed: {got}")
 
 
+def make_projects(tmp: Path, projects: dict[str, tuple[dict, int, bool]], slots: int) -> tuple[Path, dict]:
+    """Projects in registry order, each `name: (autopilot settings, worker-like agents, has a ready item)`."""
+    entries = []
+    for name, (settings, agents, ready) in projects.items():
+        root, _, config = make_world(tmp / name, {
+            f"w{i}": {"triggerAssigned": "true", "takesUnassigned": "true"} for i in range(agents)
+        }, settings={"enabled": True, **settings})
+        if ready:
+            (root / ".ana" / "issues" / "0001-x.md").write_text(
+                core.ana_items.dump({"id": "0001", "title": "x", "state": "ready"}, "\n"))
+        entries.append({"path": str(root), "name": name, "layout": "local", "appliedVersion": 1, "appliedAt": "2026-11-23"})
+    registry = tmp / "registry.json"
+    registry.write_text(json.dumps({"protocolVersion": 1, "projects": entries}))
+    config["presets"] = {**config["presets"], "high": {"maxAgents": slots}}
+    return registry, config
+
+
+def fired_per_project(decisions) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for d in decisions:
+        if d.action == "fire":
+            project = d.agent.partition("/")[0]
+            counts[project] = counts.get(project, 0) + 1
+    return counts
+
+
+def test_fair_slots() -> None:
+    """Slots are shared across projects, not handed out in registry order (0085)."""
+    contended = {"maxAgents": 3, "maxAgentsWhenContended": 2}
+    one = {"maxAgents": 1}
+    with tempfile.TemporaryDirectory() as t:
+        # Four slots, three projects with work: A keeps to its contended cap of 2, B and C get one each.
+        registry, config = make_projects(Path(t), {"a": (contended, 3, True), "b": (one, 2, True), "c": (one, 2, True)}, 4)
+        got = core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True)
+        check(fired_per_project(got) == {"a": 2, "b": 1, "c": 1}, f"slots not shared 2/1/1: {got}")
+        held = {d.agent: d.reason for d in got if d.action == "wait"}
+        # B and C are at their own caps, so nobody else waits: the slot count is what holds A's third.
+        check(held.get("a/w2") == "intensity high has no free agent slot", f"A's third agent: {held}")
+        check(held.get("b/w1") == "project at its cap of 1", f"B's second agent: {held}")
+    with tempfile.TemporaryDirectory() as t:
+        # The same with only A waiting: A may use its full cap of 3.
+        registry, config = make_projects(Path(t), {"a": (contended, 3, True), "b": (one, 2, False), "c": (one, 2, False)}, 4)
+        got = core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True)
+        check(fired_per_project(got) == {"a": 3}, f"an uncontended A did not get 3: {got}")
+    with tempfile.TemporaryDirectory() as t:
+        # A waiting project that holds no slot goes before one that holds two, whatever the registry order.
+        registry, config = make_projects(Path(t), {"a": (contended, 3, True), "b": (one, 2, True), "c": (one, 2, True)}, 4)
+        state = core.empty_state()
+        state["running"] = [{"project": "a", "agent": f"x{i}", "pid": 1, "runDir": t, "essential": False} for i in range(2)]
+        got = core.tick(config, state, registry, at(-1, "21:00"), dry_run=True)
+        check(fired_per_project(got) == {"b": 1, "c": 1}, f"A took a slot while B or C waited: {got}")
+        held = {d.agent: d.reason for d in got if d.action == "wait"}
+        check(held.get("a/w0") == "intensity high has no free agent slot", f"A: {held}")
+    with tempfile.TemporaryDirectory() as t:
+        # Slots run out while B still waits: A's wait names its contended cap, B's the slot count.
+        registry, config = make_projects(Path(t), {"a": (contended, 3, True), "b": ({"maxAgents": 3}, 3, True)}, 3)
+        state = core.empty_state()
+        state["running"] = [{"project": "a", "agent": f"x{i}", "pid": 1, "runDir": t, "essential": False} for i in range(2)]
+        got = core.tick(config, state, registry, at(-1, "21:00"), dry_run=True)
+        check(fired_per_project(got) == {"b": 1}, f"B did not get the free slot: {got}")
+        held = {d.agent: d.reason for d in got if d.action == "wait"}
+        check(held.get("a/w0") == "project at its cap of 2 while other projects wait for a slot", f"A: {held}")
+        check(held.get("b/w1") == "intensity high has no free agent slot", f"B: {held}")
+    with tempfile.TemporaryDirectory() as t:
+        # Two projects both at their contended cap and one slot left: it is not left idle.
+        registry, config = make_projects(Path(t), {"a": (contended, 2, True), "b": (contended, 2, True)}, 5)
+        state = core.empty_state()
+        state["running"] = [{"project": p, "agent": f"x{i}", "pid": 1, "runDir": t, "essential": False}
+                            for p in ("a", "b") for i in range(2)]
+        got = core.tick(config, state, registry, at(-1, "21:00"), dry_run=True)
+        check(sum(fired_per_project(got).values()) == 1, f"the last slot was left idle or overused: {got}")
+    with tempfile.TemporaryDirectory() as t:
+        # One slot: the last project in registry order, which waited longest, goes before one that just ran.
+        registry, config = make_projects(Path(t), {"a": (one, 1, True), "b": (one, 1, True), "c": (one, 1, True)}, 1)
+        state = core.empty_state()
+        state["projectFiredAt"] = {"a": at(-1, "20:59").isoformat(), "b": at(-1, "20:30").isoformat(),
+                                   "c": at(-1, "09:00").isoformat()}
+        got = core.tick(config, state, registry, at(-1, "21:00"), dry_run=True)
+        check(fired_per_project(got) == {"c": 1}, f"the longest-waiting project was not first: {got}")
+        check({d.agent: d.reason for d in got}.get("a/w0") == "intensity high has no free agent slot", f"A: {got}")
+        # No record yet: the time an item agent last fired stands in, so a project that never fired goes first.
+        state["projectFiredAt"] = {}
+        state["lastItemsAt"] = {"a/w0": at(-1, "20:59").isoformat(), "c/w0": at(-1, "20:00").isoformat()}
+        got = core.tick(config, state, registry, at(-1, "21:00"), dry_run=True)
+        check(fired_per_project(got) == {"b": 1}, f"a project that never fired did not go first: {got}")
+        # A real tick records when the project got its slot.
+        got = core.tick(config, state, registry, at(-1, "21:01"))
+        check(state.get("projectFiredAt", {}).get("b") == at(-1, "21:01").isoformat(),
+              f"projectFiredAt not recorded: {state.get('projectFiredAt')}")
+        for _ in range(50):
+            core.reap(state)
+            if not state["running"]:
+                break
+            time.sleep(0.1)
+
+
 def test_busy_claim_retries() -> None:
     """A run whose claim found the checkout busy (dev-env 2 or 3) is retried with a growing wait even though
     its items did not change, without counting as a failure; a run that got its claim clears it."""
@@ -724,11 +868,13 @@ def test_child_repo_links() -> None:
         check((backend / ".agents" / "agents" / "worker" / "agent.md").is_symlink(), "antigravity agent not linked into a nested child repo")
         check((root / "repo" / ".dsh" / "skills" / "worker" / "SKILL.md").is_symlink(), "dsh skill not linked into a child repo")
         check((root / "repo" / ".cursor" / "agents" / "worker.md").is_symlink(), "cursor agent not linked into a child repo")
+        check((root / "repo" / ".claude" / "skills" / "worker" / "SKILL.md").is_symlink(), "slash skill not linked into a child repo")
         check(own.read_text().endswith("the repo's own\n") and not own.is_symlink(), "the child repo's own subagent was replaced")
         check(not (worktree / ".claude").exists() and not (deps / ".claude").exists(), "linked into a worktree or a dependency")
         exclude = (root / "repo" / ".git" / "info" / "exclude").read_text().splitlines()
         check("/.claude/agents/worker.md" in exclude and "/.cursor/agents/worker.md" in exclude
               and "/.agents/agents/worker/agent.md" in exclude
+              and "/.claude/skills/worker/SKILL.md" in exclude
               and "/.dsh/skills/worker/SKILL.md" in exclude, f"child link not kept out of git: {exclude}")
         check(subagents.sync("proj", root) == [f"kept {own} (the repo's own; rename the agent or that subagent)"], "second sync was not a no-op")
         # A deleted agent's links go with it.
@@ -737,7 +883,8 @@ def test_child_repo_links() -> None:
         check(not link.is_symlink() and not (backend / ".codex" / "agents" / "worker.toml").is_symlink()
               and not (backend / ".cursor" / "agents" / "worker.md").exists()
               and not (backend / ".agents" / "agents" / "worker" / "agent.md").exists()
-              and not (root / "repo" / ".dsh" / "skills" / "worker" / "SKILL.md").exists(),
+              and not (root / "repo" / ".dsh" / "skills" / "worker" / "SKILL.md").exists()
+              and not (root / "repo" / ".claude" / "skills" / "worker" / "SKILL.md").exists(),
               "a deleted agent's links were left")
 
 
@@ -1317,6 +1464,117 @@ def test_dispatch_and_reap() -> None:
         check("inboxPost" not in meta, "posted to the inbox without an inbox command configured")
 
 
+def check_worker_main_checkout_dirt(layout: str) -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {}, "shipper": {}})
+        config["inbox"] = ["fake-inbox"]
+        checkout = root
+        if layout != "local":
+            checkout = root / "app"
+            checkout.mkdir()
+        prefix = "" if checkout == root else "app/"
+        if layout == "wrapper-git":
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+        git = ["git", "-C", str(checkout), "-c", "core.hooksPath=/dev/null",
+               "-c", "user.email=ana@example.invalid", "-c", "user.name=Ana Test"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        edited = checkout / "edited file.txt"
+        existing = checkout / "existing.txt"
+        held = checkout / "already-dirty.txt"
+        for file in (edited, existing, held):
+            file.write_text("original\n")
+        subprocess.run([*git, "add", "--", edited.name, existing.name, held.name], check=True)
+        subprocess.run([*git, "commit", "-qm", "fixture", "--no-gpg-sign"], check=True)
+        existing.write_text("pre-existing edit\n")
+        held.write_text("leave this alone\n")
+
+        agent = core.find_agent(registry, "proj", "worker")
+        engine = Path(config["engines"]["claude"][0])
+        start = datetime.now() - timedelta(minutes=1)
+
+        def run_worker(body: str, offset: int, expected_code: str = "0"):
+            engine.write_text(
+                f"#!{sys.executable}\nimport os\nfrom pathlib import Path\n"
+                + f"os.chdir({str(checkout)!r})\n"
+                + body + "\n"
+                + "(Path(os.environ['ANA_RUN_DIR']) / 'report.md').write_text('Worker report.')\n"
+            )
+            state = core.empty_state()
+            run = core.dispatch(config, state, agent, start + timedelta(seconds=offset),
+                                "manual", dry_run=False, items=["0042"])
+            run_dir = Path(run["runDir"])
+            for _ in range(100):
+                exit_file = run_dir / "exit_code"
+                if exit_file.is_file() and exit_file.read_text().strip():
+                    break
+                time.sleep(0.05)
+            check(exit_file.is_file() and exit_file.read_text().strip() == expected_code,
+                  f"fake worker failed: {(run_dir / 'stderr.log').read_text()}")
+            with patch.object(core, "post_entry", return_value="ib-test") as inbox:
+                core.reap(state, config)
+                core.reap({**state, "running": [run]}, config)
+            check(inbox.call_count == 1, f"expected one inbox report, got {inbox.call_args_list}")
+            return run_dir, core.load_json(run_dir / "meta.json", {}), inbox.call_args.args[2]
+
+        unchanged, meta, report = run_worker("Path('untracked.txt').touch()", 0)
+        check("dirtiedMainCheckout" not in meta, f"pre-existing dirt was reported: {meta}")
+        check("finished" in report["title"], f"no-op run flagged: {report}")
+        check(not core.list_runs(registry, core.empty_state())["needsLook"], "no-op run needs a look")
+
+        dirty, meta, report = run_worker(
+            "Path('edited file.txt').write_text('new edit')\n"
+            "Path('existing.txt').write_text('changed an existing edit')", 1,
+        )
+        files = [prefix + edited.name, prefix + existing.name]
+        check(meta.get("dirtiedMainCheckout") == files, f"wrong dirt record: {meta}")
+        check(all(text in report["detail"] for text in [dirty.name, "0042", *files]),
+              f"inbox report lacks run, issue or paths: {report}")
+        needs = core.list_runs(registry, core.empty_state())["needsLook"]
+        check([row["name"] for row in needs] == [dirty.name] and "Main checkout changed" in needs[0]["cause"],
+              f"missing checkout reason: {needs}")
+        check(not core.needs_a_look_undigested(registry, core.empty_state()),
+              "the digest would post the same checkout alert again")
+        check(core.run_cause(dirty) == core.checkout_dirt_reason(files), "wrong failure cause")
+
+        ana = HERE.parent / "cli" / "ana"
+        command = [sys.executable, str(ana), "runs", "checkout-dirt", "--dir", str(root)]
+        matches = subprocess.check_output(command, text=True)
+        check(matches.count(dirty.name) == 2 and all(path in matches for path in files)
+              and held.name not in matches and unchanged.name not in matches, f"wrong shipper matches: {matches}")
+        edited.write_text("a newer edit")
+        matches = subprocess.check_output(command, text=True)
+        check(dirty.name in matches and edited.name not in matches, f"stale shipper match: {matches}")
+        # A failed worker can leave both a staged change and a taken item behind.
+        failed_name = f"{start + timedelta(seconds=2):%Y%m%d-%H%M%S}-worker"
+        issue = root / ".ana" / "issues" / "0042-fixture.md"
+        issue.write_text(core.ana_items.dump({
+            "id": "0042", "title": "Fixture", "state": "in-progress",
+            "assignee": "worker", "takenBy": failed_name,
+        }, "\n# Fixture\n"))
+        _, meta, report = run_worker(
+            "import subprocess\nsubprocess.run(['git', 'add', '--', 'already-dirty.txt'], check=True)\n"
+            "import sys\nprint('engine failure fixture', file=sys.stderr)\nraise SystemExit(1)", 2, "1",
+        )
+        check(meta.get("dirtiedMainCheckout") == [prefix + held.name], f"staged edit missed: {meta}")
+        check("Issues returned to ready: 0042" in report["detail"] and "state: ready" in issue.read_text(),
+              f"item reset missing from checkout report: {report}")
+
+        check("Exit 1, no report.md written." in report["detail"]
+              and "engine failure fixture" in report["detail"],
+              f"engine failure missing from checkout report: {report}")
+
+        shipper = core.find_agent(registry, "proj", "shipper")
+        context = core.run_context(shipper, tmp / "shipper-run")
+        check("ana runs checkout-dirt" in context and "Name each matching worker run" in context,
+              "shipper prompt does not ask for the recorded run")
+
+
+def test_worker_main_checkout_dirt() -> None:
+    for layout in ("local", "wrapper", "wrapper-git"):
+        check_worker_main_checkout_dirt(layout)
+
+
 def test_codex_engine() -> None:
     """A Codex agent is launched with `codex exec`, the OpenAI model, and the preamble on stdin.
 
@@ -1662,6 +1920,43 @@ def test_dispatch_log() -> None:
         check(usage == {"inputTokens": 10, "cacheCreationTokens": 0, "cacheReadTokens": 30, "outputTokens": 20,
                         "costUsd": 1.5, "turns": 3, "durationMs": 900}, f"usage not read: {usage}")
 
+        # Cursor camelCase tokens, agy cache_read_tokens, modelUsage cost fallback, and dsh NDJSON.
+        (run_dir / "output.json").write_text(json.dumps({
+            "type": "result", "duration_ms": 1200,
+            "usage": {"inputTokens": 500, "outputTokens": 40, "cacheReadTokens": 1000, "cacheWriteTokens": 25},
+        }))
+        check(core.run_usage(run_dir) == {
+            "inputTokens": 500, "cacheCreationTokens": 25, "cacheReadTokens": 1000, "outputTokens": 40,
+            "costUsd": None, "turns": None, "durationMs": 1200,
+        }, f"cursor camelCase usage wrong: {core.run_usage(run_dir)}")
+
+        (run_dir / "output.json").write_text(json.dumps({
+            "duration_seconds": 2.5, "num_turns": 1,
+            "usage": {"input_tokens": 100, "output_tokens": 10, "cache_read_tokens": 80},
+        }))
+        check(core.run_usage(run_dir) == {
+            "inputTokens": 100, "cacheCreationTokens": 0, "cacheReadTokens": 80, "outputTokens": 10,
+            "costUsd": None, "turns": 1, "durationMs": 2500,
+        }, f"agy cache_read_tokens usage wrong: {core.run_usage(run_dir)}")
+
+        (run_dir / "output.json").write_text(json.dumps({
+            "total_cost_usd": None,
+            "modelUsage": {"a": {"costUSD": 0.25}, "b": {"costUSD": 0.5}},
+            "usage": {"output_tokens": 5},
+        }))
+        check(core.run_usage(run_dir)["costUsd"] == 0.75, f"modelUsage cost fallback failed: {core.run_usage(run_dir)}")
+
+        (run_dir / "output.json").write_text("\n".join([
+            json.dumps({"type": "session", "sessionId": "s-1"}),
+            json.dumps({"type": "status", "phase": "step_end", "usage": {"inputTokens": 60, "outputTokens": 7, "cacheReadTokens": 40, "cacheWriteTokens": 3}}),
+            json.dumps({"type": "status", "phase": "turn_end"}),
+            json.dumps({"type": "final", "costUsd": 0.02}),
+        ]) + "\n")
+        check(core.run_usage(run_dir) == {
+            "inputTokens": 60, "cacheCreationTokens": 3, "cacheReadTokens": 40, "outputTokens": 7,
+            "costUsd": 0.02, "turns": 1, "durationMs": None,
+        }, f"dsh usage wrong: {core.run_usage(run_dir)}")
+
 
 def finished_run(tmp: Path, name: str, code: str, report: str | None) -> dict:
     run_dir = tmp / "proj" / ".ana" / "runs" / name
@@ -2002,6 +2297,43 @@ def test_agent_drift() -> None:
               and not out.stdout, f"unmatched hash not explained: {out}")
         check(snapshot() == before, "drift wrote a project or template file")
 
+        # --all --json covers every state without guessing baselines.
+        (templates / "reviewer").mkdir(parents=True)
+        rev_text = "---\nenabled: false\n---\n\nReview for $project.\n"
+        (templates / "reviewer" / "agent.md").write_text(rev_text)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "add reviewer"], check=True)
+        (agents_dir / "clean").mkdir()
+        (agents_dir / "clean" / "agent.md").write_text(rev_text.replace("$project", "demo"))
+        (agents_dir / "clean" / "template.json").write_text(json.dumps(
+            {"template": "reviewer", "sha256": hashlib.sha256(rev_text.encode()).hexdigest(), "copied": "2026-12-01"}))
+        (agents_dir / "behind").mkdir()
+        (agents_dir / "behind" / "agent.md").write_text(original.replace("$project", "demo"))
+        (agents_dir / "behind" / "template.json").write_text(json.dumps(
+            {"template": "worker", "sha256": hashlib.sha256(original.encode()).hexdigest(), "copied": "2026-11-27"}))
+        (agents_dir / "edited").mkdir()
+        (agents_dir / "edited" / "agent.md").write_text(rev_text.replace("$project", "demo").replace("Review", "Audit"))
+        (agents_dir / "edited" / "template.json").write_text(json.dumps(
+            {"template": "reviewer", "sha256": hashlib.sha256(rev_text.encode()).hexdigest(), "copied": "2026-12-01"}))
+        before_all = snapshot()
+        all_out = subprocess.run([sys.executable, str(ana), "agent", "drift", "--all", "--json", "--dir", str(root),
+                                  "--project", "demo", "--templates", str(templates)],
+                                 capture_output=True, text=True, timeout=20)
+        check(all_out.returncode == 0, f"drift --all --json failed: {all_out.stderr}")
+        check(snapshot() == before_all, "drift --all --json wrote a project or template file")
+        by_agent = {row["agent"]: row for row in json.loads(all_out.stdout)["agents"]}
+        check(by_agent["clean"]["state"] == "current" and by_agent["clean"]["templateDiff"] is None, f"clean wrong: {by_agent['clean']}")
+        check(by_agent["behind"]["state"] == "behind" and "+Hand it to review." in (by_agent["behind"]["templateDiff"] or ""),
+              f"behind wrong: {by_agent['behind']}")
+        check(by_agent["edited"]["state"] == "local" and "+Audit for demo." in (by_agent["edited"]["localDiff"] or ""),
+              f"local wrong: {by_agent['edited']}")
+        check(by_agent["worker"]["state"] == "both" and by_agent["worker"]["templateChanged"] and by_agent["worker"]["localChanged"],
+              f"both wrong: {by_agent['worker']}")
+        check(by_agent["bare"]["state"] == "unknown" and by_agent["bare"]["template"] is None and "no template.json" in by_agent["bare"]["error"],
+              f"bare wrong: {by_agent['bare']}")
+        check(by_agent["lost"]["state"] == "unknown" and by_agent["lost"]["template"] == "worker" and "0" * 64 in by_agent["lost"]["error"],
+              f"lost wrong: {by_agent['lost']}")
+
 
 def test_agent_caught_up() -> None:
     """`ana agent caught-up` updates template.json to the current committed template's sha256,
@@ -2254,13 +2586,63 @@ def test_subagents() -> None:
         check((wrapper / ".claude" / "agents" / "project-manager.md").is_file() and not (wrapper / ".git").exists(), "wrapper subagent missing")
 
 
+def test_claude_slash_skills() -> None:
+    """0067: sync writes a `.claude/skills/<name>/SKILL.md` slash entry per agent, keeps a project's own skill
+    and its subagent, drops the entry when the agent is gone, and the old-relay cleanup leaves it in place."""
+    with tempfile.TemporaryDirectory() as t:
+        root, registry, _ = make_world(Path(t), {
+            "project-manager": {"description": "Argues a ranked weekly plan", "triggerSchedule": "0 9 * * 1"},
+            "worker": {"_prompt": "You take the next ready item."},
+        })
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        (root / ".ana" / "boundaries.md").write_text("# Boundaries\n\n- Never push.\n")
+        # A hand-written skill with an agent's name, without the marker, is never overwritten.
+        own = root / ".claude" / "skills" / "worker" / "SKILL.md"
+        own.parent.mkdir(parents=True)
+        own.write_text("---\nname: worker\n---\nmine\n")
+
+        subagents.sync("proj", root)
+
+        pm = root / ".claude" / "skills" / "project-manager" / "SKILL.md"
+        meta, body = core.ana_items.parse(pm.read_text())
+        check(meta["name"] == "project-manager" and "Argues a ranked weekly plan" in meta["description"], f"slash frontmatter wrong: {meta}")
+        check("tools:" not in meta and "model:" not in meta, f"slash entry carried a subagent frontmatter field: {meta}")
+        check(subagents.SKILL_MARKER.format(name="project-manager") in pm.read_text(), "slash entry lacks the marker line")
+        check("do the project-manager job" in body and "$ARGUMENTS" in body, "slash entry lacks the agent prompt or the $ARGUMENTS line")
+        check("Never push" not in body and ".claude/rules/ana.md" in body, "slash entry pasted the boundaries")
+        check(own.read_text().endswith("mine\n"), "a hand-written slash skill was touched")
+        check((root / ".claude" / "agents" / "project-manager.md").is_file(), "the subagent disappeared alongside its slash entry")
+
+        # The old-relay cleanup runs on every sync; a later sync must not remove or rewrite the new slash entry,
+        # while a non-symlink old relay directory (without the slash marker) is removed on migration.
+        check(subagents._remove_old_skills(root) == [], "old-relay cleanup removed a generated slash entry")
+        changes = subagents.sync("proj", root)
+        check(changes == [f"kept {own} (not generated; rename the agent or that subagent)"],
+              f"later sync rewrote or removed the slash entry: {changes}")
+        old_dir = root / ".claude" / "skills" / "old-relay"
+        old_dir.mkdir(parents=True)
+        (old_dir / "SKILL.md").write_text(f"---\nname: old-relay\n---\n\n<!-- {subagents.MARKER.format(name='old-relay')} -->\n")
+        removed = subagents._remove_old_skills(root)
+        check(removed == [f"removed {old_dir} (relay skill replaced by a subagent)"],
+              f"non-symlink old relay directory not removed: {removed}")
+        check(not old_dir.exists() and pm.is_file() and own.is_file(),
+              "old-relay cleanup removed the wrong skill directory")
+
+        # Removing an agent removes its slash entry on the next sync.
+        core.agent_file(root, "project-manager").unlink()
+        subagents.sync("proj", root)
+        check(not (root / ".claude" / "skills" / "project-manager").exists(), "slash entry of a deleted agent kept")
+        check(own.is_file(), "hand-written slash skill removed with an agent")
+
+
 def test_subagent_targets_follow_engines() -> None:
     """Only the harnesses an agent names get a project dir; changing fallbacks adds and removes copies."""
     with tempfile.TemporaryDirectory() as t:
         root, registry, _ = make_world(Path(t), {"worker": {"engine": "codex", "model": "gpt-6.2-sol"}})
         subagents.sync("proj", root)
         check((root / ".codex" / "agents" / "worker.toml").is_file(), "codex target missing for a codex-only agent")
-        for unwanted in (root / ".claude" / "agents" / "worker.md", root / ".cursor" / "agents" / "worker.md",
+        for unwanted in (root / ".claude" / "agents" / "worker.md", root / ".claude" / "skills" / "worker",
+                         root / ".cursor" / "agents" / "worker.md",
                          root / ".agents" / "agents" / "worker", root / ".dsh" / "skills" / "worker"):
             check(not unwanted.exists(), f"unused harness target written: {unwanted}")
 
@@ -2270,12 +2652,14 @@ def test_subagent_targets_follow_engines() -> None:
         path.write_text(core.ana_items.dump(meta, body))
         subagents.sync("proj", root)
         check((root / ".claude" / "agents" / "worker.md").is_file(), "claude target missing after adding a claude fallback")
+        check((root / ".claude" / "skills" / "worker" / "SKILL.md").is_file(), "claude slash entry missing after adding a claude fallback")
         check((root / ".codex" / "agents" / "worker.toml").is_file(), "codex target disappeared after adding a claude fallback")
 
         meta.pop("fallbacks", None)
         path.write_text(core.ana_items.dump(meta, body))
         subagents.sync("proj", root)
         check(not (root / ".claude" / "agents" / "worker.md").exists(), "claude target stayed after its fallback was removed")
+        check(not (root / ".claude" / "skills" / "worker").exists(), "claude slash entry stayed after its fallback was removed")
         check((root / ".codex" / "agents" / "worker.toml").is_file(), "codex target was removed with the claude fallback")
 
 
@@ -2965,15 +3349,21 @@ def test_unreadable_item_is_skipped_and_reported() -> None:
 
 
 def test_dependency_gate() -> None:
-    """An agent with waitsForDependencies (the shipper) is not started for an item whose dependsOn has not
-    shipped, and is on the first tick after it has; other agents are not held; a dependency that will never
-    ship is named in the skip reason and by `ana validate`."""
+    """Every item-triggered agent is held on incomplete `dependsOn` items with no agent key needed:
+    non-shippers wait until each dependency has passed review or closed as completed, the shipper waits
+    until each dependency ships, and a discarded/deferred/missing dependency holds for good. Legacy
+    `waitsForDependencies` still parses with no error and is ignored."""
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {
-            "shipper": {"triggerAssigned": "true", "waitsForDependencies": "true"},
-            "worker": {"triggerAssigned": "true"},
+            "shipper": {"triggerAssigned": "true"},
+            "worker": {"triggerAssigned": "true", "waitsForDependencies": "true"},
+            "reviewer": {"triggerAssigned": "true"},
         }, settings={"enabled": True, "maxAgents": 3})
+        budget = tmp / "budget"
+        budget.write_text("#!/bin/sh\necho available\n")
+        budget.chmod(0o755)
+        config["budget"] = [str(budget)]
         issues = root / ".ana" / "issues"
 
         def item(slug: str, **meta) -> Path:
@@ -2984,11 +3374,15 @@ def test_dependency_gate() -> None:
         def decide() -> dict:
             return {d.agent: d for d in core.tick(config, core.empty_state(), registry, at(-1, "21:05"), dry_run=True)}
 
-        check(not core.find_agent(registry, "proj", "shipper").problems, "waitsForDependencies is an unknown agent key")
-        base = item("base", id="0070", state="in-progress", assignee="worker")
+        check(not core.find_agent(registry, "proj", "worker").problems, "retired waitsForDependencies produced a loader problem")
+        check(not core.find_agent(registry, "proj", "shipper").problems, "shipper without waitsForDependencies has a problem")
+
+        # Shipper waits until the dependency ships, even after it passes review (with no key needed).
+        item("base", id="0070", state="ready", assignee="human", reviewVerdict="pass")
         item("top", id="0071", state="ready", assignee="shipper", dependsOn="0070")
         got = decide()
-        check(got["proj/shipper"].action == "skip" and "0071 waits on 0070" in got["proj/shipper"].reason,
+        check(got["proj/shipper"].action == "skip" and "0071 waits on 0070" in got["proj/shipper"].reason
+              and "not yet past review" not in got["proj/shipper"].reason,
               f"the shipper was not held on an unshipped dependency: {got['proj/shipper']}")
         try:
             core.pinned_items(core.find_agent(registry, "proj", "shipper"), "0071")
@@ -2999,24 +3393,47 @@ def test_dependency_gate() -> None:
         core.ana_items.close_item(issues, "0070")
         got = decide()
         check(got["proj/shipper"].action == "fire", f"the shipper did not fire once the dependency shipped: {got['proj/shipper']}")
+        (issues / "0071-top.md").unlink()
 
-        # Not every agent waits: the worker is started for an item on top of an unshipped dependency.
-        item("other-base", id="0080", state="ready", assignee="worker")
+        # Worker and reviewer wait while the dependency is in progress (or failed review), and fire once it passes review.
+        item("other-base", id="0080", state="in-progress", assignee="worker")
         item("other-top", id="0081", state="ready", assignee="worker", dependsOn="0080")
+        item("other-rev", id="0082", state="ready", assignee="reviewer", dependsOn="0080")
         got = decide()
-        check(got["proj/worker"].action == "fire" and "2 ready items" in got["proj/worker"].reason,
-              f"an agent without the flag was held by dependsOn: {got['proj/worker']}")
+        check(got["proj/worker"].action == "skip" and "0081 waits on 0080 (not yet past review)" in got["proj/worker"].reason,
+              f"worker was not held on in-progress dependency: {got['proj/worker']}")
+        check(got["proj/reviewer"].action == "skip" and "0082 waits on 0080 (not yet past review)" in got["proj/reviewer"].reason,
+              f"reviewer was not held on in-progress dependency: {got['proj/reviewer']}")
+        try:
+            core.pinned_items(core.find_agent(registry, "proj", "worker"), "0081")
+            fail("ana run --issue pinned worker item held on unreviewed dependency")
+        except core.AutopilotError as error:
+            check("0081 waits on 0080 (not yet past review)" in str(error), f"worker --issue refusal wrong: {error}")
 
-        # A dependency that will never ship: discarded, or no such item.
-        item("dead", id="0090", state="ready", assignee="worker")
+        # Once 0080 passes review, worker (even if it still has waitsForDependencies) and reviewer are released.
+        item("other-base", id="0080", state="ready", assignee="human", reviewVerdict="pass")
+        got = decide()
+        check(got["proj/worker"].action == "fire", f"worker was still held after dependency passed review: {got['proj/worker']}")
+        check(got["proj/reviewer"].action == "fire", f"reviewer was still held after dependency passed review: {got['proj/reviewer']}")
+        (issues / "0080-other-base.md").unlink()
+        (issues / "0081-other-top.md").unlink()
+        (issues / "0082-other-rev.md").unlink()
+
+        # A dependency that will never complete (discarded, even if once reviewed, or missing) holds for good.
+        item("dead", id="0090", state="ready", assignee="worker", reviewVerdict="pass")
         core.ana_items.close_item(issues, "0090", closed_as="discarded")
         item("on-dead", id="0091", state="ready", assignee="shipper", dependsOn="0090")
         item("on-missing", id="0092", state="ready", assignee="shipper", dependsOn="0099")
+        item("worker-dead", id="0093", state="ready", assignee="worker", dependsOn="0090")
         held = {}
         core.agent_waiting(core.find_agent(registry, "proj", "shipper"), held=held)
         reasons = sorted(held.values())
         check(any("0090 (closed as discarded), which will not ship" in r for r in reasons), f"a discarded dependency is not named: {reasons}")
         check(any("0099 (has no file), which will not ship" in r for r in reasons), f"a missing dependency is not named: {reasons}")
+        worker_held = {}
+        core.agent_waiting(core.find_agent(registry, "proj", "worker"), held=worker_held)
+        check(any("0090 (closed as discarded), which will not ship" in r for r in worker_held.values()),
+              f"worker did not hold on a discarded dependency: {worker_held}")
         out = subprocess.run([sys.executable, str(HERE.parent / "cli" / "ana"), "validate", "--json", "--dir", str(root)],
                              capture_output=True, text=True, timeout=30)
         problems = [p["message"] for p in json.loads(out.stdout)["problems"]]
@@ -3122,6 +3539,156 @@ def test_run_saved_at_launch_and_orphans_adopted() -> None:
             alive.wait()
 
 
+def test_lever_helper() -> None:
+    import http.client
+    import threading
+    from unittest.mock import patch
+
+    import helper
+
+    config = json.loads((HERE / "config.json").read_text())
+    check(config["helperPort"] == helper.DEFAULT_PORT,
+          "the bundled helper port differs from the CLI fallback")
+
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, _ = make_world(tmp, {"worker": {"enabled": "true"}})
+        issue = root / ".ana" / "issues" / "0001-fixture.md"
+        run_name = "20261126-140000-worker"
+        write_run(root, run_name, {"project": "proj", "agent": "worker"}, exit_code="0")
+        looked = root / ".ana" / "runs" / run_name / "looked"
+        agent = core.agent_file(root, "worker")
+        log = tmp / "dispatch.jsonl"
+        (tmp / "config.json").write_text(json.dumps({**CONFIG, "dispatchLog": str(log)}))
+
+        class FixtureServer(helper.LeverServer):
+            peer_override = None
+
+            def get_request(self):
+                request, peer = super().get_request()
+                return request, self.peer_override or peer
+
+        with FixtureServer(0, registry, {"dispatchLog": str(log)}) as server:
+            check(server.server_address[0] == "127.0.0.1", f"helper bound to {server.server_address}")
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+
+            def post(action, **fields):
+                conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+                try:
+                    conn.request("POST", f"/levers/{action}", json.dumps({"project": "proj", **fields}),
+                                 {"Content-Type": "application/json"})
+                    response = conn.getresponse()
+                    return response.status, json.loads(response.read())
+                finally:
+                    conn.close()
+
+            def direct(*args):
+                return subprocess.run([sys.executable, str(helper.CLI), *args], cwd=root, capture_output=True,
+                                      text=True, timeout=10)
+
+            try:
+                for action, meta in (
+                    ("ready", {"state": "backlog"}),
+                    ("backlog", {"state": "ready", "assignee": "worker"}),
+                    ("approve", {"state": "ready", "assignee": "human", "reviewVerdict": "pass"}),
+                ):
+                    initial = core.ana_items.dump({"id": "0001", "title": "Fixture", **meta}, "\n# Fixture\n")
+                    issue.write_text(initial)
+                    expected = direct("issue", action, "0001", "--dir", str(root))
+                    expected_text = issue.read_text()
+                    issue.write_text(initial)
+                    status, actual = post(f"issue.{action}", id="0001")
+                    check(status == 200 and expected.returncode == 0 and actual == {
+                        "stdout": expected.stdout, "stderr": expected.stderr, "exitCode": expected.returncode,
+                    }, f"issue.{action} CLI output differs: {status} {actual} vs {expected}")
+                    check(issue.read_text() == expected_text and "## Log" in expected_text,
+                          f"issue.{action} wrote different item or log content")
+
+                initial = agent.read_text()
+                expected = direct("agent", "set", "worker", "enabled", "false", "--dir", str(root))
+                agent_result = expected
+                expected_text = agent.read_text()
+                agent.write_text(initial)
+                status, actual = post("agent.set", agent="worker", key="enabled", value="false")
+                check(status == 200 and expected.returncode == 0 and actual == {
+                    "stdout": expected.stdout, "stderr": expected.stderr, "exitCode": expected.returncode,
+                } and agent.read_text() == expected_text, f"agent.set differs from CLI: {actual}")
+
+                expected = direct("runs", "look", f"proj/{run_name}", "--registry", str(registry))
+                check(expected.returncode == 0 and looked.is_file(), f"direct runs look failed: {expected}")
+                stamp = looked.read_text().strip()
+                looked.unlink()
+                status, actual = post("runs.look", run=run_name)
+                check(status == 200 and actual["exitCode"] == 0 and actual["stderr"] == expected.stderr,
+                      f"runs.look failed: {actual}")
+                check(actual["stdout"] == expected.stdout.replace(stamp, looked.read_text().strip()),
+                      f"runs.look output disagrees with its marker: {actual}")
+
+                expected = direct("issue", "ready", "9999", "--dir", str(root))
+                status, actual = post("issue.ready", id="9999")
+                check(status == 422 and expected.returncode != 0 and actual == {
+                    "stdout": expected.stdout, "stderr": expected.stderr, "exitCode": expected.returncode,
+                }, f"CLI failure response differs: {actual}")
+
+                for action, fields in (
+                    ("issue.close", {"id": "0001"}),
+                    ("issue.ready", {"project": str(root), "id": "0001"}),
+                    ("runs.look", {"run": "../outside"}),
+                    ("agent.set", {"agent": "worker", "key": "enabled", "value": "true", "args": ["--help"]}),
+                ):
+                    status, actual = post(action, **fields)
+                    check(status == 400 and actual["exitCode"] is None, f"accepted {action}: {actual}")
+                server.peer_override = ("192.0.2.1", 1234)
+                status, actual = post("agent.set", agent="worker", key="enabled", value="true")
+                check(status == 400 and actual.get("error") == "localhost peers only" and agent.read_text() == expected_text,
+                      f"non-local request reached CLI: {status} {actual}")
+
+                server.peer_override = None
+                with patch.dict(server.config, dispatchLog=str(tmp)):
+                    status, actual = post("agent.set", agent="worker", key="enabled", value="true")
+                check(status == 500 and actual["exitCode"] is None and actual.get("auditError")
+                      and agent.read_text() == expected_text, f"unavailable log allowed a mutation: {status} {actual}")
+
+                agent.write_text(initial)
+                with patch.object(core, "log_event", side_effect=OSError("fixture append failed")):
+                    status, actual = post("agent.set", agent="worker", key="enabled", value="false")
+                check(status == 500 and actual == {
+                    "stdout": agent_result.stdout, "stderr": agent_result.stderr, "exitCode": 0,
+                    "auditError": "fixture append failed",
+                } and agent.read_text() == expected_text, f"append failure hid the CLI result: {status} {actual}")
+                status, actual = post("agent.set", agent="worker", key="enabled", value="maybe")
+                check(status == 422 and "enabled must be true or false" in actual["stderr"]
+                      and agent.read_text() == expected_text, f"invalid enabled setting reached disk: {actual}")
+
+                status, actual = post("agent.set", agent="worker", key="enabled", value="true")
+                agent_meta, _ = core.ana_items.parse(agent.read_text())
+                status_cli = direct("status", "--registry", str(registry), "--config", str(tmp / "config.json"),
+                                    "--state", str(tmp / "state.json"))
+                check(status == 200 and agent_meta["enabled"] == "true"
+                      and status_cli.returncode == 0 and "worker:" in status_cli.stdout and "(off:" not in status_cli.stdout,
+                      f"helper enable did not agree with status: {actual}, {status_cli}")
+
+                status, actual = post("project.set", key="autopilot.enabled", value="false")
+                check(status == 200 and core.project_settings(root)["enabled"] is False,
+                      f"project toggle did not write a boolean: {actual}")
+                status, actual = post("project.set", key="shipMode", value="true")
+                check(status == 400 and actual["exitCode"] is None, f"project helper accepted unrelated key: {actual}")
+            finally:
+                server.shutdown()
+                thread.join()
+
+        entries = [json.loads(line) for line in log.read_text().splitlines()]
+        check(len(entries) == 15 and all(event["event"] == "lever" and event.get("ts") for event in entries),
+              f"expected one lever event per POST: {entries}")
+        check([event["exitCode"] for event in entries[:5]] == [0] * 5 and entries[5]["exitCode"] != 0
+              and all(event["exitCode"] is None for event in entries[6:11])
+              and entries[11]["exitCode"] != 0 and [event["exitCode"] for event in entries[12:]] == [0, 0, None], f"incorrect exit codes: {entries}")
+        check(entries[0]["project"] == "proj" and entries[0]["id"] == "0001"
+              and entries[3]["agent"] == "worker" and entries[4]["run"] == run_name,
+              f"missing lever target details: {entries}")
+
+
 def test_service_python() -> None:
     """The login service runs on a Python 3.11+ (tomllib): an older one first on PATH is passed over,
     none at all refuses the install, and the plist's PATH starts at the chosen Python's folder."""
@@ -3167,6 +3734,14 @@ def test_service_python() -> None:
         except RuntimeError as error:
             check("tomllib" in str(error) and "left as it was" in str(error), f"install check error does not say why: {error}")
         service.check_start(service.plist_data(60, python=sys.executable))  # the real daemon starts on this one
+        helper = service.plist_data(60, python=sys.executable, helper=True)
+        daemon = service.plist_data(60, python=sys.executable)
+        check(helper["Label"] != daemon["Label"] and helper["RunAtLoad"] and helper["KeepAlive"],
+              "helper lacks its own persistent login job")
+        check(helper["ProgramArguments"] == [*daemon["ProgramArguments"][:2], "helper"]
+              and helper["EnvironmentVariables"] == daemon["EnvironmentVariables"],
+              "helper doesn't use the daemon's interpreter and PATH")
+        service.check_start(helper)
 
     with tempfile.TemporaryDirectory() as t:
         _, registry, _ = make_world(Path(t), {"worker": {}})
@@ -3179,7 +3754,7 @@ def test_service_python() -> None:
     calls = []
     states = iter([True, True, False])  # still loaded twice after the bootout, then gone
     saved = service._launchctl, service.loaded, service.time.sleep
-    service.loaded = lambda: next(states, False)
+    service.loaded = lambda label: next(states, False)
     service.time.sleep = lambda seconds: None
     attempts = iter([5, 0])
     service._launchctl = lambda *args: (calls.append(args), subprocess.CompletedProcess(args, next(attempts), "", "Bootstrap failed: 5: Input/output error"))[1]
@@ -3690,6 +4265,8 @@ def test_validate_command() -> None:
         bad = root / ".ana" / "agents" / "ghost2" / "agent.md"
         bad.parent.mkdir(parents=True, exist_ok=True)
         bad.write_text("---\nname: ghost2\nbogusKey: x\n---\n\n")
+        (root / ".ana" / "settings.json").write_text(json.dumps(
+            {"version": 1, "autopilot": {"enabled": True, "maxAgents": 3, "maxAgentsWhenContended": -1}}))
         out = subprocess.run([sys.executable, str(cli), "validate", "--dir", str(root),
                               "--registry", str(registry), "--json"], capture_output=True, text=True, timeout=20)
         check(out.returncode == 1, f"broken validate did not exit 1: {out.stdout}{out.stderr}")
@@ -3698,6 +4275,311 @@ def test_validate_command() -> None:
         check(any("notastate" in m for m in messages), f"bad state not reported: {messages}")
         check(any("ghost" in m for m in messages), f"dangling assignee not reported: {messages}")
         check(any("bogusKey" in m for m in messages), f"unknown agent key not reported: {messages}")
+        refs = [p.get("ref") for p in data["problems"]]
+        check("autopilot.maxAgentsWhenContended" in refs, f"a bad maxAgentsWhenContended not reported: {refs}")
+        check("autopilot.maxAgents" not in refs, f"a good maxAgents reported: {refs}")
+
+
+def test_digest_needs_a_look_idempotency_and_retry() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {}})
+        other = tmp / "other"
+        (other / ".ana" / "runs").mkdir(parents=True)
+        (other / ".ana" / "settings.json").write_text(json.dumps({"version": 1, "autopilot": {"enabled": True}}))
+        reg_data = json.loads(registry.read_text())
+        reg_data["projects"].append({
+            "path": str(other), "name": "other", "layout": "local", "appliedVersion": 1, "appliedAt": "2026-11-23",
+        })
+        registry.write_text(json.dumps(reg_data))
+
+        when = datetime(2026, 12, 9, 20, 0, 0)
+        # 1. Failed run with stderr cause and taken issue
+        r1 = write_run(root, "20261209-140000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-12-09T14:00:00",
+            "ended": "2026-12-09T14:03:00", "items": ["0012"], "taken": ["0012"],
+        }, exit_code="1")
+        (r1 / "stderr.log").write_text("line 1\nAPI key missing in .env\n")
+        # 2. Lost run with output.json result and handed (not taken) issue
+        r2 = write_run(root, "20261209-150000-reviewer", {
+            "project": "proj", "agent": "reviewer", "started": "2026-12-09T15:00:00",
+            "ended": "2026-12-09T15:02:00", "items": ["0015"],
+        })
+        (r2 / "output.json").write_text(json.dumps({"result": "process terminated by signal"}))
+        # 3. Looked failed run -> must be excluded
+        r_looked = write_run(root, "20261209-130000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-12-09T13:00:00",
+            "ended": "2026-12-09T13:01:00",
+        }, exit_code="1")
+        core.mark_looked(r_looked, when)
+        # 4. Clean finished run -> must be excluded
+        write_run(root, "20261209-120000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-12-09T12:00:00",
+            "ended": "2026-12-09T12:05:00",
+        }, exit_code="0", report="done\n")
+        # 5. Stale failed run (> 1 day) -> must be excluded
+        write_run(root, "20261208-100000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-12-08T10:00:00",
+            "ended": "2026-12-08T10:02:00",
+        }, exit_code="1")
+        # 6. Other project failed run -> excluded when projects=["proj"]
+        r_other = write_run(other, "20261209-160000-shipper", {
+            "project": "other", "agent": "shipper", "started": "2026-12-09T16:00:00",
+            "ended": "2026-12-09T16:01:00",
+        }, exit_code="2")
+        (r_other / "stderr.log").write_text("merge failed\n")
+
+        inbox_log = tmp / "inbox.log"
+        fail_flag = tmp / "fail_inbox"
+        fail_flag.write_text("1")
+        inbox = tmp / "fake-inbox"
+        inbox.write_text(f"""#!{sys.executable}
+import json, pathlib, sys
+if pathlib.Path({str(fail_flag)!r}).exists():
+    sys.stderr.write("inbox unreachable\\n")
+    sys.exit(1)
+data = json.loads(sys.stdin.read())
+log = pathlib.Path({str(inbox_log)!r})
+n = len(log.read_text().splitlines()) + 1 if log.exists() else 1
+open(log, "a").write(json.dumps(data) + "\\n")
+print(json.dumps({{"entry": f"ib-dig-{{n}}"}}))
+""")
+        inbox.chmod(0o755)
+        cfg = {**config, "inbox": [str(inbox)]}
+        state = core.empty_state()
+
+        # Pass 1: failed inbox post is retryable and marks nothing digested.
+        first = core.digest_needs_a_look(cfg, state, registry, when, projects=["proj"])
+        check(not first["posted"] and "error" in first, f"failed post did not return error: {first}")
+        check(not (r1 / core.DIGESTED_FILE).exists() and not (r2 / core.DIGESTED_FILE).exists(),
+              "failed post marked runs digested")
+        check(not inbox_log.exists(), "failed post wrote to inbox log")
+
+        # Pass 2: inbox recovers; both proj runs are summarized in one post, looked stays unset.
+        fail_flag.unlink()
+        second = core.digest_needs_a_look(cfg, state, registry, when, projects=["proj"])
+        check(second.get("posted") is True and second.get("entry") == "ib-dig-1" and second.get("count") == 2,
+              f"second pass did not post both runs: {second}")
+        posts = [json.loads(line) for line in inbox_log.read_text().splitlines()]
+        check(len(posts) == 1, f"expected 1 post, got {len(posts)}")
+        post = posts[0]
+        check("proj/worker" in post["summary"] and "issue 0012" in post["summary"]
+              and "API key missing in .env" in post["summary"], f"missing r1 details: {post['summary']}")
+        check("proj/reviewer" in post["summary"] and "0015" in post["summary"]
+              and "process terminated by signal" in post["summary"], f"missing r2 details: {post['summary']}")
+        check("20261209-130000-worker" not in post["detail"] and "20261208-100000-worker" not in post["detail"]
+              and "other/shipper" not in post["detail"], f"unexpected run in detail: {post['detail']}")
+        check(not (r1 / "looked").exists() and not (r2 / "looked").exists(),
+              "digest marked runs looked instead of preserving manual looked status")
+        check([r["name"] for r in core.list_runs(registry, state, now=when)["needsLook"]]
+              == ["20261209-160000-shipper", "20261209-150000-reviewer", "20261209-140000-worker"],
+              "digested runs disappeared from needsLook")
+
+        # Pass 3: unchanged pile posts nothing.
+        third = core.digest_needs_a_look(cfg, state, registry, when, projects=["proj"])
+        check(third.get("posted") is False and third.get("reason") == "nothing new",
+              f"unchanged pile posted again: {third}")
+        check(len(inbox_log.read_text().splitlines()) == 1, "unchanged pile created a duplicate post")
+
+        # Pass 4: a new failed run appears once, without repeating r1/r2.
+        r3 = write_run(root, "20261209-170000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-12-09T17:00:00",
+            "ended": "2026-12-09T17:04:00", "taken": ["0019"],
+        }, exit_code="1")
+        fourth = core.digest_needs_a_look(cfg, state, registry, when, projects=["proj"])
+        check(fourth.get("posted") is True and fourth.get("entry") == "ib-dig-2" and fourth.get("count") == 1,
+              f"new run pass wrong: {fourth}")
+        posts = [json.loads(line) for line in inbox_log.read_text().splitlines()]
+        check(len(posts) == 2 and "0019" in posts[1]["summary"] and "0012" not in posts[1]["detail"],
+              f"new post repeated old runs or omitted 0019: {posts[1]}")
+        check(core.read_digested(r3)["entry"] == "ib-dig-2", "new run missing digested receipt")
+
+
+def test_scheduled_digest_and_cli() -> None:
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {}})
+        inbox_log = tmp / "inbox.log"
+        fail_flag = tmp / "fail_inbox"
+        inbox = tmp / "fake-inbox"
+        inbox.write_text(f"""#!{sys.executable}
+import json, pathlib, sys
+if pathlib.Path({str(fail_flag)!r}).exists():
+    sys.exit(1)
+data = json.loads(sys.stdin.read())
+open({str(inbox_log)!r}, "a").write(json.dumps(data) + "\\n")
+print(json.dumps({{"entry": "ib-sched"}}))
+""")
+        inbox.chmod(0o755)
+        cfg = {**config, "inbox": [str(inbox)], "digest": {"schedule": "0 8,20 * * *", "projects": ["proj"]}}
+        state = core.empty_state()
+
+        write_run(root, "20261209-073000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-12-09T07:30:00",
+            "ended": "2026-12-09T07:32:00", "taken": ["0021"],
+        }, exit_code="1")
+
+        # First tick baselines the digest clock.
+        core.tick(cfg, state, registry, datetime(2026, 12, 9, 7, 45, 0))
+        check(state.get("lastDigest") == "2026-12-09T07:45:00" and not inbox_log.exists(),
+              f"first tick did not baseline digest: {state}")
+
+        # Dry run at 08:05 does not post or mutate state.
+        core.tick(cfg, state, registry, datetime(2026, 12, 9, 8, 5, 0), dry_run=True)
+        check(not inbox_log.exists() and state.get("lastDigest") == "2026-12-09T07:45:00",
+              "dry-run tick mutated digest state or posted")
+
+        # Failed scheduled post sets 15m retry and leaves lastDigest behind.
+        fail_flag.write_text("1")
+        core.tick(cfg, state, registry, datetime(2026, 12, 9, 8, 5, 0))
+        check(state.get("digestRetryAt") == "2026-12-09T08:20:00" and state.get("lastDigest") == "2026-12-09T07:45:00",
+              f"failed scheduled digest did not set retry backoff: {state}")
+
+        # Before retryAt, tick waits; at retryAt with recovered inbox, it posts once.
+        fail_flag.unlink()
+        core.tick(cfg, state, registry, datetime(2026, 12, 9, 8, 10, 0))
+        check(not inbox_log.exists(), "scheduled digest ignored retry backoff")
+        core.tick(cfg, state, registry, datetime(2026, 12, 9, 8, 20, 0))
+        check(len(inbox_log.read_text().splitlines()) == 1 and "digestRetryAt" not in state,
+              f"scheduled retry did not succeed cleanly: {state}")
+
+        # Next cron window (20:05) with unchanged pile adds no duplicate post.
+        core.tick(cfg, state, registry, datetime(2026, 12, 9, 20, 5, 0))
+        check(len(inbox_log.read_text().splitlines()) == 1, "20:05 cron duplicated an already-digested run")
+
+        # CLI dry-run + live run on a fresh failed run (started in the past 24h relative to wall clock).
+        recent = (datetime.now() - timedelta(minutes=30)).replace(microsecond=0)
+        write_run(root, f"{recent:%Y%m%d-%H%M%S}-worker", {
+            "project": "proj", "agent": "worker", "started": recent.isoformat(),
+            "ended": (recent + timedelta(minutes=1)).isoformat(), "taken": ["0022"],
+        }, exit_code="1")
+        cfg_file = tmp / "config.json"
+        cfg_file.write_text(json.dumps(cfg))
+        state_file = tmp / "state.json"
+        state_file.write_text(json.dumps(state))
+        dry = subprocess.run([
+            sys.executable, str(cli), "runs", "digest", "--dry-run", "--json",
+            "--config", str(cfg_file), "--registry", str(registry), "--state", str(state_file),
+        ], capture_output=True, text=True, timeout=20)
+        check(dry.returncode == 0 and json.loads(dry.stdout)["dryRun"] is True
+              and json.loads(dry.stdout)["count"] == 1, f"CLI dry-run failed: {dry.stdout}{dry.stderr}")
+        live = subprocess.run([
+            sys.executable, str(cli), "runs", "digest", "--json",
+            "--config", str(cfg_file), "--registry", str(registry), "--state", str(state_file),
+        ], capture_output=True, text=True, timeout=20)
+        check(live.returncode == 0 and json.loads(live.stdout)["posted"] is True,
+              f"CLI digest failed: {live.stdout}{live.stderr}")
+        again = subprocess.run([
+            sys.executable, str(cli), "runs", "digest", "--json",
+            "--config", str(cfg_file), "--registry", str(registry), "--state", str(state_file),
+        ], capture_output=True, text=True, timeout=20)
+        check(again.returncode == 0 and json.loads(again.stdout)["posted"] is False,
+              f"CLI second digest posted duplicate: {again.stdout}{again.stderr}")
+
+
+def test_drift_on_tick() -> None:
+    import hashlib
+
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        templates = tmp / "templates"
+        (templates / "worker").mkdir(parents=True)
+        git = ["git", "-C", str(templates), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        v1 = "---\nenabled: false\n---\n\nWork on $project.\n"
+        (templates / "worker" / "agent.md").write_text(v1)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "v1"], check=True)
+        v2 = "---\nenabled: false\n---\n\nWork on $project.\nTest it.\n"
+        (templates / "worker" / "agent.md").write_text(v2)
+        subprocess.run([*git, "commit", "-q", "-am", "v2"], check=True)
+
+        proj_root, _, base_cfg = make_world(tmp / "demo", {"worker": {"triggerAssigned": "true"}}, settings={"enabled": False})
+        (proj_root / ".ana" / "agents" / "worker" / "agent.md").write_text(v1.replace("$project", proj_root.name))
+        (proj_root / ".ana" / "agents" / "worker" / "template.json").write_text(json.dumps(
+            {"template": "worker", "sha256": hashlib.sha256(v1.encode()).hexdigest(), "copied": "2026-12-01"}))
+
+        registry = tmp / "registry.json"
+        registry.write_text(json.dumps({
+            "protocolVersion": 1,
+            "projects": [{"path": str(proj_root), "name": "demo", "layout": "local", "appliedVersion": 1, "appliedAt": "2026-12-09"}],
+        }))
+        drift_file = tmp / "drift.json"
+        config = {**base_cfg, "driftFile": str(drift_file), "templatesDir": str(templates)}
+        now = at(0, "10:00")
+
+        core.tick(config, core.empty_state(), registry, now, dry_run=True)
+        check(not drift_file.exists(), "dry-run tick wrote drift.json")
+
+        core.tick(config, core.empty_state(), registry, now)
+        check(drift_file.exists(), "tick did not write drift.json")
+        data = json.loads(drift_file.read_text())
+        check(data["checkedAt"] == now.isoformat(timespec="seconds"), f"wrong checkedAt: {data}")
+        entry = data["projects"]["demo"]
+        check(len(entry["agents"]) == 1 and entry["agents"][0]["state"] == "behind", f"unexpected drift: {entry}")
+        check("+Test it." in (entry["agents"][0]["templateDiff"] or ""), f"missing templateDiff: {entry}")
+
+        broken_cmd = tmp / "broken-drift"
+        broken_cmd.write_text(f"#!{sys.executable}\nimport sys\nprint('boom', file=sys.stderr)\nsys.exit(2)\n")
+        broken_cmd.chmod(0o755)
+        core.tick({**config, "driftCmd": [str(broken_cmd)]}, core.empty_state(), registry, now)
+        failed = json.loads(drift_file.read_text())["projects"]["demo"]
+        check(failed["agents"] == [] and "boom" in failed.get("error", ""), f"failed drift not recorded: {failed}")
+
+
+def test_validate_on_tick() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        bad_root, _, base_cfg = make_world(tmp / "bad", {"worker": {"triggerAssigned": "true", "takesUnassigned": "true"}})
+        core.ana_rules.ensure_boundaries(bad_root)
+        core.ana_rules.ensure(bad_root)
+        (bad_root / ".ana" / "issues" / "0082-bad.md").write_text(
+            '---\nid: "0082"\ntitle: bad assignee\nstate: ready\nassignee: lead\n---\nbody\n'
+        )
+        # Second project is disabled in autopilot, yet still validated on tick.
+        clean_root, _, _ = make_world(tmp / "clean", {"worker": {"triggerAssigned": "true"}}, settings={"enabled": False})
+        core.ana_rules.ensure_boundaries(clean_root)
+        core.ana_rules.ensure(clean_root)
+
+        registry = tmp / "registry.json"
+        registry.write_text(json.dumps({
+            "protocolVersion": 1,
+            "projects": [
+                {"path": str(bad_root), "name": "agent-tools", "layout": "local", "appliedVersion": 1, "appliedAt": "2026-12-09"},
+                {"path": str(clean_root), "name": "clean-proj", "layout": "local", "appliedVersion": 1, "appliedAt": "2026-12-09"},
+            ],
+        }))
+        validate_file = tmp / "validate.json"
+        config = {**base_cfg, "validateFile": str(validate_file)}
+        now = at(0, "10:00")
+
+        core.tick(config, core.empty_state(), registry, now, dry_run=True)
+        check(not validate_file.exists(), "dry-run tick wrote validate.json")
+
+        core.tick(config, core.empty_state(), registry, now)
+        check(validate_file.exists(), "tick did not write validate.json")
+        data = json.loads(validate_file.read_text())
+        check(data["checkedAt"] == now.isoformat(timespec="seconds"), f"wrong checkedAt: {data}")
+        projects = data["projects"]
+        check(set(projects.keys()) == {"agent-tools", "clean-proj"}, f"missing projects: {projects}")
+
+        bad = projects["agent-tools"]
+        check(bad["ok"] is False and bad["checkedAt"] == now.isoformat(timespec="seconds"), f"bad entry wrong: {bad}")
+        check(any(p["area"] == "issues" and p["ref"] == "0082" and "lead" in p["message"] for p in bad["problems"]),
+              f"bad assignee problem missing: {bad['problems']}")
+
+        clean = projects["clean-proj"]
+        check(clean["ok"] is True and clean["problems"] == [] and "error" not in clean, f"clean entry wrong: {clean}")
+
+        # A failing validate command records an error instead of "no problems".
+        broken_cmd = tmp / "broken-validate"
+        broken_cmd.write_text(f"#!{sys.executable}\nimport sys\nprint('boom', file=sys.stderr)\nsys.exit(2)\n")
+        broken_cmd.chmod(0o755)
+        core.tick({**config, "validateCmd": [str(broken_cmd)]}, core.empty_state(), registry, now)
+        failed = json.loads(validate_file.read_text())["projects"]["clean-proj"]
+        check(failed["ok"] is False and failed["problems"] == [] and "boom" in failed.get("error", ""),
+              f"failed validate not recorded as error: {failed}")
 
 
 def main() -> None:
@@ -3705,6 +4587,7 @@ def main() -> None:
     test_trigger_schedule_aliases_load()
     test_intensity()
     test_tick_schedule_and_capacity()
+    test_agent_schedule_display()
     test_project_cap_and_disabled()
     test_broken_agent()
     test_routes_by_assignee()
@@ -3716,6 +4599,7 @@ def main() -> None:
     test_dispatch_after_fires_once_when_due()
     test_deferred_taken_item_released_without_handoff()
     test_item_project_cap()
+    test_fair_slots()
     test_item_retries()
     test_busy_claim_retries()
     test_preamble()
@@ -3733,6 +4617,7 @@ def main() -> None:
     test_deepseek_engine()
     test_archive_agents_window()
     test_dispatch_and_reap()
+    test_worker_main_checkout_dirt()
     test_codex_engine()
     test_edit_claude_folders_opt_in()
     test_claude_ignores_allowed_tools_frontmatter()
@@ -3748,6 +4633,7 @@ def main() -> None:
     test_ask_resumes_latest_session()
     test_dispatch_log()
     test_subagents()
+    test_claude_slash_skills()
     test_subagent_targets_follow_engines()
     test_install_rename()
     test_cli()
@@ -3773,12 +4659,17 @@ def main() -> None:
     test_dispatch_manual()
     test_dispatch_run_command()
     test_validate_command()
+    test_validate_on_tick()
     test_unreadable_item_is_skipped_and_reported()
     test_dependency_gate()
     test_daemon_stops_cleanly()
     test_run_saved_at_launch_and_orphans_adopted()
     test_service_python()
+    test_lever_helper()
     test_run_env_dotenv()
+    test_digest_needs_a_look_idempotency_and_retry()
+    test_scheduled_digest_and_cli()
+    test_drift_on_tick()
     print("ok: autopilot")
 
 

@@ -9,6 +9,8 @@ import json
 import os
 import re
 import shutil
+import stat
+import subprocess
 import sys
 import uuid
 from dataclasses import dataclass, field
@@ -156,6 +158,7 @@ def registry_projects(registry: Path) -> list[tuple[str, Path]]:
 
 # Every key an agent file may carry. A key outside this set is reported rather than ignored: an agent
 # written for a newer daemon (say, a gate this one does not know) must not run with the gate dropped.
+# `allowedTools` and `waitsForDependencies` are retired and ignored (kept so older agent files parse).
 AGENT_KEYS = {
     "name", "description", "enabled", "essential", "engine", "model", "fallbacks", "allowedTools", "editClaudeFolders",
     "devEnv", "mayMerge", "triggerSchedule", "triggerAssigned", "takesUnassigned", "waitsForDependencies", "retries",
@@ -440,15 +443,15 @@ def waiting_items(root: Path, agent: str, assigned_only: bool = True, now: datet
     ]
 
 
-def dependency_held(root: Path, paths: list[Path]) -> dict[Path, str]:
-    """The items among `paths` whose `dependsOn` has not shipped, each with the reason for the log."""
+def dependency_held(root: Path, paths: list[Path], *, past_review: bool = False) -> dict[Path, str]:
+    """The items among `paths` whose `dependsOn` is not complete yet, each with the reason for the log."""
     readable, _ = ana_items.readable_items(root / ".ana" / "issues")
     by_id = {meta["id"]: meta for _, meta in readable}
     metas = dict(readable)
     held = {}
     for path in paths:
         meta = metas.get(path)
-        deps = ana_items.unshipped_dependencies(meta, by_id) if meta else []
+        deps = ana_items.unshipped_dependencies(meta, by_id, past_review=past_review) if meta else []
         if deps:
             held[path] = ana_items.dependency_reason(meta["id"], deps)
     return held
@@ -457,16 +460,16 @@ def dependency_held(root: Path, paths: list[Path]) -> dict[Path, str]:
 def agent_waiting(agent: "Agent", now: datetime | None = None, held: dict | None = None) -> list[Path]:
     """The items an item-triggered agent is started for: the ready ones assigned to it, and with
     `takesUnassigned` the unassigned ones too. No agent is started for an item assigned to `human` or
-    `interactive-session`. With `waitsForDependencies` (the shipper), an item whose `dependsOn` has not
-    all shipped is left out until it has: the daemon holds that wait, so no run is spent finding it out.
-    Those left out are added to `held` with the reason."""
+    `interactive-session`. An item whose `dependsOn` is not complete is left out until it is: for the
+    shipper (`shipper` or `mayMerge`), every dependency must be closed as completed; for every other
+    agent, every dependency must have passed review (`reviewVerdict: pass`) or closed as completed. The
+    daemon holds that wait with no agent key needed, and adds those left out to `held` with the reason."""
     waiting = waiting_items(agent.root, agent.name, assigned_only=not agent.flag("takesUnassigned"), now=now)
-    if agent.flag("waitsForDependencies"):
-        blocked = dependency_held(agent.root, waiting)
-        if held is not None:
-            held.update(blocked)
-        waiting = [path for path in waiting if path not in blocked]
-    return waiting
+    past_review = agent.name != ana_items.SHIPPER and not agent.flag("mayMerge")
+    blocked = dependency_held(agent.root, waiting, past_review=past_review)
+    if held is not None:
+        held.update(blocked)
+    return [path for path in waiting if path not in blocked]
 
 
 def item_id(path: Path) -> str:
@@ -534,6 +537,87 @@ def _first_paragraph(text: str, limit: int = 500) -> str:
     return ""
 
 
+def _git_checkout_dirt(root: Path) -> dict[str, str] | None:
+    """Fingerprint tracked changes at a Git root without refreshing the index."""
+    try:
+        top = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            stderr=subprocess.DEVNULL, timeout=10,
+        )
+        if Path(os.fsdecode(top.removesuffix(b"\n"))).resolve() != root.resolve():
+            return None
+        status = subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", str(root), "status", "--porcelain=v2",
+             "-z", "--untracked-files=no", "--no-renames"],
+            stderr=subprocess.DEVNULL, timeout=10,
+        )
+        dirty = {}
+        for entry in status.split(b"\0"):
+            if not entry:
+                continue
+            # Porcelain v2 keeps index object IDs and modes, even when the worktree looks unchanged.
+            unmerged = entry.startswith(b"u ")
+            *fields, path = entry.split(b" ", 10 if unmerged else 8)
+            name = os.fsdecode(path)
+            file = root / name
+            fingerprint = hashlib.sha256(b" ".join(fields) + b"\0")
+            if fields[6 if unmerged else 5] == b"000000":
+                dirty[name] = fingerprint.hexdigest()
+                continue
+            try:
+                mode = file.lstat().st_mode
+                fingerprint.update(str(mode).encode())
+                if stat.S_ISLNK(mode):
+                    fingerprint.update(os.fsencode(os.readlink(file)))
+                elif stat.S_ISREG(mode):
+                    with file.open("rb") as stream:
+                        for chunk in iter(lambda: stream.read(65536), b""):
+                            fingerprint.update(chunk)
+            except FileNotFoundError:
+                pass  # A tracked deletion is already represented in the status record.
+            dirty[name] = fingerprint.hexdigest()
+        return dirty
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def checkout_dirt(root: Path) -> dict[str, str] | None:
+    """Inspect the project root and the immediate Git checkouts inside a wrapper."""
+    dirty = _git_checkout_dirt(root)
+    for marker in sorted(root.glob("*/.git")):
+        child = marker.parent
+        changes = _git_checkout_dirt(child)
+        if changes is not None:
+            if dirty is None:
+                dirty = {}
+            dirty.update({f"{child.name}/{path}": fingerprint for path, fingerprint in changes.items()})
+    return dirty
+
+
+def checkout_dirt_reason(paths: list[str]) -> str:
+    return "Main checkout changed during worker run: " + ", ".join(paths)
+
+
+def checkout_dirt_runs(root: Path) -> dict[str, str]:
+    """Match current dirty files to the most recent worker run that recorded the same state."""
+    current = checkout_dirt(root) or {}
+    matches = {}
+    for meta_path in sorted((root / ".ana" / "runs").glob("*/meta.json"), reverse=True):
+        if len(matches) == len(current):
+            break
+        try:
+            meta = load_json(meta_path, {})
+        except AutopilotError:
+            continue
+        fingerprints = meta.get("mainCheckoutDirtFingerprints") if isinstance(meta, dict) else None
+        if not isinstance(fingerprints, dict):
+            continue
+        for path, fingerprint in fingerprints.items():
+            if path not in matches and current.get(path) == fingerprint:
+                matches[path] = meta_path.parent.name
+    return matches
+
+
 def run_post(run: dict, meta: dict) -> dict:
     """The inbox post for a finished run: its report, or why there is none."""
     run_dir = Path(run["runDir"])
@@ -552,6 +636,31 @@ def run_post(run: dict, meta: dict) -> dict:
         tail = stderr.read_text().strip().splitlines()[-5:] if stderr.is_file() else []
         summary = f"Exit {code}, no report.md written." + ("\n\n```\n" + "\n".join(tail) + "\n```" if tail else "")
     detail = (report.strip() + "\n\n" if report.strip() else "") + f"Run folder: `{run_dir}`"
+    paths = meta.get("dirtiedMainCheckout")
+    if paths:
+        item_ids = run_taken(run_dir) or _items(run.get("items"))
+        if not report.strip():
+            detail = summary + "\n\n" + detail
+        elif code != "0":
+            detail = f"Exit {code}.\n\n" + detail
+        summary = checkout_dirt_reason(paths)
+        returned = meta.get("itemsReset") or []
+        item_status = f"Issues returned to ready: {', '.join(returned)}\n\n" if returned else ""
+        detail = (
+            f"Run: {run['project']}/{run_dir.name}\n\n"
+            f"Issues: {', '.join(item_ids) or 'none recorded'}\n\n"
+            + item_status
+            + "The tracked changes below appeared or changed during this run. "
+            "Another session editing at the same time could have contributed.\n\n"
+            + "\n".join(f"- {json.dumps(path, ensure_ascii=True)}" for path in paths)
+            + "\n\n" + detail
+        )
+        return {
+            "title": f"{run['project']}/{run_dir.name}: main checkout changed",
+            "summary": _one_line(summary),
+            "detail": detail,
+            "priority": "normal",
+        }
     return {
         "title": f"{run['project']}/{run['agent']} {'finished' if ok else 'failed'} ({run.get('trigger', 'run')})",
         "summary": summary,
@@ -683,7 +792,7 @@ def settle_items(config: dict, run: dict, meta: dict) -> None:
             reset.append(item["id"])
     meta["itemsSettled"] = True
     meta["itemsReset"] = reset + deferred
-    if not reset:
+    if not reset or meta.get("dirtiedMainCheckout"):
         return
     if config.get("inbox"):
         ids = ", ".join(reset)
@@ -767,10 +876,10 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
 
 def run_outcome(meta: dict, exit_code: str | None, has_report: bool) -> str:
     """Same rule as the web app: no exit is lost once the run ended, otherwise still running;
-    a zero exit finishes a run that wrote a report or answered a question."""
+    a zero exit finishes a run that wrote a report or answered a question, unless checkout edits were flagged."""
     if exit_code is None:
         return "lost" if meta.get("ended") else "running"
-    if exit_code != "0":
+    if exit_code != "0" or meta.get("dirtiedMainCheckout"):
         return "failed"
     return "finished" if has_report or meta.get("trigger") == "question from Tiago" else "failed"
 
@@ -883,6 +992,8 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
                 meta.get("started"), meta.get("ended"), meta.get("trigger"), outcome, meta.get("items"),
                 run_taken(run_dir),
             ))
+            if meta.get("dirtiedMainCheckout"):
+                finished[-1]["cause"] = checkout_dirt_reason(meta["dirtiedMainCheckout"])
     finished.sort(key=lambda row: (row.get("started") or "", row.get("name") or ""), reverse=True)
     needs = []
     for row in finished:
@@ -895,6 +1006,293 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
         if timedelta(0) <= moment - started < timedelta(days=1) and not (Path(row["runDir"]) / "looked").is_file():
             needs.append(row)
     return {"needsLook": needs, "running": running, "latest": finished[:limit]}
+
+
+DIGESTED_FILE = "digested"
+
+
+def _one_line(text: str, limit: int = 160) -> str:
+    collapsed = " ".join((text or "").split())
+    if not collapsed:
+        return ""
+    return collapsed if len(collapsed) <= limit else collapsed[:limit].rstrip() + "…"
+
+
+def run_cause(run_dir: Path, outcome: str | None = None, exit_code: str | None = None) -> str:
+    """One-line cause for a failed or lost run: report.md -> output.json -> stderr.log -> fallback."""
+    meta = load_json(run_dir / "meta.json", {})
+    if isinstance(meta, dict) and meta.get("dirtiedMainCheckout"):
+        return _one_line(checkout_dirt_reason(meta["dirtiedMainCheckout"]))
+    report_path = run_dir / "report.md"
+    if report_path.is_file():
+        try:
+            bit = _first_paragraph(report_path.read_text(errors="replace"), limit=200)
+        except OSError:
+            bit = ""
+        line = _one_line(bit)
+        if line:
+            return line
+    result = _one_line(engine_result(run_dir))
+    if result:
+        return result
+    out_path = run_dir / "output.json"
+    if out_path.is_file():
+        try:
+            raw_out = out_path.read_text(errors="replace")
+        except OSError:
+            raw_out = ""
+        errors = _json_errors(raw_out)
+        if not errors and raw_out.strip():
+            try:
+                parsed = json.loads(raw_out)
+                if isinstance(parsed, dict) and isinstance(parsed.get("errors"), list):
+                    errors = [str(e) for e in parsed["errors"] if isinstance(e, str) and e.strip()]
+            except json.JSONDecodeError:
+                pass
+        if errors:
+            line = _one_line("; ".join(errors))
+            if line:
+                return line
+    stderr_path = run_dir / "stderr.log"
+    if stderr_path.is_file():
+        try:
+            lines = [ln.strip() for ln in stderr_path.read_text(errors="replace").splitlines() if ln.strip()]
+        except OSError:
+            lines = []
+        if lines:
+            return _one_line(lines[-1])
+    if exit_code == "0":
+        return "exit 0 without report.md"
+    if exit_code is not None:
+        return f"exit {exit_code}, ended with no output"
+    if outcome == "lost":
+        return "lost (ended with no exit code)"
+    return "ended with no output"
+
+
+def read_digested(run_dir: Path) -> dict | None:
+    """Return the digest receipt recorded on `run_dir`, or None when missing/invalid."""
+    path = Path(run_dir) / DIGESTED_FILE
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    entry = data.get("entry")
+    if not isinstance(entry, str) or not entry.strip() or entry.startswith("error:"):
+        return None
+    return data
+
+
+def mark_digested(
+    run_dir: Path, entry_id: str, outcome: str, exit_code: str | None, now: datetime | None = None,
+) -> dict:
+    """Record the digest inbox entry id on `run_dir` (sibling of meta.json and looked)."""
+    run_dir = Path(run_dir)
+    if not (run_dir / "meta.json").is_file():
+        raise AutopilotError(f"no run at {run_dir}")
+    record = {
+        "entry": entry_id,
+        "at": (now or datetime.now()).isoformat(timespec="seconds"),
+        "outcome": outcome,
+        "exitCode": exit_code,
+    }
+    (run_dir / DIGESTED_FILE).write_text(json.dumps(record, indent=2) + "\n")
+    return record
+
+
+def is_run_digested(run_dir: Path, outcome: str, exit_code: str | None) -> bool:
+    """True when this run already has a recorded digest entry for the same outcome and exit code."""
+    rec = read_digested(run_dir)
+    if rec is None:
+        return False
+    return rec.get("outcome") == outcome and rec.get("exitCode") == exit_code
+
+
+def _run_exit_code(run_dir: Path) -> str | None:
+    exit_file = run_dir / "exit_code"
+    if not exit_file.is_file():
+        return None
+    try:
+        return exit_file.read_text().strip()
+    except OSError:
+        return None
+
+
+def needs_a_look_undigested(
+    registry: Path, state: dict, now: datetime | None = None, *, projects: list[str] | None = None,
+) -> list[dict]:
+    """Current needs-a-look runs (failed or lost, <24h, not marked looked) that have not been digested."""
+    snapshot = list_runs(registry, state, now=now)
+    allowed = set(projects) if projects else None
+    pending: list[dict] = []
+    for row in snapshot.get("needsLook") or []:
+        if allowed is not None and row.get("project") not in allowed:
+            continue
+        run_dir = Path(row["runDir"])
+        exit_code = _run_exit_code(run_dir)
+        if is_run_digested(run_dir, row["outcome"], exit_code):
+            continue
+        pending.append({
+            **row,
+            "exitCode": exit_code,
+            "cause": run_cause(run_dir, outcome=row["outcome"], exit_code=exit_code),
+        })
+    return pending
+
+
+def _format_run_window(started: str | None, ended: str | None) -> str:
+    if not started:
+        return "time unknown"
+    start_short = started.replace("T", " ")[:16]
+    if not ended:
+        return start_short
+    end_short = ended.replace("T", " ")[11:16] if ended[:10] == started[:10] else ended.replace("T", " ")[:16]
+    return f"{start_short}–{end_short}"
+
+
+def _format_issue_ids(run: dict) -> str:
+    taken = run.get("taken") or []
+    if taken:
+        noun = "issue" if len(taken) == 1 else "issues"
+        return f"{noun} {', '.join(taken)}"
+    items = run.get("items") or []
+    if items:
+        return f"handed {', '.join(items)} (not taken)"
+    return ""
+
+
+def build_needs_a_look_digest(runs: list[dict]) -> dict:
+    """Build one readable inbox entry summarizing undigested needs-a-look runs."""
+    projects = list(dict.fromkeys(str(r.get("project") or "unknown") for r in runs))
+    noun = "run" if len(runs) == 1 else "runs"
+    proj_label = ", ".join(projects[:3]) + ("…" if len(projects) > 3 else "")
+    title = f"Needs a look: {len(runs)} {noun} ({proj_label})"
+
+    summary_lines = [f"{len(runs)} failed or lost {noun} needing a look:"]
+    for row in runs[:15]:
+        issue_text = _format_issue_ids(row)
+        parts = [row["outcome"]]
+        if issue_text:
+            parts.append(issue_text)
+        parts.append(_format_run_window(row.get("started"), row.get("ended")))
+        summary_lines.append(f"- {row['project']}/{row['agent']} ({', '.join(parts)}) — {row['cause']}")
+    if len(runs) > 15:
+        summary_lines.append(f"- … and {len(runs) - 15} more (see detail)")
+
+    detail_lines = [
+        "Runs in `needs a look` stay there until marked looked (`ana runs look <project>/<name>` or the Now page).",
+        "",
+    ]
+    look_refs = []
+    for row in runs:
+        issue_text = _format_issue_ids(row) or "none"
+        exit_part = f" (exit {row['exitCode']})" if row.get("exitCode") is not None else ""
+        when = _format_run_window(row.get("started"), row.get("ended"))
+        detail_lines.append(f"- **{row['project']}/{row['agent']}** — `{row['outcome']}`{exit_part} · {issue_text} · {when}")
+        detail_lines.append(f"  - Cause: {row['cause']}")
+        detail_lines.append(f"  - Run: `{row['runDir']}`")
+        look_refs.append(f"{row['project']}/{row['name']}")
+    detail_lines.extend(["", "Mark looked after checking:", f"`ana runs look {' '.join(look_refs)}`"])
+
+    entry: dict = {
+        "title": title,
+        "summary": "\n".join(summary_lines),
+        "detail": "\n".join(detail_lines) + "\n",
+        "priority": "normal",
+    }
+    if len(runs) == 1:
+        entry["source"] = {"kind": "file", "ref": runs[0]["runDir"]}
+    return entry
+
+
+def digest_needs_a_look(
+    config: dict,
+    state: dict,
+    registry: Path,
+    now: datetime | None = None,
+    *,
+    projects: list[str] | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Summarize undigested needs-a-look runs into one inbox post and record the entry id on each run.
+
+    Preserves manual `looked` status. If posting fails, no run is marked digested so a later pass retries.
+    """
+    moment = now or datetime.now()
+    pending = needs_a_look_undigested(registry, state, moment, projects=projects)
+    if not pending:
+        return {"posted": False, "reason": "nothing new", "count": 0, "runs": [], "projects": list(projects or [])}
+
+    entry = build_needs_a_look_digest(pending)
+    run_dirs = [r["runDir"] for r in pending]
+    if dry_run:
+        return {"posted": False, "dryRun": True, "count": len(pending), "runs": run_dirs, "entryPayload": entry}
+
+    if not config.get("inbox"):
+        return {"posted": False, "error": "no inbox command configured", "count": len(pending), "runs": run_dirs}
+
+    first_dir = Path(pending[0]["runDir"])
+    cwd = first_dir.parents[2] if len(first_dir.parents) > 2 else HERE.parent
+    posted = post_entry(config, cwd, entry)
+    if posted.startswith("error:"):
+        log_event(config, {"event": "runs.digest.error", "count": len(pending), "runs": run_dirs, "error": posted})
+        return {"posted": False, "error": posted, "count": len(pending), "runs": run_dirs}
+
+    for row in pending:
+        mark_digested(Path(row["runDir"]), posted, row["outcome"], row.get("exitCode"), now=moment)
+    log_event(config, {"event": "runs.digest", "entry": posted, "count": len(pending), "runs": run_dirs})
+    return {"posted": True, "entry": posted, "count": len(pending), "runs": run_dirs, "title": entry["title"]}
+
+
+def scheduled_digest(
+    config: dict, state: dict, registry: Path, now: datetime, dry_run: bool = False,
+) -> dict | None:
+    """Run the scheduled needs-a-look inbox digest when configured and due."""
+    digest_cfg = config.get("digest")
+    if not isinstance(digest_cfg, dict) or digest_cfg.get("enabled") is False:
+        return None
+    schedule = digest_cfg.get("schedule")
+    if not schedule:
+        return None
+    try:
+        cron = Cron(expand_schedule(str(schedule)))
+    except CronError as err:
+        if not dry_run:
+            log_event(config, {"event": "runs.digest.error", "error": f"bad schedule: {err.message}"})
+        return {"posted": False, "error": f"bad schedule: {err.message}"}
+
+    previous = state.get("lastDigest")
+    if previous is None:
+        if not dry_run:
+            state["lastDigest"] = now.isoformat(timespec="seconds")
+        return None
+
+    retry_at = state.get("digestRetryAt")
+    if retry_at:
+        try:
+            if now < datetime.fromisoformat(retry_at):
+                return None
+        except ValueError:
+            pass
+    else:
+        due = cron.last_at_or_before(now, datetime.fromisoformat(previous))
+        if due is None:
+            return None
+
+    raw_projects = digest_cfg.get("projects")
+    projects = [str(p) for p in raw_projects] if isinstance(raw_projects, list) and raw_projects else None
+    result = digest_needs_a_look(config, state, registry, now, projects=projects, dry_run=dry_run)
+    if not dry_run:
+        if result.get("error"):
+            state["digestRetryAt"] = (now + timedelta(minutes=15)).isoformat(timespec="seconds")
+        else:
+            state.pop("digestRetryAt", None)
+            state["lastDigest"] = now.isoformat(timespec="seconds")
+    return result
 
 
 def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sleep, emit, rounds: int | None = None) -> None:
@@ -916,24 +1314,68 @@ def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sle
         sleep(interval)
 
 
+def _num(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _extract_cost(out: dict, usage: dict):
+    for candidate in (
+        out.get("total_cost_usd"),
+        out.get("totalCostUsd"),
+        out.get("cost_usd"),
+        out.get("costUsd"),
+        usage.get("total_cost_usd"),
+        usage.get("cost_usd"),
+        usage.get("costUsd"),
+    ):
+        n = _num(candidate)
+        if n is not None:
+            return n
+    model_usage = out.get("modelUsage")
+    if isinstance(model_usage, dict):
+        total, found = 0.0, False
+        for entry in model_usage.values():
+            if not isinstance(entry, dict):
+                continue
+            c = _num(entry.get("costUSD"))
+            if c is None:
+                c = _num(entry.get("costUsd"))
+            if c is None:
+                c = _num(entry.get("cost_usd"))
+            if c is not None:
+                total += c
+                found = True
+        if found:
+            return round(total, 9)
+    return None
+
+
 def _usage_dict(usage: dict, out: dict, turns, duration) -> dict:
-    duration_ms = out.get("duration_ms")
-    if duration_ms is None and out.get("duration_seconds") is not None:
+    duration_ms = _num(out.get("duration_ms"))
+    if duration_ms is None and _num(out.get("duration_seconds")) is not None:
         duration_ms = round(float(out["duration_seconds"]) * 1000)
+
+    def pick(mapping: dict, *keys: str, default=0):
+        for key in keys:
+            n = _num(mapping.get(key))
+            if n is not None:
+                return n
+        return default
+
     return {
-        "inputTokens": usage.get("input_tokens", 0),
-        "cacheCreationTokens": usage.get("cache_creation_input_tokens", usage.get("cache_write_input_tokens", 0)),
-        "cacheReadTokens": usage.get("cache_read_input_tokens", usage.get("cached_input_tokens", 0)),
-        "outputTokens": usage.get("output_tokens", 0),
-        "costUsd": out.get("total_cost_usd", usage.get("cost_usd")),
-        "turns": out.get("num_turns") if turns is None else turns,
+        "inputTokens": pick(usage, "input_tokens", "inputTokens"),
+        "cacheCreationTokens": pick(usage, "cache_creation_input_tokens", "cache_write_input_tokens", "cacheWriteTokens"),
+        "cacheReadTokens": pick(usage, "cache_read_input_tokens", "cached_input_tokens", "cache_read_tokens", "cacheReadTokens"),
+        "outputTokens": pick(usage, "output_tokens", "outputTokens"),
+        "costUsd": _extract_cost(out, usage),
+        "turns": out.get("num_turns", out.get("turns")) if turns is None else turns,
         "durationMs": duration_ms if duration is None else duration,
     }
 
 
 def _dsh_usage(text: str) -> dict | None:
     """DeepSeek Harness writes newline-delimited events; the last step carries camelCase usage."""
-    usage, turns = None, 0
+    last_row, turns, cost = None, 0, None
     for line in text.splitlines():
         try:
             row = json.loads(line)
@@ -944,18 +1386,23 @@ def _dsh_usage(text: str) -> dict | None:
         if row.get("phase") == "turn_end":
             turns += 1
         if isinstance(row.get("usage"), dict):
-            usage = row["usage"]
-    if usage is None:
+            last_row = row
+        row_cost = _extract_cost(row, row.get("usage") if isinstance(row.get("usage"), dict) else {})
+        if row_cost is not None:
+            cost = row_cost
+    if last_row is None and cost is None:
         return None
-    return {"inputTokens": usage.get("inputTokens", 0), "cacheCreationTokens": usage.get("cacheWriteTokens", 0),
-            "cacheReadTokens": usage.get("cacheReadTokens", 0), "outputTokens": usage.get("outputTokens", 0),
-            "costUsd": None, "turns": turns or None, "durationMs": None}
+    usage = last_row["usage"] if last_row is not None else {}
+    result = _usage_dict(usage, last_row or {}, turns or None, None)
+    if cost is not None and result["costUsd"] is None:
+        result["costUsd"] = cost
+    return result
 
 
 def run_usage(run_dir: Path) -> dict | None:
     """Tokens, cost, turns and duration from the engine's JSON result, when it wrote one.
 
-    Claude writes one JSON object. Codex writes one JSON object per line; the last completed turn carries the usage.
+    Claude, Cursor and Antigravity write one JSON object. Codex and DeepSeek Harness write one JSON object per line.
     """
     try:
         text = (run_dir / "output.json").read_text()
@@ -965,8 +1412,10 @@ def run_usage(run_dir: Path) -> dict | None:
         out = json.loads(text)
     except json.JSONDecodeError:
         out = None
-    if isinstance(out, dict) and isinstance(out.get("usage"), dict):
-        return _usage_dict(out["usage"], out, None, None)
+    if isinstance(out, dict):
+        u = out.get("usage")
+        if isinstance(u, dict) or _extract_cost(out, {}) is not None:
+            return _usage_dict(u if isinstance(u, dict) else {}, out, None, None)
     if '"type":"session"' in text.replace(" ", "") or "\"type\": \"session\"" in text:
         dsh = _dsh_usage(text)
         if dsh is not None:
@@ -1300,16 +1749,195 @@ def engine_session_id(run_dir: Path, engine: str) -> str | None:
     return None
 
 
+def open_dispatch_log(config: dict):
+    """Open the configured dispatch log for append, relative to this folder."""
+    path = Path(config["dispatchLog"])
+    path = path if path.is_absolute() else HERE / path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path.open("a")
+
+
 def log_event(config: dict | None, event: dict) -> None:
     """Append one event to the dispatch log named by `dispatchLog` (relative to this folder)."""
     if not config or not config.get("dispatchLog"):
         return
-    path = Path(config["dispatchLog"])
-    path = path if path.is_absolute() else HERE / path
-    path.parent.mkdir(parents=True, exist_ok=True)
     line = {"ts": datetime.now().isoformat(timespec="seconds"), **event}
-    with path.open("a") as fh:
+    with open_dispatch_log(config) as fh:
         fh.write(json.dumps(line) + "\n")
+
+
+def drift_path(config: dict | None) -> Path | None:
+    """Where `drift_projects` writes its observations (`driftFile`, or sibling of `dispatchLog`)."""
+    if not config:
+        return None
+    raw = config.get("driftFile")
+    if raw:
+        path = Path(raw)
+        return path if path.is_absolute() else HERE / path
+    if config.get("dispatchLog"):
+        path = Path(config["dispatchLog"])
+        path = path if path.is_absolute() else HERE / path
+        return path.with_name("drift.json")
+    return None
+
+
+def _drift_one(base_cmd: list[str], project: str, root: Path, checked_at: str, templates_dir: str | None = None) -> dict:
+    import subprocess
+
+    cmd = [*base_cmd, "agent", "drift", "--all", "--dir", str(root), "--json"]
+    if templates_dir:
+        cmd += ["--templates", templates_dir]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return {
+            "project": project,
+            "root": str(root),
+            "agents": [],
+            "error": str(err),
+            "checkedAt": checked_at,
+        }
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        tail = f": {detail.splitlines()[-1]}" if detail else ""
+        return {
+            "project": project,
+            "root": str(root),
+            "agents": [],
+            "error": f"drift exited {proc.returncode}{tail}",
+            "checkedAt": checked_at,
+        }
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as err:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        msg = f"invalid drift output: {err}" + (f" ({detail.splitlines()[-1]})" if detail else "")
+        return {
+            "project": project,
+            "root": str(root),
+            "agents": [],
+            "error": msg,
+            "checkedAt": checked_at,
+        }
+    if not isinstance(data, dict) or not isinstance(data.get("agents"), list):
+        return {
+            "project": project,
+            "root": str(root),
+            "agents": [],
+            "error": "drift output missed expected fields",
+            "checkedAt": checked_at,
+        }
+    return {
+        "project": project,
+        "root": data.get("root", str(root)),
+        "agents": data["agents"],
+        "checkedAt": checked_at,
+    }
+
+
+def drift_projects(config: dict | None, registry: Path, now: datetime, path: Path | None = None) -> dict | None:
+    """Run `ana agent drift --all --json` for every registered project and save the results to `drift.json`."""
+    target = path or drift_path(config)
+    if target is None:
+        return None
+    checked_at = now.isoformat(timespec="seconds")
+    raw_cmd = config.get("driftCmd") if config else None
+    base_cmd = list(raw_cmd) if raw_cmd else [sys.executable, str(HERE.parent / "cli" / "ana")]
+    templates_dir = str(config["templatesDir"]) if config and config.get("templatesDir") else None
+    projects = {}
+    for project, root in registry_projects(registry):
+        projects[project] = _drift_one(base_cmd, project, root, checked_at, templates_dir=templates_dir)
+    payload = {"checkedAt": checked_at, "projects": projects}
+    save_json(target, payload)
+    return payload
+
+
+def validate_path(config: dict | None) -> Path | None:
+    """Where `validate_projects` writes its observations (`validateFile`, or sibling of `dispatchLog`)."""
+    if not config:
+        return None
+    raw = config.get("validateFile")
+    if raw:
+        path = Path(raw)
+        return path if path.is_absolute() else HERE / path
+    if config.get("dispatchLog"):
+        path = Path(config["dispatchLog"])
+        path = path if path.is_absolute() else HERE / path
+        return path.with_name("validate.json")
+    return None
+
+
+def _validate_one(base_cmd: list[str], project: str, root: Path, registry: Path, checked_at: str) -> dict:
+    import subprocess
+
+    cmd = [*base_cmd, "validate", "--dir", str(root), "--registry", str(registry), "--json"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return {
+            "project": project,
+            "root": str(root),
+            "ok": False,
+            "problems": [],
+            "error": str(err),
+            "checkedAt": checked_at,
+        }
+    if proc.returncode not in (0, 1):
+        detail = (proc.stderr or proc.stdout or "").strip()
+        tail = f": {detail.splitlines()[-1]}" if detail else ""
+        return {
+            "project": project,
+            "root": str(root),
+            "ok": False,
+            "problems": [],
+            "error": f"validate exited {proc.returncode}{tail}",
+            "checkedAt": checked_at,
+        }
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as err:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        msg = f"invalid validate output: {err}" + (f" ({detail.splitlines()[-1]})" if detail else "")
+        return {
+            "project": project,
+            "root": str(root),
+            "ok": False,
+            "problems": [],
+            "error": msg,
+            "checkedAt": checked_at,
+        }
+    if not isinstance(data, dict) or not isinstance(data.get("problems"), list) or not isinstance(data.get("ok"), bool):
+        return {
+            "project": project,
+            "root": str(root),
+            "ok": False,
+            "problems": [],
+            "error": "validate output missed expected fields",
+            "checkedAt": checked_at,
+        }
+    return {
+        "project": project,
+        "root": data.get("root", str(root)),
+        "ok": bool(data["ok"]),
+        "problems": data["problems"],
+        "checkedAt": checked_at,
+    }
+
+
+def validate_projects(config: dict | None, registry: Path, now: datetime, path: Path | None = None) -> dict | None:
+    """Run `ana validate --json` for every registered project and save the results to `validate.json`."""
+    target = path or validate_path(config)
+    if target is None:
+        return None
+    checked_at = now.isoformat(timespec="seconds")
+    raw_cmd = config.get("validateCmd") if config else None
+    base_cmd = list(raw_cmd) if raw_cmd else [sys.executable, str(ANA_BIN / "ana")]
+    projects = {}
+    for project, root in registry_projects(registry):
+        projects[project] = _validate_one(base_cmd, project, root, registry, checked_at)
+    payload = {"checkedAt": checked_at, "projects": projects}
+    save_json(target, payload)
+    return payload
 
 
 _WINDOW_ERRORS = frozenset({"rate_limit", "rate_limit_error"})
@@ -1438,11 +2066,22 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
             usage = run_usage(run_dir)
             if usage:
                 meta["usage"] = usage
+            before = meta.pop("mainCheckoutDirtBaseline", None)
+            if before is not None:
+                after = checkout_dirt(run_dir.parents[2])
+                if after is not None:
+                    changes = {path: value for path, value in after.items() if before.get(path) != value}
+                    if changes:
+                        meta["dirtiedMainCheckout"] = sorted(changes)
+                        meta["mainCheckoutDirtFingerprints"] = changes
             if config is not None:
                 settle_claims(config, run, meta)
             settle_items(config or {}, run, meta)
             if config and config.get("inbox") and "inboxPost" not in meta:
                 meta["inboxPost"] = post_to_inbox(config, run, meta)
+                if meta.get("dirtiedMainCheckout") and str(meta["inboxPost"]).startswith("ib-"):
+                    mark_digested(run_dir, meta["inboxPost"], run_outcome(meta, code, True), code)
+            # Checkout alerts affect the review queue; engine outcomes still govern dispatch retries.
             outcome = "lost" if code is None else ("finished" if code == "0" and (run_dir / "report.md").is_file() else "failed")
             key = f"{run['project']}/{run['agent']}"
             failures = state.setdefault("failures", {})
@@ -1475,7 +2114,7 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
             if config and config.get("dispatchLog") and not meta.get("endLogged"):
                 log_event(config, {
                     "event": "run.end", "project": run["project"], "agent": run["agent"], "runDir": str(run_dir),
-                    "sessionId": run.get("sessionId"), "exitCode": code, "outcome": outcome,
+                    "sessionId": run.get("sessionId"), "exitCode": code, "outcome": run_outcome(meta, code, (run_dir / "report.md").is_file()),
                     "usage": usage, "inboxPost": meta.get("inboxPost"),
                     **({"items": run["items"]} if run.get("items") else {}),
                     **({"goal": run["goal"]} if run.get("goal") else {}),
@@ -1545,6 +2184,14 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, eng
     elif goal:
         extra += (f"\n## This run\n\nYour sole focus for this run is this goal from Tiago (not an item in `.ana/issues/`):\n\n"
                   f"{goal}\n\nWork only on this goal; do not take or modify ready items.\n")
+    if agent.name == "shipper":
+        extra += (
+            "\n## If the main checkout is dirty\n\n"
+            "Before asking Tiago about dirty files, run `ana runs checkout-dirt` in the project root. "
+            "Name each matching worker run and its matching files in the inbox question. "
+            "Say those edits were observed during the run and concurrent edits are possible. "
+            "Describe any other files as changes with no matching run record.\n"
+        )
     if agent.flag("editClaudeFolders"):
         extra += ("\nYou may edit a nested `.claude/skills`, `.claude/commands` or `.claude/agents` folder inside the "
                   "repo (a craft skill), with the Edit or Write tool only. The project's own Claude, Codex and Cursor "
@@ -1982,6 +2629,10 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
         role = f"{run_context(agent, run_dir, items, engine=engine, goal=goal)}\n\n# Your role\n\n{role}"
     (run_dir / "prompt.md").write_text(role)
     meta = {**run, "engine": engine, "model": model, "command": cmd, **(meta_extra or {})}
+    if agent.name == "worker":
+        baseline = checkout_dirt(agent.root)
+        if baseline is not None:
+            meta["mainCheckoutDirtBaseline"] = baseline
     save_json(run_dir / "meta.json", meta)
     # The engine starts in the project root, like `ask`: Claude Code resolves relative permission rules
     # (Edit(.ana/**), Bash(git -C repo …)) against its cwd, so starting in the run folder denied every write.
@@ -2155,84 +2806,193 @@ class Decision:
     reason: str
 
 
-def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool = False) -> list[Decision]:
-    """One pass: adopt lost runs, reap, work out capacity, fire each due agent that fits. Mutates state."""
+@dataclass
+class Candidate:
+    """An agent that would start this tick if it had an agent slot: every gate but the slot has passed."""
+    agent: Agent
+    settings: dict
+    seq: int
+    kind: str  # item | schedule
+    reason: str
+    waiting: list[Path] = field(default_factory=list)
+    fingerprint: str = ""
+    unchanged: bool = False
+    due: datetime | None = None
+
+
+def project_caps(settings: dict) -> tuple[int, int]:
+    """A project's own cap (`maxAgents`, default 1) and the lower cap it keeps while another project waits
+    for a slot (`maxAgentsWhenContended`, default the same, never above `maxAgents`)."""
+    cap = int(settings.get("maxAgents", 1))
+    contended = int(settings.get("maxAgentsWhenContended", cap))
+    return cap, max(0, min(cap, contended))
+
+
+def project_last_fired(state: dict, project: str) -> str:
+    """When the project last had an agent started by a tick; "" (never) sorts as the longest wait."""
+    at = state.get("projectFiredAt", {}).get(project)
+    if at:
+        return at
+    prefix = f"{project}/"
+    seen = [v for k, v in state.get("lastItemsAt", {}).items() if k.startswith(prefix)]
+    return max(seen, default="")
+
+
+def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool = False,
+         drift_out: Path | None = None, validate_out: Path | None = None) -> list[Decision]:
+    """One pass: adopt lost runs, reap, collect every agent that is due, then share the free slots. Mutates state.
+
+    Slots are shared, not first-come in registry order: each round gives the next slot to the waiting project
+    that holds the fewest slots, the one that last fired longest ago first, then registry order. A project
+    stops at `maxAgents`, or at `maxAgentsWhenContended` while another project still waits for a slot.
+    Essential agents start outside the count, as soon as they are due.
+    """
     if not dry_run:
         adopt_orphans(state, registry, config)
         reap(state, config)
+    scheduled_digest(config, state, registry, now, dry_run=dry_run)
     intensity, _ = current_intensity(config, state, now)
-    capacity = max_agents(config, intensity) - sum(1 for r in state.get("running", []) if not r.get("essential"))
-    decisions: list[Decision] = []
+    running = [r for r in state.get("running", []) if not r.get("essential")]
+    capacity = max_agents(config, intensity) - len(running)
+    decided: list[tuple[int, Decision]] = []
     last_fired = state.setdefault("lastFired", {})
+    schedules: dict[str, tuple[Agent, bool]] = {}
+    candidates: dict[str, list[Candidate]] = {}
+    order: list[str] = []
+    seq = 0
+
+    def launch(cand: Candidate, choice: tuple[str, str | None], picked: str) -> Decision:
+        if cand.kind == "item":
+            return fire_item(config, state, cand, choice, picked, now, dry_run)
+        agent = cand.agent
+        trigger = f"schedule {agent.cron.expr} due {cand.due:%Y-%m-%d %H:%M}; {picked}"
+        dispatch(config, state, agent, now, trigger, dry_run, choice=choice)
+        if not dry_run:
+            last_fired[agent.key] = now.isoformat(timespec="seconds")
+        return Decision(agent.key, "fire", f"due {cand.due:%Y-%m-%d %H:%M}; {picked}")
 
     for project, root in registry_projects(registry):
         settings = project_settings(root)
-        if not settings.get("enabled"):
-            continue
-        project_cap = int(settings.get("maxAgents", 1))
-        if not dry_run:
-            report_unreadable_items(config, project, root, state)
-            route_items(config, project, root, state)
+        enabled = bool(settings.get("enabled"))
+        if enabled:
+            order.append(project)
+            if not dry_run:
+                report_unreadable_items(config, project, root, state)
+                route_items(config, project, root, state)
         for agent in load_agents(project, root):
+            active = enabled and not agent.problems and agent.meta.get("enabled", "true").lower() != "false"
+            if agent.cron is not None and not dry_run:
+                schedules[agent.key] = (agent, active)
+            if not enabled:
+                continue
+            seq += 1
             if agent.problems:
-                decisions.append(Decision(agent.key, "skip", "; ".join(agent.problems)))
+                decided.append((seq, Decision(agent.key, "skip", "; ".join(agent.problems))))
                 continue
             if agent.meta.get("enabled", "true").lower() == "false":
                 continue
             if agent.meta.get("engine", "claude") in CLAUDE_FAMILY and not boundaries_in_instructions(root):
-                decisions.append(Decision(agent.key, "skip", f"{RULES} does not carry .ana/boundaries.md and could not be updated"))
+                decided.append((seq, Decision(agent.key, "skip", f"{RULES} does not carry .ana/boundaries.md and could not be updated")))
                 continue
+            cand: Candidate | None = None
             assigned = None
             if agent.flag("triggerAssigned"):
                 # Items handed to it fire it at once; its schedule, if it has one, still runs on its own.
-                assigned = item_trigger(config, state, agent, settings, intensity, capacity, now, dry_run)
+                found = item_candidate(config, state, agent, settings, seq, now, dry_run)
                 busy = any(r["project"] == project and r["agent"] == agent.name for r in state.get("running", []))
-                if assigned.action == "fire" and not agent.flag("essential"):
-                    capacity -= 1
-                if assigned.action == "fire" or agent.cron is None or busy:
-                    decisions.append(assigned)
+                if isinstance(found, Candidate):
+                    cand = found
+                else:
+                    assigned = found
+                    if agent.cron is None or busy:
+                        decided.append((seq, assigned))
+                        continue
+            if cand is None:
+                if agent.cron is None:
                     continue
-            if agent.cron is None:
+                previous = last_fired.get(agent.key)
+                if previous is None:
+                    # First sight: start the clock now rather than replaying history.
+                    last_fired[agent.key] = now.isoformat(timespec="seconds")
+                    decided.append((seq, Decision(agent.key, "baseline", "first seen; schedule starts now")))
+                    continue
+                due = agent.cron.last_at_or_before(now, datetime.fromisoformat(previous))
+                if due is None:
+                    if assigned:
+                        decided.append((seq, assigned))
+                    continue
+                cand = Candidate(agent, settings, seq, "schedule", "", due=due)
+            if agent.flag("essential"):
+                choice, picked = choose_launch(config, state, agent, settings, now)
+                decided.append((seq, launch(cand, choice, picked) if choice is not None
+                                else Decision(agent.key, "wait", picked)))
                 continue
-            previous = last_fired.get(agent.key)
-            if previous is None:
-                # First sight: start the clock now rather than replaying history.
-                last_fired[agent.key] = now.isoformat(timespec="seconds")
-                decisions.append(Decision(agent.key, "baseline", "first seen; schedule starts now"))
-                continue
-            due = agent.cron.last_at_or_before(now, datetime.fromisoformat(previous))
-            if due is None:
-                if assigned:
-                    decisions.append(assigned)
-                continue
-            essential = agent.flag("essential")
-            in_project = sum(1 for r in state.get("running", []) if r["project"] == project and not r.get("essential"))
-            if not essential and capacity <= 0:
-                decisions.append(Decision(agent.key, "wait", f"intensity {intensity} has no free agent slot"))
-                continue
-            if not essential and in_project >= project_cap:
-                decisions.append(Decision(agent.key, "wait", f"project at its cap of {project_cap}"))
-                continue
-            choice, picked = choose_launch(config, state, agent, settings, now)
+            candidates.setdefault(project, []).append(cand)
+
+    # Share the free slots among the projects with an agent waiting for one. First every project up to its
+    # contended cap, then, with slots still free, up to its own cap: a project passes its contended cap only
+    # when no other project can use the slot.
+    held = {p: sum(1 for r in running if r["project"] == p) for p in order}
+    caps = {p: project_caps(candidates[p][0].settings) for p in candidates}
+    rank = {p: i for i, p in enumerate(order)}
+    fired_at = {p: project_last_fired(state, p) for p in candidates}
+    for stage in (1, 0):
+        while capacity > 0:
+            open_ = [p for p in candidates if candidates[p] and held[p] < caps[p][stage]]
+            if not open_:
+                break
+            project = min(open_, key=lambda p: (held[p], fired_at[p], rank[p]))
+            cand = candidates[project].pop(0)
+            choice, picked = choose_launch(config, state, cand.agent, cand.settings, now)
             if choice is None:
-                decisions.append(Decision(agent.key, "wait", picked))
+                decided.append((cand.seq, Decision(cand.agent.key, "wait", picked)))
                 continue
-            trigger = f"schedule {agent.cron.expr} due {due:%Y-%m-%d %H:%M}; {picked}"
-            dispatch(config, state, agent, now, trigger, dry_run, choice=choice)
+            decided.append((cand.seq, launch(cand, choice, picked)))
+            held[project] += 1
+            capacity -= 1
+            fired_at[project] = now.isoformat(timespec="seconds")
             if not dry_run:
-                last_fired[agent.key] = now.isoformat(timespec="seconds")
-            if not essential:
-                capacity -= 1
-            decisions.append(Decision(agent.key, "fire", f"due {due:%Y-%m-%d %H:%M}; {picked}"))
+                state.setdefault("projectFiredAt", {})[project] = fired_at[project]
+
+    for project, left in candidates.items():
+        cap, lower = caps[project]
+        others = any(candidates[q] and held[q] < caps[q][0] for q in candidates if q != project)
+        for cand in left:
+            if held[project] >= cap:
+                why = f"project at its cap of {cap}"
+            elif held[project] >= lower and others:
+                why = f"project at its cap of {lower} while other projects wait for a slot"
+            else:
+                why = f"intensity {intensity} has no free agent slot"
+            decided.append((cand.seq, Decision(cand.agent.key, "wait", why)))
+
+    decisions = [d for _, d in sorted(decided, key=lambda pair: pair[0])]
     if not dry_run:
+        schedule_info = {}
+        for key, (agent, active) in schedules.items():
+            cron = agent.cron
+            due = None
+            if active:
+                previous = last_fired.get(key)
+                if previous:
+                    due = cron.last_at_or_before(now, datetime.fromisoformat(previous))
+                due = due or cron.next_after(now)
+            schedule_info[key] = {
+                "raw": agent.meta["triggerSchedule"], "label": cron.description(),
+                "nextDue": due.isoformat(timespec="minutes") if due else None,
+            }
+        state["agentSchedules"] = schedule_info
         log_tick(config, state, intensity, decisions)
+        drift_projects(config, registry, now, drift_out)
+        validate_projects(config, registry, now, validate_out)
     return decisions
 
 
-def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intensity: str, capacity: int,
-                 now: datetime, dry_run: bool) -> Decision:
+def item_candidate(config: dict, state: dict, agent: Agent, settings: dict, seq: int, now: datetime,
+                   dry_run: bool) -> Decision | Candidate:
     """Decide an agent that runs when an item is waiting for it (`triggerAssigned`): a ready item assigned to
-    it, or with `takesUnassigned` one with no assignee.
+    it, or with `takesUnassigned` one with no assignee. A Candidate means it should start once it has a slot;
+    a Decision says why it does not.
 
     It fires as soon as such an item is there, one run at a time, and again after each run while items are
     still waiting. If a run leaves the waiting items exactly as it found them, it would only repeat itself, so
@@ -2294,25 +3054,22 @@ def item_trigger(config: dict, state: dict, agent: Agent, settings: dict, intens
             return Decision(agent.key, "wait", f"gave up after {failed['count']} failed runs; waiting for one of the {count} to change")
         else:
             return Decision(agent.key, "wait", f"{count} unchanged since its last run")
-    essential = agent.flag("essential")
-    in_project = sum(1 for r in state.get("running", []) if r["project"] == agent.project and not r.get("essential"))
-    project_cap = int(settings.get("maxAgents", 1))
-    if not essential and capacity <= 0:
-        return Decision(agent.key, "wait", f"intensity {intensity} has no free agent slot")
-    if not essential and in_project >= project_cap:
-        return Decision(agent.key, "wait", f"project at its cap of {project_cap}")
-    choice, picked = choose_launch(config, state, agent, settings, now)
-    if choice is None:
-        return Decision(agent.key, "wait", picked)
-    fire_reason = f"{reason}; {picked}"
-    dispatch(config, state, agent, now, fire_reason, dry_run, items=[item_id(p) for p in sorted(waiting)],
+    return Candidate(agent, settings, seq, "item", reason, waiting=waiting, fingerprint=fingerprint, unchanged=unchanged)
+
+
+def fire_item(config: dict, state: dict, cand: Candidate, choice: tuple[str, str | None], picked: str,
+              now: datetime, dry_run: bool) -> Decision:
+    """Start an item-triggered agent that got its slot, and remember the items it was started for."""
+    agent = cand.agent
+    fire_reason = f"{cand.reason}; {picked}"
+    dispatch(config, state, agent, now, fire_reason, dry_run, items=[item_id(p) for p in sorted(cand.waiting)],
              choice=choice)
     if not dry_run:
-        if not unchanged:
+        if not cand.unchanged:
             # New work starts a fresh count of failures.
             state.setdefault("failures", {}).pop(agent.key, None)
-        seen[agent.key] = fingerprint
-        state["lastItemsAt"][agent.key] = now.isoformat(timespec="seconds")
+        state.setdefault("lastItems", {})[agent.key] = cand.fingerprint
+        state.setdefault("lastItemsAt", {})[agent.key] = now.isoformat(timespec="seconds")
     return Decision(agent.key, "fire", fire_reason)
 
 

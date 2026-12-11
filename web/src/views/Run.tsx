@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { INBOX_URL, type RunDetail } from "../api"
-import { clock, cost, duration, href, Markdown, OutcomeBadge, Problem, Skeleton, tokens, useData } from "../lib"
+import { clock, describeCost, duration, href, Markdown, OutcomeBadge, Problem, RunCost, Skeleton, tokens, useData } from "../lib"
 
 function Copy({ text, label }: { text: string; label: string }) {
 	const [done, setDone] = useState(false)
@@ -20,20 +20,18 @@ function Copy({ text, label }: { text: string; label: string }) {
 	)
 }
 
-export function Run({ project, name }: { project: string; name: string }) {
-	const run = useData<RunDetail>(`/api/runs/${encodeURIComponent(project)}/${encodeURIComponent(name)}`)
-	if (run.error) return <Problem error={run.error} />
-	if (!run.data) return <Skeleton rows={8} />
-	const r = run.data
+export function RunView({ r }: { r: RunDetail }) {
 	const m = r.meta
 	const u = m.usage ?? null
+	const costInfo = describeCost(u, { engine: m.engine, model: m.model, outcome: r.outcome })
 	const inbox = m.inboxPost && !m.inboxPost.startsWith("error") && !m.inboxPost.startsWith("skipped") ? m.inboxPost : null
 	const resume = m.sessionId ? `cd ${r.runDir.split("/.ana/")[0]} && claude --resume ${m.sessionId}` : null
 
 	return (
 		<article className="stack">
 			<nav className="crumbs" aria-label="Breadcrumb">
-				<a href={href("runs")}>Runs</a> <span aria-hidden="true">/</span> <span>{r.project}</span>
+				<a href={href("runs")}>Runs</a> <span aria-hidden="true">/</span>{" "}
+				<a href={href("projects", r.project)}>{r.project}</a>
 			</nav>
 			<header className="run-head">
 				<div>
@@ -45,13 +43,39 @@ export function Run({ project, name }: { project: string; name: string }) {
 				<OutcomeBadge outcome={r.outcome} />
 			</header>
 
+			{r.cause && (
+				<p className="run-cause muted">
+					<strong>{r.outcome === "lost" ? "Lost" : "Failed"}</strong> — {r.cause}
+				</p>
+			)}
 			<dl className="facts facts-wide">
 				<div><dt>Duration</dt><dd className="num">{duration(m.started, m.ended)}</dd></div>
-				<div><dt>Cost</dt><dd className="num">{cost(u?.costUsd)}</dd></div>
+				<div>
+					<dt>Cost</dt>
+					<dd className="num">
+						<RunCost usage={u} engine={m.engine} model={m.model} outcome={r.outcome} focusable />
+						{costInfo.estimated && <span className="muted"> (estimated from tokens)</span>}
+						{costInfo.missingKind === "no-tokens" && u && <span className="muted"> (no tokens recorded)</span>}
+						{costInfo.missingKind === "unpriced-model" && <span className="muted"> (not reported; model unpriced)</span>}
+					</dd>
+				</div>
 				<div><dt>Turns</dt><dd className="num">{u?.turns ?? "—"}</dd></div>
 				<div><dt>Tokens</dt><dd className="num">{u ? `${tokens(u.outputTokens)} out · ${tokens(u.cacheReadTokens)} cached in` : "—"}</dd></div>
 				<div><dt>Model</dt><dd className="mono">{m.model ?? "default"}</dd></div>
 				<div><dt>Exit code</dt><dd className="num">{r.exitCode ?? "—"}</dd></div>
+				<div>
+					<dt>Issue</dt>
+					<dd>
+						{m.items && m.items.length
+							? m.items.map((id, i) => (
+									<span key={id}>
+										{i > 0 && ", "}
+										<a href={href("issues", r.project, id)}>{id}</a>
+									</span>
+								))
+							: <span className="muted">none</span>}
+					</dd>
+				</div>
 				<div>
 					<dt>Inbox</dt>
 					<dd>{inbox ? <a href={`${INBOX_URL}/e/${inbox}`} target="_blank" rel="noreferrer">{inbox}</a> : <span className="muted">{m.inboxPost ?? "not posted"}</span>}</dd>
@@ -103,4 +127,11 @@ export function Run({ project, name }: { project: string; name: string }) {
 			</details>
 		</article>
 	)
+}
+
+export function Run({ project, name }: { project: string; name: string }) {
+	const run = useData<RunDetail>(`/api/runs/${encodeURIComponent(project)}/${encodeURIComponent(name)}`)
+	if (run.error) return <Problem error={run.error} />
+	if (!run.data) return <Skeleton rows={8} />
+	return <RunView r={run.data} />
 }

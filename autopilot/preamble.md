@@ -42,5 +42,5 @@ Items are the `.ana/issues/` files. A `ready` item waits for its `assignee` (an 
 
 ## The item log
 
-When you record a verdict, move an item to review, finish work a reviewer sent back, or record a ship, append a line at the end of `## Log` in the item, creating the section if it is missing: `- YYYY-MM-DD — <your name> — <what happened>`. Newest line last. The date comes from `date +%Y-%m-%d`. Frontmatter keeps the current state. Who may set `approved` and `approvedBy` is your role and the project's boundaries. `approvedBy` is `agent` when the reviewer sets the date and `human` when Tiago does. A role that leaves the date for Tiago is the stricter rule and wins.
+When you record a verdict, move an item to review, finish work a reviewer sent back, or record a ship, append a line to `## Log` in the item with `ana issue log <id> "<what happened>"`. It writes `- YYYY-MM-DD HH:MM — <your name> — <what happened>` at the end of the section, with the time from the machine, and creates the section if it is missing. Do not write Log lines by hand. Older date-only lines stay as they are. Frontmatter keeps the current state. Who may set `approved` and `approvedBy` is your role and the project's boundaries. `approvedBy` is `agent` when the reviewer sets the date and `human` when Tiago does. A role that leaves the date for Tiago is the stricter rule and wins.
 $extra

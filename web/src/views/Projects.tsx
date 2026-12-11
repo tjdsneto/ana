@@ -33,20 +33,53 @@ export const STATUS = {
 	missing: { label: "Missing", badge: "badge-failed", hint: "The folder or its .ana/ is gone; prune it from the registry" },
 } as const
 
+function isProtocolException(project: ProjectRow): boolean {
+	return project.status !== "current" || (project.present && !project.rulesFile)
+}
+
+function isAnaException(project: ProjectRow): boolean {
+	if (!project.present) return true
+	const required = new Set(["settings", "boundaries"])
+	return project.layer.slots.some((s) => required.has(s.id) && !s.present)
+}
+
+function ValidationBadge({ project }: { project: ProjectRow }) {
+	const v = project.validation
+	if (!v) return null
+	const target = href("projects", project.name, "validate")
+	if (v.error) {
+		return <a className="badge badge-lost" href={target} title={v.error}>could not check</a>
+	}
+	const count = v.problems.length
+	if (count === 0) return null
+	return (
+		<a className="badge badge-failed" href={target} title="ana validate problems">
+			{count} {count === 1 ? "problem" : "problems"}
+		</a>
+	)
+}
+
 export function Projects() {
 	const projects = useData<ProjectRow[]>("/api/projects")
 	if (projects.error) return <Problem error={projects.error} />
 	if (!projects.data) return <Skeleton rows={8} />
-	const rows = projects.data
+	return <ProjectsList rows={projects.data} />
+}
+
+export function ProjectsList({ rows }: { rows: ProjectRow[] }) {
 	const protocol = rows[0]?.protocolVersion
 	const autopilotOn = rows.filter((p) => p.autopilot.enabled).length
+	const showProtocol = rows.some(isProtocolException)
+	const showAna = rows.some((p) => isProtocolException(p) || isAnaException(p))
 
 	return (
 		<div className="stack">
 			<div className="section-head">
 				<h1>Projects</h1>
 				<span className="muted num">
-					{rows.length} in the registry{protocol != null ? ` · protocol ${protocol}` : ""} · autopilot on in {autopilotOn}
+					{rows.length} in the registry
+					{protocol != null ? ` · protocol ${protocol}${!showProtocol ? " (all current)" : ""}` : ""}
+					{" · "}autopilot on in {autopilotOn}
 				</span>
 			</div>
 			{rows.length === 0 ? (
@@ -56,17 +89,20 @@ export function Projects() {
 					<thead>
 						<tr>
 							<th scope="col">Project</th>
-							<th scope="col">Protocol</th>
+							{showProtocol && <th scope="col">Protocol</th>}
 							<th scope="col">Autopilot</th>
 							<th scope="col">Agents</th>
 							<th scope="col">Open items</th>
-							<th scope="col">.ana</th>
+							<th scope="col">Problems</th>
+							{showAna && <th scope="col">.ana</th>}
 							<th scope="col">Last run</th>
 						</tr>
 					</thead>
 					<tbody>
 						{rows.map((p) => {
 							const status = STATUS[p.status]
+							const protocolException = isProtocolException(p)
+							const anaException = protocolException || isAnaException(p)
 							const open = Object.entries(p.items).filter(([state]) => !CLOSED_STATES.has(state)).reduce((sum, [, n]) => sum + n, 0)
 							return (
 								<tr key={p.path} className={p.present ? "" : "row-off"}>
@@ -74,15 +110,21 @@ export function Projects() {
 										<a className="strong" href={href("projects", p.name)}>{p.name}</a>
 										<div className="muted small mono">{p.path}</div>
 									</td>
-									<td data-label="Protocol">
-										<div>
-											<span className={`badge ${status.badge}`} title={status.hint}>{status.label}</span>
-											<div className="muted small">
-												{p.layout}
-												{p.present && !p.rulesFile && " · no rules file"}
-											</div>
-										</div>
-									</td>
+									{showProtocol && (
+										<td data-label="Protocol">
+											{protocolException ? (
+												<div>
+													<span className={`badge ${status.badge}`} title={status.hint}>{status.label}</span>
+													<div className="muted small">
+														{p.layout}
+														{p.present && !p.rulesFile && " · no rules file"}
+													</div>
+												</div>
+											) : (
+												<span className="muted">—</span>
+											)}
+										</td>
+									)}
 									<td data-label="Autopilot">
 										{p.autopilot.enabled ? (
 											<div>
@@ -97,7 +139,7 @@ export function Projects() {
 											<span className="muted">none</span>
 										) : (
 											<div>
-												<a href={href("agents")}>{p.agents.on} of {p.agents.total} on</a>
+												<a href={href("projects", p.name, "agents")}>{p.agents.on} of {p.agents.total} on</a>
 												{p.agents.broken > 0 && <div className="small badge badge-failed">{p.agents.broken} broken</div>}
 											</div>
 										)}
@@ -115,9 +157,12 @@ export function Projects() {
 											</div>
 										)}
 									</td>
-									<td data-label=".ana">
-										<span className="muted small">{anaGlance(p)}</span>
-									</td>
+									<td data-label="Problems"><ValidationBadge project={p} /></td>
+									{showAna && (
+										<td data-label=".ana">
+											{anaException ? <span className="muted small">{anaGlance(p)}</span> : <span className="muted">—</span>}
+										</td>
+									)}
 									<td data-label="Last run">
 										{p.lastRun ? (
 											<div>

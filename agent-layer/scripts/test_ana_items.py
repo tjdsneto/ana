@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -12,6 +14,7 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 import ana_items
+import ana_rules
 
 MIGRATE = SCRIPTS / "migrate-issues"
 MIGRATE_SHIP_MODE = SCRIPTS / "migrate-ship-mode"
@@ -286,6 +289,77 @@ def test_take_and_hand_over() -> None:
         check(out.returncode == 1 and "--as" in out.stderr, f"no actor not refused: {out}")
 
 
+def test_log() -> None:
+    """`ana issue log` appends a timed line at the end of ## Log, creates the section, and refuses an unknown item."""
+    from datetime import datetime
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        at = datetime(2026, 12, 10, 9, 5)
+
+        def refused(*args, **kwargs) -> str:
+            try:
+                ana_items.log(d, *args, **kwargs)
+            except ana_items.ItemError as err:
+                return err.message
+            fail(f"log{args} was not refused")
+
+        # No ## Log yet: it is created at the end, after the body.
+        (d / "0001-x.md").write_text(ana_items.dump({"id": "0001", "title": "X", "state": "ready"}, "\n# 0001 — X\n\nbody kept\n"))
+        line = ana_items.log(d, "1", "worker", "finished the work, in review", now=at)
+        check(line == "- 2026-12-10 09:05 — worker — finished the work, in review", f"line wrong: {line!r}")
+        text = (d / "0001-x.md").read_text()
+        check(text.endswith("body kept\n\n## Log\n\n- 2026-12-10 09:05 — worker — finished the work, in review\n"), f"new section wrong: {text!r}")
+        check(ana_items.read(d / "0001-x.md")["state"] == "ready", "frontmatter changed")
+
+        # An existing ## Log, followed by another section: the line goes last in Log, before the next heading;
+        # older date-only lines stay as they are.
+        body = "\n# 0002 — Y\n\n## Log\n\n- 2026-12-09 — reviewer — pass\n\n## Shipped (2026-12-09)\n\nmerged\n"
+        (d / "0002-y.md").write_text(ana_items.dump({"id": "0002", "title": "Y", "state": "ready"}, body))
+        ana_items.log(d, "0002", "shipper", "shipped", now=at)
+        text = (d / "0002-y.md").read_text()
+        check("- 2026-12-09 — reviewer — pass\n- 2026-12-10 09:05 — shipper — shipped\n\n## Shipped (2026-12-09)\n\nmerged\n" in text,
+              f"line not at the end of Log: {text!r}")
+
+        # Log last in the file, with trailing blank lines and no final newline variations.
+        (d / "0003-z.md").write_text(ana_items.dump({"id": "0003", "title": "Z", "state": "ready"}, "\n## Log\n\n- a\n- b\n\n\n"))
+        ana_items.log(d, "3", "reviewer", "fail", now=at)
+        text = (d / "0003-z.md").read_text()
+        check(text.endswith("- a\n- b\n- 2026-12-10 09:05 — reviewer — fail\n\n\n"), f"trailing blanks wrong: {text!r}")
+        (d / "0004-w.md").write_text(ana_items.dump({"id": "0004", "title": "W", "state": "ready"}, "\n## Log\n- a"))
+        ana_items.log(d, "4", "reviewer", "pass", now=at)
+        check((d / "0004-w.md").read_text().endswith("## Log\n- a\n- 2026-12-10 09:05 — reviewer — pass\n"), "no final newline wrong")
+        # An empty ## Log heading gets a blank line, then the line.
+        (d / "0005-v.md").write_text(ana_items.dump({"id": "0005", "title": "V", "state": "ready"}, "\n## Log\n"))
+        ana_items.log(d, "5", "worker", "took it", now=at)
+        check((d / "0005-v.md").read_text().endswith("## Log\n\n- 2026-12-10 09:05 — worker — took it\n"), "empty Log wrong")
+
+        # A closed item is still found, so a line written right after close lands.
+        ana_items.close_item(d, "0005")
+        ana_items.log(d, "5", "shipper", "closed", now=at)
+        check("— shipper — closed" in (d / "closed" / "0005-v.md").read_text(), "closed item not logged")
+
+        check("no open file" in refused("0099", "worker", "x"), "unknown item not refused")
+        check("who" in refused("0001", "", "x"), "no actor not refused")
+        check("what happened" in refused("0001", "worker", "  "), "empty text not refused")
+        check("one line" in refused("0001", "worker", "a\nb"), "multi-line text not refused")
+
+        # Through the command line: the actor from $ANA_AGENT or --as / --by, the time from the clock.
+        env = {**os.environ, "ANA_AGENT": "reviewer"}
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "log", "2", "pass;", "approved", "--dir", str(d)],
+                             env=env, capture_output=True, text=True)
+        check(out.returncode == 0 and "— reviewer — pass; approved" in out.stdout, f"cli log: {out}")
+        check(re.search(r"- \d{4}-\d{2}-\d{2} \d{2}:\d{2} — reviewer — pass; approved\n\n## Shipped", (d / "0002-y.md").read_text()),
+              f"cli line not stamped: {(d / '0002-y.md').read_text()!r}")
+        bare = {k: v for k, v in os.environ.items() if k != "ANA_AGENT"}
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "log", "2", "x", "--dir", str(d)], env=bare, capture_output=True, text=True)
+        check(out.returncode == 1 and "--as" in out.stderr, f"cli with no actor not refused: {out}")
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "log", "2", "filed", "--by", "interactive session", "--dir", str(d)],
+                             env=bare, capture_output=True, text=True)
+        check(out.returncode == 0 and "— interactive session — filed" in out.stdout, f"cli --by: {out}")
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "log", "77", "x", "--dir", str(d)], env=env, capture_output=True, text=True)
+        check(out.returncode == 1 and "no open file" in out.stderr, f"cli unknown item not refused: {out}")
+
+
 def test_interactive_start() -> None:
     """A session Tiago drives starts on any open item, holds it as interactive-session, and keeps runs off it."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -432,6 +506,9 @@ def test_review_and_ship_path() -> None:
         meta = ana_items.approve(d, "0001", today="2026-11-30")
         check((meta["state"], meta["assignee"], meta["approved"], meta["approvedBy"], meta["reviewVerdict"])
               == ("ready", "shipper", "2026-11-30", "human", "pass"), f"approve: {meta}")
+        check("- 2026-11-30 — human — approved (ready for shipper)" in (d / "0001-x.md").read_text(),
+              "approve did not append a Log line")
+        check("[0001](0001-x.md)" in (d / "index.md").read_text(), "approve did not update index.md")
         check("assigned to shipper" in refused(ana_items.take, "0001", "worker", "r3"), "the worker took the shipper's item")
         check("only a passed review" in refused(ana_items.approve, "0001"), "approved twice")
         # A reviewer that took its item still gives the verdict.
@@ -477,6 +554,8 @@ def test_review_and_ship_path() -> None:
         item("0007", reviewVerdict="pass", assignee="human")
         out = cli("approve", "7", who="")
         check(out.returncode == 0 and "by human" in out.stdout and "waiting for shipper" in out.stdout, f"cli approve: {out}")
+        check("approved (ready for shipper)" in (d / "0007-x.md").read_text(), "cli approve wrote no Log line")
+        check("[0007](0007-x.md)" in (d / "index.md").read_text(), "cli approve did not update index.md")
 
 
 def test_defer() -> None:
@@ -730,6 +809,328 @@ def test_migrate_in_place_plain_heading() -> None:
         check(len(list((root / "tmp").glob("issues-backup-*"))) == 1, "in-place run made no backup")
 
 
+def test_append_log() -> None:
+    created = ana_items.append_log("\n# 0001 — T\n\n**Summary:** s.\n", "human", "marked ready", today="2026-12-10")
+    check(created == "\n# 0001 — T\n\n**Summary:** s.\n\n## Log\n\n- 2026-12-10 — human — marked ready\n",
+          f"missing Log created wrong: {created!r}")
+    appended = ana_items.append_log(created, "worker", "finished", today="2026-12-11")
+    check(appended.endswith("- 2026-12-10 — human — marked ready\n- 2026-12-11 — worker — finished\n"),
+          f"append to end wrong: {appended!r}")
+    empty_section = ana_items.append_log("\n# 0001 — T\n\n## Log\n\n", "human", "first", today="2026-12-10")
+    check(empty_section == "\n# 0001 — T\n\n## Log\n\n- 2026-12-10 — human — first\n",
+          f"append to empty Log wrong: {empty_section!r}")
+    middle = ana_items.append_log(
+        "\n# 0001 — T\n\n## Log\n\n- 2026-12-09 — pm — split\n\n## Hand-over to worker (2026-12-09)\n\nDo it.\n",
+        "human",
+        "marked ready",
+        today="2026-12-10",
+    )
+    expected = (
+        "\n# 0001 — T\n\n## Log\n\n- 2026-12-09 — pm — split\n- 2026-12-10 — human — marked ready\n\n"
+        "## Hand-over to worker (2026-12-09)\n\nDo it.\n"
+    )
+    check(middle == expected, f"append to middle Log wrong: {middle!r}")
+
+
+def test_ready_and_backlog() -> None:
+    import json
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        d = root / ".ana" / "issues"
+        runs = root / ".ana" / "runs"
+        d.mkdir(parents=True)
+        runs.mkdir(parents=True)
+
+        def write(number: str, state: str, **extra) -> Path:
+            p = d / f"{number}-item.md"
+            p.write_text(ana_items.dump({"id": number, "title": f"Item {number}", "state": state, **extra}, "\n**Summary:** s.\n"))
+            return p
+
+        def refused(fn, *args, **kwargs) -> str:
+            try:
+                fn(d, *args, **kwargs)
+            except ana_items.ItemError as err:
+                return err.message
+            fail(f"{fn.__name__}{args} was not refused")
+
+        # ready: backlog -> ready (default worker), clears stale fields, writes Log and index.md.
+        write(
+            "0001", "backlog", priority="2", takenBy="old-run",
+            dispatchAfter="2026-12-01T00:00:00", dispatchAttempts="2",
+            dispatchDeferReason="busy", resumeState="review",
+        )
+        meta = ana_items.ready(d, "1", today="2026-12-10")
+        check((meta["state"], meta["assignee"], meta["priority"]) == ("ready", "worker", "2"), f"ready wrong: {meta}")
+        for key in ("takenBy", "dispatchAfter", "dispatchAttempts", "dispatchDeferReason", "resumeState"):
+            check(key not in meta, f"ready kept stale {key}: {meta}")
+        text = (d / "0001-item.md").read_text()
+        check("- 2026-12-10 — human — marked ready (assignee: worker)" in text, f"ready Log missing: {text}")
+        check("| [0001](0001-item.md) | Item 0001 | ready | worker |" in (d / "index.md").read_text(),
+              "ready did not update index.md")
+
+        # ready refusals: ready, in-progress, split, done (open or in closed/), empty assignee.
+        check("not backlog" in refused(ana_items.ready, "0001"), "ready accepted already-ready item")
+        write("0002", "in-progress", assignee="worker", takenBy="r1")
+        check("not backlog" in refused(ana_items.ready, "0002"), "ready accepted in-progress item")
+        write("0003", "split")
+        check("not backlog" in refused(ana_items.ready, "0003"), "ready accepted split item")
+        write("0004", "done")
+        check("not backlog" in refused(ana_items.ready, "0004"), "ready accepted done item")
+        write("0005", "backlog")
+        ana_items.close_item(d, "0005")
+        check("no open file" in refused(ana_items.ready, "0005"), "ready accepted closed/ item")
+        write("0006", "backlog")
+        check("non-empty assignee" in refused(ana_items.ready, "0006", assignee="  "), "ready accepted empty assignee")
+
+        # backlog: ready -> backlog, clears assignee, handedBy, takenBy, defer/resume fields, writes Log and index.md.
+        write(
+            "0007", "ready", assignee="reviewer", handedBy="worker", takenBy="old-run",
+            dispatchAfter="2026-12-01T00:00:00", dispatchAttempts="1",
+            dispatchDeferReason="dirty", resumeState="ready", priority="1",
+        )
+        meta = ana_items.backlog(d, "7", today="2026-12-10")
+        check((meta["state"], meta["priority"]) == ("backlog", "1"), f"backlog wrong: {meta}")
+        for key in ("assignee", "handedBy", "takenBy", "dispatchAfter", "dispatchAttempts",
+                    "dispatchDeferReason", "resumeState"):
+            check(key not in meta, f"backlog kept {key}: {meta}")
+        check("- 2026-12-10 — human — moved to backlog" in (d / "0007-item.md").read_text(), "backlog Log missing")
+        check("| [0007](0007-item.md) | Item 0007 | backlog |  |" in (d / "index.md").read_text(),
+              "backlog did not update index.md")
+
+        # backlog refusals: split, done, backlog, interactive session, live run.
+        check("not ready or in-progress" in refused(ana_items.backlog, "0003"), "backlog accepted split")
+        check("not ready or in-progress" in refused(ana_items.backlog, "0004"), "backlog accepted done")
+        check("no open file" in refused(ana_items.backlog, "0005"), "backlog accepted closed/")
+        check("not ready or in-progress" in refused(ana_items.backlog, "0007"), "backlog accepted backlog")
+
+        write("0008", "in-progress", assignee="interactive-session", takenBy="sess-1")
+        check("interactive session" in refused(ana_items.backlog, "0008"), "backlog moved interactive-session item")
+
+        live_run = "20261210-0100-worker"
+        (runs / live_run).mkdir()
+        (runs / live_run / "meta.json").write_text(json.dumps({"pid": os.getpid()}))
+        write("0009", "in-progress", assignee="worker", takenBy=live_run)
+        check("live run" in refused(ana_items.backlog, "0009"), "backlog moved live-run item")
+
+        # backlog allows stale in-progress: run exited (exit_code), ended in meta, dead pid, or missing run dir.
+        (runs / live_run / "exit_code").write_text("0\n")
+        meta = ana_items.backlog(d, "0009", today="2026-12-10")
+        check(meta["state"] == "backlog" and "takenBy" not in meta, f"exited run item stayed in-progress: {meta}")
+
+        ended_run = "20261210-0101-worker"
+        (runs / ended_run).mkdir()
+        (runs / ended_run / "meta.json").write_text(json.dumps({"pid": os.getpid(), "ended": "2026-12-10T01:02:00"}))
+        write("0010", "in-progress", assignee="worker", takenBy=ended_run)
+        check(ana_items.backlog(d, "0010", today="2026-12-10")["state"] == "backlog", "ended run item refused")
+
+        dead_run = "20261210-0102-worker"
+        (runs / dead_run).mkdir()
+        (runs / dead_run / "meta.json").write_text(json.dumps({"pid": 99999999}))
+        write("0011", "in-progress", assignee="worker", takenBy=dead_run)
+        check(ana_items.backlog(d, "0011", today="2026-12-10")["state"] == "backlog", "dead-pid run item refused")
+
+        write("0012", "in-progress", assignee="worker", takenBy="missing-run")
+        check(ana_items.backlog(d, "0012", today="2026-12-10")["state"] == "backlog", "missing-run item refused")
+
+        # Through the command line.
+        def cli(*words: str):
+            return subprocess.run([sys.executable, str(BIN / "ana"), "issue", *words, "--dir", str(root)],
+                                  capture_output=True, text=True)
+
+        out = cli("ready", "6", "--assignee", "reviewer")
+        check(out.returncode == 0 and "0006 ready, waiting for reviewer" in out.stdout, f"cli ready failed: {out}")
+        check(ana_items.read(d / "0006-item.md")["assignee"] == "reviewer", "cli ready assignee wrong")
+        out = cli("ready", "6")
+        check(out.returncode == 1 and "not backlog" in out.stderr, f"cli ready twice not refused: {out}")
+        out = cli("backlog", "6")
+        check(out.returncode == 0 and "0006 moved to backlog" in out.stdout, f"cli backlog failed: {out}")
+        check("assignee" not in ana_items.read(d / "0006-item.md"), "cli backlog left assignee")
+        out = cli("backlog", "8")
+        check(out.returncode == 1 and "interactive session" in out.stderr, f"cli backlog live session not refused: {out}")
+
+
+def test_dependencies() -> None:
+    by_id = {
+        "0001": {"id": "0001", "state": "in-progress"},
+        "0002": {"id": "0002", "state": "ready", "reviewVerdict": "fail"},
+        "0003": {"id": "0003", "state": "ready", "reviewVerdict": "pass"},
+        "0004": {"id": "0004", "state": "done", "closedAs": "completed"},
+        "0005": {"id": "0005", "state": "done", "closedAs": "discarded", "reviewVerdict": "pass"},
+    }
+    held_ship = ana_items.unshipped_dependencies({"dependsOn": "0001, 0003, 0004"}, by_id)
+    check(held_ship == [("0001", "open"), ("0003", "open")], f"ship dep check wrong: {held_ship}")
+    check(ana_items.dependency_reason("0010", held_ship) == "0010 waits on 0001, 0003", "ship reason wrong")
+
+    held_work = ana_items.unshipped_dependencies({"dependsOn": "0001, 0002, 0003, 0004"}, by_id, past_review=True)
+    check(held_work == [("0001", "unreviewed"), ("0002", "unreviewed")], f"past-review dep check wrong: {held_work}")
+    check(ana_items.dependency_reason("0010", held_work) == "0010 waits on 0001, 0002 (not yet past review)",
+          f"past-review reason wrong: {ana_items.dependency_reason('0010', held_work)}")
+
+    held_dead = ana_items.unshipped_dependencies({"dependsOn": "0005, 0099"}, by_id, past_review=True)
+    check(held_dead == [("0005", "discarded"), ("0099", "missing")], f"dead dep check wrong: {held_dead}")
+    reason = ana_items.dependency_reason("0010", held_dead)
+    check("0005 (closed as discarded)" in reason and "0099 (has no file)" in reason and "which will not ship" in reason,
+          f"dead reason wrong: {reason}")
+
+
+def test_label_catalog_validation_and_cli() -> None:
+    ana_cli = BIN / "ana"
+
+    def make_project(tmp: Path, name: str, settings: dict) -> tuple[Path, Path]:
+        root = tmp / name
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        (root / ".ana" / "agents").mkdir(parents=True)
+        (root / ".ana" / "settings.json").write_text(json.dumps(settings))
+        ana_rules.ensure_boundaries(root)
+        ana_rules.ensure(root)
+        registry = tmp / f"{name}-registry.json"
+        registry.write_text(json.dumps({
+            "protocolVersion": 1,
+            "projects": [{"path": str(root), "name": name, "layout": "local", "appliedVersion": 1, "appliedAt": "2026-12-10"}],
+        }))
+        return root, registry
+
+    def run_validate(root: Path, registry: Path, *, as_json: bool = True) -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, str(ana_cli), "validate", "--dir", str(root), "--registry", str(registry)]
+        if as_json:
+            cmd.append("--json")
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    # Unit checks for ana_items.labels_catalog and ana_items.unknown_tag_warnings.
+    catalog, errs = ana_items.labels_catalog({"version": 1})
+    check(catalog is None and errs == [], f"missing labels should return no catalog and no errors: {catalog} {errs}")
+    catalog, errs = ana_items.labels_catalog({"version": 1, "labels": {"component-web": "Web UI"}})
+    check(catalog == {"component-web": "Web UI"} and errs == [], f"valid labels rejected: {catalog} {errs}")
+    catalog, errs = ana_items.labels_catalog({"version": 1, "labels": {}})
+    check(catalog == {} and errs == [], f"empty labels dict rejected: {catalog} {errs}")
+    for bad_labels in (None, ["bug"], "bug", 42, True, {"": "blank"}, {" bug": "space"}, {"a,b": "comma"}, {"bug": 123}, {"bug": ""}):
+        catalog, errs = ana_items.labels_catalog({"version": 1, "labels": bad_labels})
+        check(catalog is None and errs, f"malformed labels accepted: {bad_labels!r}")
+
+    check(ana_items.unknown_tag_warnings({"id": "0001", "tags": "component-web"}, {"component-web": "Web"}) == [],
+          "known tag produced warning")
+    warn = ana_items.unknown_tag_warnings({"id": "0002", "tags": "component-web, rogue-tag"}, {"component-web": "Web"},
+                                          ref="0002-rogue.md")
+    check(len(warn) == 1 and "0002" in warn[0]["message"] and "rogue-tag" in warn[0]["message"] and warn[0]["ref"] == "0002-rogue.md",
+          f"unknown tag warning wrong: {warn}")
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+
+        # 1. Valid labels map with known tags -> clean validate (exit 0, no warnings).
+        root, registry = make_project(tmp, "catalog", {
+            "version": 1,
+            "labels": {
+                "component-web": "Web UI",
+                "scope-cli": "CLI behavior",
+            },
+        })
+        issues = root / ".ana" / "issues"
+        (issues / "0001-known.md").write_text(ana_items.dump(
+            {"id": "0001", "title": "Known tag", "state": "ready", "tags": "component-web, scope-cli"},
+            "\n# 0001 — Known tag\n",
+        ))
+        (issues / "0002-untagged.md").write_text(ana_items.dump(
+            {"id": "0002", "title": "No tags", "state": "backlog"},
+            "\n# 0002 — No tags\n",
+        ))
+        res = run_validate(root, registry)
+        check(res.returncode == 0, f"valid catalog failed validate: {res.stdout}{res.stderr}")
+        payload = json.loads(res.stdout)
+        check(payload["ok"] is True and payload["problems"] == [] and payload["warnings"] == [],
+              f"known tags produced problem/warning: {payload}")
+
+        # 2. Unknown tag -> names issue and tag, warns without failing exit code.
+        (issues / "0003-unknown.md").write_text(ana_items.dump(
+            {"id": "0003", "title": "Unknown tag", "state": "backlog", "tags": "component-web, legacy-tag"},
+            "\n# 0003 — Unknown tag\n",
+        ))
+        res_json = run_validate(root, registry, as_json=True)
+        check(res_json.returncode == 0, f"unknown tag failed validate exit code: {res_json.stdout}{res_json.stderr}")
+        payload = json.loads(res_json.stdout)
+        check(payload["ok"] is True and payload["problems"] == [], f"unknown tag recorded as problem: {payload}")
+        check(len(payload["warnings"]) == 1, f"expected 1 warning, got: {payload['warnings']}")
+        w = payload["warnings"][0]
+        check("0003" in w["ref"] and "0003" in w["message"] and "legacy-tag" in w["message"],
+              f"warning did not name issue and tag: {w}")
+
+        res_text = run_validate(root, registry, as_json=False)
+        check(res_text.returncode == 0, f"plain validate failed on unknown tag: {res_text.stdout}{res_text.stderr}")
+        check("warning" in res_text.stdout.lower() and "0003" in res_text.stdout and "legacy-tag" in res_text.stdout,
+              f"plain validate output missed warning/issue/tag: {res_text.stdout}")
+
+        # 3. Tag filtering and grouping work for both project labels and legacy tags.
+        filtered_label = subprocess.run(
+            [sys.executable, str(ana_cli), "issues", "--tag", "component-web", "--dir", str(root)],
+            capture_output=True, text=True,
+        )
+        check(filtered_label.returncode == 0, f"--tag project label failed: {filtered_label.stderr}")
+        got_label_ids = [line.split()[0] for line in filtered_label.stdout.splitlines() if line.strip()]
+        check(got_label_ids == ["0001", "0003"], f"--tag component-web wrong: {got_label_ids}")
+
+        filtered_legacy = subprocess.run(
+            [sys.executable, str(ana_cli), "issues", "--tag", "legacy-tag", "--dir", str(root)],
+            capture_output=True, text=True,
+        )
+        check(filtered_legacy.returncode == 0, f"--tag legacy-tag failed: {filtered_legacy.stderr}")
+        got_legacy_ids = [line.split()[0] for line in filtered_legacy.stdout.splitlines() if line.strip()]
+        check(got_legacy_ids == ["0003"], f"--tag legacy-tag wrong: {got_legacy_ids}")
+
+        grouped = subprocess.run(
+            [sys.executable, str(ana_cli), "issues", "--group", "tag", "--dir", str(root)],
+            capture_output=True, text=True,
+        )
+        check(grouped.returncode == 0, f"--group tag failed: {grouped.stderr}")
+        for needle in ("component-web", "legacy-tag", "scope-cli", "untagged", "0001", "0002", "0003"):
+            check(needle in grouped.stdout, f"--group tag missing {needle}: {grouped.stdout}")
+
+        # 4. Malformed labels map (without and with autopilot key) fails validate with settings problem.
+        for bad_settings in (
+            {"version": 1, "labels": ["component-web"]},
+            {"version": 1, "labels": {"component-web": 123}},
+            {"version": 1, "labels": {"bad,tag": "has comma"}, "autopilot": {"enabled": True}},
+        ):
+            (root / ".ana" / "settings.json").write_text(json.dumps(bad_settings))
+            bad_res = run_validate(root, registry, as_json=True)
+            check(bad_res.returncode == 1, f"malformed labels passed validate: {bad_settings} -> {bad_res.stdout}")
+            bad_payload = json.loads(bad_res.stdout)
+            check(bad_payload["ok"] is False and any(p["area"] == "settings" and "labels" in (p.get("ref") or "") for p in bad_payload["problems"]),
+                  f"malformed labels problem missing settings/labels ref: {bad_payload}")
+
+        # 5. Legacy project without a catalog validates cleanly and tag filtering/grouping still work.
+        legacy_root, legacy_registry = make_project(tmp, "legacy", {"version": 1})
+        legacy_issues = legacy_root / ".ana" / "issues"
+        (legacy_issues / "0001-bug.md").write_text(ana_items.dump(
+            {"id": "0001", "title": "Legacy bug", "state": "ready", "tags": "bug, cli"},
+            "\n# 0001 — Legacy bug\n",
+        ))
+        (legacy_issues / "0002-plain.md").write_text(ana_items.dump(
+            {"id": "0002", "title": "Legacy plain", "state": "backlog"},
+            "\n# 0002 — Legacy plain\n",
+        ))
+        leg_val = run_validate(legacy_root, legacy_registry, as_json=True)
+        check(leg_val.returncode == 0, f"legacy project validate failed: {leg_val.stdout}{leg_val.stderr}")
+        leg_payload = json.loads(leg_val.stdout)
+        check(leg_payload["ok"] is True and leg_payload["problems"] == [] and leg_payload["warnings"] == [],
+              f"legacy project had problems or warnings: {leg_payload}")
+
+        leg_filter = subprocess.run(
+            [sys.executable, str(ana_cli), "issues", "--tag", "bug", "--dir", str(legacy_root)],
+            capture_output=True, text=True,
+        )
+        check(leg_filter.returncode == 0 and [l.split()[0] for l in leg_filter.stdout.splitlines() if l.strip()] == ["0001"],
+              f"legacy --tag bug failed: {leg_filter.stdout}{leg_filter.stderr}")
+
+        leg_group = subprocess.run(
+            [sys.executable, str(ana_cli), "issues", "--group", "tag", "--dir", str(legacy_root)],
+            capture_output=True, text=True,
+        )
+        check(leg_group.returncode == 0 and "bug" in leg_group.stdout and "cli" in leg_group.stdout and "untagged" in leg_group.stdout,
+              f"legacy --group tag failed: {leg_group.stdout}{leg_group.stderr}")
+
+
 def test_close_changelog_reminder() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -835,14 +1236,19 @@ def main() -> None:
     test_new_item_and_duplicates()
     test_take_and_hand_over()
     test_interactive_start()
+    test_log()
     test_review_and_ship_path()
     test_migrate_states()
     test_defer()
+    test_append_log()
+    test_ready_and_backlog()
     test_split_and_close()
     test_close_moves_into_closed_dir()
     test_move_closed()
     test_migrate_apply()
     test_migrate_in_place_plain_heading()
+    test_dependencies()
+    test_label_catalog_validation_and_cli()
     test_close_changelog_reminder()
     print("ok: ana items")
 

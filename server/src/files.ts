@@ -1,5 +1,7 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { basename, join } from "node:path"
+import { estimateUsageCost, type PricingTable } from "./pricing.js"
 
 // The only code that reads project folders. Everything it opens is built from a registered project's
 // root plus a name that matches a strict pattern, so a request can never walk outside `.ana/`.
@@ -34,6 +36,62 @@ export function readRegistry(path: string): Project[] {
 	return (data.projects ?? []).map((p) => ({ name: p.name, path: p.path }))
 }
 
+export interface ValidationProblem {
+	area: string
+	message: string
+	ref: string | null
+}
+
+export interface ProjectValidation {
+	ok: boolean
+	problems: ValidationProblem[]
+	error: string | null
+	checkedAt: string | null
+}
+
+export interface ValidateEntry extends ProjectValidation {
+	project: string
+	root: string
+}
+
+// Parse `autopilot/state/validate.json`. Returns null when the file is missing or not a valid report,
+// so a missing file before the first daemon tick leaves existing rows alone.
+export function readValidateFile(path: string): ValidateEntry[] | null {
+	const raw = readJson<Record<string, unknown> | null>(path, null)
+	if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.projects == null) return null
+	const topCheckedAt = typeof raw.checkedAt === "string" ? raw.checkedAt : null
+	const rawList: [string, unknown][] = Array.isArray(raw.projects)
+		? raw.projects.map((item, i) => [String((item as { project?: unknown })?.project ?? i), item])
+		: typeof raw.projects === "object"
+			? Object.entries(raw.projects as Record<string, unknown>)
+			: []
+	if (!Array.isArray(raw.projects) && typeof raw.projects !== "object") return null
+	const entries: ValidateEntry[] = []
+	for (const [key, value] of rawList) {
+		if (!value || typeof value !== "object") continue
+		const row = value as Record<string, unknown>
+		const project = Array.isArray(raw.projects)
+			? (typeof row.project === "string" && row.project ? row.project : key)
+			: key
+		if (!project) continue
+		const root = typeof row.root === "string" ? row.root : ""
+		const error = typeof row.error === "string" && row.error ? row.error : null
+		const problems: ValidationProblem[] = Array.isArray(row.problems)
+			? row.problems
+				.filter((p): p is Record<string, unknown> => Boolean(p && typeof p === "object"))
+				.map((p) => ({
+					area: typeof p.area === "string" ? p.area : "",
+					message: typeof p.message === "string" ? p.message : "",
+					ref: typeof p.ref === "string" && p.ref ? p.ref : null,
+				}))
+			: []
+		const ok = error === null && row.ok === true && problems.length === 0
+		const checkedAt = typeof row.checkedAt === "string" ? row.checkedAt : topCheckedAt
+		entries.push({ project, root, ok, problems, error, checkedAt })
+	}
+	return entries
+}
+
 const unquote = (v: string): string => {
 	if (v.length >= 2 && v[0] === v.at(-1) && (v[0] === '"' || v[0] === "'")) {
 		const inner = v.slice(1, -1)
@@ -62,6 +120,7 @@ export interface RunMeta {
 	agent?: string
 	sessionId?: string
 	trigger?: string
+	engine?: string | null
 	model?: string | null
 	started?: string
 	ended?: string
@@ -69,18 +128,138 @@ export interface RunMeta {
 	usage?: Record<string, unknown> | null
 	inboxPost?: string
 	pid?: number
+	dirtiedMainCheckout?: string[]
 	resumedFrom?: string
+	// The item ids this run was started for (the daemon's `items`), so a run links to the issue it worked on.
+	items?: string[]
+	goal?: string | null
 }
 
 export type Outcome = "running" | "finished" | "failed" | "lost"
 
 // Same rules as the daemon's run.end: a run without an exit code is running until the daemon stamps
 // it ended (then its process vanished: lost). Exit 0 is finished only with a report, except a
-// question, which answers in its output.
+// question, which answers in its output. A checkout alert also flags a zero exit for review.
 export function runOutcome(meta: RunMeta, exitCode: string | null, hasReport: boolean): Outcome {
 	if (exitCode === null) return meta.ended ? "lost" : "running"
-	if (exitCode !== "0") return "failed"
+	if (exitCode !== "0" || meta.dirtiedMainCheckout?.length) return "failed"
 	return hasReport || meta.trigger === "question from Tiago" ? "finished" : "failed"
+}
+
+function oneLine(text: string, limit = 160): string {
+	const flat = text.replace(/\s+/g, " ").trim()
+	return flat.length > limit ? flat.slice(0, limit).trimEnd() + "…" : flat
+}
+
+// The first non-heading paragraph block, the same as the daemon's `_first_paragraph`.
+function firstParagraph(text: string, limit = 200): string {
+	for (const block of text.split(/\n\s*\n/)) {
+		const stripped = block.trim()
+		if (stripped && !stripped.startsWith("#")) {
+			return stripped.length <= limit ? stripped : stripped.slice(0, limit).trimEnd() + "…"
+		}
+	}
+	return ""
+}
+
+// The `final` event's text from a DeepSeek Harness run's newline-delimited output.json.
+function dshFinalText(runDir: string): string {
+	const text = readText(join(runDir, "output.json")) ?? ""
+	for (const line of text.split("\n").reverse()) {
+		try {
+			const row = JSON.parse(line) as unknown
+			if (isRecord(row) && row.type === "final" && typeof row.text === "string") return row.text.trim()
+		} catch {
+			continue
+		}
+	}
+	return ""
+}
+
+// The engine's final message, the same as the daemon's `engine_result`: Codex's `last_message.md`, or the
+// `result`/`response` field of a JSON output.json, or (for newline-delimited outputs) the dsh `final` event.
+function engineResult(runDir: string): string {
+	const last = readText(join(runDir, "last_message.md"))
+	if (last && last.trim()) return last.trim()
+	const raw = readText(join(runDir, "output.json"))
+	if (raw === null) return dshFinalText(runDir)
+	try {
+		const parsed = JSON.parse(raw) as unknown
+		if (isRecord(parsed)) {
+			const r = parsed.result ?? parsed.response
+			return typeof r === "string" ? r.trim() : ""
+		}
+		return ""
+	} catch {
+		return dshFinalText(runDir)
+	}
+}
+
+// The `error` string fields from a JSON doc or its JSONL lines, the same as the daemon's `_json_errors`.
+function jsonErrors(text: string): string[] {
+	const found: string[] = []
+	const take = (obj: unknown): void => {
+		if (isRecord(obj) && typeof obj.error === "string") found.push(obj.error)
+	}
+	try {
+		take(JSON.parse(text))
+		return found
+	} catch {
+		// fall through to per-line
+	}
+	for (const line of text.split("\n")) {
+		try {
+			take(JSON.parse(line))
+		} catch {
+			continue
+		}
+	}
+	return found
+}
+
+// Why a failed or lost run ended, mirroring the daemon's `run_cause` so the web and the daemon say the
+// same thing: report → engine result (Codex last_message.md / dsh final / result·response) → output errors
+// → the last stderr line → an exit-code fallback. `failed` is still `failed` — this only says why, so a
+// zero-exit run with no report reads "exit 0 without report.md".
+export const CHECKOUT_DIRT_CAUSE = "Main checkout changed during worker run: "
+
+function runCause(runDir: string, outcome: Outcome, exitCode: string | null, paths?: string[]): string | null {
+	if (paths?.length) return oneLine(CHECKOUT_DIRT_CAUSE + paths.join(", "))
+	if (outcome !== "failed" && outcome !== "lost") return null
+	const report = readText(join(runDir, "report.md"))
+	if (report) {
+		const line = oneLine(firstParagraph(report, 200))
+		if (line) return line
+	}
+	const result = oneLine(engineResult(runDir))
+	if (result) return result
+	const raw = readText(join(runDir, "output.json"))
+	if (raw !== null) {
+		let errors = jsonErrors(raw)
+		if (!errors.length && raw.trim()) {
+			try {
+				const parsed = JSON.parse(raw) as unknown
+				if (isRecord(parsed) && Array.isArray(parsed.errors)) {
+					errors = parsed.errors.filter((e): e is string => typeof e === "string" && e.trim() !== "")
+				}
+			} catch {
+				// ignore
+			}
+		}
+		if (errors.length) {
+			const line = oneLine(errors.join("; "))
+			if (line) return line
+		}
+	}
+	const stderr = readText(join(runDir, "stderr.log"))
+	if (stderr) {
+		const lines = stderr.split("\n").map((l) => l.trim()).filter(Boolean)
+		if (lines.length) return oneLine(lines[lines.length - 1] ?? "")
+	}
+	if (exitCode === "0") return "exit 0 without report.md"
+	if (exitCode !== null) return `exit ${exitCode}, ended with no output`
+	if (outcome === "lost") return "lost (ended with no exit code)"
+	return "ended with no output"
 }
 
 export interface RunRecord {
@@ -91,44 +270,197 @@ export interface RunRecord {
 	meta: RunMeta
 	exitCode: string | null
 	outcome: Outcome
+	cause: string | null
 	lookedAt: string | null
 }
 
-// Usage from the engine's JSON result, as the daemon reads it at reap (autopilot_core.run_usage). Runs
-// reaped before the daemon recorded usage still carry it in output.json.
-export function usageFromOutput(runDir: string): Record<string, unknown> | null {
-	const out = readJson<Record<string, unknown> | null>(join(runDir, "output.json"), null)
-	if (!out || typeof out !== "object" || !out.usage) return null
-	const u = out.usage as Record<string, number | undefined>
+const isRecord = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === "object" && !Array.isArray(v))
+const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null)
+
+function extractCost(out: Record<string, unknown>, usage: Record<string, unknown>): number | null {
+	for (const candidate of [
+		out.total_cost_usd,
+		out.totalCostUsd,
+		out.cost_usd,
+		out.costUsd,
+		usage.total_cost_usd,
+		usage.cost_usd,
+		usage.costUsd,
+	]) {
+		const n = num(candidate)
+		if (n !== null) return n
+	}
+	if (isRecord(out.modelUsage)) {
+		let sum = 0
+		let found = false
+		for (const entry of Object.values(out.modelUsage)) {
+			if (!isRecord(entry)) continue
+			const c = num(entry.costUSD) ?? num(entry.costUsd) ?? num(entry.cost_usd)
+			if (c !== null) {
+				sum += c
+				found = true
+			}
+		}
+		if (found) return Math.round(sum * 1e9) / 1e9
+	}
+	return null
+}
+
+function usageDict(
+	usage: Record<string, unknown>,
+	out: Record<string, unknown>,
+	turns: number | null,
+	durationMs: number | null,
+): Record<string, unknown> {
+	const rawDuration =
+		num(out.duration_ms) ?? (num(out.duration_seconds) !== null ? Math.round(num(out.duration_seconds)! * 1000) : null)
 	return {
-		inputTokens: u.input_tokens ?? 0,
-		cacheCreationTokens: u.cache_creation_input_tokens ?? 0,
-		cacheReadTokens: u.cache_read_input_tokens ?? 0,
-		outputTokens: u.output_tokens ?? 0,
-		costUsd: out.total_cost_usd ?? null,
-		turns: out.num_turns ?? null,
-		durationMs: out.duration_ms ?? null,
+		inputTokens: num(usage.input_tokens) ?? num(usage.inputTokens) ?? 0,
+		cacheCreationTokens:
+			num(usage.cache_creation_input_tokens) ??
+			num(usage.cache_write_input_tokens) ??
+			num(usage.cacheWriteTokens) ??
+			0,
+		cacheReadTokens:
+			num(usage.cache_read_input_tokens) ??
+			num(usage.cached_input_tokens) ??
+			num(usage.cache_read_tokens) ??
+			num(usage.cacheReadTokens) ??
+			0,
+		outputTokens: num(usage.output_tokens) ?? num(usage.outputTokens) ?? 0,
+		costUsd: extractCost(out, usage),
+		turns: turns ?? num(out.num_turns) ?? num(out.turns) ?? null,
+		durationMs: durationMs ?? rawDuration,
 	}
 }
 
-export function readRun(project: Project, name: string): RunRecord | null {
+function parseNdjsonUsage(text: string): Record<string, unknown> | null {
+	const rows: Record<string, unknown>[] = []
+	for (const line of text.split("\n")) {
+		const trimmed = line.trim()
+		if (!trimmed) continue
+		try {
+			const parsed = JSON.parse(trimmed) as unknown
+			if (isRecord(parsed)) rows.push(parsed)
+		} catch {
+			// skip non-JSON lines
+		}
+	}
+	if (rows.length === 0) return null
+
+	const isDsh = rows.some((r) => r.type === "session" || r.phase === "step_end" || r.phase === "turn_end")
+	if (isDsh) {
+		let dshTurns = 0
+		let lastRow: Record<string, unknown> | null = null
+		let dshCost: number | null = null
+		for (const row of rows) {
+			if (row.phase === "turn_end") dshTurns++
+			if (isRecord(row.usage)) lastRow = row
+			const c = extractCost(row, isRecord(row.usage) ? row.usage : {})
+			if (c !== null) dshCost = c
+		}
+		if (!lastRow && dshCost === null) return null
+		const u = lastRow && isRecord(lastRow.usage) ? lastRow.usage : {}
+		const result = usageDict(u, lastRow ?? {}, dshTurns || null, null)
+		if (dshCost !== null && result.costUsd == null) result.costUsd = dshCost
+		return result
+	}
+
+	let codexTurns = 0
+	let lastTurn: Record<string, unknown> | null = null
+	let resultRow: Record<string, unknown> | null = null
+	for (const row of rows) {
+		if (row.type === "turn.completed" && isRecord(row.usage)) {
+			codexTurns++
+			lastTurn = row
+		}
+		if (row.type === "result" && (isRecord(row.usage) || extractCost(row, {}) !== null)) {
+			resultRow = row
+		}
+	}
+	if (lastTurn && isRecord(lastTurn.usage)) return usageDict(lastTurn.usage, lastTurn, codexTurns, null)
+	if (resultRow) return usageDict(isRecord(resultRow.usage) ? resultRow.usage : {}, resultRow, null, null)
+	return null
+}
+
+function resumedBaselineCost(resumedDir: string): number | null {
+	const prior = readJson<RunMeta | null>(join(resumedDir, "meta.json"), null)
+	if (!prior?.usage) return null
+	return num(prior.usage.sessionCostUsd) ?? num(prior.usage.costUsd)
+}
+
+// Usage from the engine's JSON result, as the daemon reads it at reap (autopilot_core.run_usage). Runs
+// reaped before the daemon recorded usage, or with null costUsd / zeroed camelCase tokens, still carry it in output.json.
+export function usageFromOutput(runDir: string): Record<string, unknown> | null {
+	let text: string
+	try {
+		text = readFileSync(join(runDir, "output.json"), "utf8")
+	} catch {
+		return null
+	}
+	if (!text.trim()) return null
+	try {
+		const out = JSON.parse(text) as unknown
+		if (isRecord(out) && (isRecord(out.usage) || extractCost(out, {}) !== null)) {
+			return usageDict(isRecord(out.usage) ? out.usage : {}, out, null, null)
+		}
+		return null
+	} catch {
+		return parseNdjsonUsage(text)
+	}
+}
+
+export function readRun(project: Project, name: string, options?: { pricing?: PricingTable | null }): RunRecord | null {
 	if (!RUN_NAME_RE.test(name)) return null
 	const runDir = join(project.path, ".ana", "runs", name)
 	const meta = readJson<RunMeta | null>(join(runDir, "meta.json"), null)
 	if (!meta) return null
-	if (!meta.usage) meta.usage = usageFromOutput(runDir)
+	const fromOut = usageFromOutput(runDir)
+	if (!meta.usage) {
+		meta.usage = fromOut
+	} else if (fromOut) {
+		const merged: Record<string, unknown> = { ...meta.usage }
+		if (num(merged.costUsd) === null && num(fromOut.costUsd) !== null) {
+			merged.costUsd = fromOut.costUsd
+		}
+		// Earlier Cursor runs recorded 0 for every token field because output.json uses camelCase keys.
+		const metaTokens =
+			(num(merged.inputTokens) ?? 0) +
+			(num(merged.cacheCreationTokens) ?? 0) +
+			(num(merged.cacheReadTokens) ?? 0) +
+			(num(merged.outputTokens) ?? 0)
+		const outTokens =
+			(num(fromOut.inputTokens) ?? 0) +
+			(num(fromOut.cacheCreationTokens) ?? 0) +
+			(num(fromOut.cacheReadTokens) ?? 0) +
+			(num(fromOut.outputTokens) ?? 0)
+		if (metaTokens === 0 && outTokens > 0) {
+			merged.inputTokens = fromOut.inputTokens
+			merged.cacheCreationTokens = fromOut.cacheCreationTokens
+			merged.cacheReadTokens = fromOut.cacheReadTokens
+			merged.outputTokens = fromOut.outputTokens
+		}
+		if (merged.turns == null && fromOut.turns != null) merged.turns = fromOut.turns
+		if (merged.durationMs == null && fromOut.durationMs != null) merged.durationMs = fromOut.durationMs
+		meta.usage = merged
+	}
 	// A question resumes the agent's session, whose reported cost is the session's running total; this run
 	// cost the difference from the run it resumed. Computed from both outputs, so older records are right too.
 	if (meta.resumedFrom && RUN_NAME_RE.test(meta.resumedFrom) && meta.usage) {
-		const total = usageFromOutput(runDir)?.costUsd
-		const before = usageFromOutput(join(project.path, ".ana", "runs", meta.resumedFrom))?.costUsd
-		if (typeof total === "number" && typeof before === "number") {
+		const total = num(fromOut?.costUsd) ?? num(meta.usage.sessionCostUsd)
+		const resumedDir = join(project.path, ".ana", "runs", meta.resumedFrom)
+		const before = num(usageFromOutput(resumedDir)?.costUsd) ?? resumedBaselineCost(resumedDir)
+		if (total !== null && before !== null) {
 			meta.usage = { ...meta.usage, costUsd: Math.round((total - before) * 1e6) / 1e6, sessionCostUsd: total }
 		}
+	}
+	if (meta.usage && options?.pricing) {
+		meta.usage = estimateUsageCost(meta.usage, meta.engine, meta.model, options.pricing)
 	}
 	const exitText = readText(join(runDir, "exit_code"))
 	const exitCode = exitText === null ? null : exitText.trim()
 	const looked = readText(join(runDir, "looked"))
+	const outcome = runOutcome(meta, exitCode, existsSync(join(runDir, "report.md")))
 	return {
 		runDir,
 		project: project.name,
@@ -136,24 +468,14 @@ export function readRun(project: Project, name: string): RunRecord | null {
 		name,
 		meta,
 		exitCode,
-		outcome: runOutcome(meta, exitCode, existsSync(join(runDir, "report.md"))),
+		outcome,
+		cause: runCause(runDir, outcome, exitCode, meta.dirtiedMainCheckout),
 		lookedAt: looked?.trim() || null,
 	}
 }
 
-// The mark that a run has been looked at. A sibling of meta.json, so the daemon's reap can rewrite
-// meta.json without clearing it. The same file `ana runs look` writes.
-export function markLooked(runDir: string): string {
-	const dir = realpathSync(runDir)
-	const name = basename(dir)
-	if (!RUN_NAME_RE.test(name) || !existsSync(join(dir, "meta.json"))) throw new Error(`no run at ${runDir}`)
-	const stamp = new Date().toISOString()
-	writeFileSync(join(dir, "looked"), `${stamp}\n`)
-	return stamp
-}
-
 // The run folder `runDir` names, when it is one registered project's `.ana/runs/<name>`. Anything else is refused.
-export function resolveRunDir(projects: Project[], runDir: string): string | null {
+export function resolveRunDir(projects: Project[], runDir: string): { dir: string; project: Project; name: string } | null {
 	let dir: string
 	try {
 		dir = realpathSync(runDir)
@@ -169,7 +491,7 @@ export function resolveRunDir(projects: Project[], runDir: string): string | nul
 		} catch {
 			continue
 		}
-		if (dir === join(runs, name)) return dir
+		if (dir === join(runs, name)) return { dir, project, name }
 	}
 	return null
 }
@@ -190,8 +512,8 @@ export interface RunDetail extends RunRecord {
 	result: string | null
 }
 
-export function readRunDetail(project: Project, name: string): RunDetail | null {
-	const run = readRun(project, name)
+export function readRunDetail(project: Project, name: string, options?: { pricing?: PricingTable | null }): RunDetail | null {
+	const run = readRun(project, name, options)
 	if (!run) return null
 	const stderr = readText(join(run.runDir, "stderr.log"))
 	let result: string | null = null
@@ -215,6 +537,8 @@ export interface AgentInfo {
 	name: string
 	description: string
 	schedule: string | null
+	engine: string
+	fallbacks: string[]
 	model: string | null
 	enabled: boolean
 	essential: boolean
@@ -279,6 +603,8 @@ export function readAgents(project: Project): AgentInfo[] {
 			name,
 			description: meta.description ?? "",
 			schedule: meta.triggerSchedule ?? null,
+			engine: meta.engine?.trim().toLowerCase() || "claude",
+			fallbacks: (meta.fallbacks ?? "").split(",").map((entry) => entry.trim()).filter(Boolean),
 			model: meta.model ?? null,
 			enabled: (meta.enabled ?? "true").toLowerCase() !== "false",
 			essential: isTrue(meta.essential),
@@ -546,6 +872,32 @@ export interface Mistake {
 	lastSeen: string | null
 }
 
+// One `## date — title` section of learnings.md, parsed for the Lessons view. A section can carry more
+// than one slug line (`**[slug]**` per mistake), so slugs is a list, not a single field.
+export interface Learning {
+	date: string | null
+	title: string
+	slugs: string[]
+	body: string
+	excerpt: string
+}
+
+// A lesson as the Lessons view shows it: a learning entry joined to its mistake by slug, or a mistake
+// with no learning yet. The short line is the mistake's rule text when there is one, else the learning title.
+// `id` is the row's position in the final sorted list, so the web can key each row uniquely even when a
+// recurring mistake writes several sections under one slug.
+export interface Lesson {
+	id: number
+	slug: string | null
+	date: string | null
+	title: string
+	excerpt: string | null
+	body: string | null
+	mistakeText: string | null
+	mistakeCount: number | null
+	mistakeLastSeen: string | null
+}
+
 export interface OpenItem {
 	id: string
 	title: string
@@ -562,12 +914,72 @@ export interface IssueIndexEntry {
 	meta: Record<string, string>
 }
 
+export interface IssueDependency {
+	id: string
+	complete: boolean
+	status: string
+	title: string | null
+}
+
+export interface IssueLastRun {
+	agent: string
+	name: string
+	started: string | null
+	outcome: Outcome
+}
+
+export interface EnrichedIssue extends IssueIndexEntry {
+	project: string
+	blocked: boolean
+	dependencies: IssueDependency[]
+	parked: boolean
+	dispatchAfter: string | null
+	waitsOnTiago: boolean
+	inbox: string | null
+	oddAssignee: boolean
+	lastRun: IssueLastRun | null
+}
+
+export interface IssueRelated {
+	id: string
+	title: string | null
+	state: string | null
+	assignee: string | null
+	closed: boolean
+	closedAs: string | null
+	missing: boolean
+}
+
+export interface IssueDetailDependency extends IssueDependency {
+	state: string | null
+	assignee: string | null
+	closed: boolean
+	closedAs: string | null
+}
+
+export interface IssueShipMode {
+	effective: "ship" | "human"
+	source: "project" | "project-default" | "item"
+}
+
 export interface IssueDetail {
+	project: string
 	id: string
 	file: string
 	closed: boolean
 	meta: Record<string, string>
 	body: string
+	blocked: boolean
+	dependencies: IssueDetailDependency[]
+	blocks: IssueRelated[]
+	parent: IssueRelated | null
+	children: IssueRelated[]
+	parked: boolean
+	dispatchAfter: string | null
+	waitsOnTiago: boolean
+	inbox: string | null
+	oddAssignee: boolean
+	shipMode: IssueShipMode
 }
 
 export interface TextFile {
@@ -584,8 +996,9 @@ export interface ProjectDetail {
 	learningsBytes: number | null
 	mistakes: Mistake[]
 	mistakesBytes: number | null
+	lessons: Lesson[]
 	openItems: OpenItem[]
-	issues: IssueIndexEntry[]
+	issues: EnrichedIssue[]
 	settingsFile: SettingsFile | null
 	memoryFiles: TextFile[]
 	memoryOmitted: number
@@ -624,6 +1037,46 @@ function fileBytes(path: string): number {
 	} catch {
 		return 0
 	}
+}
+
+const LESSON_EXCERPT = 320
+const LEARNING_SLUG_RE = /\*\*\[([^\]]+)\]\*\*\s*:/
+
+// A single-line, whitespace-flattened excerpt that breaks at a word when it can.
+function excerptOf(text: string, limit: number): string {
+	const one = text.replace(/\s+/g, " ").trim()
+	if (one.length <= limit) return one
+	const cut = one.slice(0, limit)
+	const at = cut.lastIndexOf(" ")
+	return (at > limit * 0.5 ? cut.slice(0, at) : cut) + "…"
+}
+
+// Learnings.md is `## YYYY-MM-DD — title` sections; each `**[slug]**:` line names one mistake the section
+// is the story for (an older entry writes `**[slug · scope]**:`, and a plain `**label**:` has no slug).
+// A section can carry several slug lines, so every slug is collected. Returns them in file order.
+export function parseLearnings(text: string | null): Learning[] {
+	if (!text) return []
+	const out: Learning[] = []
+	let current: Learning | null = null
+	for (const line of text.split("\n")) {
+		const heading = line.match(/^##\s+(.+)$/)
+		if (heading) {
+			if (current) out.push(current)
+			const raw = heading[1]?.trim() ?? ""
+			const dated = raw.match(/^(\d{4}-\d{2}-\d{2})\s*[—-]\s*(.+)$/)
+			current = { date: dated?.[1] ?? null, title: dated?.[2] ?? raw, slugs: [], body: "", excerpt: "" }
+			continue
+		}
+		if (!current) continue
+		current.body += line + "\n"
+		const slug = line.match(LEARNING_SLUG_RE)
+		if (slug) {
+			const name = (slug[1] ?? "").split("·")[0]?.trim() ?? ""
+			if (name && !current.slugs.includes(name)) current.slugs.push(name)
+		}
+	}
+	if (current) out.push(current)
+	return out.map((l) => ({ ...l, body: l.body.trim(), excerpt: excerptOf(l.body, LESSON_EXCERPT) }))
 }
 
 // Markdown and text in a directory, capped so one project's memory cannot dominate the page.
@@ -680,8 +1133,182 @@ export function readIssueIndex(project: Project): IssueIndexEntry[] {
 	return entries.sort(issueSort)
 }
 
+function localWallTimeMs(at: Date): number {
+	return Date.UTC(at.getFullYear(), at.getMonth(), at.getDate(), at.getHours(), at.getMinutes(), at.getSeconds(), at.getMilliseconds())
+}
+
+// Mirrors `autopilot_core.is_override_active` / `_dispatch_after_time`: timestamps without an offset
+// are host-local wall times, so callers in a UTC container pass Postgres's `localWallMs`.
+export function isTimestampFuture(raw: string | null | undefined, at = new Date(), localWallMs = localWallTimeMs(at)): boolean {
+	const text = (raw ?? "").trim()
+	if (!text) return false
+	if (/[zZ]|[+-]\d{2}:?\d{2}$/.test(text)) {
+		const t = Date.parse(text)
+		return Number.isFinite(t) && t > at.getTime()
+	}
+	const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?$/.exec(text)
+	if (!m) return false
+	const ms = Number((m[7] ?? "").padEnd(3, "0").slice(0, 3))
+	const wallMs = Date.UTC(
+		Number(m[1]),
+		Number(m[2]) - 1,
+		Number(m[3]),
+		Number(m[4] ?? 0),
+		Number(m[5] ?? 0),
+		Number(m[6] ?? 0),
+		ms,
+	)
+	return wallMs > localWallMs
+}
+
+// Same id-list parsing as agent-layer/scripts/ana_items.py (`id_list`): JSON array or comma-separated.
+export function parseIdList(value: string | undefined): string[] {
+	const raw = (value ?? "").trim()
+	if (!raw) return []
+	if (raw.startsWith("[") && raw.endsWith("]")) {
+		try {
+			const parsed = JSON.parse(raw) as unknown
+			if (Array.isArray(parsed)) {
+				return parsed.map((item) => String(item).trim()).filter(Boolean)
+			}
+		} catch {
+			// fall through to comma split
+		}
+	}
+	return raw
+		.split(",")
+		.map((part) => part.trim().replace(/^["']|["']$/g, ""))
+		.filter(Boolean)
+}
+
+// Mirrors agent-layer/scripts/ana_items.py (`unshipped_dependencies`): a dependency is complete only
+// when it exists, its state is `done`, and `closedAs` is `completed` (or omitted).
+export function resolveDependencies(meta: Record<string, string>, byId: Map<string, IssueIndexEntry>): IssueDependency[] {
+	const seen = new Set<string>()
+	const deps: IssueDependency[] = []
+	for (const depId of parseIdList(meta.dependsOn)) {
+		if (seen.has(depId)) continue
+		seen.add(depId)
+		const other = byId.get(depId)
+		if (!other) {
+			deps.push({ id: depId, complete: false, status: "missing", title: null })
+			continue
+		}
+		const state = other.meta.state ?? ""
+		const title = other.meta.title ?? null
+		if (state !== "done") {
+			deps.push({ id: depId, complete: false, status: "open", title })
+			continue
+		}
+		const closedAs = other.meta.closedAs || "completed"
+		if (closedAs !== "completed") {
+			deps.push({ id: depId, complete: false, status: closedAs, title })
+			continue
+		}
+		deps.push({ id: depId, complete: true, status: "completed", title })
+	}
+	return deps
+}
+
+export function enrichIssues(
+	projectName: string,
+	entries: IssueIndexEntry[],
+	options: { at?: Date; localWallMs?: number; lastRuns?: Map<string, IssueLastRun> } = {},
+): EnrichedIssue[] {
+	const at = options.at ?? new Date()
+	const localWallMs = options.localWallMs ?? localWallTimeMs(at)
+	const byId = new Map<string, IssueIndexEntry>()
+	for (const entry of entries) {
+		if (!byId.has(entry.id)) byId.set(entry.id, entry)
+	}
+	return entries.map((entry) => {
+		const meta = entry.meta
+		const state = meta.state ?? ""
+		const assignee = meta.assignee ?? ""
+		const dependencies = resolveDependencies(meta, byId)
+		const blocked = dependencies.some((d) => !d.complete)
+		const dispatchAfter = meta.dispatchAfter?.trim() || null
+		const parked = !entry.closed && isTimestampFuture(dispatchAfter, at, localWallMs)
+		const waitsOnTiago = !entry.closed && state === "ready" && assignee === "human"
+		const oddAssignee = !entry.closed && state === "backlog" && assignee === "human"
+		const inbox = meta.inbox?.trim() || null
+		const lastRun = options.lastRuns?.get(entry.id) ?? null
+		return {
+			...entry,
+			project: projectName,
+			blocked,
+			dependencies,
+			parked,
+			dispatchAfter,
+			waitsOnTiago,
+			inbox,
+			oddAssignee,
+			lastRun,
+		}
+	})
+}
+
+const SEVERITY_RANK: Record<string, number> = {
+	critical: 0,
+	high: 1,
+	medium: 2,
+	low: 3,
+}
+
+// Default sort: what waits on Tiago first, then severity, then priority, then id.
+export function compareIssues(a: EnrichedIssue, b: EnrichedIssue): number {
+	const tiagoDiff = (a.waitsOnTiago ? 0 : 1) - (b.waitsOnTiago ? 0 : 1)
+	if (tiagoDiff !== 0) return tiagoDiff
+	const closedDiff = (a.closed ? 1 : 0) - (b.closed ? 1 : 0)
+	if (closedDiff !== 0) return closedDiff
+	const sevA = SEVERITY_RANK[(a.meta.severity ?? "").toLowerCase()] ?? 4
+	const sevB = SEVERITY_RANK[(b.meta.severity ?? "").toLowerCase()] ?? 4
+	if (sevA !== sevB) return sevA - sevB
+	const rawPriA = Number(a.meta.priority)
+	const rawPriB = Number(b.meta.priority)
+	const priA = a.meta.priority && Number.isFinite(rawPriA) ? rawPriA : Number.POSITIVE_INFINITY
+	const priB = b.meta.priority && Number.isFinite(rawPriB) ? rawPriB : Number.POSITIVE_INFINITY
+	if (priA !== priB) return priA < priB ? -1 : 1
+	return a.id.localeCompare(b.id) || a.project.localeCompare(b.project)
+}
+
+function toRelated(id: string, entry: IssueIndexEntry | undefined): IssueRelated {
+	if (!entry) {
+		return { id, title: null, state: null, assignee: null, closed: false, closedAs: null, missing: true }
+	}
+	return {
+		id: entry.id,
+		title: entry.meta.title ?? null,
+		state: entry.meta.state ?? null,
+		assignee: entry.meta.assignee ?? null,
+		closed: entry.closed || entry.meta.state === "done",
+		closedAs: entry.meta.closedAs?.trim() || null,
+		missing: false,
+	}
+}
+
+function effectiveShipMode(project: Project, itemMode: string | undefined): IssueShipMode {
+	const settings = readSettingsFile(join(project.path, ".ana", "settings.json"))
+	const raw =
+		settings && settings.ok && settings.json && typeof settings.json === "object" && !Array.isArray(settings.json)
+			? (settings.json as Record<string, unknown>).shipMode
+			: undefined
+	const projectMode = typeof raw === "string" ? raw.trim() : ""
+	if (projectMode !== "ship") {
+		return { effective: "human", source: projectMode ? "project" : "project-default" }
+	}
+	if ((itemMode ?? "").trim() === "human") {
+		return { effective: "human", source: "item" }
+	}
+	return { effective: "ship", source: "project" }
+}
+
 // One issue by its four-digit id. Looks in the open folder, then closed/, then a closed-NNNN prefix.
-export function readIssueDetail(project: Project, id: string): IssueDetail | null {
+export function readIssueDetail(
+	project: Project,
+	id: string,
+	options: { at?: Date; localWallMs?: number } = {},
+): IssueDetail | null {
 	if (!ISSUE_ID_RE.test(id)) return null
 	const issues = join(project.path, ".ana", "issues")
 	const candidates: { file: string; path: string; closed: boolean }[] = []
@@ -703,21 +1330,72 @@ export function readIssueDetail(project: Project, id: string): IssueDetail | nul
 	const text = readText(hit.path, DOC_LIMIT)
 	if (text === null) return null
 	const { meta, body } = parseFrontmatter(text)
+	const issueId = meta.id ?? id
 	const closed = hit.closed || meta.state === "done"
-	return { id: meta.id ?? id, file: hit.file, closed, meta, body }
+	const at = options.at ?? new Date()
+	const localWallMs = options.localWallMs ?? localWallTimeMs(at)
+	const index = readIssueIndex(project)
+	const byId = new Map<string, IssueIndexEntry>()
+	for (const entry of index) {
+		if (!byId.has(entry.id)) byId.set(entry.id, entry)
+	}
+	const dependencies: IssueDetailDependency[] = resolveDependencies(meta, byId).map((dep) => {
+		const other = byId.get(dep.id)
+		return {
+			...dep,
+			state: other?.meta.state ?? null,
+			assignee: other?.meta.assignee ?? null,
+			closed: other ? other.closed || other.meta.state === "done" : false,
+			closedAs: other?.meta.closedAs?.trim() || null,
+		}
+	})
+	const blocks = index
+		.filter((entry) => entry.id !== issueId && parseIdList(entry.meta.dependsOn).includes(issueId))
+		.map((entry) => toRelated(entry.id, entry))
+	const parentId = meta.parent?.trim()
+	const parent = parentId ? toRelated(parentId, byId.get(parentId)) : null
+	const children = index
+		.filter((entry) => entry.id !== issueId && entry.meta.parent?.trim() === issueId)
+		.map((entry) => toRelated(entry.id, entry))
+	const state = meta.state ?? ""
+	const assignee = meta.assignee ?? ""
+	const dispatchAfter = meta.dispatchAfter?.trim() || null
+	return {
+		project: project.name,
+		id: issueId,
+		file: hit.file,
+		closed,
+		meta,
+		body,
+		blocked: dependencies.some((d) => !d.complete),
+		dependencies,
+		blocks,
+		parent,
+		children,
+		parked: !closed && isTimestampFuture(dispatchAfter, at, localWallMs),
+		dispatchAfter,
+		waitsOnTiago: !closed && state === "ready" && assignee === "human",
+		inbox: meta.inbox?.trim() || null,
+		oddAssignee: !closed && state === "backlog" && assignee === "human",
+		shipMode: effectiveShipMode(project, meta.shipMode),
+	}
 }
 
 // A project's own documents, for its page: boundaries, learnings and mistakes as written, and its
 // issues (index only; open items stay as the short open subset for the facts strip).
-export function readProjectDetail(project: Project): ProjectDetail {
+export function readProjectDetail(
+	project: Project,
+	options: { at?: Date; localWallMs?: number; lastRuns?: Map<string, IssueLastRun> } = {},
+): ProjectDetail {
 	const ana = join(project.path, ".ana")
 	const boundaries = readText(join(ana, "boundaries.md"))
 	const store = readJson<{ mistakes?: { slug?: string; text?: string; count?: number; first_seen?: string; last_seen?: string }[] }>(join(ana, "mistakes.json"), {})
 	const mistakes = (store.mistakes ?? [])
 		.map((m) => ({ slug: m.slug ?? "", text: m.text ?? "", count: m.count ?? 1, firstSeen: m.first_seen ?? null, lastSeen: m.last_seen ?? null }))
 		.sort((a, b) => b.count - a.count || (b.lastSeen ?? "").localeCompare(a.lastSeen ?? ""))
-	const issues = readIssueIndex(project)
-	const openItems = issues
+	const rawIssues = readIssueIndex(project)
+	const issues = enrichIssues(project.name, rawIssues, options)
+	const openItems = rawIssues
 		.filter((item) => !item.closed && item.meta.state !== "done")
 		.map((item) => ({
 			id: item.id,
@@ -736,12 +1414,68 @@ export function readProjectDetail(project: Project): ProjectDetail {
 			const path = join(ana, n.name)
 			return { name: n.name, text: isProseName(n.name) ? readText(path, DOC_LIMIT) : null, bytes: fileBytes(path) }
 		})
+	// Learnings append at the end, so the newest section is the tail; read the whole file rather than a
+	// head-truncated slice that would drop the most recent lessons on a large project.
+	const learningsText = readText(learningsPath, Number.POSITIVE_INFINITY)
+	const mistakesBySlug = new Map(mistakes.filter((m) => m.slug).map((m) => [m.slug, m]))
+	const lessons: Omit<Lesson, "id">[] = []
+	for (const l of parseLearnings(learningsText)) {
+		if (l.slugs.length === 0) {
+			lessons.push({
+				slug: null,
+				date: l.date,
+				title: l.title,
+				excerpt: l.excerpt,
+				body: l.body,
+				mistakeText: null,
+				mistakeCount: null,
+				mistakeLastSeen: null,
+			})
+			continue
+		}
+		// One row per slug in the section, so a mistake whose story shares a section with others still joins
+		// to it instead of rendering "no story yet".
+		for (const slug of l.slugs) {
+			const m = mistakesBySlug.get(slug)
+			lessons.push({
+				slug,
+				date: l.date,
+				title: l.title,
+				excerpt: l.excerpt,
+				body: l.body,
+				mistakeText: m?.text ?? null,
+				mistakeCount: m?.count ?? null,
+				mistakeLastSeen: m?.lastSeen ?? null,
+			})
+		}
+	}
+	for (const m of mistakes) {
+		if (m.slug && !lessons.some((l) => l.slug === m.slug)) {
+			lessons.push({
+				slug: m.slug,
+				date: null,
+				title: m.text,
+				excerpt: null,
+				body: null,
+				mistakeText: m.text,
+				mistakeCount: m.count,
+				mistakeLastSeen: m.lastSeen,
+			})
+		}
+	}
+	lessons.sort((a, b) =>
+		(b.mistakeCount ?? 0) - (a.mistakeCount ?? 0)
+		|| (b.mistakeLastSeen ?? "").localeCompare(a.mistakeLastSeen ?? "")
+		|| (b.date ?? "").localeCompare(a.date ?? "")
+		|| a.title.localeCompare(b.title))
+	const lessonsWithId: Lesson[] = lessons.map((l, i) => ({ ...l, id: i }))
 	return {
 		boundaries: boundaries === null ? null : { text: boundaries, hasRules: hasRules(boundaries) },
-		learnings: readText(learningsPath),
+		learnings: learningsText,
 		learningsBytes: existsSync(learningsPath) ? fileBytes(learningsPath) : null,
 		mistakes,
 		mistakesBytes: existsSync(mistakesPath) ? fileBytes(mistakesPath) : null,
+		lessons: lessonsWithId,
 		openItems,
 		issues,
 		settingsFile: readSettingsFile(join(ana, "settings.json")),
@@ -863,4 +1597,190 @@ export function readChangelog(project: Project): ProjectChangelog {
 	const text = readChangelogText(join(project.path, ".ana", "changelog.md"))
 	if (text === null) return { present: false, weeks: [], problems: [] }
 	return { present: true, ...parseChangelog(text) }
+}
+
+export type DriftState = "current" | "behind" | "local" | "both" | "unknown"
+
+const DRIFT_STATES = new Set<DriftState>(["current", "behind", "local", "both", "unknown"])
+
+export interface AgentTemplate {
+	name: string
+	description: string
+	meta: Record<string, string>
+	body: string
+	text: string
+	sha256: string
+}
+
+export interface ProjectAgentOrigin {
+	project: string
+	agent: string
+	agentText: string | null
+	hasTemplateJson: boolean
+	malformed: boolean
+	template: string | null
+	sha256: string | null
+	copied: string | null
+}
+
+export interface DriftEntry {
+	project: string
+	agent: string
+	template: string | null
+	copied: string | null
+	sha256: string | null
+	original: string | null
+	state: DriftState
+	templateChanged: boolean
+	localChanged: boolean
+	templateDiff: string | null
+	localDiff: string | null
+	error: string | null
+	checkedAt: string | null
+}
+
+export interface ProjectDriftCheck {
+	project: string
+	error: string | null
+	checkedAt: string | null
+}
+
+export function renderTemplate(text: string, project: string): string {
+	return text.replace(/\$\$|\$\{project\}|\$project(?![A-Za-z0-9_])/g, (m) => (m === "$$" ? "$" : project))
+}
+
+export function readTemplates(templatesDir: string): AgentTemplate[] {
+	let entries: string[] = []
+	try {
+		entries = readdirSync(templatesDir).sort()
+	} catch {
+		return []
+	}
+	const out: AgentTemplate[] = []
+	for (const name of entries) {
+		if (!AGENT_NAME_RE.test(name)) continue
+		const path = join(templatesDir, name, "agent.md")
+		if (!existsSync(path)) continue
+		let text: string
+		try {
+			text = readFileSync(path, "utf8")
+		} catch {
+			continue
+		}
+		const { meta, body } = parseFrontmatter(text)
+		const sha256 = createHash("sha256").update(text, "utf8").digest("hex")
+		out.push({
+			name,
+			description: meta.description ?? "",
+			meta,
+			body,
+			text,
+			sha256,
+		})
+	}
+	return out
+}
+
+export function readProjectAgentOrigins(project: Project): ProjectAgentOrigin[] {
+	const dir = join(project.path, ".ana", "agents")
+	let entries: string[] = []
+	try {
+		entries = readdirSync(dir).sort()
+	} catch {
+		return []
+	}
+	const out: ProjectAgentOrigin[] = []
+	for (const entry of entries) {
+		if (!AGENT_NAME_RE.test(entry)) continue
+		const folder = join(dir, entry)
+		const agentPath = join(folder, "agent.md")
+		const olderPath = join(folder, `${entry}.md`)
+		const originPath = join(folder, "template.json")
+		const hasAgent = existsSync(agentPath) || existsSync(olderPath)
+		const hasTemplateJson = existsSync(originPath)
+		if (!hasAgent && !hasTemplateJson) continue
+		let agentText: string | null = null
+		try {
+			if (existsSync(agentPath)) agentText = readFileSync(agentPath, "utf8")
+		} catch {
+			agentText = null
+		}
+		if (!hasTemplateJson) {
+			out.push({
+				project: project.name,
+				agent: entry,
+				agentText,
+				hasTemplateJson: false,
+				malformed: false,
+				template: null,
+				sha256: null,
+				copied: null,
+			})
+			continue
+		}
+		let parsed: unknown = null
+		let malformed = false
+		try {
+			parsed = JSON.parse(readFileSync(originPath, "utf8"))
+		} catch {
+			malformed = true
+		}
+		const obj = isRecord(parsed) ? parsed : null
+		const template = obj && typeof obj.template === "string" && obj.template ? obj.template : null
+		const sha256 = obj && typeof obj.sha256 === "string" && obj.sha256 ? obj.sha256 : null
+		const copied = obj && typeof obj.copied === "string" && obj.copied ? obj.copied : null
+		if (!obj || !template || !sha256) malformed = true
+		out.push({
+			project: project.name,
+			agent: entry,
+			agentText,
+			hasTemplateJson: true,
+			malformed,
+			template,
+			sha256,
+			copied,
+		})
+	}
+	return out
+}
+
+export function readDriftFile(path: string): { checks: ProjectDriftCheck[]; entries: DriftEntry[] } | null {
+	let raw: unknown
+	try {
+		raw = JSON.parse(readFileSync(path, "utf8"))
+	} catch {
+		return null
+	}
+	if (!isRecord(raw) || !isRecord(raw.projects)) return null
+	const topCheckedAt = typeof raw.checkedAt === "string" ? raw.checkedAt : null
+	const checks: ProjectDriftCheck[] = []
+	const entries: DriftEntry[] = []
+	for (const [project, val] of Object.entries(raw.projects)) {
+		if (!isRecord(val)) continue
+		const checkedAt = typeof val.checkedAt === "string" ? val.checkedAt : topCheckedAt
+		const projectError = typeof val.error === "string" && val.error ? val.error : null
+		checks.push({ project, error: projectError, checkedAt })
+		if (!Array.isArray(val.agents)) continue
+		for (const item of val.agents) {
+			if (!isRecord(item) || typeof item.agent !== "string" || !item.agent) continue
+			const rawState = typeof item.state === "string" ? item.state : "unknown"
+			const state: DriftState = DRIFT_STATES.has(rawState as DriftState) ? (rawState as DriftState) : "unknown"
+			entries.push({
+				project,
+				agent: item.agent,
+				template: typeof item.template === "string" && item.template ? item.template : null,
+				copied: typeof item.copied === "string" && item.copied ? item.copied : null,
+				sha256: typeof item.sha256 === "string" && item.sha256 ? item.sha256 : null,
+				original: typeof item.original === "string" && item.original ? item.original : null,
+				state,
+				templateChanged: Boolean(item.templateChanged),
+				localChanged: Boolean(item.localChanged),
+				templateDiff: typeof item.templateDiff === "string" ? item.templateDiff : null,
+				localDiff: typeof item.localDiff === "string" ? item.localDiff : null,
+				error: typeof item.error === "string" && item.error ? item.error : null,
+				checkedAt,
+			})
+		}
+	}
+	return { checks, entries }
 }

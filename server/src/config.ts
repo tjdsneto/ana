@@ -1,14 +1,20 @@
 import { readFileSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 
 export interface Config {
 	databaseUrl: string
 	port: number
+	helperUrl: string
+	webOrigin?: string
 	anaHome: string
 	registry: string
+	templatesDir: string
 	state: string
 	autopilotConfig: string
+	pricingFile: string
 	dispatchLog: string
+	driftFile: string
+	validateFile: string
 	staticDir: string
 }
 
@@ -16,21 +22,40 @@ export interface Config {
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 	const anaHome = resolve(env.ANA_HOME ?? process.cwd())
 	const autopilotConfig = join(anaHome, "autopilot", "config.json")
+	let pricingFile = join(anaHome, "autopilot", "pricing.json")
 	let dispatchLog = join(anaHome, "autopilot", "state", "dispatch.jsonl")
+	let driftFile = join(anaHome, "autopilot", "state", "drift.json")
+	let validateFile = join(anaHome, "autopilot", "state", "validate.json")
 	try {
-		const named = (JSON.parse(readFileSync(autopilotConfig, "utf8")) as { dispatchLog?: string }).dispatchLog
-		if (named) dispatchLog = resolve(join(anaHome, "autopilot"), named)
+		const named = JSON.parse(readFileSync(autopilotConfig, "utf8")) as {
+			pricingFile?: string
+			dispatchLog?: string
+			driftFile?: string
+			validateFile?: string
+		}
+		if (named.pricingFile) pricingFile = resolve(join(anaHome, "autopilot"), named.pricingFile)
+		if (named.dispatchLog) dispatchLog = resolve(join(anaHome, "autopilot"), named.dispatchLog)
+		if (named.driftFile) driftFile = resolve(join(anaHome, "autopilot"), named.driftFile)
+		else if (named.dispatchLog) driftFile = join(dirname(dispatchLog), "drift.json")
+		if (named.validateFile) validateFile = resolve(join(anaHome, "autopilot"), named.validateFile)
+		else if (named.dispatchLog) validateFile = join(dirname(dispatchLog), "validate.json")
 	} catch {
 		// no config yet: the default path
 	}
 	return {
 		databaseUrl: env.DATABASE_URL ?? "postgres://localhost:5433/ana",
 		port: Number(env.PORT ?? 8796),
+		helperUrl: env.ANA_HELPER_URL ?? "http://127.0.0.1:8802",
+		webOrigin: env.ANA_WEB_ORIGIN,
 		anaHome,
 		registry: join(anaHome, "agent-layer", "registry.json"),
+		templatesDir: join(anaHome, "agent-layer", "templates", "agents"),
 		state: join(anaHome, "autopilot", "state", "state.json"),
 		autopilotConfig,
+		pricingFile,
 		dispatchLog,
+		driftFile,
+		validateFile,
 		staticDir: env.STATIC_DIR ?? resolve(import.meta.dirname, "..", "..", "web", "dist"),
 	}
 }
