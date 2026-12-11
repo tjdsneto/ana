@@ -2151,15 +2151,22 @@ def boundaries_in_instructions(root: Path) -> bool:
     return ana_rules.current(root)
 
 
-def boundaries_section(root: Path, paste: bool) -> str:
+def boundaries_section(root: Path, paste: bool, unattended: bool = True) -> str:
     """The Boundaries section of a preamble. Claude gets them from the rules file, so the preamble only
-    says so; an engine that cannot load it (Codex) gets them pasted in."""
+    says so; an engine that cannot load it (Codex) gets them pasted in. A dispatched run is unattended, so
+    both sections of a two-section file bind it; a chat subagent (`unattended=False`) is told how to tell."""
     text = ana_rules.boundaries_text(root)
     if not text:
         return ("## Boundaries\n\nThis project has written no boundaries yet. Do nothing you could not undo, "
                 "and ask before anything that leaves this machine.")
     head = ("## Boundaries\n\nThe project's boundaries (`.ana/boundaries.md`) beat everything else you are told, "
             "this preamble and your role included: a role may be stricter, never looser.")
+    if ana_rules.has_sections(text):
+        if unattended:
+            head += (f" You are an unattended run, so the rules under both `{ana_rules.EVERY}` and "
+                     f"`{ana_rules.UNATTENDED}` bind you.")
+        else:
+            head += " " + ana_rules.sections_note()
     if paste:
         return f"{head} Here they are, as the project wrote them:\n\n<boundaries>\n{text}\n</boundaries>"
     return f"{head} They are already in your instructions, from the project's `{RULES}`; obey them before anything here."

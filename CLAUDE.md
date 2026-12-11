@@ -1,6 +1,6 @@
 # ana
 
-Read before working anywhere in this repo. This is a **self-contained git repo** with no remote. Run git here and commit here. Do not add a remote.
+Read before working anywhere in this repo. This is a **self-contained git repo** whose remote is the public GitHub repo `tjdsneto/ana` (`origin`). Run git here, commit here, and push to `origin`. Work is not reviewed through pull requests: do not open one. Open work is an ana issue in `.ana/issues/`, not a GitHub issue.
 
 ## What this is
 

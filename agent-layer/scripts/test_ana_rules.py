@@ -104,6 +104,71 @@ def test_boundaries_starter() -> None:
         check("- Never push." in (root / ana_rules.RULES).read_text(), "a written rule did not reach the rules file")
 
 
+def test_two_sections() -> None:
+    """A two-section file renders both, and the rules file says whom each binds and how to tell."""
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t) / "proj"
+        (root / ".ana").mkdir(parents=True)
+        starter = ana_rules.STARTER
+        check(f"## {ana_rules.EVERY}" in starter and f"## {ana_rules.UNATTENDED}" in starter, "starter lacks the two sections")
+        check(ana_rules.has_sections(starter), "starter not seen as two-section")
+        (root / ".ana" / "boundaries.md").write_text(
+            starter.replace(f"## {ana_rules.UNATTENDED}", f"- Never read secrets.\n\n## {ana_rules.UNATTENDED}\n\n- Never push."))
+        ana_rules.ensure(root)
+        text = (root / ana_rules.RULES).read_text()
+        check("- Never read secrets." in text and "- Never push." in text, "a section's rules missing from the rules file")
+        check(f"## {ana_rules.EVERY}" in text and f"## {ana_rules.UNATTENDED}" in text, "section headings not carried")
+        check("bind only unattended runs" in text and "ANA_RUN_DIR" in text and "CLAUDE_CODE_SESSION_ATTENDED" in text,
+              f"rules file does not say whom each section binds, or how to tell: {text}")
+        check("bind every session and every agent working here" not in text, "the one-list sentence on a two-section file")
+        # A file from before the split keeps the one-list sentence.
+        (root / ".ana" / "boundaries.md").write_text("- Never push.\n")
+        ana_rules.ensure(root)
+        text = (root / ana_rules.RULES).read_text()
+        check("bind every session and every agent working here" in text and "ANA_RUN_DIR" not in text, "pre-split file rendered as two-section")
+        # A heading inside a comment is not a section.
+        check(not ana_rules.has_sections(f"<!--\n## {ana_rules.EVERY}\n-->\n- x\n"), "a commented heading counted as a section")
+
+
+def test_sort_boundaries() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t) / "proj"
+        (root / ".ana").mkdir(parents=True)
+        path = root / ".ana" / "boundaries.md"
+        check(ana_rules.sort_boundaries(root) == [], "no file was not a no-op")
+        path.write_text(ana_rules.STARTER)
+        check(ana_rules.sort_boundaries(root) == [] and path.read_text() == ana_rules.STARTER, "the starter was touched")
+        path.write_text("# Old starter\n\n<!-- just a comment\n## not a heading\n-->\n")
+        check(ana_rules.sort_boundaries(root) == [], "a file with no rules was sorted")
+
+        old = ("# Boundaries\n\nIntro line.\n\n<!-- a note\n## kept as is\n-->\n\n## Never\n\n- Never push.\n\n"
+               "### Detail\n\n```\n## in a fence\n```\n\n## Shipper\n\n1. Merge.\n")
+        path.write_text(old)
+        dry = ana_rules.sort_boundaries(root, dry=True)
+        check(len(dry) == 1 and dry[0].startswith(f"sort {path}") and path.read_text() == old, f"dry run wrote, or did not report: {dry}")
+        check(ana_rules.sort_boundaries(root) == dry, "apply reported differently from the dry run")
+        new = path.read_text()
+        check(new.startswith("# Boundaries\n\n## Every session\n\nIntro line."), f"title or section head wrong: {new!r}")
+        check("\n### Never\n" in new and "\n#### Detail\n" in new and "\n### Shipper\n" in new, f"headings not moved down: {new!r}")
+        check("\n## kept as is\n" in new and "\n## in a fence\n" in new, f"a commented or fenced line was changed: {new!r}")
+        check(new.rstrip().endswith(f"## {ana_rules.UNATTENDED}"), f"no Unattended runs section: {new!r}")
+        check(ana_rules.has_sections(new) and ana_rules.sort_boundaries(root) == [], "a sorted file was sorted again")
+        check("- Never push." in ana_rules.boundaries_text(root), "a rule was lost")
+
+        # A file that kept the old starter's comment gets the current one, above the sections.
+        path.write_text("# Boundaries\n\n" + ana_rules.OLD_STARTER_COMMENT + "\n\n## Review\n\n- The reviewer may approve.\n")
+        ana_rules.sort_boundaries(root)
+        new = path.read_text()
+        check(ana_rules.OLD_STARTER_COMMENT not in new and new.startswith("# Boundaries\n\n<!--"), f"old starter comment kept: {new!r}")
+        check(new.index("-->") < new.index(f"## {ana_rules.EVERY}") < new.index("### Review") < new.index(f"## {ana_rules.UNATTENDED}"),
+              f"comment or sections out of order: {new!r}")
+
+        # A file with no title and bare rules.
+        path.write_text("- Never push.\n")
+        ana_rules.sort_boundaries(root)
+        check(path.read_text() == f"## {ana_rules.EVERY}\n\n- Never push.\n\n## {ana_rules.UNATTENDED}\n", f"bare rules sorted wrong: {path.read_text()!r}")
+
+
 def test_apply_creates_it() -> None:
     with tempfile.TemporaryDirectory() as t:
         root = Path(t) / "proj"
@@ -121,10 +186,25 @@ def test_apply_creates_it() -> None:
                                capture_output=True, text=True)
         check("rules" not in again.stdout, f"a re-run touched the rules file again: {again.stdout}")
 
+        # A file from before the split is sorted by apply, and only once.
+        (root / ".ana" / "boundaries.md").write_text("# Boundaries\n\n## Never\n\n- Never push.\n")
+        dry = subprocess.run([sys.executable, str(APPLY), "--root", str(root), "--dry-run", "--registry", str(registry)],
+                             capture_output=True, text=True)
+        check("WOULD sort " in dry.stdout, f"dry run did not plan the sort: {dry.stdout}")
+        subprocess.run([sys.executable, str(APPLY), "--root", str(root), "--registry", str(registry)], capture_output=True, text=True, check=True)
+        sorted_text = (root / ".ana" / "boundaries.md").read_text()
+        check(ana_rules.has_sections(sorted_text) and "### Never" in sorted_text, f"apply did not sort: {sorted_text}")
+        check("- Never push." in (root / ana_rules.RULES).read_text(), "the sorted rules did not reach the rules file")
+        again = subprocess.run([sys.executable, str(APPLY), "--root", str(root), "--registry", str(registry)],
+                               capture_output=True, text=True)
+        check("sort " not in again.stdout, f"a re-run sorted again: {again.stdout}")
+
 
 def main() -> None:
     test_rules_file()
     test_boundaries_starter()
+    test_two_sections()
+    test_sort_boundaries()
     test_apply_creates_it()
     print("ok: ana rules")
 

@@ -281,6 +281,29 @@ export interface IssueDetail {
 	runs: RunRow[]
 }
 
+export interface ChangelogEntry {
+	date: string
+	text: string
+	itemId: string
+}
+
+export interface ChangelogWeek {
+	week: string
+	entries: ChangelogEntry[]
+}
+
+export interface ChangelogProblem {
+	line: number
+	text: string
+	reason: string
+}
+
+export interface ProjectChangelog {
+	present: boolean
+	weeks: ChangelogWeek[]
+	problems: ChangelogProblem[]
+}
+
 export interface AgentDetail {
 	name: string
 	meta: Record<string, string>

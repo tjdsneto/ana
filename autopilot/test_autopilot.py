@@ -1046,6 +1046,23 @@ def test_codex_fallback_pastes_boundaries() -> None:
               f"ask resumed the Codex thread: {out.get('args')}")
 
 
+def test_boundaries_sections_in_preambles() -> None:
+    """A two-section boundaries file: a dispatched run is told both sections bind it; a chat subagent is
+    told whom each binds and how to tell."""
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t)
+        (root / ".ana").mkdir()
+        (root / ".ana" / "boundaries.md").write_text(
+            "# Boundaries\n\n## Every session\n\n- Never read secrets.\n\n## Unattended runs\n\n- Never push.\n")
+        run = core.boundaries_section(root, paste=True)
+        check("You are an unattended run" in run and "- Never push." in run, f"run preamble: {run}")
+        chat = core.boundaries_section(root, paste=False, unattended=False)
+        check("You are an unattended run" not in chat and "ANA_RUN_DIR" in chat, f"chat preamble: {chat}")
+        (root / ".ana" / "boundaries.md").write_text("# Boundaries\n\n- Never push.\n")
+        old = core.boundaries_section(root, paste=True)
+        check("unattended" not in old and "- Never push." in old, f"pre-split file got section text: {old}")
+
+
 def test_window_failure_tries_the_next_model() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -2333,6 +2350,50 @@ def test_agent_drift() -> None:
               f"bare wrong: {by_agent['bare']}")
         check(by_agent["lost"]["state"] == "unknown" and by_agent["lost"]["template"] == "worker" and "0" * 64 in by_agent["lost"]["error"],
               f"lost wrong: {by_agent['lost']}")
+
+
+def test_agent_template_from_a_merge() -> None:
+    """A template whose text exists only in a merge commit (both branches edited it) is still committed:
+    `caught-up` accepts it, and once the template moves on, `drift` finds that merge as the baseline."""
+    ana = HERE.parent / "agent-layer" / "bin" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        templates = tmp / "templates"
+        (templates / "worker").mkdir(parents=True)
+        git = ["git", "-C", str(templates), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.run([*git, "init", "-q", "-b", "main"], check=True)
+        source = templates / "worker" / "agent.md"
+        source.write_text("---\nenabled: false\n---\n\nYou are the worker for $project.\n\nOne.\n\nTwo.\n")
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "v1"], check=True)
+        subprocess.run([*git, "checkout", "-q", "-b", "side"], check=True)
+        source.write_text(source.read_text().replace("One.", "One, on the side."))
+        subprocess.run([*git, "commit", "-q", "-am", "side"], check=True)
+        subprocess.run([*git, "checkout", "-q", "main"], check=True)
+        source.write_text(source.read_text().replace("Two.", "Two, on main."))
+        subprocess.run([*git, "commit", "-q", "-am", "main"], check=True)
+        subprocess.run([*git, "merge", "-q", "--no-edit", "side"], check=True)
+        merged = source.read_text()
+        check("One, on the side." in merged and "Two, on main." in merged, f"merge did not combine both edits: {merged!r}")
+
+        root = tmp / "demo"
+        folder = root / ".ana" / "agents" / "worker"
+        folder.mkdir(parents=True)
+        (folder / "agent.md").write_text(merged.replace("$project", "demo"))
+        (folder / "template.json").write_text(json.dumps({"template": "worker", "sha256": "0" * 64}))
+
+        out = subprocess.run([sys.executable, str(ana), "agent", "caught-up", "worker", "--dir", str(root),
+                              "--templates", str(templates)], capture_output=True, text=True, timeout=20)
+        check(out.returncode == 0, f"caught-up refused a template committed only by a merge: {out.stderr}")
+
+        source.write_text(merged + "\nThree.\n")
+        subprocess.run([*git, "commit", "-q", "-am", "v3"], check=True)
+        drift = subprocess.run([sys.executable, str(ana), "agent", "drift", "worker", "--dir", str(root),
+                                "--templates", str(templates), "--json"], capture_output=True, text=True, timeout=20)
+        entry = json.loads(drift.stdout)
+        check(entry["error"] is None and entry["state"] == "behind",
+              f"drift did not find the merge as the baseline: {entry['state']} {entry['error']}")
+        check(entry["original"].startswith("commit "), f"baseline label wrong: {entry['original']}")
 
 
 def test_agent_caught_up() -> None:
@@ -4609,6 +4670,7 @@ def main() -> None:
     test_choose_launch()
     test_dispatch_uses_fallback()
     test_codex_fallback_pastes_boundaries()
+    test_boundaries_sections_in_preambles()
     test_window_failure_tries_the_next_model()
     test_exhausted_mark()
     test_try_again_reset()
@@ -4629,6 +4691,7 @@ def main() -> None:
     test_agent_templates()
     test_agent_drift()
     test_agent_caught_up()
+    test_agent_template_from_a_merge()
     test_agent_export()
     test_ask_resumes_latest_session()
     test_dispatch_log()

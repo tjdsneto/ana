@@ -7,6 +7,10 @@ folder is an ana project, where its mistakes and learnings are (read when they b
 and, when the project has `.ana/boundaries.md`, carries a copy of the boundaries. The text is copied, not
 imported: from a child repo, an `@.ana/boundaries.md` import was skipped.
 
+The boundaries file has two sections (ana 0053): `## Every session` binds every session and agent, a session
+Tiago drives included; `## Unattended runs` binds only runs nobody is chatting in, which follow both. The
+rules file says which is which and how a session tells it is unattended (UNATTENDED_SIGNAL).
+
 A rules file of that name without the marker line is the project's own and is never touched. An older
 version kept the boundaries in a block of CLAUDE.local.md; `ensure` removes that block.
 
@@ -28,10 +32,49 @@ BLOCK_PREFIX = "<!-- ana:begin"
 BLOCK_END = "<!-- ana:end -->"
 
 
+# The two sections of .ana/boundaries.md, and whom each binds. A file with neither heading is from before
+# the split (ana 0053): all of it binds every session, and `sort_boundaries` puts it under EVERY.
+EVERY = "Every session"
+UNATTENDED = "Unattended runs"
+
+# How a session tells that it is unattended. The rules file, the autopilot's preambles and the
+# ana-project skill all say it in these words.
+UNATTENDED_SIGNAL = (
+    "A session is unattended when `ANA_RUN_DIR` is set (an autopilot run), when `CLAUDE_CODE_SESSION_ATTENDED` "
+    "is `0`, or when it was started headless (`claude -p`, `codex exec`) or resumed by the inbox or a waker and "
+    "Tiago has not written in it since. A session Tiago is chatting in is attended (Claude Code sets "
+    "`CLAUDE_CODE_SESSION_ATTENDED=1`). A session that cannot tell follows both sections."
+)
+
 # What a new project's .ana/boundaries.md starts as: no rules yet, just what the file is for.
-STARTER = """# Boundaries
+STARTER = f"""# Boundaries
 
 <!--
+What every agent and session working in this project must never do, or must do only with Tiago.
+Every Claude session here loads these lines (through .claude/rules/ana.md), and they beat any task.
+
+Write each rule under the section that says whom it binds:
+
+- {EVERY}: every session and agent, a session Tiago is chatting in included.
+- {UNATTENDED}: only runs nobody is chatting in (autopilot runs, headless `claude -p`, a session the
+  inbox or a waker resumed). An unattended run follows both sections.
+
+For example:
+
+- {EVERY}: Never read or change secrets (.env, 1Password).
+- {UNATTENDED}: Never push, merge into main, or deploy.
+
+Empty until a rule is written under one of the headings below.
+-->
+
+## {EVERY}
+
+## {UNATTENDED}
+"""
+
+
+# The comment the starter carried before the split; `sort_boundaries` swaps it for the current one.
+OLD_STARTER_COMMENT = """<!--
 What every agent and session working in this project must never do, or must do only with Tiago.
 Every Claude session here loads these lines (through .claude/rules/ana.md), and they beat any task.
 For example:
@@ -41,8 +84,11 @@ For example:
 - Ask before anything that costs money or contacts anyone.
 
 Empty until a rule is written below this comment.
--->
-"""
+-->"""
+
+
+def _starter_comment() -> str:
+    return STARTER[STARTER.index("<!--"):STARTER.index("-->") + 3]
 
 
 def boundaries_text(root: Path) -> str:
@@ -54,6 +100,74 @@ def boundaries_text(root: Path) -> str:
     without_comments = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
     rules = [line for line in without_comments.splitlines() if line.strip() and not line.lstrip().startswith("#")]
     return text if rules else ""
+
+
+def _heading(line: str) -> tuple[int, str] | None:
+    """(level, title) of a markdown heading line, or None."""
+    m = re.match(r"^(#{1,6})\s+(.*?)\s*#*\s*$", line)
+    return (len(m.group(1)), m.group(2)) if m else None
+
+
+def has_sections(text: str) -> bool:
+    """True when the boundaries carry the `## Every session` / `## Unattended runs` headings."""
+    without_comments = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+    return any(_heading(line) in ((2, EVERY), (2, UNATTENDED)) for line in without_comments.splitlines())
+
+
+def sections_note() -> str:
+    """Whom each section binds, for a reader of a two-section boundaries file."""
+    return (f"Rules under **{EVERY}** bind every session and agent, a session Tiago is chatting in included. "
+            f"Rules under **{UNATTENDED}** bind only unattended runs, which follow both sections. "
+            + UNATTENDED_SIGNAL)
+
+
+def sort_boundaries(root: Path, dry: bool = False) -> list[str]:
+    """Put a boundaries file from before the split under `## Every session`, where all of it already bound
+    every session, so nothing is loosened; its headings move down a level. Which rules bind only unattended
+    runs is Tiago's call, so the action says to move them. A file with the sections, or no rules, is left alone."""
+    path = root / ".ana" / "boundaries.md"
+    try:
+        text = path.read_text()
+    except OSError:
+        return []
+    if not boundaries_text(root) or has_sections(text):
+        return []
+    lines = text.splitlines()
+    head: list[str] = []
+    i = 0
+    while i < len(lines) and not lines[i].strip():
+        i += 1
+    if i < len(lines) and (_heading(lines[i]) or (0, ""))[0] == 1:
+        head.append(lines[i])
+        i += 1
+    rest = "\n".join(lines[i:]).lstrip("\n")
+    if rest.startswith(OLD_STARTER_COMMENT):
+        # The old starter's note says what the file is for: it stays above the sections, in its current words.
+        head += ["", _starter_comment()]
+        lines = head + rest[len(OLD_STARTER_COMMENT):].split("\n")
+        i = len(head)
+    body: list[str] = []
+    in_comment = in_fence = False
+    for line in lines[i:]:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+        if not in_comment and not in_fence and (h := _heading(line)) and h[0] < 6:
+            line = "#" + line
+        if "<!--" in line and "-->" not in line.split("<!--", 1)[1]:
+            in_comment = True
+        elif in_comment and "-->" in line:
+            in_comment = False
+        body.append(line)
+    while body and not body[0].strip():
+        body.pop(0)
+    while body and not body[-1].strip():
+        body.pop()
+    sorted_text = "\n".join(head + ([""] if head else []) + [f"## {EVERY}", ""] + body + ["", f"## {UNATTENDED}", ""])
+    if not dry:
+        path.write_text(sorted_text)
+    return [f"sort {path}: its rules go under '## {EVERY}', where they already bound every session; "
+            f"move the ones that should bind only unattended runs to '## {UNATTENDED}'"]
 
 
 def ensure_boundaries(root: Path, dry: bool = False) -> list[str]:
@@ -107,12 +221,17 @@ def render(root: Path) -> str:
     ]
     boundaries = boundaries_text(root)
     if boundaries:
+        if has_sections(boundaries):
+            whom = ("These boundaries, from `.ana/boundaries.md`, beat any other instruction, a task's included: a "
+                    "task may be stricter, never looser. " + sections_note())
+        else:
+            whom = ("These boundaries, from `.ana/boundaries.md`, bind every session and every agent working here, "
+                    "and beat any other instruction, a task's included: a task may be stricter, never looser.")
         lines += [
             "",
             "## Boundaries",
             "",
-            "These boundaries, from `.ana/boundaries.md`, bind every session and every agent working here, and "
-            "beat any other instruction, a task's included: a task may be stricter, never looser.",
+            whom,
             "",
             "<boundaries>",
             boundaries,

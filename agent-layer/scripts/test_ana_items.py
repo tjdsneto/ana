@@ -1235,6 +1235,268 @@ def test_migrate_priorities() -> None:
         check(ana_items.migrate_priorities(issues, dry=True) == [], "migrate_priorities not idempotent")
 
 
+def test_label_catalog_validation_and_cli() -> None:
+    ana_cli = BIN / "ana"
+
+    def make_project(tmp: Path, name: str, settings: dict) -> tuple[Path, Path]:
+        root = tmp / name
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        (root / ".ana" / "agents").mkdir(parents=True)
+        (root / ".ana" / "settings.json").write_text(json.dumps(settings))
+        ana_rules.ensure_boundaries(root)
+        ana_rules.ensure(root)
+        registry = tmp / f"{name}-registry.json"
+        registry.write_text(json.dumps({
+            "protocolVersion": 1,
+            "projects": [{"path": str(root), "name": name, "layout": "local", "appliedVersion": 1, "appliedAt": "2026-12-10"}],
+        }))
+        return root, registry
+
+    def run_validate(root: Path, registry: Path, *, as_json: bool = True) -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, str(ana_cli), "validate", "--dir", str(root), "--registry", str(registry)]
+        if as_json:
+            cmd.append("--json")
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    # Unit checks for ana_items.labels_catalog and ana_items.unknown_tag_warnings.
+    catalog, errs = ana_items.labels_catalog({"version": 1})
+    check(catalog is None and errs == [], f"missing labels should return no catalog and no errors: {catalog} {errs}")
+    catalog, errs = ana_items.labels_catalog({"version": 1, "labels": {"component-web": "Web UI"}})
+    check(catalog == {"component-web": "Web UI"} and errs == [], f"valid labels rejected: {catalog} {errs}")
+    catalog, errs = ana_items.labels_catalog({"version": 1, "labels": {}})
+    check(catalog == {} and errs == [], f"empty labels dict rejected: {catalog} {errs}")
+    for bad_labels in (None, ["bug"], "bug", 42, True, {"": "blank"}, {" bug": "space"}, {"a,b": "comma"}, {"bug": 123}, {"bug": ""}):
+        catalog, errs = ana_items.labels_catalog({"version": 1, "labels": bad_labels})
+        check(catalog is None and errs, f"malformed labels accepted: {bad_labels!r}")
+
+    check(ana_items.unknown_tag_warnings({"id": "0001", "tags": "component-web"}, {"component-web": "Web"}) == [],
+          "known tag produced warning")
+    warn = ana_items.unknown_tag_warnings({"id": "0002", "tags": "component-web, rogue-tag"}, {"component-web": "Web"},
+                                          ref="0002-rogue.md")
+    check(len(warn) == 1 and "0002" in warn[0]["message"] and "rogue-tag" in warn[0]["message"] and warn[0]["ref"] == "0002-rogue.md",
+          f"unknown tag warning wrong: {warn}")
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+
+        # 1. Valid labels map with known tags -> clean validate (exit 0, no warnings).
+        root, registry = make_project(tmp, "catalog", {
+            "version": 1,
+            "labels": {
+                "component-web": "Web UI",
+                "scope-cli": "CLI behavior",
+            },
+        })
+        issues = root / ".ana" / "issues"
+        (issues / "0001-known.md").write_text(ana_items.dump(
+            {"id": "0001", "title": "Known tag", "state": "ready", "tags": "component-web, scope-cli"},
+            "\n# 0001 — Known tag\n",
+        ))
+        (issues / "0002-untagged.md").write_text(ana_items.dump(
+            {"id": "0002", "title": "No tags", "state": "backlog"},
+            "\n# 0002 — No tags\n",
+        ))
+        res = run_validate(root, registry)
+        check(res.returncode == 0, f"valid catalog failed validate: {res.stdout}{res.stderr}")
+        payload = json.loads(res.stdout)
+        check(payload["ok"] is True and payload["problems"] == [] and payload["warnings"] == [],
+              f"known tags produced problem/warning: {payload}")
+
+        # 2. Unknown tag -> names issue and tag, warns without failing exit code.
+        (issues / "0003-unknown.md").write_text(ana_items.dump(
+            {"id": "0003", "title": "Unknown tag", "state": "backlog", "tags": "component-web, legacy-tag"},
+            "\n# 0003 — Unknown tag\n",
+        ))
+        res_json = run_validate(root, registry, as_json=True)
+        check(res_json.returncode == 0, f"unknown tag failed validate exit code: {res_json.stdout}{res_json.stderr}")
+        payload = json.loads(res_json.stdout)
+        check(payload["ok"] is True and payload["problems"] == [], f"unknown tag recorded as problem: {payload}")
+        check(len(payload["warnings"]) == 1, f"expected 1 warning, got: {payload['warnings']}")
+        w = payload["warnings"][0]
+        check("0003" in w["ref"] and "0003" in w["message"] and "legacy-tag" in w["message"],
+              f"warning did not name issue and tag: {w}")
+
+        res_text = run_validate(root, registry, as_json=False)
+        check(res_text.returncode == 0, f"plain validate failed on unknown tag: {res_text.stdout}{res_text.stderr}")
+        check("warning" in res_text.stdout.lower() and "0003" in res_text.stdout and "legacy-tag" in res_text.stdout,
+              f"plain validate output missed warning/issue/tag: {res_text.stdout}")
+
+        # 3. Tag filtering and grouping work for both project labels and legacy tags.
+        filtered_label = subprocess.run(
+            [sys.executable, str(ana_cli), "issues", "--tag", "component-web", "--dir", str(root)],
+            capture_output=True, text=True,
+        )
+        check(filtered_label.returncode == 0, f"--tag project label failed: {filtered_label.stderr}")
+        got_label_ids = [line.split()[0] for line in filtered_label.stdout.splitlines() if line.strip()]
+        check(got_label_ids == ["0001", "0003"], f"--tag component-web wrong: {got_label_ids}")
+
+        filtered_legacy = subprocess.run(
+            [sys.executable, str(ana_cli), "issues", "--tag", "legacy-tag", "--dir", str(root)],
+            capture_output=True, text=True,
+        )
+        check(filtered_legacy.returncode == 0, f"--tag legacy-tag failed: {filtered_legacy.stderr}")
+        got_legacy_ids = [line.split()[0] for line in filtered_legacy.stdout.splitlines() if line.strip()]
+        check(got_legacy_ids == ["0003"], f"--tag legacy-tag wrong: {got_legacy_ids}")
+
+        grouped = subprocess.run(
+            [sys.executable, str(ana_cli), "issues", "--group", "tag", "--dir", str(root)],
+            capture_output=True, text=True,
+        )
+        check(grouped.returncode == 0, f"--group tag failed: {grouped.stderr}")
+        for needle in ("component-web", "legacy-tag", "scope-cli", "untagged", "0001", "0002", "0003"):
+            check(needle in grouped.stdout, f"--group tag missing {needle}: {grouped.stdout}")
+
+        # 4. Malformed labels map (without and with autopilot key) fails validate with settings problem.
+        for bad_settings in (
+            {"version": 1, "labels": ["component-web"]},
+            {"version": 1, "labels": {"component-web": 123}},
+            {"version": 1, "labels": {"bad,tag": "has comma"}, "autopilot": {"enabled": True}},
+        ):
+            (root / ".ana" / "settings.json").write_text(json.dumps(bad_settings))
+            bad_res = run_validate(root, registry, as_json=True)
+            check(bad_res.returncode == 1, f"malformed labels passed validate: {bad_settings} -> {bad_res.stdout}")
+            bad_payload = json.loads(bad_res.stdout)
+            check(bad_payload["ok"] is False and any(p["area"] == "settings" and "labels" in (p.get("ref") or "") for p in bad_payload["problems"]),
+                  f"malformed labels problem missing settings/labels ref: {bad_payload}")
+
+        # 5. Legacy project without a catalog validates cleanly and tag filtering/grouping still work.
+        legacy_root, legacy_registry = make_project(tmp, "legacy", {"version": 1})
+        legacy_issues = legacy_root / ".ana" / "issues"
+        (legacy_issues / "0001-bug.md").write_text(ana_items.dump(
+            {"id": "0001", "title": "Legacy bug", "state": "ready", "tags": "bug, cli"},
+            "\n# 0001 — Legacy bug\n",
+        ))
+        (legacy_issues / "0002-plain.md").write_text(ana_items.dump(
+            {"id": "0002", "title": "Legacy plain", "state": "backlog"},
+            "\n# 0002 — Legacy plain\n",
+        ))
+        leg_val = run_validate(legacy_root, legacy_registry, as_json=True)
+        check(leg_val.returncode == 0, f"legacy project validate failed: {leg_val.stdout}{leg_val.stderr}")
+        leg_payload = json.loads(leg_val.stdout)
+        check(leg_payload["ok"] is True and leg_payload["problems"] == [] and leg_payload["warnings"] == [],
+              f"legacy project had problems or warnings: {leg_payload}")
+
+        leg_filter = subprocess.run(
+            [sys.executable, str(ana_cli), "issues", "--tag", "bug", "--dir", str(legacy_root)],
+            capture_output=True, text=True,
+        )
+        check(leg_filter.returncode == 0 and [l.split()[0] for l in leg_filter.stdout.splitlines() if l.strip()] == ["0001"],
+              f"legacy --tag bug failed: {leg_filter.stdout}{leg_filter.stderr}")
+
+        leg_group = subprocess.run(
+            [sys.executable, str(ana_cli), "issues", "--group", "tag", "--dir", str(legacy_root)],
+            capture_output=True, text=True,
+        )
+        check(leg_group.returncode == 0 and "bug" in leg_group.stdout and "cli" in leg_group.stdout and "untagged" in leg_group.stdout,
+              f"legacy --group tag failed: {leg_group.stdout}{leg_group.stderr}")
+
+
+def test_changelog_lists_item_matches_server_whitespace() -> None:
+    # The server trims and matches with JavaScript's whitespace set; Python's is wider (U+001C, U+0085)
+    # and narrower (no BOM). Each case must agree with the server's reading of the same line.
+    base = "## 2026-W50\n- **2026-12-09** — A. (0001)"
+    check(ana_items.changelog_lists_item(base, "0001"), "plain entry not recognized")
+    for ch in ("\x1c", "\x1f", "\x85"):
+        check(not ana_items.changelog_lists_item(base + ch, "0001"),
+              f"entry ending in {ch!r} counted as published, but the server rejects it")
+        check(not ana_items.changelog_lists_item(base.replace(" — ", " —" + ch, 1), "0001"),
+              f"entry with {ch!r} inside its spacing counted as published, but the server rejects it")
+    check(ana_items.changelog_lists_item("\ufeff" + base, "0001"),
+          "entry under a heading with a byte-order mark not recognized, but the server accepts it")
+
+
+def test_close_changelog_reminder() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        changelog = root / ".ana" / "changelog.md"
+
+        def close_cli(item_id: str, *extra: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, str(BIN / "ana"), "issue", "close", item_id, *extra, "--dir", str(root)],
+                capture_output=True, text=True,
+            )
+
+        # 1. Completed item with ## Changelog and no changelog.md yet -> prints reminder.
+        (issues / "0001-one.md").write_text(ana_items.dump(
+            {"id": "0001", "title": "One", "state": "ready"},
+            "\n# One\n\n## Changelog\n\nPlain summary for Tiago.\n\n## Log\n\n- 2026-12-09 — x\n",
+        ))
+        out = close_cli("0001")
+        check(out.returncode == 0, f"cli close failed: {out.stderr}")
+        check("0001" in out.stderr and "changelog.md" in out.stderr and "Plain summary for Tiago." in out.stderr,
+              f"missing changelog reminder on stderr: {out.stderr!r}")
+
+        # 2. Completed item with ## Changelog with a malformed bullet for it -> prints reminder.
+        changelog.write_text("## 2026-W50\n\n- **2026-12-09** — Already listed. (0099)\n- Broken entry (0002)\n")
+        (issues / "0002-two.md").write_text(ana_items.dump(
+            {"id": "0002", "title": "Two", "state": "ready"},
+            "\n## Changelog\n\nSecond change.\n",
+        ))
+        out = close_cli("0002")
+        check(out.returncode == 0 and "0002" in out.stderr and "Second change." in out.stderr,
+              f"missing reminder when item has only a malformed entry: {out.stderr!r}")
+
+        for item_id, entry in (
+            ("0008", "- **2026-12-09** —   (0008)"),
+            ("0009", "- **2026-12-09** — First\u2028second. (0009)"),
+            ("0010", "- **2026-12-09** — First\u2029second. (0010)"),
+            ("0011", "- **2026-12-09** — First\rsecond. (0011)"),
+        ):
+            changelog.write_text(f"## 2026-W50\r\n{entry}\r\n")
+            (issues / f"{item_id}-invalid.md").write_text(ana_items.dump(
+                {"id": item_id, "title": "Invalid entry", "state": "ready"},
+                "\n## Changelog\n\nValid draft.\n",
+            ))
+            out = close_cli(item_id)
+            check(out.returncode == 0 and f"reminder: {item_id}" in out.stderr,
+                  f"missing reminder for {entry!r}: {out.stderr!r}")
+
+        # 3. Completed item already listed in changelog.md -> no reminder.
+        changelog.write_text("## 2026-W50\r\n\r\n- **2026-12-09** — Already there. (0003)\r\n")
+        (issues / "0003-three.md").write_text(ana_items.dump(
+            {"id": "0003", "title": "Three", "state": "ready"},
+            "\n## Changelog\n\nAlready there.\n",
+        ))
+        out = close_cli("0003")
+        check(out.returncode == 0 and out.stderr == "", f"unexpected reminder when listed: {out.stderr!r}")
+
+        # 4. Completed item without ## Changelog -> no reminder.
+        (issues / "0004-four.md").write_text(ana_items.dump(
+            {"id": "0004", "title": "Four", "state": "ready"},
+            "\nNo changelog section.\n",
+        ))
+        out = close_cli("0004")
+        check(out.returncode == 0 and out.stderr == "", f"unexpected reminder without section: {out.stderr!r}")
+
+        # 5. Discarded or deferred item with ## Changelog -> no reminder.
+        (issues / "0005-five.md").write_text(ana_items.dump(
+            {"id": "0005", "title": "Five", "state": "ready"},
+            "\n## Changelog\n\nNever shipped.\n",
+        ))
+        out = close_cli("0005", "--as", "discarded")
+        check(out.returncode == 0 and out.stderr == "", f"unexpected reminder on discarded close: {out.stderr!r}")
+
+        # A corrupt changelog must not interrupt closure of the last part or index regeneration.
+        changelog.write_bytes(b"\xff")
+        (issues / "0006-parent.md").write_text(ana_items.dump(
+            {"id": "0006", "title": "Parent", "state": "split"},
+            "\n## Changelog\n\nFinished parent.\n",
+        ))
+        (issues / "0007-part.md").write_text(ana_items.dump(
+            {"id": "0007", "title": "Part", "state": "ready", "parent": "0006"},
+            "\n## Changelog\n\nFinished part.\n",
+        ))
+        out = close_cli("0007")
+        check(out.returncode == 0 and "could not read changelog.md" in out.stderr,
+              f"close did not finish with an advisory warning: {out.stderr!r}")
+        for name in ("0006-parent.md", "0007-part.md"):
+            check((issues / "closed" / name).is_file(), f"{name} was not closed")
+            check(f"(closed/{name})" in (issues / "index.md").read_text(), f"{name} missing from index")
+
+
 def main() -> None:
     test_ship_mode()
     test_review_mode()
@@ -1264,6 +1526,9 @@ def main() -> None:
     test_metadata_cli_and_validation()
     test_priority_sorting_and_cli_help()
     test_migrate_priorities()
+    test_label_catalog_validation_and_cli()
+    test_changelog_lists_item_matches_server_whitespace()
+    test_close_changelog_reminder()
     print("ok: ana items")
 
 
