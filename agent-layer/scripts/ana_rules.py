@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 RULES = ".claude/rules/ana.md"
@@ -104,14 +105,76 @@ def boundaries_text(root: Path) -> str:
 
 def _heading(line: str) -> tuple[int, str] | None:
     """(level, title) of a markdown heading line, or None."""
-    m = re.match(r"^(#{1,6})\s+(.*?)\s*#*\s*$", line)
-    return (len(m.group(1)), m.group(2)) if m else None
+    m = re.match(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$", line)
+    if not m:
+        return None
+    # A closing run of `#` counts only after a space (CommonMark): `## Every session#` keeps the `#`.
+    title = re.sub(r"(?:^|[ \t]+)#+$", "", m.group(2) or "")
+    return len(m.group(1)), title
+
+
+def _headings(lines: list[str]) -> Iterator[tuple[int, int, str]]:
+    """Yield line index, level and title for headings outside fenced examples and comments."""
+    fence = ""
+    in_comment = False
+    for index, line in enumerate(lines):
+        if fence:
+            if re.fullmatch(r" {0,3}" + fence[0] + r"{" + str(len(fence)) + r",}[ \t]*", line):
+                fence = ""
+            continue
+        if in_comment:
+            # The rest of the line that closes a comment belongs to the comment's block: it opens no
+            # fence and is no heading. It can open another comment.
+            _, closing, rest = line.partition("-->")
+            if closing:
+                rest = re.sub(r"<!--.*?-->", "", rest)
+                in_comment = "<!--" in rest
+            continue
+        # A fence's info string can contain literal HTML comment markers.
+        match = re.fullmatch(r" {0,3}(?:(`{3,})[^`]*|(~{3,}).*)", line)
+        if match:
+            fence = match[1] or match[2]
+            continue
+        line = re.sub(r"<!--.*?-->", "", line)
+        line, opening, _ = line.partition("<!--")
+        in_comment = bool(opening)
+        if heading := _heading(line):
+            yield index, *heading
+
+
+def _odd_headings(text: str) -> bool:
+    """True when the text has a heading `_headings` does not see: a setext one (a line of `=` or `-` under
+    text) or an HTML `<h1>`-`<h6>`. Read loosely, so a thematic break under a list counts too; a false
+    positive only leaves the file for Tiago."""
+    lines = text.splitlines()
+    for prev, line in zip(lines, lines[1:]):
+        if prev.strip() and re.fullmatch(r" {0,3}(=+|-+)[ \t]*", line) and not re.fullmatch(r" {0,3}(=+|-+)[ \t]*", prev):
+            return True
+    return re.search(r"<h[1-6][\s>]", text, flags=re.IGNORECASE) is not None
+
+
+def _plain_line(line: str, in_list: bool) -> bool:
+    """True for a line whose Markdown role this migration is sure of: blank, an ATX heading (`#`s, a space,
+    text), a list item or its indented continuation, a blockquote, a table row, or a paragraph line."""
+    if not line.strip():
+        return True
+    heading = _heading(line)
+    if heading and heading[1].strip():
+        return True
+    if line.lstrip().startswith(("#", "<", "```", "~~~")) or re.fullmatch(r" {0,3}([=\-*_] *){3,}", line):
+        return False  # an odd heading, HTML or a comment, a fence, or a setext underline / thematic break
+    if re.match(r" {0,3}([-*+]|\d{1,9}[.)])( |$)", line) or re.match(r" {0,3}[>|]", line):
+        return True
+    if line.startswith((" ", "\t")):
+        # Indented: a list item's continuation inside a list, otherwise maybe a code block.
+        return in_list
+    return True
 
 
 def has_sections(text: str) -> bool:
-    """True when the boundaries carry the `## Every session` / `## Unattended runs` headings."""
-    without_comments = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
-    return any(_heading(line) in ((2, EVERY), (2, UNATTENDED)) for line in without_comments.splitlines())
+    """True when the boundaries carry either level-two section heading."""
+    return any(level == 2 and title in (EVERY, UNATTENDED)
+               for _, level, title in _headings(text.splitlines()))
 
 
 def sections_note() -> str:
@@ -130,8 +193,23 @@ def sort_boundaries(root: Path, dry: bool = False) -> list[str]:
         text = path.read_text()
     except OSError:
         return []
-    if not boundaries_text(root) or has_sections(text):
+    if not boundaries_text(root):
         return []
+    scopes = {title for _, level, title in _headings(text.splitlines()) if level == 2 and title in (EVERY, UNATTENDED)}
+    if scopes == {EVERY, UNATTENDED}:
+        return []
+    if scopes:
+        missing = UNATTENDED if EVERY in scopes else EVERY
+        return [f"WARNING: {path} has '## {next(iter(scopes))}' but no '## {missing}': add the missing heading "
+                f"by hand, so each rule sits under the scope you mean"]
+    if _odd_headings(text):
+        return [f"WARNING: {path} not sorted: it has a heading this update cannot move down a level (underlined "
+                f"or HTML); put its rules under '## {EVERY}' and '## {UNATTENDED}' by hand"]
+    if re.search(rf"{EVERY}|{UNATTENDED}", text, flags=re.IGNORECASE):
+        # The file names a section but this scan sees no heading for it: an indented, setext or HTML heading,
+        # or one in an example. Sorting could double a heading or put a rule under the wrong scope.
+        return [f"WARNING: {path} not sorted: it mentions '{EVERY}' or '{UNATTENDED}' outside a heading this "
+                f"update recognises; put its rules under '## {EVERY}' and '## {UNATTENDED}' by hand"]
     lines = text.splitlines()
     head: list[str] = []
     i = 0
@@ -146,24 +224,41 @@ def sort_boundaries(root: Path, dry: bool = False) -> list[str]:
         head += ["", _starter_comment()]
         lines = head + rest[len(OLD_STARTER_COMMENT):].split("\n")
         i = len(head)
-    body: list[str] = []
-    in_comment = in_fence = False
-    for line in lines[i:]:
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-        if not in_comment and not in_fence and (h := _heading(line)) and h[0] < 6:
-            line = "#" + line
-        if "<!--" in line and "-->" not in line.split("<!--", 1)[1]:
-            in_comment = True
-        elif in_comment and "-->" in line:
-            in_comment = False
-        body.append(line)
+    body = lines[i:]
+    # Only a file made of lines whose role is plain is rewritten; anything else (an empty or unspaced heading,
+    # HTML, a comment, a fence, an underline, an indented code line) is left for Tiago.
+    in_list = False
+    for line in body:
+        if not _plain_line(line, in_list):
+            return [f"WARNING: {path} not sorted: line {line.strip()[:40]!r} is not a plain heading, list or "
+                    f"paragraph; put its rules under '## {EVERY}' and '## {UNATTENDED}' by hand"]
+        if line.strip():
+            in_list = bool(re.match(r" {0,3}([-*+]|\d{1,9}[.)])( |$)", line)) or (in_list and line.startswith((" ", "\t")))
+    # Every body heading moves below the scope headings, keeping their relative levels: a file whose
+    # top body heading is `#` or `##` has it at `###`.
+    found_headings = list(_headings(body))
+    shift = max(0, 3 - min((level for _, level, _ in found_headings), default=3)) or (1 if found_headings else 0)
+    if any(level + shift > 6 for _, level, _ in found_headings):
+        return [f"WARNING: {path} not sorted: its headings are too deep to move below '## {EVERY}'; "
+                f"put its rules under '## {EVERY}' and '## {UNATTENDED}' by hand"]
+    for index, level, _ in found_headings:
+        if _heading(body[index]):
+            indent = len(body[index]) - len(body[index].lstrip(" "))
+            body[index] = body[index][:indent] + "#" * shift + body[index][indent:]
     while body and not body[0].strip():
         body.pop(0)
     while body and not body[-1].strip():
         body.pop()
     sorted_text = "\n".join(head + ([""] if head else []) + [f"## {EVERY}", ""] + body + ["", f"## {UNATTENDED}", ""])
+    # The only headings at level one or two are the title and the two scopes, in that order, so every
+    # rule sits under a scope.
+    top = [(level, title) for _, level, title in _headings(sorted_text.splitlines()) if level <= 2]
+    want = [(1, _heading(head[0])[1])] if head else []
+    if top != want + [(2, EVERY), (2, UNATTENDED)]:
+        # The file is laid out in a way this scan misreads; writing could duplicate a heading or bury a
+        # rule under the wrong scope, so leave it for Tiago.
+        return [f"WARNING: {path} not sorted: its layout hides where the sections would go; "
+                f"put its rules under '## {EVERY}' and '## {UNATTENDED}' by hand"]
     if not dry:
         path.write_text(sorted_text)
     return [f"sort {path}: its rules go under '## {EVERY}', where they already bound every session; "

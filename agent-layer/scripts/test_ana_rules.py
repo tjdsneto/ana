@@ -143,6 +143,27 @@ def test_sort_boundaries() -> None:
 
         old = ("# Boundaries\n\nIntro line.\n\n<!-- a note\n## kept as is\n-->\n\n## Never\n\n- Never push.\n\n"
                "### Detail\n\n```\n## in a fence\n```\n\n## Shipper\n\n1. Merge.\n")
+        for fence in ("````markdown\n```\n## Every session\n````",
+                      "~~~markdown\n## Unattended runs\n~~~"):
+            legacy = old + "\n" + fence + "\n"
+            path.write_text(legacy)
+            check(not ana_rules.has_sections(legacy), "a fenced example counted as a section")
+            # It names a section outside a heading, so it is left for Tiago rather than guessed at.
+            for dry in (True, False):
+                actions = ana_rules.sort_boundaries(root, dry=dry)
+                check(len(actions) == 1 and actions[0].startswith("WARNING:") and path.read_text() == legacy,
+                      f"a file naming a section in an example was sorted, or not flagged: {actions}")
+
+        # A comment or a fence in the body is not plain: the file is flagged and left as written.
+        path.write_text(old)
+        for dry in (True, False):
+            actions = ana_rules.sort_boundaries(root, dry=dry)
+            check(len(actions) == 1 and actions[0].startswith("WARNING:") and path.read_text() == old,
+                  f"a file with a comment or fence was sorted, or not flagged: {actions}")
+
+        # A plain legacy file: headings, paragraphs, lists (with a continuation line), a quote and a table.
+        old = ("# Boundaries\n\nIntro line.\n\n## Never\n\n- Never push.\n  Not even a branch.\n\n"
+               "### Detail\n\n> Quoted.\n\n| a | b |\n\n## Shipper\n\n1. Merge.\n")
         path.write_text(old)
         dry = ana_rules.sort_boundaries(root, dry=True)
         check(len(dry) == 1 and dry[0].startswith(f"sort {path}") and path.read_text() == old, f"dry run wrote, or did not report: {dry}")
@@ -150,7 +171,7 @@ def test_sort_boundaries() -> None:
         new = path.read_text()
         check(new.startswith("# Boundaries\n\n## Every session\n\nIntro line."), f"title or section head wrong: {new!r}")
         check("\n### Never\n" in new and "\n#### Detail\n" in new and "\n### Shipper\n" in new, f"headings not moved down: {new!r}")
-        check("\n## kept as is\n" in new and "\n## in a fence\n" in new, f"a commented or fenced line was changed: {new!r}")
+        check("  Not even a branch.\n" in new and "> Quoted." in new and "| a | b |" in new, f"a plain line was changed: {new!r}")
         check(new.rstrip().endswith(f"## {ana_rules.UNATTENDED}"), f"no Unattended runs section: {new!r}")
         check(ana_rules.has_sections(new) and ana_rules.sort_boundaries(root) == [], "a sorted file was sorted again")
         check("- Never push." in ana_rules.boundaries_text(root), "a rule was lost")
@@ -198,6 +219,97 @@ def test_apply_creates_it() -> None:
         again = subprocess.run([sys.executable, str(APPLY), "--root", str(root), "--registry", str(registry)],
                                capture_output=True, text=True)
         check("sort " not in again.stdout, f"a re-run sorted again: {again.stdout}")
+
+        # A comment marker in a fence's info string is literal text.
+        boundaries = root / ".ana" / "boundaries.md"
+        split = (b"# Boundaries\n\n```markdown <!-- example\n```\n\n"
+                 b"## Every session\n\n- Keep secrets private.\n\n"
+                 b"## Unattended runs\n\n- Never push.\n")
+        update = [sys.executable, str(SCRIPTS / "update-ana-projects"), "--registry", str(registry)]
+        # The review fixture of 2026-12-11: a fence marker right after a comment closes is comment text.
+        closed = (b"# Boundaries\n\n<!-- a note\nthat ends -->```\n\n"
+                  b"## Every session\n\n- Keep secrets private.\n\n"
+                  b"## Unattended runs\n\n- Never push.\n")
+        # Review of 2026-12-11: headings indented by up to three spaces are headings.
+        indented = (b"# Boundaries\n\n ## Every session\n\n- Keep secrets private.\n\n"
+                    b"   ## Unattended runs\n\n- Never push.\n")
+        for fixture in (split, closed, indented):
+            boundaries.write_bytes(fixture)
+            check(ana_rules.has_sections(fixture.decode()), f"split file not seen as split: {fixture!r}")
+            for args in ([], ["--apply"]):
+                result = subprocess.run([*update, *args], capture_output=True, text=True, check=True)
+                check("sort " not in result.stdout, f"update classified split boundaries as legacy: {result.stdout}")
+                check(boundaries.read_bytes() == fixture, "update rewrote already-split boundaries")
+
+        # A setext or HTML heading, or a four-space code line, is not read as a section: such a file is
+        # flagged and left byte for byte.
+        for odd in (b"# Boundaries\n\nEvery session\n-------------\n\n- Keep secrets private.\n",
+                    b"# Boundaries\n\n<h2>Unattended runs</h2>\n\n- Never push.\n",
+                    b"# Boundaries\n\n    ## Every session\n\n- Never push.\n"):
+            boundaries.write_bytes(odd)
+            for args in ([], ["--apply"]):
+                result = subprocess.run([*update, *args], capture_output=True, text=True)
+                check("not sorted" in result.stdout and boundaries.read_bytes() == odd,
+                      f"an odd heading was sorted, or not flagged: {result.stdout}")
+
+        # Review of 2026-12-11: an underlined heading in a legacy file cannot be moved down, and a file with
+        # only one of the two headings is half split; both are flagged and left byte for byte.
+        for odd in (b"# Boundaries\n\nDeploy\n------\n\nNever deploy.\n",
+                    b"# Boundaries\n\nDeploy\n======\n\nNever deploy.\n",
+                    b"# Boundaries\n\n<h3>Deploy</h3>\n\nNever deploy.\n",
+                    b"# Boundaries\n\n## Every session\n\n- Never push.\n",
+                    b"# Boundaries\n\n## Unattended runs\n\n- Never push.\n"):
+            boundaries.write_bytes(odd)
+            for args in ([], ["--apply"]):
+                result = subprocess.run([*update, *args], capture_output=True, text=True)
+                check("WARNING" in result.stdout and boundaries.read_bytes() == odd,
+                      f"an odd or half-split file was changed, or not flagged: {odd!r} {result.stdout}")
+
+        # Review of 2026-12-11: an empty or unspaced heading, or an indented code line outside a list, is not
+        # plain: flagged and left byte for byte.
+        for odd in (b"# Boundaries\n\n#\n\n- Never deploy.\n", b"# Boundaries\n\n#Deploy\n\n- Never deploy.\n",
+                    b"# Boundaries\n\n    ## Deploy\n\n- Never deploy.\n", b"# Boundaries\n\n***\n\n- Never deploy.\n",
+                    b"# Boundaries\n\n## ##\n\n- Never deploy.\n",
+                    b"# Boundaries\n\n## Every session#\n\n- a\n\n## Unattended runs#\n\n- b\n"):
+            boundaries.write_bytes(odd)
+            for args in ([], ["--apply"]):
+                result = subprocess.run([*update, *args], capture_output=True, text=True)
+                check("WARNING" in result.stdout and boundaries.read_bytes() == odd, f"odd line sorted or not flagged: {odd!r} {result.stdout}")
+
+        # Review of 2026-12-11: a second level-one heading in a legacy file lands below the scopes, with
+        # its rule, and so does anything nested under it.
+        boundaries.write_text("# Boundaries\n\n# Deploy\n\nNever deploy.\n\n## Detail\n\n- Never on Friday.\n")
+        result = subprocess.run([*update, "--apply"], capture_output=True, text=True)
+        out = boundaries.read_text()
+        check("WARNING" not in result.stdout and out == (
+            "# Boundaries\n\n## Every session\n\n### Deploy\n\nNever deploy.\n\n#### Detail\n\n- Never on Friday.\n\n"
+            "## Unattended runs\n"), f"a level-one legacy heading escaped the scopes: {out!r} {result.stdout}")
+        # Headings that would go past level six are left for Tiago.
+        deep = b"# Boundaries\n\n# A\n\n###### Deep\n\n- x\n"
+        boundaries.write_bytes(deep)
+        result = subprocess.run([*update, "--apply"], capture_output=True, text=True)
+        check("WARNING" in result.stdout and boundaries.read_bytes() == deep, f"too-deep file changed: {result.stdout}")
+
+        # A legacy heading indented by a space keeps its indent when it moves down a level.
+        boundaries.write_text("# Boundaries\n\n ## Never\n\n- Never push.\n")
+        ana_rules.sort_boundaries(root)
+        check("\n ### Never\n" in boundaries.read_text(), f"indent lost: {boundaries.read_text()!r}")
+
+        # Whatever the scan misreads, a sort never writes a file without exactly one of each heading.
+        decorations = ["<!-- x -->", "<!--\nx\n-->", "<!-- x\ny -->```", "```\ncode\n```", "~~~\n## Every session\n~~~",
+                       "```md <!--\n## Unattended runs\n```", "<!-- a --> <!-- b", "-->", "text <!-- c\n## Every session\n-->"]
+        for before in decorations:
+            for after in decorations:
+                for rules in ("- Never push.", f"## {ana_rules.EVERY}\n\n- Never push.\n\n## {ana_rules.UNATTENDED}\n\n- Never deploy."):
+                    text = f"# Boundaries\n\n{before}\n\n{rules}\n\n{after}\n"
+                    boundaries.write_text(text)
+                    ana_rules.sort_boundaries(root)
+                    out = boundaries.read_text()
+                    if out != text:
+                        heads = [t for _, lv, t in ana_rules._headings(out.splitlines()) if lv == 2 and t in (ana_rules.EVERY, ana_rules.UNATTENDED)]
+                        check(heads == [ana_rules.EVERY, ana_rules.UNATTENDED], f"sort wrote a file with headings {heads}: {out!r}")
+                        check(ana_rules.sort_boundaries(root) == [], f"a sorted file was sorted again: {out!r}")
+                    check("- Never push." in out, f"a rule was lost: {out!r}")
 
 
 def main() -> None:
