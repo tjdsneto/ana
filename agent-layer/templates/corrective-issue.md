@@ -4,7 +4,7 @@ Use this when a worker's completed-work report shipped the wrong outcome relativ
 
 ## v1 filing path
 
-Chat or CLI: `ana issue new <slug> "<title>" --state ready --assignee worker`, then fill the body from the shape below. An inbox UI “file correction” action (agent-tools) is **deferred**; reconstructing the citation from the report's `reportInbox`, source issue/PR, and `reportCommit` in chat is enough for v1.
+Chat or CLI: `ana issue new <slug> "<title>" --state ready --assignee worker --type bug` (`--type enhancement` when the delivery was right but not what was meant; leave `priority` and `size` to the project manager), then fill the body from the shape below. Add `tags:` from the project's `labels` in `.ana/settings.json` when it has them. An inbox UI “file correction” action (agent-tools) is **deferred**; reconstructing the citation from the report's `reportInbox`, source issue/PR, and `reportCommit` in chat is enough for v1.
 
 ## Required citation (put near the top of the body)
 
