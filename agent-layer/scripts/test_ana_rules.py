@@ -215,12 +215,34 @@ def test_apply_creates_it() -> None:
         split = (b"# Boundaries\n\n```markdown <!-- example\n```\n\n"
                  b"## Every session\n\n- Keep secrets private.\n\n"
                  b"## Unattended runs\n\n- Never push.\n")
-        boundaries.write_bytes(split)
         update = [sys.executable, str(SCRIPTS / "update-ana-projects"), "--registry", str(registry)]
-        for args in ([], ["--apply"]):
-            result = subprocess.run([*update, *args], capture_output=True, text=True, check=True)
-            check("sort " not in result.stdout, f"update classified split boundaries as legacy: {result.stdout}")
-            check(boundaries.read_bytes() == split, "update rewrote already-split boundaries")
+        # The review fixture of 2026-12-11: a fence marker right after a comment closes is comment text.
+        closed = (b"# Boundaries\n\n<!-- a note\nthat ends -->```\n\n"
+                  b"## Every session\n\n- Keep secrets private.\n\n"
+                  b"## Unattended runs\n\n- Never push.\n")
+        for fixture in (split, closed):
+            boundaries.write_bytes(fixture)
+            check(ana_rules.has_sections(fixture.decode()), f"split file not seen as split: {fixture!r}")
+            for args in ([], ["--apply"]):
+                result = subprocess.run([*update, *args], capture_output=True, text=True, check=True)
+                check("sort " not in result.stdout, f"update classified split boundaries as legacy: {result.stdout}")
+                check(boundaries.read_bytes() == fixture, "update rewrote already-split boundaries")
+
+        # Whatever the scan misreads, a sort never writes a file without exactly one of each heading.
+        decorations = ["<!-- x -->", "<!--\nx\n-->", "<!-- x\ny -->```", "```\ncode\n```", "~~~\n## Every session\n~~~",
+                       "```md <!--\n## Unattended runs\n```", "<!-- a --> <!-- b", "-->", "text <!-- c\n## Every session\n-->"]
+        for before in decorations:
+            for after in decorations:
+                for rules in ("- Never push.", f"## {ana_rules.EVERY}\n\n- Never push.\n\n## {ana_rules.UNATTENDED}\n\n- Never deploy."):
+                    text = f"# Boundaries\n\n{before}\n\n{rules}\n\n{after}\n"
+                    boundaries.write_text(text)
+                    ana_rules.sort_boundaries(root)
+                    out = boundaries.read_text()
+                    if out != text:
+                        heads = [t for _, lv, t in ana_rules._headings(out.splitlines()) if lv == 2 and t in (ana_rules.EVERY, ana_rules.UNATTENDED)]
+                        check(heads == [ana_rules.EVERY, ana_rules.UNATTENDED], f"sort wrote a file with headings {heads}: {out!r}")
+                        check(ana_rules.sort_boundaries(root) == [], f"a sorted file was sorted again: {out!r}")
+                    check("- Never push." in out, f"a rule was lost: {out!r}")
 
 
 def main() -> None:

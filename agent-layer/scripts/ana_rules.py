@@ -119,9 +119,13 @@ def _headings(lines: list[str]) -> Iterator[tuple[int, int, str]]:
                 fence = ""
             continue
         if in_comment:
-            _, closing, line = line.partition("-->")
-            if not closing:
-                continue
+            # The rest of the line that closes a comment belongs to the comment's block: it opens no
+            # fence and is no heading. It can open another comment.
+            _, closing, rest = line.partition("-->")
+            if closing:
+                rest = re.sub(r"<!--.*?-->", "", rest)
+                in_comment = "<!--" in rest
+            continue
         # A fence's info string can contain literal HTML comment markers.
         match = re.fullmatch(r" {0,3}(?:(`{3,})[^`]*|(~{3,}).*)", line)
         if match:
@@ -181,6 +185,12 @@ def sort_boundaries(root: Path, dry: bool = False) -> list[str]:
     while body and not body[-1].strip():
         body.pop()
     sorted_text = "\n".join(head + ([""] if head else []) + [f"## {EVERY}", ""] + body + ["", f"## {UNATTENDED}", ""])
+    found = [title for _, level, title in _headings(sorted_text.splitlines()) if level == 2 and title in (EVERY, UNATTENDED)]
+    if found != [EVERY, UNATTENDED]:
+        # The file is laid out in a way this scan misreads; writing could duplicate a heading or bury a
+        # rule under the wrong scope, so leave it for Tiago.
+        return [f"WARNING: {path} not sorted: its layout hides where the sections would go; "
+                f"put its rules under '## {EVERY}' and '## {UNATTENDED}' by hand"]
     if not dry:
         path.write_text(sorted_text)
     return [f"sort {path}: its rules go under '## {EVERY}', where they already bound every session; "
