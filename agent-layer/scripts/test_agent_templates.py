@@ -136,6 +136,20 @@ def test_templates_dependency_rule() -> None:
 		check("or an unshipped `dependsOn`" not in block, f"template {name} still treats dependsOn as a temporary blocker")
 
 
+def test_project_manager_status_section() -> None:
+	pm = (TEMPLATES / "project-manager" / "agent.md").read_text()
+	check("## Status" in pm, "project-manager template has no Status section")
+	status = pm[pm.index("## Status"):]
+	status = status[:status.index("\n## ", 1)] if "\n## " in status[1:] else status
+	check("ana issue status --json" in status, "Status section does not run the status command")
+	check("Do not recount" in status, "Status section lets the agent recount from files")
+	check("Waiting on Tiago" in status and "shipped" in status.lower(), "Status section does not set the answer's order")
+	check("Change nothing" in status, "Status section does not keep the request read-only")
+	head = pm[:pm.index("## This project")]
+	check("asks for the status" in head, "project-manager template does not list status as a reason to run")
+	check("ana issue status" in head, "project-manager reason list does not name the Status section's command")
+
+
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
 	test_shipper_baselines_before_merge_and_does_not_false_revert()
@@ -143,6 +157,7 @@ def main() -> int:
 	test_worker_finishes_a_shipper_conflict_back_in_review()
 	test_temporary_blocker_rule_shared()
 	test_templates_dependency_rule()
+	test_project_manager_status_section()
 	if FAILURES:
 		for f in FAILURES:
 			print(f"FAIL: {f}", file=sys.stderr)
