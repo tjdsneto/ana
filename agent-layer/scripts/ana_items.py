@@ -626,40 +626,64 @@ def move_closed(issues_dir: Path, dry: bool = False) -> list[str]:
     return actions
 
 
+def _priority_fix(raw: object) -> str | None:
+    """The canonical value for a legacy numeric `priority`, or None when it needs no change. Above 4 is
+    clamped to 4; padding or leading zeros ( ' 5 ', '03') are dropped, since validation reads the text as written."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw).strip()
+    if not (text.isascii() and text.isdigit()):
+        return None
+    canonical = str(min(int(text), 4))
+    return None if canonical == str(raw) else canonical
+
+
+_PRIORITY_LINE = re.compile(r"^(priority:[ \t]*)(['\"]?)[ \t]*([0-9]+)[ \t]*\2")
+
+
 def migrate_priorities(issues_dir: Path, dry: bool = False) -> list[str]:
-    """Clamp legacy numeric `priority` values above 4 to `4` across open and closed items."""
+    """Make every legacy numeric `priority` readable under 0-4 validation, across open and closed items:
+    clamp values above 4 to `4`, and drop padding or leading zeros. Only the value changes; the quotes and
+    the rest of the file stay as written."""
     if not issues_dir.is_dir():
         return []
     actions: list[str] = []
-    targets: list[tuple[Path, str]] = []
+    targets: list[Path] = []
     for path in item_paths(issues_dir):
         try:
             meta, _ = parse(path.read_text())
         except (OSError, ItemError) as err:
             actions.append(f"WARNING: {path} not migrated: {err}")
             continue
-        raw = meta.get("priority")
-        text = str(raw).strip() if raw is not None else ""
-        if text.isascii() and text.isdigit() and int(text) > 4:
-            actions.append(f"clamp {path} priority {text!r} -> '4'")
-            targets.append((path, text))
+        fixed = _priority_fix(meta.get("priority"))
+        if fixed is not None:
+            verb = "clamp" if int(str(meta["priority"]).strip()) > 4 else "normalize"
+            actions.append(f"{verb} {path} priority {meta['priority']!r} -> {fixed!r}")
+            targets.append(path)
     if dry or not targets:
         return actions
     with _locked(issues_dir):
-        for path, _ in targets:
+        for path in targets:
             if not path.is_file():
                 continue
             with path.open(newline="") as source:
                 lines = source.readlines()
             meta, _ = parse("".join(lines).replace("\r\n", "\n").replace("\r", "\n"))
-            text = meta.get("priority", "").strip()
-            if text.isascii() and text.isdigit() and int(text) > 4:
-                end = next(i for i in range(1, len(lines)) if lines[i].rstrip("\r\n") == "---")
-                # The parser uses the last occurrence of a key.
-                index = next(i for i in range(end - 1, 0, -1) if lines[i].startswith("priority:"))
-                lines[index] = re.sub(r"[0-9]+", "4", lines[index], count=1)
-                with path.open("w", newline="") as destination:
-                    destination.writelines(lines)
+            fixed = _priority_fix(meta.get("priority"))
+            if fixed is None:
+                continue
+            end = next(i for i in range(1, len(lines)) if lines[i].rstrip("\r\n") == "---")
+            # The parser uses the last occurrence of a key.
+            index = next(i for i in range(end - 1, 0, -1) if lines[i].startswith("priority:"))
+            line, matched = _PRIORITY_LINE.subn(lambda m: f"{m[1]}{m[2]}{fixed}{m[2]}", lines[index], count=1)
+            if not matched:
+                actions.append(f"WARNING: {path} priority line not rewritten: {lines[index].rstrip()!r}")
+                continue
+            lines[index] = line
+            with path.open("w", newline="") as destination:
+                destination.writelines(lines)
+            if read(path, old_ok=False).get("priority") != fixed:
+                actions.append(f"WARNING: {path} priority still unreadable after migration")
     if (issues_dir / "index.md").is_file():
         try:
             write_index(issues_dir)

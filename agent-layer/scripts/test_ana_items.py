@@ -1234,6 +1234,18 @@ def test_migrate_priorities() -> None:
         check(ana_items.read(issues / "0003-valid.md")["priority"] == "4", "valid priority altered")
         check(ana_items.migrate_priorities(issues, dry=True) == [], "migrate_priorities not idempotent")
 
+        # Review of 2026-12-11: padding inside the quotes, and leading zeros, must come out readable.
+        for n, (written, want) in enumerate([("' 5 '", "4"), ("\" 3\"", "3"), ("'07'", "4"), ("02", "2"), ("'4 '", "4")], start=10):
+            path = issues / f"00{n}-padded.md"
+            path.write_text(f"---\nid: \"00{n}\"\ntitle: Padded\nstate: backlog\npriority: {written}\nseverity: low\n---\n\n# 00{n} — Padded\n")
+        actions = ana_items.migrate_priorities(issues)
+        check(not any(a.startswith("WARNING") for a in actions), f"padded migration warned: {actions}")
+        for n, (written, want) in enumerate([("' 5 '", "4"), ("\" 3\"", "3"), ("'07'", "4"), ("02", "2"), ("'4 '", "4")], start=10):
+            path = issues / f"00{n}-padded.md"
+            check(ana_items.read(path)["priority"] == want, f"{written} did not become readable {want}: {path.read_text()}")
+            check("severity: low\n" in path.read_text(), "migration changed another key")
+        check(ana_items.migrate_priorities(issues, dry=True) == [], "padded migration not idempotent")
+
 
 def test_label_catalog_validation_and_cli() -> None:
     ana_cli = BIN / "ana"
