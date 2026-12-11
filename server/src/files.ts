@@ -451,7 +451,7 @@ function mistakeCount(path: string): number | null {
 }
 
 function changelogCount(path: string): number | null {
-	const text = readText(path)
+	const text = readChangelogText(path)
 	if (text === null) return null
 	return parseChangelog(text).weeks.reduce((sum, w) => sum + w.entries.length, 0)
 }
@@ -849,8 +849,18 @@ export function parseChangelog(text: string): { weeks: ChangelogWeek[]; problems
 	return { weeks, problems }
 }
 
+// The changelog is history that only grows, so it is read whole: the generic `readText` cap would cut
+// the oldest entries off and leave its own truncation marker behind as a "malformed" line.
+function readChangelogText(path: string): string | null {
+	try {
+		return readFileSync(path, "utf8")
+	} catch {
+		return null
+	}
+}
+
 export function readChangelog(project: Project): ProjectChangelog {
-	const text = readText(join(project.path, ".ana", "changelog.md"))
+	const text = readChangelogText(join(project.path, ".ana", "changelog.md"))
 	if (text === null) return { present: false, weeks: [], problems: [] }
 	return { present: true, ...parseChangelog(text) }
 }

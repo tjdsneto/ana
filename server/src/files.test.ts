@@ -319,6 +319,23 @@ describe("readChangelog", () => {
 		}])
 	})
 
+	it("keeps every entry of a changelog past the generic 200,000-character read limit", () => {
+		const p = project()
+		const lines = ["# Changelog", "", "## 2026-W50", ""]
+		for (let i = 0; i < 1100; i++) {
+			lines.push(`- **2026-12-09** — Entry ${i} ${"padded summary text ".repeat(9)}(${String(i).padStart(4, "0")})`)
+		}
+		const text = lines.join("\n")
+		expect(text.length).toBeGreaterThan(200_000)
+		writeFileSync(join(p.path, ".ana", "changelog.md"), text)
+
+		const result = readChangelog(p)
+		expect(result.problems).toEqual([])
+		expect(result.weeks[0]!.entries).toHaveLength(1100)
+		const info = readProjectInfo(p)
+		expect(info.layer.slots.find((s) => s.id === "changelog")).toMatchObject({ present: true, count: 1100 })
+	})
+
 	it("returns an empty unpresent result when .ana/changelog.md is missing", () => {
 		const p = project()
 		expect(readChangelog(p)).toEqual({ present: false, weeks: [], problems: [] })
