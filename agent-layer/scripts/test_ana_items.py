@@ -1281,6 +1281,41 @@ def test_migrate_priorities() -> None:
         entries = json.loads(registry.read_text())["projects"]
         check(entries and entries[0]["appliedVersion"] == 1, f"registry not advanced: {entries}")
 
+    # Review of 2026-12-11: shadowed priority lines, a backslash in an archived value, and an existing
+    # legacyPriority, each in an indexed upgrade that must finish in one run and keep the values.
+    cases = [
+        ("priority: 7\npriority: high\n", {"legacyPriority": "high"}, ("priority",)),
+        ("priority: high\npriority: 7\n", {"priority": "4"}, ("legacyPriority",)),
+        ("priority: 'P\\1: old'\n", {"legacyPriority": "P\\1: old"}, ("priority",)),
+        ("legacyPriority: imported\npriority: high\n", {"legacyPriority": "imported", "legacyPriority2": "high"}, ("priority",)),
+    ]
+    for front, want, absent in cases:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            root = Path(tmp_str) / "proj"
+            issues = root / ".ana" / "issues"
+            issues.mkdir(parents=True)
+            (root / ".ana" / "settings.json").write_text(json.dumps({"version": 1}))
+            (issues / "index.md").write_text("# Issues\n")
+            item = issues / "0001-legacy.md"
+            item.write_text(f"---\nid: \"0001\"\ntitle: Legacy\nstate: backlog\n{front}---\n\n# 0001 — Legacy\n")
+            raw_before = ana_items.parse(item.read_text())[0]
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            registry = Path(tmp_str) / "registry.json"
+            registry.write_text(json.dumps({"protocolVersion": 1, "projects": []}))
+            proc = subprocess.run([sys.executable, str(SCRIPTS / "apply-ana-project"), "--root", str(root), "--layout", "local",
+                                   "--registry", str(registry)], capture_output=True, text=True)
+            check(proc.returncode == 0 and "WARNING" not in proc.stdout, f"{front!r}: upgrade failed or warned: {proc.stdout}{proc.stderr}")
+            meta = ana_items.read(item)
+            for k, v in want.items():
+                check(meta.get(k) == v, f"{front!r}: {k} is {meta.get(k)!r}, want {v!r}: {item.read_text()}")
+            for k in absent:
+                check(k not in meta, f"{front!r}: {k} left behind: {item.read_text()}")
+            if "legacyPriority" in want and "legacyPriority2" not in want:
+                check(meta["legacyPriority"] == raw_before["priority"], f"{front!r}: archived value changed")
+            check(json.loads(registry.read_text())["projects"][0]["appliedVersion"] == 1, f"{front!r}: registry not advanced")
+            listing = subprocess.run([sys.executable, str(BIN / "ana"), "issues", "--dir", str(root)], capture_output=True, text=True)
+            check(listing.returncode == 0, f"{front!r}: listing failed: {listing.stderr}")
+
     # Review of 2026-12-11: decimal digits the old sort read (`３`), and a root-level closed- file next to a
     # pre-ready state, all upgrade in one run that advances the registry, and the project lists afterwards.
     with tempfile.TemporaryDirectory() as tmp_str:

@@ -676,11 +676,20 @@ def migrate_priorities(issues_dir: Path, dry: bool = False, reindex: bool = True
                 continue
             _, key, value = fix
             end = next(i for i in range(1, len(lines)) if lines[i].rstrip("\r\n") == "---")
-            # The parser uses the last occurrence of a key.
-            index = next(i for i in range(end - 1, 0, -1) if lines[i].startswith("priority:"))
+            found = [i for i in range(1, end) if lines[i].startswith("priority:")]
+            # The parser uses the last occurrence of a key, so earlier `priority:` lines were never read: they go.
+            index = found[-1]
             ending = lines[index][len(lines[index].rstrip("\r\n")):]
-            # The whole line is rewritten, so no padding of the old value (spaces, tabs, U+00A0) survives.
-            lines[index] = f"{key}: {_quote(value)}{ending}"
+            if key == "priority":
+                # The whole line is rewritten, so no padding of the old value (spaces, tabs, U+00A0) survives.
+                lines[index] = f"priority: {_quote(value)}{ending}"
+            else:
+                # Archived as written: only the key changes, so the parsed value stays the same. A key name an
+                # earlier archive took gets a number.
+                key = next(k for k in ("legacyPriority", *(f"legacyPriority{n}" for n in range(2, 100))) if k not in meta)
+                lines[index] = key + lines[index][len("priority"):]
+            for i in reversed(found[:-1]):
+                del lines[i]
             with path.open("w", newline="") as destination:
                 destination.writelines(lines)
             # Read back the priority alone: the state migration runs after this one, so an older state
