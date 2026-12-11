@@ -1025,7 +1025,7 @@ def test_metadata_cli_and_validation() -> None:
             meta = ana_items.read(Path(proc.stdout.strip()))
             check(meta["type"] == item_type and meta["severity"] == "low", f"type round-trip wrong: {meta}")
 
-        for priority in ana_items.PRIORITIES:
+        for priority in ("0", "1", "2", "3", "4"):
             proc = subprocess.run(
                 [sys.executable, str(ana_cli), "issue", "new", f"p-{priority}", f"Priority {priority}",
                  "--priority", priority, "--dir", str(root)],
@@ -1035,7 +1035,7 @@ def test_metadata_cli_and_validation() -> None:
             meta = ana_items.read(Path(proc.stdout.strip()))
             check(meta.get("priority") == priority, f"priority {priority!r} round-trip wrong: {meta}")
 
-        for size in ana_items.SIZES:
+        for size in ("1", "2", "3", "5", "8", "13"):
             proc = subprocess.run(
                 [sys.executable, str(ana_cli), "issue", "new", f"s-{size}", f"Size {size}",
                  "--size", size, "--dir", str(root)],
@@ -1182,7 +1182,7 @@ def test_priority_sorting_and_cli_help() -> None:
               f"help missing priority urgency (0 most urgent) description: {help_proc.stdout}")
         check("effort" in help_text and "13 signals a split" in help_text,
               f"help missing size effort (13 signals a split) description: {help_proc.stdout}")
-        for item_type in ana_items.TYPES:
+        for item_type in ("bug", "enhancement", "feature", "task", "epic"):
             check(item_type in help_text, f"help missing type {item_type}: {help_proc.stdout}")
 
     check(ana_items.priority_sort_key({"priority": "²"}) == (1, 0),
