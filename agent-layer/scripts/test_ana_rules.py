@@ -210,6 +210,18 @@ def test_apply_creates_it() -> None:
                                capture_output=True, text=True)
         check("sort " not in again.stdout, f"a re-run sorted again: {again.stdout}")
 
+        # A comment marker in a fence's info string is literal text.
+        boundaries = root / ".ana" / "boundaries.md"
+        split = (b"# Boundaries\n\n```markdown <!-- example\n```\n\n"
+                 b"## Every session\n\n- Keep secrets private.\n\n"
+                 b"## Unattended runs\n\n- Never push.\n")
+        boundaries.write_bytes(split)
+        update = [sys.executable, str(SCRIPTS / "update-ana-projects"), "--registry", str(registry)]
+        for args in ([], ["--apply"]):
+            result = subprocess.run([*update, *args], capture_output=True, text=True, check=True)
+            check("sort " not in result.stdout, f"update classified split boundaries as legacy: {result.stdout}")
+            check(boundaries.read_bytes() == split, "update rewrote already-split boundaries")
+
 
 def main() -> None:
     test_rules_file()

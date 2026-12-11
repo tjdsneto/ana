@@ -122,13 +122,15 @@ def _headings(lines: list[str]) -> Iterator[tuple[int, int, str]]:
             _, closing, line = line.partition("-->")
             if not closing:
                 continue
-        line = re.sub(r"<!--.*?-->", "", line)
-        line, opening, _ = line.partition("<!--")
-        in_comment = bool(opening)
+        # A fence's info string can contain literal HTML comment markers.
         match = re.fullmatch(r" {0,3}(?:(`{3,})[^`]*|(~{3,}).*)", line)
         if match:
             fence = match[1] or match[2]
-        elif heading := _heading(line):
+            continue
+        line = re.sub(r"<!--.*?-->", "", line)
+        line, opening, _ = line.partition("<!--")
+        in_comment = bool(opening)
+        if heading := _heading(line):
             yield index, *heading
 
 
