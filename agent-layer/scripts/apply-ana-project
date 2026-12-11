@@ -300,8 +300,13 @@ def main() -> int:
     actions += ana_rules.ensure_boundaries(root, args.dry_run)
     actions += ana_rules.sort_boundaries(root, args.dry_run)
     actions += ana_rules.ensure(root, args.dry_run)
-    actions += ana_items.move_closed(ana_dir / "issues", args.dry_run)
+    # The index is rewritten once the item migrations are done: an item one of them fixes would fail an earlier rewrite.
+    deferred = ana_items.migrate_priorities(ana_dir / "issues", args.dry_run, reindex=False)
+    deferred += ana_items.move_closed(ana_dir / "issues", args.dry_run, reindex=False)
+    actions += deferred
     actions += ana_items.migrate_states(ana_dir / "issues", args.dry_run)
+    if not args.dry_run and any(not a.startswith("WARNING:") for a in deferred):
+        actions += ana_items.regenerate_index(ana_dir / "issues")
     if layout in ("wrapper", "wrapper-git"):
         ensure_claude_stub(root, actions, args.dry_run)
 

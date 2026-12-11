@@ -191,9 +191,8 @@ def commit_committer_date(root: Path, rev: str) -> date | None:
         return None
 
 
-def _priority_key(meta: dict[str, str]) -> int:
-    raw = str(meta.get("priority") or "").strip()
-    return int(raw) if raw.isdigit() else 99
+def _priority_key(meta: dict[str, str]) -> tuple[int, int]:
+    return ana_items.priority_sort_key(meta)
 
 
 def _base_entry(meta: dict[str, str]) -> dict:

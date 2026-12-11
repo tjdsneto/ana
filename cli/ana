@@ -3,7 +3,7 @@
 
   ana issues [--state ready,in-progress] [--tag bug,cli] [--group tag]   this project's issues; open ones unless a state is named
   ana issues --status [--since 7] [--json]                    read-only counts by who items wait on, plus recent ships
-  ana issue new <slug> "<title>" [--state S] [--severity X]   create the next item file, print its path
+  ana issue new <slug> "<title>" [--state S] [--type T] [--severity X] [--priority 0-4] [--size N]  create the next item file, print its path
   ana issue index                                             regenerate .ana/issues/index.md
   ana issue status [--since 7] [--json]                       same read-only issue status counts and recent ships
   ana issue new … --parent <id> [--assignee worker]           file a part; the parent becomes `split`
@@ -176,7 +176,7 @@ def cmd_issues(args) -> int:
     order = ("ready", "in-progress", "split", "backlog")
     rows.sort(key=lambda meta: (
         order.index(meta["state"]) if meta["state"] in order else len(order),
-        int(meta["priority"]) if str(meta.get("priority") or "").isdigit() else 99,
+        ana_items.priority_sort_key(meta),
         meta["id"],
     ))
     if not rows:
@@ -203,7 +203,18 @@ def cmd_issues(args) -> int:
 
 
 def cmd_new(args) -> int:
-    print(ana_items.new_item(issues_dir(args.dir), args.slug, args.title, args.state, args.severity, args.parent, args.assignee))
+    print(ana_items.new_item(
+        issues_dir(args.dir),
+        args.slug,
+        args.title,
+        args.state,
+        args.severity,
+        args.parent,
+        args.assignee,
+        item_type=args.type,
+        priority=args.priority,
+        size=args.size,
+    ))
     return 0
 
 
@@ -1370,7 +1381,10 @@ def main() -> int:
     p.add_argument("slug", help="short-kebab name for the file")
     p.add_argument("title")
     p.add_argument("--state", default="backlog")
-    p.add_argument("--severity")
+    p.add_argument("--type", help=f"optional item type ({', '.join(ana_items.TYPES)})")
+    p.add_argument("--severity", help="impact of the problem (low, medium, high, critical)")
+    p.add_argument("--priority", help="urgency, 0-4 (0 most urgent)")
+    p.add_argument("--size", help=f"effort in story points: {', '.join(ana_items.SIZES)} (13 signals a split)")
     p.add_argument("--parent", help="file it as a part of this open item, which becomes `split`")
     p.add_argument("--assignee", help="who it waits for when ready (normally worker)")
     p.add_argument("--dir", type=Path)
