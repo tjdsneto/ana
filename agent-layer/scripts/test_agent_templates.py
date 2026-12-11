@@ -150,6 +150,24 @@ def test_project_manager_status_section() -> None:
 	check("ana issue status" in head, "project-manager reason list does not name the Status section's command")
 
 
+def test_changelog_flow_across_templates() -> None:
+	"""Worker drafts ## Changelog, reviewer checks it, shipper publishes it to .ana/changelog.md."""
+	worker = (TEMPLATES / "worker" / "agent.md").read_text()
+	worker_done = worker[worker.index("8. When done:"):]
+	for needle in ("## Changelog", "plain sentences", "no commit ids, paths, or test commands"):
+		check(needle in worker_done, f"worker template step 8 lost changelog detail {needle!r}")
+
+	reviewer = (TEMPLATES / "reviewer" / "agent.md").read_text()
+	reviewer_step = reviewer[reviewer.index("3. **Does it do what was asked?**"):reviewer.index("4. **Does it hold up?**")]
+	for needle in ("## Changelog", "plain sentences", "no commit ids, paths, or test commands", "missing or wrong entry fails"):
+		check(needle in reviewer_step, f"reviewer template step 3 lost changelog detail {needle!r}")
+
+	shipper = (TEMPLATES / "shipper" / "agent.md").read_text()
+	shipper_step = shipper[shipper.index("8. **Record it:**"):]
+	for needle in ("## Changelog", ".ana/changelog.md", "leave the item's section as it is", "## YYYY-Www", "- **YYYY-MM-DD** — <entry> (<id>)"):
+		check(needle in shipper_step, f"shipper template step 8 lost changelog detail {needle!r}")
+
+
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
 	test_shipper_baselines_before_merge_and_does_not_false_revert()
@@ -158,6 +176,7 @@ def main() -> int:
 	test_temporary_blocker_rule_shared()
 	test_templates_dependency_rule()
 	test_project_manager_status_section()
+	test_changelog_flow_across_templates()
 	if FAILURES:
 		for f in FAILURES:
 			print(f"FAIL: {f}", file=sys.stderr)

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { createServer, type Server } from "node:http"
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -809,5 +809,89 @@ describe.skipIf(!url)("api", () => {
 			writeFileSync(config.state, JSON.stringify({}))
 			rmSync(root, { recursive: true, force: true })
 		}
+	})
+})
+
+describe("GET /api/projects/:name/changelog", () => {
+	function testConfig(registryPath: string): Config {
+		return {
+			port: 0,
+			databaseUrl: "",
+			registry: registryPath,
+			dispatchLog: "",
+			state: "",
+			autopilotConfig: "",
+			staticDir: "",
+		}
+	}
+
+	async function callGet(config: Config, path: string): Promise<{ status: number; body: unknown }> {
+		let status = 0
+		let raw = ""
+		const req = { method: "GET", url: path } as IncomingMessage
+		const res = {
+			writeHead(code: number) {
+				status = code
+				return this
+			},
+			end(chunk?: unknown) {
+				raw = typeof chunk === "string" ? chunk : ""
+				return this
+			},
+		} as unknown as ServerResponse
+		const handled = await handle(config, {} as Db, req, res)
+		expect(handled).toBe(true)
+		return { status, body: JSON.parse(raw) }
+	}
+
+	it("serves parsed changelog weeks with skipped malformed lines, and empty when missing", async () => {
+		const root = mkdtempSync(join(tmpdir(), "ana-api-changelog-"))
+		const projA = join(root, "proj-a")
+		const projB = join(root, "proj-b")
+		mkdirSync(join(projA, ".ana"), { recursive: true })
+		mkdirSync(join(projB, ".ana"), { recursive: true })
+		writeFileSync(
+			join(projA, ".ana", "changelog.md"),
+			[
+				"## 2026-W50",
+				"- **2026-12-09** — Shipped the changelog page. (0069)",
+				"- broken bullet line",
+				"",
+				"## 2026-W49",
+				"- **2026-12-02** — Earlier improvement. (0055)",
+			].join("\n"),
+		)
+		const registry = join(root, "registry.json")
+		writeFileSync(
+			registry,
+			JSON.stringify({
+				protocolVersion: 1,
+				projects: [
+					{ name: "proj-a", path: projA, layout: "local", appliedVersion: 1 },
+					{ name: "proj-b", path: projB, layout: "local", appliedVersion: 1 },
+				],
+			}),
+		)
+		const config = testConfig(registry)
+
+		const resA = await callGet(config, "/api/projects/proj-a/changelog")
+		expect(resA.status).toBe(200)
+		expect(resA.body).toEqual({
+			present: true,
+			weeks: [
+				{ week: "2026-W50", entries: [{ date: "2026-12-09", text: "Shipped the changelog page.", itemId: "0069" }] },
+				{ week: "2026-W49", entries: [{ date: "2026-12-02", text: "Earlier improvement.", itemId: "0055" }] },
+			],
+			problems: [
+				{ line: 3, text: "- broken bullet line", reason: "expected `- **YYYY-MM-DD** — <entry> (NNNN)`" },
+			],
+		})
+
+		const resB = await callGet(config, "/api/projects/proj-b/changelog")
+		expect(resB.status).toBe(200)
+		expect(resB.body).toEqual({ present: false, weeks: [], problems: [] })
+
+		const missing = await callGet(config, "/api/projects/no-such/changelog")
+		expect(missing.status).toBe(404)
 	})
 })

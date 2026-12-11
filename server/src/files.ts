@@ -730,6 +730,7 @@ export interface AnaLayer {
 const ANA_SLOTS: { id: string; name: string; kind: "file" | "dir" }[] = [
 	{ id: "settings", name: "settings.json", kind: "file" },
 	{ id: "issues", name: "issues", kind: "dir" },
+	{ id: "changelog", name: "changelog.md", kind: "file" },
 	{ id: "agents", name: "agents", kind: "dir" },
 	{ id: "runs", name: "runs", kind: "dir" },
 	{ id: "memory", name: "memory", kind: "dir" },
@@ -775,8 +776,14 @@ function mistakeCount(path: string): number | null {
 	}
 }
 
+function changelogCount(path: string): number | null {
+	const text = readChangelogText(path)
+	if (text === null) return null
+	return parseChangelog(text).weeks.reduce((sum, w) => sum + w.entries.length, 0)
+}
+
 // The protocol's known files, present or not, plus anything else sitting beside them. Counts are
-// open issues, agents, mistake rows, memory children — notes never carry a count.
+// open issues, agents, mistake rows, changelog entries, memory children — notes never carry a count.
 function readAnaLayer(ana: string, counts: { openIssues: number; agents: number }): AnaLayer {
 	const top = anaChildren(ana)
 	const byName = new Map(top.map((n) => [n.name, n]))
@@ -785,6 +792,7 @@ function readAnaLayer(ana: string, counts: { openIssues: number; agents: number 
 		const present = node?.kind === slot.kind
 		let count: number | null = null
 		if (present && slot.name === "mistakes.json") count = mistakeCount(join(ana, slot.name))
+		else if (present && slot.name === "changelog.md") count = changelogCount(join(ana, slot.name))
 		else if (present && slot.kind === "dir" && slot.name === "issues") count = counts.openIssues
 		else if (present && slot.kind === "dir" && slot.name === "agents") count = counts.agents
 		else if (present && slot.kind === "dir" && slot.name === "notes") count = null
@@ -1475,8 +1483,120 @@ export function readProjectDetail(
 		memoryOmitted: memory.omitted,
 		notes: notes.files,
 		notesOmitted: notes.omitted,
-		extraFiles,
+		extraFiles: extraFiles,
 	}
+}
+
+export interface ChangelogEntry {
+	date: string
+	text: string
+	itemId: string
+}
+
+export interface ChangelogWeek {
+	week: string
+	entries: ChangelogEntry[]
+}
+
+export interface ChangelogProblem {
+	line: number
+	text: string
+	reason: string
+}
+
+export interface ProjectChangelog {
+	present: boolean
+	weeks: ChangelogWeek[]
+	problems: ChangelogProblem[]
+}
+
+const WEEK_HEADING_RE = /^##\s+(\d{4}-W(\d{2}))\s*$/
+const CHANGELOG_ENTRY_RE = /^-\s+\*\*(\d{4}-\d{2}-\d{2})\*\*\s+—\s+(.+)\s+\((\d{4})\)\s*$/
+
+function validCalendarDate(dateStr: string): boolean {
+	const [y, m, d] = dateStr.split("-").map(Number)
+	if (!y || !m || !d) return false
+	const dt = new Date(Date.UTC(y, m - 1, d))
+	return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
+}
+
+// Fixed `.ana/changelog.md` format: `## YYYY-Www` week headings and `- **YYYY-MM-DD** — <entry> (NNNN)`
+// bullets. Malformed lines are skipped and reported so one bad edit never breaks the page.
+export function parseChangelog(text: string): { weeks: ChangelogWeek[]; problems: ChangelogProblem[] } {
+	const byWeek = new Map<string, ChangelogEntry[]>()
+	const problems: ChangelogProblem[] = []
+	let currentWeek: string | null = null
+	let seenSection = false
+
+	const lines = text.split(/\r?\n/)
+	for (let i = 0; i < lines.length; i++) {
+		const raw = lines[i]!
+		const trimmed = raw.trim()
+		const singleLine = !/[\r\u2028\u2029]/.test(raw)
+		const line = i + 1
+		if (!trimmed) continue
+		if (!seenSection && /^#\s+/.test(trimmed)) continue
+		if (trimmed.startsWith("##")) {
+			seenSection = true
+			const match = trimmed.match(WEEK_HEADING_RE)
+			const weekNum = match ? Number(match[2]) : 0
+			if (singleLine && match && weekNum >= 1 && weekNum <= 53) {
+				currentWeek = match[1]!
+				if (!byWeek.has(currentWeek)) byWeek.set(currentWeek, [])
+			} else {
+				currentWeek = null
+				problems.push({ line, text: raw, reason: "expected an ISO-week heading like ## 2026-W50" })
+			}
+			continue
+		}
+		seenSection = true
+		if (trimmed.startsWith("-") || trimmed.startsWith("*")) {
+			if (!currentWeek) {
+				problems.push({ line, text: raw, reason: "entry is outside a valid week heading" })
+				continue
+			}
+			const match = trimmed.match(CHANGELOG_ENTRY_RE)
+			if (!singleLine || !match || !match[2]!.trim()) {
+				problems.push({ line, text: raw, reason: "expected `- **YYYY-MM-DD** — <entry> (NNNN)`" })
+				continue
+			}
+			const date = match[1]!
+			const entryText = match[2]!.trim()
+			const itemId = match[3]!
+			if (!validCalendarDate(date)) {
+				problems.push({ line, text: raw, reason: "invalid calendar date in entry" })
+				continue
+			}
+			byWeek.get(currentWeek)!.push({ date, text: entryText, itemId })
+			continue
+		}
+		problems.push({ line, text: raw, reason: "unexpected line outside the changelog format" })
+	}
+
+	const weeks = [...byWeek.entries()]
+		.filter(([, entries]) => entries.length > 0)
+		.sort(([a], [b]) => b.localeCompare(a))
+		.map(([week, entries]) => ({
+			week,
+			entries: [...entries].sort((a, b) => b.date.localeCompare(a.date)),
+		}))
+	return { weeks, problems }
+}
+
+// The changelog is history that only grows, so it is read whole: the generic `readText` cap would cut
+// the oldest entries off and leave its own truncation marker behind as a "malformed" line.
+function readChangelogText(path: string): string | null {
+	try {
+		return readFileSync(path, "utf8")
+	} catch {
+		return null
+	}
+}
+
+export function readChangelog(project: Project): ProjectChangelog {
+	const text = readChangelogText(join(project.path, ".ana", "changelog.md"))
+	if (text === null) return { present: false, weeks: [], problems: [] }
+	return { present: true, ...parseChangelog(text) }
 }
 
 export type DriftState = "current" | "behind" | "local" | "both" | "unknown"

@@ -216,10 +216,16 @@ def _note_this_run(item_id: str) -> None:
 
 def cmd_close(args) -> int:
     folder = issues_dir(args.dir)
-    print(ana_items.close_item(folder, args.id, args.closed_as))
+    closed_path = ana_items.close_item(folder, args.id, args.closed_as)
+    print(closed_path)
     _note_this_run(args.id)
+    if reminder := ana_items.changelog_reminder(folder, closed_path, args.closed_as):
+        print(f"ana: {reminder}", file=sys.stderr)
     for item_id in ana_items.finished_splits(folder):
-        print(ana_items.close_item(folder, item_id))  # the last part closes its split
+        split_closed = ana_items.close_item(folder, item_id)  # the last part closes its split
+        print(split_closed)
+        if reminder := ana_items.changelog_reminder(folder, split_closed):
+            print(f"ana: {reminder}", file=sys.stderr)
     ana_items.write_index(folder)
     return 0
 

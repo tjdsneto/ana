@@ -3,7 +3,7 @@ import { join } from "node:path"
 import type { Config } from "./config.js"
 import type { Db } from "./db.js"
 import { notify } from "./db.js"
-import { AGENT_NAME_RE, CHECKOUT_DIRT_CAUSE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, type ProjectValidation, readAgentDetail, readAgents, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE, type RunMeta, type ValidationProblem } from "./files.js"
+import { AGENT_NAME_RE, CHECKOUT_DIRT_CAUSE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, type ProjectValidation, readAgentDetail, readAgents, readChangelog, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE, type RunMeta, type ValidationProblem } from "./files.js"
 
 import { ingestOnce } from "./ingest.js"
 import { callLever, isLeverAction, leverOriginAllowed, leverPayload } from "./levers.js"
@@ -700,6 +700,12 @@ export async function project(config: Config, db: Db, name: string, at: Date = n
 	}
 }
 
+export function changelog(config: Config, name: string): Json | null {
+	const entry = readRegistry(config.registry).find((p) => p.name === name)
+	if (!entry) return null
+	return { ...readChangelog(entry) }
+}
+
 export async function log(db: Db, url: URL): Promise<Json> {
 	const where: string[] = []
 	const args: unknown[] = []
@@ -872,6 +878,10 @@ export async function handle(
 				const detail = readAgentDetail(entry, parts[4]!)
 				send(res, detail ? 200 : 404, detail ?? { error: "no such agent" })
 			}
+		}
+		else if (parts.length === 4 && parts[1] === "projects" && parts[3] === "changelog") {
+			const detail = changelog(config, parts[2]!)
+			send(res, detail ? 200 : 404, detail ?? { error: "no such project" })
 		}
 		else if (parts.length === 3 && parts[1] === "projects") {
 			const detail = await project(config, db, parts[2]!)

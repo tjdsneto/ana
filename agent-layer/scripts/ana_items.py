@@ -457,6 +457,81 @@ def close_item(issues_dir: Path, item_id: str, closed_as: str = "completed") -> 
     return closed
 
 
+CHANGELOG_HEADING_RE = re.compile(r"^##\s+Changelog\s*$", re.MULTILINE)
+
+
+def changelog_entry(body: str) -> str | None:
+    """The item's `## Changelog` text as a single line, or None when absent or empty."""
+    match = CHANGELOG_HEADING_RE.search(body or "")
+    if not match:
+        return None
+    rest = (body or "")[match.end():]
+    cut = re.search(r"^##\s+(?!#)", rest, re.MULTILINE)
+    section = rest[:cut.start()] if cut else rest
+    section = re.sub(r"<!--.*?-->", "", section, flags=re.DOTALL)
+    lines = [line.strip() for line in section.splitlines() if line.strip()]
+    return " ".join(lines) if lines else None
+
+
+# The server reads the changelog with JavaScript's `trim()` and `\s`, whose whitespace set differs from
+# Python's (Python adds U+001C–U+001F and U+0085; JavaScript adds the byte-order mark). Use the server's set
+# so the close reminder and the page agree on every line.
+JS_WHITESPACE = (
+    "\t\n\v\f\r \u00a0\u1680" + "".join(chr(c) for c in range(0x2000, 0x200B))
+    + "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+_JS_WS = "[" + re.escape(JS_WHITESPACE) + "]"
+CHANGELOG_WEEK_RE = re.compile(rf"##{_JS_WS}+[0-9]{{4}}-W(0[1-9]|[1-4][0-9]|5[0-3]){_JS_WS}*")
+CHANGELOG_ENTRY_RE = re.compile(
+    rf"-{_JS_WS}+\*\*([0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})\*\*{_JS_WS}+—{_JS_WS}+(.+){_JS_WS}+\(([0-9]{{4}})\){_JS_WS}*"
+)
+
+
+def changelog_lists_item(changelog_text: str, item_id: str) -> bool:
+    """Recognize published entries using the web changelog's week and entry format."""
+    in_week = False
+    for raw in changelog_text.split("\n"):
+        line = raw.removesuffix("\r")
+        single_line = not re.search(r"[\r\u2028\u2029]", line)
+        line = line.strip(JS_WHITESPACE)
+        if line.startswith("##"):
+            in_week = single_line and bool(CHANGELOG_WEEK_RE.fullmatch(line))
+        if not in_week or not single_line:
+            continue
+        match = CHANGELOG_ENTRY_RE.fullmatch(line)
+        if not match or not match[2].strip(JS_WHITESPACE) or match[3] != item_id:
+            continue
+        try:
+            # The server uses Date.UTC, which treats years below 100 as 1900–1999.
+            if date.fromisoformat(match[1]).year >= 100:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def changelog_reminder(issues_dir: Path, closed_path: Path, closed_as: str = "completed") -> str | None:
+    """Reminder when a completed item carries `## Changelog` that `.ana/changelog.md` does not list yet."""
+    if closed_as != "completed":
+        return None
+    meta, body = parse(closed_path.read_text())
+    entry = changelog_entry(body)
+    if not entry:
+        return None
+    item_id = meta.get("id") or FILE_PREFIX_RE.sub("", closed_path.name)[:4]
+    changelog_path = issues_dir.parent / "changelog.md"
+    try:
+        changelog_text = changelog_path.read_bytes().decode("utf-8") if changelog_path.is_file() else ""
+    except (OSError, UnicodeError) as error:
+        return f"warning: could not read {changelog_path.name} to check the entry for {item_id}: {error}"
+    if changelog_lists_item(changelog_text, item_id):
+        return None
+    return (
+        f"reminder: {item_id} has a ## Changelog section not yet in {changelog_path.name}; "
+        f"append `- **YYYY-MM-DD** — {entry} ({item_id})` under its ISO week (## YYYY-Www)"
+    )
+
+
 def move_closed(issues_dir: Path, dry: bool = False) -> list[str]:
     """Move each `closed-NNNN-….md` left in the issues folder to `closed/NNNN-….md`, then regenerate an
     existing index so its links follow. Returns what it did, or with `dry` what it would do. A file whose

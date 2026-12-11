@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, expect, it } from "vitest"
-import { compareIssues, enrichIssues, hasRules, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, readValidateFile, renderTemplate, resolveRunDir, runOutcome } from "./files.js"
+import { compareIssues, enrichIssues, hasRules, parseChangelog, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readChangelog, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, readValidateFile, renderTemplate, resolveRunDir, runOutcome } from "./files.js"
 import { readPricing } from "./pricing.js"
 
 function project(): { name: string; path: string } {
@@ -836,5 +836,111 @@ describe("cost estimation from pricing table", () => {
 		const emptyRun = readRun(p, "20261210-150000-worker", { pricing })
 		expect(emptyRun?.meta.usage?.costUsd).toBeNull()
 		expect(emptyRun?.meta.usage?.costEstimated).toBeUndefined()
+	})
+})
+
+describe("readChangelog", () => {
+	it("rejects control separators the close reminder also rejects, and accepts a byte-order mark", () => {
+		const base = "## 2026-W50\n- **2026-12-09** — A. (0001)"
+		expect(parseChangelog(base).weeks[0]!.entries).toHaveLength(1)
+		for (const ch of ["\x1c", "\x1f", "\x85"]) {
+			expect(parseChangelog(base + ch).weeks).toEqual([])
+			expect(parseChangelog(base.replace(" — ", " —" + ch)).weeks).toEqual([])
+		}
+		expect(parseChangelog("\ufeff" + base).weeks[0]!.entries).toHaveLength(1)
+	})
+
+	it("omits heading-only weeks", () => {
+		expect(parseChangelog("## 2026-W50").weeks).toEqual([])
+	})
+
+	it("reports blank or multiline summaries and omits weeks with only rejected entries", () => {
+		const result = parseChangelog([
+			"## 2026-W50",
+			"- **2026-12-09** —   (0008)",
+			"- **2026-12-09** — First\u2028second. (0009)",
+			"- **2026-12-09** — First\u2029second. (0010)",
+			"- **2026-12-09** — First\rsecond. (0011)",
+			"## 2026-W49",
+			"- **2026-12-02** — A valid summary. (0012)",
+		].join("\r\n"))
+		expect(result.problems.map(({ line }) => line)).toEqual([2, 3, 4, 5])
+		expect(result.weeks).toEqual([{
+			week: "2026-W49",
+			entries: [{ date: "2026-12-02", text: "A valid summary.", itemId: "0012" }],
+		}])
+	})
+
+	it("keeps every entry of a changelog past the generic 200,000-character read limit", () => {
+		const p = project()
+		const lines = ["# Changelog", "", "## 2026-W50", ""]
+		for (let i = 0; i < 1100; i++) {
+			lines.push(`- **2026-12-09** — Entry ${i} ${"padded summary text ".repeat(9)}(${String(i).padStart(4, "0")})`)
+		}
+		const text = lines.join("\n")
+		expect(text.length).toBeGreaterThan(200_000)
+		writeFileSync(join(p.path, ".ana", "changelog.md"), text)
+
+		const result = readChangelog(p)
+		expect(result.problems).toEqual([])
+		expect(result.weeks[0]!.entries).toHaveLength(1100)
+		const info = readProjectInfo(p)
+		expect(info.layer.slots.find((s) => s.id === "changelog")).toMatchObject({ present: true, count: 1100 })
+	})
+
+	it("returns an empty unpresent result when .ana/changelog.md is missing", () => {
+		const p = project()
+		expect(readChangelog(p)).toEqual({ present: false, weeks: [], problems: [] })
+	})
+
+	it("parses ISO weeks newest first, skips malformed lines, and reports them", () => {
+		const p = project()
+		writeFileSync(
+			join(p.path, ".ana", "changelog.md"),
+			[
+				"# Changelog",
+				"",
+				"## 2026-W49",
+				"",
+				"- **2026-12-03** — Older week entry. (0050)",
+				"- bad line without date or id",
+				"",
+				"## 2026-W50",
+				"",
+				"- **2026-12-08** — Earlier in W50 (with note). (0067)",
+				"- **2026-12-09** — Added the project changelog view. (0069)",
+				"- **2026-02-30** — Invalid date skipped. (0072)",
+				"stray prose line",
+				"",
+				"## 2026-12-09",
+				"- **2026-12-09** — Under bad heading. (0073)",
+			].join("\n"),
+		)
+
+		const result = readChangelog(p)
+		expect(result.present).toBe(true)
+		expect(result.weeks).toEqual([
+			{
+				week: "2026-W50",
+				entries: [
+					{ date: "2026-12-09", text: "Added the project changelog view.", itemId: "0069" },
+					{ date: "2026-12-08", text: "Earlier in W50 (with note).", itemId: "0067" },
+				],
+			},
+			{
+				week: "2026-W49",
+				entries: [{ date: "2026-12-03", text: "Older week entry.", itemId: "0050" }],
+			},
+		])
+		expect(result.problems).toEqual([
+			{ line: 6, text: "- bad line without date or id", reason: "expected `- **YYYY-MM-DD** — <entry> (NNNN)`" },
+			{ line: 12, text: "- **2026-02-30** — Invalid date skipped. (0072)", reason: "invalid calendar date in entry" },
+			{ line: 13, text: "stray prose line", reason: "unexpected line outside the changelog format" },
+			{ line: 15, text: "## 2026-12-09", reason: "expected an ISO-week heading like ## 2026-W50" },
+			{ line: 16, text: "- **2026-12-09** — Under bad heading. (0073)", reason: "entry is outside a valid week heading" },
+		])
+		expect(parseChangelog("").weeks).toEqual([])
+		const info = readProjectInfo(p)
+		expect(info.layer.slots.find((s) => s.id === "changelog")).toMatchObject({ present: true, count: 3 })
 	})
 })
