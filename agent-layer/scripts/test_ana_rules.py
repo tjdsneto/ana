@@ -143,6 +143,17 @@ def test_sort_boundaries() -> None:
 
         old = ("# Boundaries\n\nIntro line.\n\n<!-- a note\n## kept as is\n-->\n\n## Never\n\n- Never push.\n\n"
                "### Detail\n\n```\n## in a fence\n```\n\n## Shipper\n\n1. Merge.\n")
+        for fence in ("````markdown\n```\n## Every session\n````",
+                      "~~~markdown\n## Unattended runs\n~~~"):
+            legacy = old + "\n" + fence + "\n"
+            path.write_text(legacy)
+            check(not ana_rules.has_sections(legacy), "a fenced example counted as a section")
+            check(ana_rules.sort_boundaries(root, dry=True) and path.read_text() == legacy,
+                  "preview skipped or changed legacy boundaries with a fenced example")
+            check(ana_rules.sort_boundaries(root) and fence in path.read_text(),
+                  "apply skipped legacy boundaries or changed the fenced example")
+            check(ana_rules.sort_boundaries(root) == [], "apply sorted the same file twice")
+
         path.write_text(old)
         dry = ana_rules.sort_boundaries(root, dry=True)
         check(len(dry) == 1 and dry[0].startswith(f"sort {path}") and path.read_text() == old, f"dry run wrote, or did not report: {dry}")

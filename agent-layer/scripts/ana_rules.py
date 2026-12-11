@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 RULES = ".claude/rules/ana.md"
@@ -108,10 +109,33 @@ def _heading(line: str) -> tuple[int, str] | None:
     return (len(m.group(1)), m.group(2)) if m else None
 
 
+def _headings(lines: list[str]) -> Iterator[tuple[int, int, str]]:
+    """Yield line index, level and title for headings outside fenced examples and comments."""
+    fence = ""
+    in_comment = False
+    for index, line in enumerate(lines):
+        if fence:
+            if re.fullmatch(r" {0,3}" + fence[0] + r"{" + str(len(fence)) + r",}[ \t]*", line):
+                fence = ""
+            continue
+        if in_comment:
+            _, closing, line = line.partition("-->")
+            if not closing:
+                continue
+        line = re.sub(r"<!--.*?-->", "", line)
+        line, opening, _ = line.partition("<!--")
+        in_comment = bool(opening)
+        match = re.fullmatch(r" {0,3}(?:(`{3,})[^`]*|(~{3,}).*)", line)
+        if match:
+            fence = match[1] or match[2]
+        elif heading := _heading(line):
+            yield index, *heading
+
+
 def has_sections(text: str) -> bool:
-    """True when the boundaries carry the `## Every session` / `## Unattended runs` headings."""
-    without_comments = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
-    return any(_heading(line) in ((2, EVERY), (2, UNATTENDED)) for line in without_comments.splitlines())
+    """True when the boundaries carry either level-two section heading."""
+    return any(level == 2 and title in (EVERY, UNATTENDED)
+               for _, level, title in _headings(text.splitlines()))
 
 
 def sections_note() -> str:
@@ -146,19 +170,10 @@ def sort_boundaries(root: Path, dry: bool = False) -> list[str]:
         head += ["", _starter_comment()]
         lines = head + rest[len(OLD_STARTER_COMMENT):].split("\n")
         i = len(head)
-    body: list[str] = []
-    in_comment = in_fence = False
-    for line in lines[i:]:
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-        if not in_comment and not in_fence and (h := _heading(line)) and h[0] < 6:
-            line = "#" + line
-        if "<!--" in line and "-->" not in line.split("<!--", 1)[1]:
-            in_comment = True
-        elif in_comment and "-->" in line:
-            in_comment = False
-        body.append(line)
+    body = lines[i:]
+    for index, level, _ in _headings(body):
+        if level < 6 and _heading(body[index]):
+            body[index] = "#" + body[index]
     while body and not body[0].strip():
         body.pop(0)
     while body and not body[-1].strip():
