@@ -265,7 +265,7 @@ def invalid_reason(meta: dict[str, str], old_ok: bool = False) -> str | None:
                 raw = meta[key]
                 if not isinstance(raw, bool):
                     text = str(raw).strip()
-                    if text.isascii() and text.isdigit():
+                    if text.isdecimal():  # a legacy value the priority migration rewrites
                         continue
             problem = _optional_enum_problem(key, meta[key], allowed, allow_int)
             if problem:
@@ -595,7 +595,7 @@ def changelog_reminder(issues_dir: Path, closed_path: Path, closed_as: str = "co
     )
 
 
-def move_closed(issues_dir: Path, dry: bool = False) -> list[str]:
+def move_closed(issues_dir: Path, dry: bool = False, reindex: bool = True) -> list[str]:
     """Move each `closed-NNNN-….md` left in the issues folder to `closed/NNNN-….md`, then regenerate an
     existing index so its links follow. Returns what it did, or with `dry` what it would do. A file whose
     destination is taken stays, with a WARNING."""
@@ -618,11 +618,8 @@ def move_closed(issues_dir: Path, dry: bool = False) -> list[str]:
         for path, target in moves:
             if path.exists() and not target.exists():
                 path.rename(target)
-    if (issues_dir / "index.md").is_file():
-        try:
-            write_index(issues_dir)
-        except ItemError as err:
-            actions.append(f"WARNING: {issues_dir / 'index.md'} not regenerated: {err.message}")
+    if reindex:
+        actions += regenerate_index(issues_dir)
     return actions
 
 
@@ -632,13 +629,14 @@ def _priority_fix(raw: object) -> str | None:
     if raw is None or isinstance(raw, bool):
         return None
     text = str(raw).strip()
-    if not (text.isascii() and text.isdigit()):
+    # Any decimal digits the old numeric sort read (`３` included) come out as ASCII.
+    if not text.isdecimal():
         return None
     canonical = str(min(int(text), 4))
     return None if canonical == str(raw) else canonical
 
 
-_PRIORITY_LINE = re.compile(r"^(priority:[ \t]*)(['\"]?)[ \t]*([0-9]+)[ \t]*\2")
+_PRIORITY_LINE = re.compile(r"^(priority:[ \t]*)(['\"]?)[ \t]*(\d+)[ \t]*\2")
 
 
 def migrate_priorities(issues_dir: Path, dry: bool = False, reindex: bool = True) -> list[str]:
@@ -658,7 +656,7 @@ def migrate_priorities(issues_dir: Path, dry: bool = False, reindex: bool = True
             continue
         fixed = _priority_fix(meta.get("priority"))
         if fixed is not None:
-            verb = "clamp" if int(str(meta["priority"]).strip()) > 4 else "normalize"
+            verb = "clamp" if int(str(meta["priority"]).strip()) > 4 else "normalize"  # int() reads any decimal digits
             actions.append(f"{verb} {path} priority {meta['priority']!r} -> {fixed!r}")
             targets.append(path)
     if dry or not targets:

@@ -1272,6 +1272,36 @@ def test_migrate_priorities() -> None:
         entries = json.loads(registry.read_text())["projects"]
         check(entries and entries[0]["appliedVersion"] == 1, f"registry not advanced: {entries}")
 
+    # Review of 2026-12-11: decimal digits the old sort read (`３`), and a root-level closed- file next to a
+    # pre-ready state, all upgrade in one run that advances the registry, and the project lists afterwards.
+    with tempfile.TemporaryDirectory() as tmp_str:
+        root = Path(tmp_str) / "proj"
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        (root / ".ana" / "settings.json").write_text(json.dumps({"version": 1}))
+        (issues / "index.md").write_text("# Issues\n")
+        (issues / "0001-wide.md").write_text("---\nid: \"0001\"\ntitle: Wide\nstate: backlog\npriority: '３'\n---\n\n# 0001 — Wide\n")
+        (issues / "closed-0002-old.md").write_text("---\nid: \"0002\"\ntitle: Old\nstate: done\npriority: \"5\"\n---\n\n# 0002 — Old\n")
+        (issues / "0003-proposed.md").write_text("---\nid: \"0003\"\ntitle: Proposed\nstate: proposed\n---\n\n# 0003 — Proposed\n")
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        registry = Path(tmp_str) / "registry.json"
+        registry.write_text(json.dumps({"protocolVersion": 1, "projects": []}))
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS / "apply-ana-project"),
+             "--root", str(root), "--layout", "local", "--registry", str(registry)],
+            capture_output=True, text=True,
+        )
+        check(proc.returncode == 0 and "WARNING" not in proc.stdout, f"upgrade failed or warned: {proc.stdout}{proc.stderr}")
+        check(ana_items.read(issues / "0001-wide.md")["priority"] == "3", f"decimal priority not normalized: {(issues / '0001-wide.md').read_text()}")
+        check(ana_items.read(issues / "closed" / "0002-old.md")["priority"] == "4", "closed- file not moved and clamped")
+        check(json.loads(registry.read_text())["projects"][0]["appliedVersion"] == 1, "registry not advanced")
+        listing = subprocess.run([sys.executable, str(BIN / "ana"), "issues", "--dir", str(root)], capture_output=True, text=True)
+        check(listing.returncode == 0 and "0001" in listing.stdout, f"listing failed after upgrade: {listing.stdout}{listing.stderr}")
+        # New input stays strict.
+        bad = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "new", "x", "X", "--priority", "３", "--dir", str(root)],
+                             capture_output=True, text=True)
+        check(bad.returncode != 0, "a non-ASCII priority was accepted on creation")
+
 
 def test_label_catalog_validation_and_cli() -> None:
     ana_cli = BIN / "ana"
