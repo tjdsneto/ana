@@ -148,11 +148,11 @@ def test_sort_boundaries() -> None:
             legacy = old + "\n" + fence + "\n"
             path.write_text(legacy)
             check(not ana_rules.has_sections(legacy), "a fenced example counted as a section")
-            check(ana_rules.sort_boundaries(root, dry=True) and path.read_text() == legacy,
-                  "preview skipped or changed legacy boundaries with a fenced example")
-            check(ana_rules.sort_boundaries(root) and fence in path.read_text(),
-                  "apply skipped legacy boundaries or changed the fenced example")
-            check(ana_rules.sort_boundaries(root) == [], "apply sorted the same file twice")
+            # It names a section outside a heading, so it is left for Tiago rather than guessed at.
+            for dry in (True, False):
+                actions = ana_rules.sort_boundaries(root, dry=dry)
+                check(len(actions) == 1 and actions[0].startswith("WARNING:") and path.read_text() == legacy,
+                      f"a file naming a section in an example was sorted, or not flagged: {actions}")
 
         path.write_text(old)
         dry = ana_rules.sort_boundaries(root, dry=True)
@@ -220,13 +220,32 @@ def test_apply_creates_it() -> None:
         closed = (b"# Boundaries\n\n<!-- a note\nthat ends -->```\n\n"
                   b"## Every session\n\n- Keep secrets private.\n\n"
                   b"## Unattended runs\n\n- Never push.\n")
-        for fixture in (split, closed):
+        # Review of 2026-12-11: headings indented by up to three spaces are headings.
+        indented = (b"# Boundaries\n\n ## Every session\n\n- Keep secrets private.\n\n"
+                    b"   ## Unattended runs\n\n- Never push.\n")
+        for fixture in (split, closed, indented):
             boundaries.write_bytes(fixture)
             check(ana_rules.has_sections(fixture.decode()), f"split file not seen as split: {fixture!r}")
             for args in ([], ["--apply"]):
                 result = subprocess.run([*update, *args], capture_output=True, text=True, check=True)
                 check("sort " not in result.stdout, f"update classified split boundaries as legacy: {result.stdout}")
                 check(boundaries.read_bytes() == fixture, "update rewrote already-split boundaries")
+
+        # A setext or HTML heading, or a four-space code line, is not read as a section: such a file is
+        # flagged and left byte for byte.
+        for odd in (b"# Boundaries\n\nEvery session\n-------------\n\n- Keep secrets private.\n",
+                    b"# Boundaries\n\n<h2>Unattended runs</h2>\n\n- Never push.\n",
+                    b"# Boundaries\n\n    ## Every session\n\n- Never push.\n"):
+            boundaries.write_bytes(odd)
+            for args in ([], ["--apply"]):
+                result = subprocess.run([*update, *args], capture_output=True, text=True)
+                check("not sorted" in result.stdout and boundaries.read_bytes() == odd,
+                      f"an odd heading was sorted, or not flagged: {result.stdout}")
+
+        # A legacy heading indented by a space keeps its indent when it moves down a level.
+        boundaries.write_text("# Boundaries\n\n ## Never\n\n- Never push.\n")
+        ana_rules.sort_boundaries(root)
+        check("\n ### Never\n" in boundaries.read_text(), f"indent lost: {boundaries.read_text()!r}")
 
         # Whatever the scan misreads, a sort never writes a file without exactly one of each heading.
         decorations = ["<!-- x -->", "<!--\nx\n-->", "<!-- x\ny -->```", "```\ncode\n```", "~~~\n## Every session\n~~~",

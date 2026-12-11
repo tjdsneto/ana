@@ -105,7 +105,7 @@ def boundaries_text(root: Path) -> str:
 
 def _heading(line: str) -> tuple[int, str] | None:
     """(level, title) of a markdown heading line, or None."""
-    m = re.match(r"^(#{1,6})\s+(.*?)\s*#*\s*$", line)
+    m = re.match(r"^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*(?:#+[ \t]*)?$", line)
     return (len(m.group(1)), m.group(2)) if m else None
 
 
@@ -162,6 +162,11 @@ def sort_boundaries(root: Path, dry: bool = False) -> list[str]:
         return []
     if not boundaries_text(root) or has_sections(text):
         return []
+    if re.search(rf"{EVERY}|{UNATTENDED}", text, flags=re.IGNORECASE):
+        # The file names a section but this scan sees no heading for it: an indented, setext or HTML heading,
+        # or one in an example. Sorting could double a heading or put a rule under the wrong scope.
+        return [f"WARNING: {path} not sorted: it mentions '{EVERY}' or '{UNATTENDED}' outside a heading this "
+                f"update recognises; put its rules under '## {EVERY}' and '## {UNATTENDED}' by hand"]
     lines = text.splitlines()
     head: list[str] = []
     i = 0
@@ -179,7 +184,8 @@ def sort_boundaries(root: Path, dry: bool = False) -> list[str]:
     body = lines[i:]
     for index, level, _ in _headings(body):
         if level < 6 and _heading(body[index]):
-            body[index] = "#" + body[index]
+            indent = len(body[index]) - len(body[index].lstrip(" "))
+            body[index] = body[index][:indent] + "#" + body[index][indent:]
     while body and not body[0].strip():
         body.pop(0)
     while body and not body[-1].strip():
