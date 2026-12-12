@@ -380,6 +380,46 @@ describe.skipIf(!url)("api", () => {
 		expect(withEstimate.last24h.costEstimated).toBe(true)
 	})
 
+	it("reports the run holding an issue and drops its live activity when the run ends", async () => {
+		const alpha = join(home, "activity")
+		const issueDir = join(alpha, ".ana", "issues")
+		mkdirSync(issueDir, { recursive: true })
+		writeFileSync(config.registry, JSON.stringify({
+			projects: [{ name: "activity", path: alpha, layout: "local", appliedVersion: 1 }],
+		}))
+		const run = "20261210-090000-worker"
+		const live = { kind: "run", run: { name: run, agent: "worker", engine: "codex", model: "gpt-6.2-sol", started: at.toISOString() } }
+		const writeItem = (id: string, body: string) => writeFileSync(join(issueDir, `${id}-item.md`), `---\nid: "${id}"\n${body}\n---\n`)
+		writeItem("0001", `state: in-progress\nassignee: worker\ntakenBy: ${run}`)
+		writeItem("0002", "state: in-progress\nassignee: interactive-session\ntakenBy: chat-session")
+		writeItem("0003", "state: in-progress\nassignee: worker\ntakenBy: crashed")
+		writeItem("0004", "state: ready\nassignee: reviewer\ndispatchAfter: 2099-01-01T00:00:00Z\ndispatchDeferReason: checkout busy")
+		writeItem("0005", "state: ready\nassignee: human\ninbox: ib-activity")
+		await db.query(
+			`INSERT INTO runs (run_dir, project, agent, name, started, ended, outcome, engine, model, items) VALUES
+			 ('/activity/live', 'activity', 'worker', $1, $2, NULL, 'running', 'codex', 'gpt-6.2-sol', '["0001", "0002", "0003", "0004"]'),
+			 ('/activity/finished', 'activity', 'worker', 'historical', $3, $3, 'finished', NULL, NULL, '["0001"]'),
+			 ('/activity/crashed', 'activity', 'worker', 'crashed', $2, $3, 'lost', NULL, NULL, '["0003"]')`,
+			[run, at, new Date(at.getTime() + 60_000)],
+		)
+		const byId = new Map((await issues(config, db, at)).map((item) => [item.id, item]))
+		expect(byId.get("0001")?.activity).toEqual(live)
+		expect(byId.get("0002")?.activity).toEqual({ kind: "session", sessionId: "chat-session" })
+		expect(byId.get("0003")).toMatchObject({ meta: { state: "in-progress" }, activity: null })
+		expect(byId.get("0004")).toMatchObject({ parked: true, meta: { dispatchDeferReason: "checkout busy" }, activity: null })
+		expect(byId.get("0005")).toMatchObject({ waitsOnTiago: true, inbox: "ib-activity", activity: null })
+		expect(await projectApi(config, db, "activity", at)).toMatchObject({
+			issues: expect.arrayContaining([expect.objectContaining({ id: "0001", activity: live })]),
+		})
+
+		await db.query("UPDATE runs SET outcome = 'finished', ended = $1 WHERE name = $2", [at, run])
+		const ended = await issues(config, db, at)
+		expect(ended.find((item) => item.id === "0001")?.activity).toBeNull()
+		writeItem("0001", "state: ready\nassignee: shipper")
+		const released = await issues(config, db, at)
+		expect(released.find((item) => item.id === "0001")).toMatchObject({ meta: { state: "ready" }, activity: null })
+	})
+
 	it("returns every open issue across registered projects with dependencies, parked, human, odd backlog, and lastRun", async () => {
 		const alpha = join(home, "alpha")
 		const beta = join(home, "beta")

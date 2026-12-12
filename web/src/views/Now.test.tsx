@@ -39,6 +39,7 @@ function makeIssue(overrides: Partial<IssueRow> & { id: string; project?: string
 		inbox: null,
 		oddAssignee: false,
 		lastRun: null,
+		activity: null,
 		type: null,
 		tags: [],
 		priority: null,

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react"
 import { INBOX_URL, type IssueRow } from "../api"
-import { ago, clock, formatHashWithQuery, href, Problem, readHashQuery, replaceHashQuery, Skeleton, useData } from "../lib"
+import { ago, clock, duration, formatHashWithQuery, href, Problem, readHashQuery, replaceHashQuery, Skeleton, useData } from "../lib"
 
 export type QuickFilter = "" | "for-me" | "blocked" | "parked" | "in-review"
 
@@ -207,6 +207,87 @@ export function severityClass(severity: string | undefined): string {
 	return "sev"
 }
 
+function IssueActivityPanel({ issues, fixedProject }: { issues: IssueRow[]; fixedProject?: string }) {
+	const working = issues.filter((item) => item.meta.state === "in-progress")
+	const queued = issues.filter(({ meta }) => meta.state === "ready" && (meta.assignee === "reviewer" || meta.assignee === "shipper"))
+	const waiting = issues.filter((item) => item.waitsOnTiago)
+	const hasLiveRun = working.some((item) => item.activity?.kind === "run")
+	const [now, setNow] = useState(() => Date.now())
+
+	useEffect(() => {
+		if (!hasLiveRun) return
+		const update = () => setNow(Date.now())
+		update()
+		const timer = window.setInterval(update, 1000)
+		return () => window.clearInterval(timer)
+	}, [hasLiveRun])
+
+	const groups = [
+		{
+			title: "Being worked on",
+			items: working,
+			detail: ({ activity, meta, project }: IssueRow) => {
+				if (activity?.kind === "run") {
+					const { run } = activity
+					const engineAndModel = [run.engine, run.model].filter(Boolean).join(" · ")
+					return <>
+						<a href={href("runs", project, run.name)}>{run.agent} run</a>
+						{engineAndModel && <span>{engineAndModel}</span>}
+						{run.started && <span className="num">{duration(run.started, null, now)} elapsed</span>}
+					</>
+				}
+				if (activity?.kind === "session") {
+					return <span>Session you drive{activity.sessionId && <> · <span className="mono">{activity.sessionId}</span></>}</span>
+				}
+				return <span>{meta.assignee ? `${meta.assignee} · ` : ""}In progress with no live run</span>
+			},
+		},
+		{
+			title: "Queued",
+			items: queued,
+			detail: ({ meta, parked, dispatchAfter }: IssueRow) => <>
+				<span>{meta.assignee === "reviewer" ? "Review" : "Shipping"}</span>
+				{parked && dispatchAfter && (
+					<span>Deferred until {clock(dispatchAfter)}{meta.dispatchDeferReason && ` · ${meta.dispatchDeferReason}`}</span>
+				)}
+			</>,
+		},
+		{
+			title: "Waiting on Tiago",
+			items: waiting,
+			detail: ({ inbox }: IssueRow) => inbox && (
+				<a href={`${INBOX_URL}/e/${inbox}`} target="_blank" rel="noreferrer">Open inbox entry</a>
+			),
+		},
+	].filter((group) => group.items.length > 0)
+
+	return (
+		<section className="issue-activity" aria-label="Issue activity">
+			{groups.length === 0 && <p className="muted small">No issue activity right now.</p>}
+			{groups.map(({ title, items, detail }) => (
+				<div key={title}>
+					<h2>{title}</h2>
+					<ul className="list" tabIndex={items.length > 4 ? 0 : undefined} aria-label={title}>
+						{items.map((item) => (
+							<li key={`${item.project}/${item.file}`} className="row-static">
+								<div className="row-main">
+									<a className="row-title row-title-wrap issue-title-link" href={href("issues", item.project, item.id)}>
+										<span className="mono muted">{item.id}</span> {item.meta.title ?? item.file}
+									</a>
+									<div className="row-sub issue-sub">
+										{!fixedProject && <span>{item.project}</span>}
+										{detail(item)}
+									</div>
+								</div>
+							</li>
+						))}
+					</ul>
+				</div>
+			))}
+		</section>
+	)
+}
+
 export function IssueList({
 	issues,
 	fixedProject,
@@ -316,6 +397,7 @@ export function IssueList({
 
 	return (
 		<div className="stack">
+			<IssueActivityPanel issues={quickScope} fixedProject={fixedProject} />
 			<div className="issue-controls">
 				<div className="quick-filters" role="group" aria-label="Quick filters">
 					{QUICK_OPTIONS.map((opt) => {

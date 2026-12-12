@@ -3,7 +3,7 @@ import { join } from "node:path"
 import type { Config } from "./config.js"
 import type { Db } from "./db.js"
 import { notify } from "./db.js"
-import { AGENT_NAME_RE, CHECKOUT_DIRT_CAUSE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, type ProjectValidation, readAgentDetail, readAgents, readChangelog, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE, type RunMeta, type ValidationProblem } from "./files.js"
+import { AGENT_NAME_RE, CHECKOUT_DIRT_CAUSE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, type IssueLiveRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, type ProjectValidation, readAgentDetail, readAgents, readChangelog, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE, type RunMeta, type ValidationProblem } from "./files.js"
 
 import { ingestOnce } from "./ingest.js"
 import { callLever, isLeverAction, leverOriginAllowed, leverPayload } from "./levers.js"
@@ -640,13 +640,29 @@ async function lastRunsByIssue(db: Db, projectName?: string): Promise<Map<string
 	return byProject
 }
 
+async function liveRunsByName(db: Db, project?: string): Promise<Map<string, IssueLiveRun & { items: string[] }>> {
+	const { rows } = await db.query<Omit<IssueLiveRun, "started"> & {
+		project: string
+		started: Date | null
+		items: string[]
+	}>(
+		`SELECT project, name, agent, engine, model, started, items FROM runs
+		 WHERE outcome = 'running' AND ended IS NULL AND items IS NOT NULL
+		 ${project ? "AND project = $1" : ""}`,
+		project ? [project] : [],
+	)
+	return new Map(rows.map(({ project, started, ...run }) => [
+		`${project}/${run.name}`, { ...run, started: started?.toISOString() ?? null },
+	]))
+}
+
 export async function issues(config: Config, db: Db, at: Date = new Date()): Promise<EnrichedIssue[]> {
-	const [local, byProject] = await Promise.all([localNow(db, at), lastRunsByIssue(db)])
+	const [local, byProject, liveRuns] = await Promise.all([localNow(db, at), lastRunsByIssue(db), liveRunsByName(db)])
 	const all: EnrichedIssue[] = []
 	for (const entry of readRegistry(config.registry)) {
 		const index = readIssueIndex(entry)
 		const lastRuns = byProject.get(entry.name)
-		for (const item of enrichIssues(entry.name, index, { at, localWallMs: local.wallMs, lastRuns })) {
+		for (const item of enrichIssues(entry.name, index, { at, localWallMs: local.wallMs, lastRuns, liveRuns })) {
 			if (!item.closed && item.meta.state !== "done") all.push(item)
 		}
 	}
@@ -675,9 +691,10 @@ export async function project(config: Config, db: Db, name: string, at: Date = n
 	if (!entry) return null
 	const info = readProjectInfo(entry)
 	const status = !info.present ? "missing" : protocolVersion !== null && entry.appliedVersion < protocolVersion ? "behind" : "current"
-	const [local, byProject, runsRes, validationRes] = await Promise.all([
+	const [local, byProject, liveRuns, runsRes, validationRes] = await Promise.all([
 		localNow(db, at),
 		lastRunsByIssue(db, name),
+		liveRunsByName(db, name),
 		db.query(
 			`SELECT run_dir, project, agent, name, session_id, trig, engine, model, started, ended, exit_code, outcome, usage, inbox_post, looked_at, items
 			FROM runs WHERE project = $1 ORDER BY started DESC NULLS LAST, name DESC LIMIT 10`,
@@ -692,7 +709,7 @@ export async function project(config: Config, db: Db, name: string, at: Date = n
 	const runs = runsRes.rows
 	const validationRow = validationRes.rows[0]
 	return {
-		...entry, protocolVersion, status, ...info, ...readProjectDetail(entry, { at, localWallMs: local.wallMs, lastRuns }),
+		...entry, protocolVersion, status, ...info, ...readProjectDetail(entry, { at, localWallMs: local.wallMs, lastRuns, liveRuns }),
 		agentList: readAgents(entry).map((a) => ({ name: a.name, description: a.description, enabled: a.enabled, problem: a.problem })),
 		recentRuns: runs,
 		lastRun: runs[0] ? { agent: runs[0].agent, name: runs[0].name, started: runs[0].started, outcome: runs[0].outcome } : null,
