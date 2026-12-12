@@ -3211,7 +3211,8 @@ def tend_holds(state: dict, config: dict) -> None:
             log_event(config, {**event, "event": "checkout.hold.ended", "holder": status.get("holder")})
             continue
         ok, here = restored(hold)
-        answered = bool(hold.get("inbox")) and inbox_answer(config, hold["inbox"]) is not None
+        answer = inbox_entry(config, hold["inbox"]).get("answer") if hold.get("inbox") else None
+        answered = isinstance(answer, dict) and answer.get("value") not in (None, "")
         if ok and answered:
             code, _ = _dev_env(config, "release", hold["dir"], "--who", hold["who"])
             if code == 0:
