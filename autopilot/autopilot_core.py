@@ -622,24 +622,219 @@ def checkout_dirt_runs(root: Path) -> dict[str, str]:
     return matches
 
 
+GIST_LIMIT = 300
+TITLE_OUTCOME_LIMIT = 100
+
+_INBOX_ID_RE = re.compile(r"\bib-[a-z0-9]{4,}\b", re.IGNORECASE)
+_GIST_OUTCOME_PREFIX_RE = re.compile(r"^(?:\*\*|__)?outcome(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*", re.IGNORECASE)
+_GIST_NEEDS_PREFIX_RE = re.compile(
+    r"^(?:\*\*|__)?(?:needs you|for you|action)(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*",
+    re.IGNORECASE,
+)
+_NEEDS_LINE_RE = re.compile(
+    r"^(?:nothing for you\b|no action\b|needs you\b|for you\b|answer\b|approve\b|review\b|check\b|decide\b|merge\b|restart\b|tiago\b)"
+    r"|\bib-[a-z0-9]{4,}\b",
+    re.IGNORECASE,
+)
+
+
+def _clean_md_line(line: str) -> str:
+    """Strip list prefixes and inline emphasis from one Markdown line."""
+    text = re.sub(r"^(?:[-*+]|\d+\.)\s+", "", line.strip())
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    text = re.sub(r"__(.+?)__", r"\1", text)
+    return " ".join(text.split())
+
+
+def _is_plain_prose_line(raw: str) -> bool:
+    s = raw.strip()
+    return bool(
+        s
+        and not s.startswith("#")
+        and not re.match(r"^(?:[-*+]|\d+\.)\s+", s)
+        and not s.startswith(">")
+        and not s.startswith("```")
+        and not re.match(r"^(?:---+|===+|\*\*\*+)$", s)
+    )
+
+
+def _truncate(text: str, limit: int) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+def _first_sentence(text: str) -> str:
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return ""
+    parts = re.split(r"(?<=[.!?])\s+", cleaned, maxsplit=1)
+    first = parts[0].strip()
+    return first if len(first) >= 4 else cleaned
+
+
+def _question_lead(line: str) -> str:
+    lead = _first_sentence(_clean_md_line(line))
+    return re.sub(r"\s*\(https?://[^)]+\)\.?$", "", lead).strip()
+
+
+def _compose_summary(outcome: str, needs: str, limit: int = GIST_LIMIT) -> str:
+    """Format outcome + needs-you lines within `limit`, preserving `needs` when `outcome` is long."""
+    if not needs:
+        return _truncate(outcome, limit)
+    combined = f"{outcome}\n{needs}"
+    if len(combined) <= limit:
+        return combined
+    short_outcome = _first_sentence(outcome)
+    if len(short_outcome) + 1 + len(needs) <= limit:
+        return f"{short_outcome}\n{needs}"
+    if len(needs) <= limit - 20:
+        return f"{_truncate(short_outcome or outcome, limit - 1 - len(needs))}\n{needs}"
+    return _truncate(combined, limit)
+
+
+def _extract_explicit_gist(lines: list[str]) -> tuple[str, str] | None:
+    """Extract an explicit (outcome, needs-you) two-line gist from the top of `report.md`."""
+    idx = 0
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    # Allow an optional leading title heading if prose follows it.
+    if idx < len(lines) and lines[idx].strip().startswith("#"):
+        probe = idx + 1
+        while probe < len(lines) and (not lines[probe].strip() or lines[probe].strip().startswith("#")):
+            probe += 1
+        if probe < len(lines):
+            idx = probe
+    block: list[str] = []
+    while idx < len(lines) and lines[idx].strip():
+        block.append(lines[idx])
+        idx += 1
+    if not block:
+        return None
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    has_rest = idx < len(lines)
+
+    if _GIST_OUTCOME_PREFIX_RE.match(block[0].strip()):
+        outcome = _GIST_OUTCOME_PREFIX_RE.sub("", _clean_md_line(block[0])).strip()
+        if outcome:
+            if len(block) >= 2 and _GIST_NEEDS_PREFIX_RE.match(block[1].strip()):
+                return outcome, _GIST_NEEDS_PREFIX_RE.sub("", _clean_md_line(block[1])).strip()
+            if len(block) == 2 and _is_plain_prose_line(block[1]):
+                return outcome, _clean_md_line(block[1])
+            if len(block) == 1 and has_rest and _GIST_NEEDS_PREFIX_RE.match(lines[idx].strip()):
+                return outcome, _GIST_NEEDS_PREFIX_RE.sub("", _clean_md_line(lines[idx])).strip()
+
+    if len(block) == 2 and _is_plain_prose_line(block[0]) and _is_plain_prose_line(block[1]):
+        line1 = _GIST_OUTCOME_PREFIX_RE.sub("", _clean_md_line(block[0])).strip()
+        line2_raw = _clean_md_line(block[1])
+        if has_rest or _GIST_NEEDS_PREFIX_RE.match(line2_raw) or _NEEDS_LINE_RE.search(line2_raw):
+            line2 = _GIST_NEEDS_PREFIX_RE.sub("", line2_raw).strip()
+            if line1:
+                return line1, line2
+
+    if len(block) == 1 and _is_plain_prose_line(block[0]) and has_rest:
+        next_block: list[str] = []
+        probe = idx
+        while probe < len(lines) and lines[probe].strip():
+            next_block.append(lines[probe])
+            probe += 1
+        if len(next_block) == 1 and _is_plain_prose_line(next_block[0]):
+            line2_raw = _clean_md_line(next_block[0])
+            if (
+                _GIST_NEEDS_PREFIX_RE.match(line2_raw)
+                or re.match(r"^(?:nothing for you\b|no action\b)", line2_raw, re.IGNORECASE)
+                or (_INBOX_ID_RE.search(line2_raw) and "completion report" not in line2_raw.lower())
+            ):
+                line1 = _GIST_OUTCOME_PREFIX_RE.sub("", _clean_md_line(block[0])).strip()
+                line2 = _GIST_NEEDS_PREFIX_RE.sub("", line2_raw).strip()
+                if line1:
+                    return line1, line2
+    return None
+
+
+def _report_gist(report: str, limit: int = GIST_LIMIT) -> tuple[str, str]:
+    """Return `(title_outcome, summary)` from a run report, falling back to its first line."""
+    lines = report.splitlines()
+    explicit = _extract_explicit_gist(lines)
+    if explicit is not None:
+        outcome, needs = explicit
+        return _one_line(_first_sentence(outcome), limit=TITLE_OUTCOME_LIMIT), _compose_summary(outcome, needs, limit)
+
+    first_idx = None
+    first_line = ""
+    in_fence = False
+    for i, raw in enumerate(lines):
+        stripped = raw.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not stripped or stripped.startswith("#") or re.match(r"^(?:---+|===+|\*\*\*+)$", stripped):
+            continue
+        first_idx = i
+        first_line = _clean_md_line(stripped)
+        if first_line:
+            break
+    if not first_line:
+        for raw in lines:
+            stripped = raw.strip().lstrip("#").strip()
+            if stripped:
+                first_line = _clean_md_line(stripped)
+                break
+    if not first_line:
+        return "", "Report written; see detail."
+
+    needs_leads: list[str] = []
+    seen_ids = {m.lower() for m in _INBOX_ID_RE.findall(first_line)}
+    if first_idx is not None:
+        for raw in lines[first_idx + 1 :]:
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            lead = _question_lead(stripped)
+            if not lead or "completion report" in lead.lower():
+                continue
+            ids = [m.lower() for m in _INBOX_ID_RE.findall(lead)]
+            if any(eid not in seen_ids for eid in ids):
+                seen_ids.update(ids)
+                needs_leads.append(lead)
+
+    summary = _compose_summary(first_line, "; ".join(needs_leads), limit)
+    title_outcome = _one_line(_first_sentence(first_line), limit=TITLE_OUTCOME_LIMIT)
+    return title_outcome, summary
+
+
 def run_post(run: dict, meta: dict) -> dict:
-    """The inbox post for a finished run: its report, or why there is none."""
+    """The inbox post for a finished run: its gist and outcome, or why there is none."""
     run_dir = Path(run["runDir"])
     report_path = run_dir / "report.md"
     report = report_path.read_text() if report_path.is_file() else ""
     code = meta.get("exitCode")
     ok = code == "0" and report.strip() != ""
-    # The engine's final message is written as a summary for Tiago; the report's first block may be a list.
-    result = engine_result(run_dir)
-    if ok and result:
-        summary = result if len(result) <= 1500 else result[:1500].rstrip() + "…"
-    elif report.strip():
-        summary = _first_paragraph(report) or "Report written; see detail."
+    if report.strip():
+        title_outcome, summary = _report_gist(report)
     else:
         stderr = run_dir / "stderr.log"
         tail = stderr.read_text().strip().splitlines()[-5:] if stderr.is_file() else []
         summary = f"Exit {code}, no report.md written." + ("\n\n```\n" + "\n".join(tail) + "\n```" if tail else "")
-    detail = (report.strip() + "\n\n" if report.strip() else "") + f"Run folder: `{run_dir}`"
+        title_outcome = f"exit {code}, no report.md" if code is not None else "no report.md"
+
+    trigger = meta.get("trigger") or run.get("trigger")
+    engine = meta.get("engine") or run.get("engine")
+    model = meta.get("model") or run.get("model")
+    meta_lines = []
+    if trigger:
+        meta_lines.append(f"- Trigger: {trigger}")
+    if engine and model:
+        meta_lines.append(f"- Model: {engine}/{model}")
+    elif engine:
+        meta_lines.append(f"- Engine: {engine}")
+    elif model:
+        meta_lines.append(f"- Model: {model}")
+    meta_lines.append(f"- Run folder: `{run_dir}`")
+    detail = (report.strip() + "\n\n" if report.strip() else "") + "\n".join(meta_lines)
+
     paths = meta.get("dirtiedMainCheckout")
     if paths:
         item_ids = run_taken(run_dir) or _items(run.get("items"))
@@ -665,8 +860,10 @@ def run_post(run: dict, meta: dict) -> dict:
             "detail": detail,
             "priority": "normal",
         }
+    status_word = "finished" if ok else "failed"
+    title = f"{run['project']}/{run['agent']} {status_word}" + (f": {title_outcome}" if title_outcome else "")
     return {
-        "title": f"{run['project']}/{run['agent']} {'finished' if ok else 'failed'} ({run.get('trigger', 'run')})",
+        "title": title,
         "summary": summary,
         "detail": detail,
         "priority": "low" if ok else "normal",
