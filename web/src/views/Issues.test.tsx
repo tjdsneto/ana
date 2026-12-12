@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
-import type { IssueRow } from "../api"
+import { INBOX_URL, type IssueRow } from "../api"
 import {
 	EMPTY_FILTERS,
 	IssueList,
@@ -289,5 +289,44 @@ describe("Issue activity", () => {
 		expect(queued).not.toContain("Being worked on")
 		expect(queued).not.toContain("Waiting on Tiago")
 		expect(queued).not.toContain("No issue activity right now.")
+	})
+
+	it("links human-approval items to reportInbox and falls back to the inbox home when neither reference exists", () => {
+		const approval = renderToStaticMarkup(<IssueList issues={[
+			row({
+				id: "0010",
+				meta: {
+					state: "ready",
+					assignee: "human",
+					handedBy: "reviewer",
+					reviewVerdict: "pass",
+					reportInbox: "ib-approval",
+				},
+				waitsOnTiago: true,
+			}),
+		]} />)
+		expect(approval).toContain("Waiting on Tiago")
+		expect(approval).toContain("Needs approval")
+		expect(approval).toContain(`href="${INBOX_URL}/e/ib-approval"`)
+		expect(approval).toContain(">Open completion post</a>")
+
+		const noRef = renderToStaticMarkup(<IssueList issues={[
+			row({
+				id: "0473",
+				project: "am-videos",
+				meta: {
+					state: "ready",
+					assignee: "human",
+					handedBy: "reviewer",
+					reviewVerdict: "pass",
+				},
+				waitsOnTiago: true,
+			}),
+		]} />)
+		expect(noRef).toContain("Waiting on Tiago")
+		expect(noRef).toContain("Needs approval")
+		expect(noRef).toContain(`href="${INBOX_URL}/"`)
+		expect(noRef).toContain(">Open inbox</a>")
+		expect(noRef).not.toContain("/e/")
 	})
 })

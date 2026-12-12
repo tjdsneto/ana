@@ -395,6 +395,7 @@ describe.skipIf(!url)("api", () => {
 		writeItem("0003", "state: in-progress\nassignee: worker\ntakenBy: crashed")
 		writeItem("0004", "state: ready\nassignee: reviewer\ndispatchAfter: 2099-01-01T00:00:00Z\ndispatchDeferReason: checkout busy")
 		writeItem("0005", "state: ready\nassignee: human\ninbox: ib-activity")
+		writeItem("0006", "state: ready\nassignee: human\nhandedBy: reviewer\nreviewVerdict: pass\nreportInbox: ib-approval\nreportCommit: abc1234")
 		await db.query(
 			`INSERT INTO runs (run_dir, project, agent, name, started, ended, outcome, engine, model, items) VALUES
 			 ('/activity/live', 'activity', 'worker', $1, $2, NULL, 'running', 'codex', 'gpt-6.2-sol', '["0001", "0002", "0003", "0004"]'),
@@ -408,6 +409,12 @@ describe.skipIf(!url)("api", () => {
 		expect(byId.get("0003")).toMatchObject({ meta: { state: "in-progress" }, activity: null })
 		expect(byId.get("0004")).toMatchObject({ parked: true, meta: { dispatchDeferReason: "checkout busy" }, activity: null })
 		expect(byId.get("0005")).toMatchObject({ waitsOnTiago: true, inbox: "ib-activity", activity: null })
+		expect(byId.get("0006")).toMatchObject({
+			waitsOnTiago: true,
+			inbox: null,
+			meta: expect.objectContaining({ reviewVerdict: "pass", reportInbox: "ib-approval" }),
+			activity: null,
+		})
 		expect(await projectApi(config, db, "activity", at)).toMatchObject({
 			issues: expect.arrayContaining([expect.objectContaining({ id: "0001", activity: live })]),
 		})

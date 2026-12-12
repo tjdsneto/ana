@@ -207,6 +207,36 @@ export function severityClass(severity: string | undefined): string {
 	return "sev"
 }
 
+function waitingReason(meta: Record<string, string>): string | null {
+	if (meta.shipBlocked) return `Ship blocked · ${meta.shipBlocked}`
+	if (meta.reviewVerdict === "pass" && !meta.approved) return "Needs approval"
+	if (meta.reviewVerdict === "fail") return "Review failed"
+	if (meta.handedBy) return `From ${meta.handedBy}`
+	return null
+}
+
+function waitingDetail(item: IssueRow) {
+	const inbox = item.inbox?.trim() || null
+	const reportInbox = item.meta.reportInbox?.trim() || null
+	const reason = waitingReason(item.meta)
+	if (inbox) {
+		return <>
+			{reason && <span>{reason}</span>}
+			<a href={`${INBOX_URL}/e/${encodeURIComponent(inbox)}`} target="_blank" rel="noreferrer">Open inbox entry</a>
+		</>
+	}
+	if (reportInbox) {
+		return <>
+			{reason && <span>{reason}</span>}
+			<a href={`${INBOX_URL}/e/${encodeURIComponent(reportInbox)}`} target="_blank" rel="noreferrer">Open completion post</a>
+		</>
+	}
+	return <>
+		<span>{reason ?? "Assigned to you"}</span>
+		<a href={`${INBOX_URL}/`} target="_blank" rel="noreferrer">Open inbox</a>
+	</>
+}
+
 function IssueActivityPanel({ issues, fixedProject }: { issues: IssueRow[]; fixedProject?: string }) {
 	const working = issues.filter((item) => item.meta.state === "in-progress")
 	const queued = issues.filter(({ meta }) => meta.state === "ready" && (meta.assignee === "reviewer" || meta.assignee === "shipper"))
@@ -255,9 +285,7 @@ function IssueActivityPanel({ issues, fixedProject }: { issues: IssueRow[]; fixe
 		{
 			title: "Waiting on Tiago",
 			items: waiting,
-			detail: ({ inbox }: IssueRow) => inbox && (
-				<a href={`${INBOX_URL}/e/${inbox}`} target="_blank" rel="noreferrer">Open inbox entry</a>
-			),
+			detail: waitingDetail,
 		},
 	].filter((group) => group.items.length > 0)
 
