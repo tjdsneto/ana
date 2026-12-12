@@ -24,6 +24,10 @@ import ana_registry  # noqa: E402
 import harnesses  # noqa: E402
 from cron import Cron, CronError, expand_schedule  # noqa: E402
 
+# The helper ships inside the plugin so its hook can import it from the installed cache.
+sys.path.insert(0, str(HERE.parent / "agent-layer" / "plugins" / "claude" / "hooks"))
+from ana_worktrees import LEGACY_WORKTREES, project_checkouts  # noqa: E402
+
 INTENSITIES = ("off", "low", "medium", "high")
 DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
@@ -2237,9 +2241,8 @@ def guard_rules(agent: Agent) -> list[str]:
     project's Claude, Codex and Cursor agents and skills. Edit, Write and MultiEdit. They hold in every
     permission mode. The agent-guard hook covers Bash and the same paths. Further denies are added when a
     run shows they are needed."""
-    root = f"//{str(agent.root.resolve()).lstrip('/')}"
-    # The project root, its main checkout, and a worktree. A nested package's own .claude is not listed.
-    bases = ["", "/repo", "/repo-wt/*"]
+    root = agent.root.resolve()
+    bases = (*project_checkouts(root), root / LEGACY_WORKTREES / "*")
     tails = [
         ".ana/agents/**/agent.md", ".ana/agents/**/SKILL.md",
         ".claude/agents/**", ".claude/skills/**",
@@ -2248,11 +2251,11 @@ def guard_rules(agent: Agent) -> list[str]:
         ".agents/skills/**",
         "agent-layer/skills/**", "agent-layer/plugins/**/skills/**",
     ]
-    edits = [f"Edit({root}{base}/{tail})" for base in bases for tail in tails]
-    rules = list(edits)
-    for tool in ("Write", "MultiEdit"):
-        rules += [rule.replace("Edit(", f"{tool}(", 1) for rule in edits]
-    return rules
+    return [
+        f"{tool}(//{str(base).lstrip('/')}/{tail})"
+        for tool in ("Edit", "Write", "MultiEdit")
+        for base in bases for tail in tails
+    ]
 
 
 RUN_ENV = ("ANA_SESSION_ID", "ANA_RUN_DIR", "ANA_RUN_PID")
