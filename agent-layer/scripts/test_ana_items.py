@@ -1609,6 +1609,42 @@ def test_close_changelog_reminder() -> None:
             check(f"(closed/{name})" in (issues / "index.md").read_text(), f"{name} missing from index")
 
 
+def test_cli_dispatch_log_isolation() -> None:
+    """`cli/ana` must not write to an inherited ANA_DISPATCH_LOG for temp dirs or non-matching ANA_RUN_DIR."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        log = root / "dispatch.jsonl"
+        ana_proj = root / "proj"
+        issues = ana_proj / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        bare = root / "bare-dir"
+        bare.mkdir()
+        (issues / "0001-a.md").write_text(ana_items.dump({"id": "0001", "title": "A", "state": "ready", "assignee": "reviewer"}, "\n"))
+        (issues / "0002-b.md").write_text(ana_items.dump({"id": "0002", "title": "B", "state": "ready", "assignee": "worker"}, "\n"))
+        (bare / "0003-c.md").write_text(ana_items.dump({"id": "0003", "title": "C", "state": "ready", "assignee": "reviewer"}, "\n"))
+        (bare / "0004-d.md").write_text(ana_items.dump({"id": "0004", "title": "D", "state": "ready", "assignee": "worker"}, "\n"))
+
+        inherited_env = {
+            **os.environ,
+            "ANA_DISPATCH_LOG": str(log),
+            "ANA_RUN_DIR": "/x/runs/20261130-1300-worker",
+        }
+        for args, actor in (
+            (["issue", "verdict", "0001", "fail", "--dir", str(ana_proj)], "reviewer"),
+            (["issue", "hand-over", "0002", "--to", "project-manager", "--dir", str(ana_proj)], "worker"),
+            (["issue", "verdict", "0003", "fail", "--dir", str(bare)], "reviewer"),
+            (["issue", "hand-over", "0004", "--to", "project-manager", "--dir", str(bare)], "worker"),
+        ):
+            res = subprocess.run(
+                [sys.executable, str(BIN / "ana"), *args],
+                env={**inherited_env, "ANA_AGENT": actor},
+                capture_output=True,
+                text=True,
+            )
+            check(res.returncode == 0, f"cli {args} failed: {res.stderr}")
+        check(not log.exists() or log.read_text() == "", f"temp cli call leaked into inherited ANA_DISPATCH_LOG: {log.read_text() if log.exists() else ''}")
+
+
 def main() -> None:
     test_ship_mode()
     test_review_mode()
@@ -1641,6 +1677,7 @@ def main() -> None:
     test_label_catalog_validation_and_cli()
     test_changelog_lists_item_matches_server_whitespace()
     test_close_changelog_reminder()
+    test_cli_dispatch_log_isolation()
     print("ok: ana items")
 
 

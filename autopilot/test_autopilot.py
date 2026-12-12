@@ -4917,6 +4917,23 @@ else:
               and "reset: Worker hit rate limit before running tests" in detail2,
               f"mixed move lines missing expected kinds/causes: {detail2!r}")
 
+        # Case 3: Inherited ANA_DISPATCH_LOG + non-matching ANA_RUN_DIR on a temp dir must not log.
+        before_lines = dispatch_log.read_text()
+        unrelated_proj = tmp / "other"
+        unrelated_issues = unrelated_proj / ".ana" / "issues"
+        unrelated_issues.mkdir(parents=True)
+        (unrelated_issues / "0001-u.md").write_text(core.ana_items.dump(
+            {"id": "0001", "title": "Unrelated", "state": "ready", "assignee": "reviewer"}, "\n",
+        ))
+        res = subprocess.run(
+            [sys.executable, str(ana_cli), "issue", "verdict", "0001", "fail", "--dir", str(unrelated_proj)],
+            env={**os.environ, "ANA_AGENT": "reviewer", "ANA_RUN_DIR": str(run1),
+                 "ANA_DISPATCH_LOG": str(dispatch_log)},
+            capture_output=True, text=True,
+        )
+        check(res.returncode == 0, f"unrelated cli verdict failed: {res.stderr}")
+        check(dispatch_log.read_text() == before_lines, "non-matching ANA_RUN_DIR wrote to inherited ANA_DISPATCH_LOG")
+
 
 def main() -> None:
     test_guard_rules_cover_linked_worktrees()

@@ -285,7 +285,7 @@ def cmd_working(args) -> int:
 
 def _event_context(folder: Path) -> tuple[dict, str, str | None]:
     """Return `(dispatch_config, project_name, run_dir)` when item moves should log to dispatch.jsonl."""
-    root = folder.parent.parent if folder.name == "issues" else project_root()
+    root = folder.parent.parent if folder.name == "issues" and folder.parent.name == ".ana" else folder
     try:
         resolved_root = root.resolve()
     except OSError:
@@ -307,10 +307,13 @@ def _event_context(folder: Path) -> tuple[dict, str, str | None]:
         reg_name = None
 
     explicit_log = os.environ.get("ANA_DISPATCH_LOG", "").strip()
-    if explicit_log:
-        config = {"dispatchLog": explicit_log}
-    elif run_belongs or reg_name is not None:
-        config = autopilot_core.load_json(ROOT / "autopilot" / "config.json", {})
+    if run_belongs or reg_name is not None:
+        if explicit_log:
+            config = {"dispatchLog": explicit_log}
+        elif reg_name is not None:
+            config = autopilot_core.load_json(ROOT / "autopilot" / "config.json", {})
+        else:
+            config = {}
     else:
         config = {}
 
@@ -319,7 +322,7 @@ def _event_context(folder: Path) -> tuple[dict, str, str | None]:
         if run_belongs and os.environ.get("ANA_PROJECT")
         else (reg_name or root.name)
     )
-    run_dir = run_dir_raw if (run_dir_raw and (run_belongs or explicit_log)) else None
+    run_dir = run_dir_raw if (run_dir_raw and run_belongs) else None
     return config, project, run_dir
 
 
