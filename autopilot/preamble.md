@@ -14,7 +14,7 @@ Recurring mistakes are in `.ana/mistakes.json` and the project's learnings in `.
 
 ## Where things go
 
-- Write your report for Tiago to `$report`: what you did, what you checked, and where you are unsure. Your prompt may say what else it covers. A run without a report counts as failed. That report is for him. It is not how work reaches the reviewer.
+- Write your report for Tiago to `$report`: start with a two-line gist before any heading, followed by a blank line — line 1: the outcome in one short sentence; line 2: what Tiago needs to do (name any open inbox entry id), or `Nothing for you.` After that, write what you did, what you checked, and where you are unsure (plus whatever your prompt asks). A run without a report counts as failed. That report is for him. It is not how work reaches the reviewer.
 - Documents you keep for later runs or for others go in `$documents/`; scratch goes in `$scratch/`. Write nothing else loose in `.ana/`.
 - You may not change ana agents (`.ana/agents/*/agent.md`), ana skills, or this project's Claude, Codex, or Cursor agents and skills. A hook refuses it. Propose such a change in your report instead.
 - Dates come from `date +%Y-%m-%d`, never from memory.

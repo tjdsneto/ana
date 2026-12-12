@@ -786,6 +786,8 @@ def test_preamble() -> None:
         check("regenerate the index" not in text and ".ana/mistakes.json" in text, "mistakes pasted instead of pointed to")
         check("$" not in text.replace("$(", ""), f"an unfilled placeholder: {text}")
         check(str(tmp / "run" / "report.md") in text and "--script autopilot" in text, "report path or ask rule missing")
+        check("two-line gist" in text and "the outcome" in text and "what Tiago needs to do" in text and "Nothing for you." in text,
+              "preamble does not ask for the outcome and needs-you lines")
         check("--agent worker" in text and "--item <id>" in text and "agt inbox post" in text,
               "unattended preamble lacks inbox attribution")
         check("never with `--engine` or `--session-id`" in text, "unattended inbox routing guard missing")
@@ -2035,8 +2037,10 @@ def test_reap_posts_to_inbox() -> None:
         check(len(posts) == 2, f"expected one post per finished run: {posts}")
         first, second = posts
         check(first["args"][:3] == ["post", "--script", "autopilot"] and first["args"][-1] == str(tmp / "proj"), f"post args wrong: {first['args']}")
-        check(first["request"]["title"] == "proj/project-manager finished (manual)", f"ok title wrong: {first['request']}")
-        check(first["request"]["summary"] == "Assessed 42 items; plan in .ana/plans.", f"summary is not the first paragraph: {first['request']}")
+        check(first["request"]["title"] == "proj/project-manager finished: Assessed 42 items; plan in .ana/plans.", f"ok title wrong: {first['request']}")
+        check("manual" not in first["request"]["title"] and "Trigger: manual" in first["request"]["detail"],
+              f"trigger leaked into title or missing from detail: {first['request']}")
+        check(first["request"]["summary"] == "Assessed 42 items; plan in .ana/plans.", f"summary is not the first line: {first['request']}")
         check("More detail." in first["request"]["detail"] and ok["runDir"] in first["request"]["detail"], "detail lacks the report or run folder")
         check(first["request"]["priority"] == "low", "a clean run is not low priority")
         check("failed" in second["request"]["title"] and second["request"]["priority"] == "normal", f"failed run not flagged: {second['request']}")
@@ -2047,13 +2051,92 @@ def test_reap_posts_to_inbox() -> None:
         core.reap({**core.empty_state(), "running": [ok]}, config)
         check(len(log.read_text().splitlines()) == 2, "a run was posted twice")
 
-        # A clean run's summary is the engine's final message when it has one.
+        # A report with no gist falls back to its first line, never the engine's last message or 1500 chars.
         result = finished_run(tmp, "d-result", "0", "- Read the index\n- Read 40 issues\n")
         (Path(result["runDir"]) / "output.json").write_text(json.dumps({"result": "Plan written; top five are 0062, 0113."}))
         core.reap({**core.empty_state(), "running": [result]}, config)
         last = json.loads(log.read_text().splitlines()[-1])["request"]
-        check(last["summary"] == "Plan written; top five are 0062, 0113.", f"summary is not the engine result: {last}")
+        check(last["summary"] == "Read the index", f"fallback used engine result instead of report first line: {last}")
         check("- Read 40 issues" in last["detail"], "detail lost the report")
+
+        # Unstructured multi-line and overlong reports without a gist fall back to the first line, capped at 300 chars.
+        plain = finished_run(tmp, "e-plain", "0", "First plain line.\nSecond plain line.\nThird plain line.\n")
+        core.reap({**core.empty_state(), "running": [plain]}, config)
+        plain_req = json.loads(log.read_text().splitlines()[-1])["request"]
+        check(plain_req["summary"] == "First plain line.", f"multi-line fallback did not pick first line: {plain_req}")
+
+        overlong_line = "Long outcome line " + ("x" * 600)
+        long_run = finished_run(tmp, "f-long", "0", overlong_line + "\n\nMore detail.\n")
+        core.reap({**core.empty_state(), "running": [long_run]}, config)
+        long_req = json.loads(log.read_text().splitlines()[-1])["request"]
+        check(len(long_req["summary"]) <= 300 and long_req["summary"].startswith("Long outcome line "),
+              f"fallback summary exceeded 300 chars: {len(long_req['summary'])}")
+
+        # Explicit two-line gist: outcome in title, gist in summary, trigger and engine/model only in detail.
+        gist_run = finished_run(
+            tmp,
+            "g-gist",
+            "0",
+            "Shipped 0458 and restarted the server.\nNothing for you.\n\nMerged tn/feat/0458 and ran tests.\n",
+        )
+        gist_meta = {"exitCode": "0", "trigger": "1 ready item assigned to it; claude/claude-opus-5-5",
+                     "engine": "claude", "model": "claude-opus-5-5"}
+        gist_post = core.run_post(gist_run, gist_meta)
+        check("proj" in gist_post["title"] and "project-manager" in gist_post["title"]
+              and "Shipped 0458" in gist_post["title"], f"gist title missing project, agent or outcome: {gist_post}")
+        check("claude/claude-opus-5-5" not in gist_post["title"] and "assigned to it" not in gist_post["title"],
+              f"trigger/model leaked into title: {gist_post}")
+        check("claude/claude-opus-5-5" not in gist_post["summary"] and "assigned to it" not in gist_post["summary"],
+              f"trigger/model leaked into summary: {gist_post}")
+        check("Trigger: 1 ready item assigned to it; claude/claude-opus-5-5" in gist_post["detail"]
+              and "Model: claude/claude-opus-5-5" in gist_post["detail"]
+              and "Merged tn/feat/0458" in gist_post["detail"],
+              f"detail missing trigger, model, or full report: {gist_post}")
+        check(gist_post["summary"] == "Shipped 0458 and restarted the server.\nNothing for you."
+              and len(gist_post["summary"]) <= 300, f"gist summary wrong: {gist_post}")
+
+        # Overlong explicit gist keeps total summary <= 300 chars and retains the needs-you line.
+        long_gist_run = finished_run(
+            tmp,
+            "h-long-gist",
+            "0",
+            ("Merged 0458 and verified " + ("every single detail " * 18)).strip()
+            + "\nAnswer ib-wup5 for 0433.\n\nDetails.\n",
+        )
+        long_gist_post = core.run_post(long_gist_run, {"exitCode": "0", "trigger": "manual"})
+        check(len(long_gist_post["summary"]) <= 300 and "ib-wup5" in long_gist_post["summary"],
+              f"long gist dropped needs-you or exceeded 300 chars: {long_gist_post}")
+
+        # Fixture from am-videos run 20261212-102654-shipper: summary names outcome + ib-wup5, <= 300 chars.
+        shipper_report = (
+            "# Shipper run 2026-12-12 10:27\n\n"
+            "- **Nothing shipped.** No merge, no reload, no worktree removed. I never got the claim on `repo/`, so nothing there was touched.\n"
+            "- **0462 deferred 15 min (until 10:43).** At 10:24 a reviewer live check of 0458 (session 15d9a976) claimed the main checkout. `dispatchAttempts` was already 3, which by the letter of my role means asking you. I deferred instead: you answered \"retry\" at 10:25, and this is a new, short claim held by someone else, not the old 7-hour hold. If the next run finds it busy again, it will ask you (attempt counter is now 4).\n"
+            "- **0433 is with you again, inbox ib-wup5** (http://localhost:8797/e/ib-wup5). Your answer to ib-8vn9 was \"why cant you? the shipper should be able to, right?\" `.ana/boundaries.md` (*Never without a human*) says the shipper does not merge a branch that adds a migration, and an inbox comment doesn't change the boundaries. The new question asks you to add an exception that names the order (merge, migrate, reload), or to merge it yourself, or to hold it. I read the migration: one new table, nullable `config_id` on `nodes` and `interactions`, one index. It drops nothing.\n"
+            "- **Unsure:** whether skipping the \"at 3 attempts, ask\" step on 0462 was what you wanted. I judged that your \"retry\" reset the count.\n"
+        )
+        shipper_dir = tmp / "am-videos" / ".ana" / "runs" / "20261212-102654-shipper"
+        shipper_dir.mkdir(parents=True)
+        (shipper_dir / "report.md").write_text(shipper_report)
+        shipper_run = {
+            "project": "am-videos", "agent": "shipper", "runDir": str(shipper_dir),
+            "pid": 999999, "trigger": "2 ready items assigned to it; claude/claude-opus-5-5",
+        }
+        shipper_meta = {"exitCode": "0", "engine": "claude", "model": "claude-opus-5-5",
+                        "trigger": "2 ready items assigned to it; claude/claude-opus-5-5"}
+        shipper_post = core.run_post(shipper_run, shipper_meta)
+        check("am-videos" in shipper_post["title"] and "shipper" in shipper_post["title"]
+              and "nothing shipped" in shipper_post["title"].lower(),
+              f"shipper fixture title wrong: {shipper_post}")
+        check("claude/claude-opus-5-5" not in shipper_post["title"] and "2 ready items" not in shipper_post["title"],
+              f"shipper fixture title kept trigger/model: {shipper_post}")
+        check("nothing shipped" in shipper_post["summary"].lower() and "ib-wup5" in shipper_post["summary"]
+              and len(shipper_post["summary"]) <= 300,
+              f"shipper fixture summary wrong ({len(shipper_post['summary'])} chars): {shipper_post['summary']}")
+        check(shipper_report.strip() in shipper_post["detail"]
+              and "Trigger: 2 ready items assigned to it; claude/claude-opus-5-5" in shipper_post["detail"]
+              and "Model: claude/claude-opus-5-5" in shipper_post["detail"],
+              f"shipper fixture detail missing report, trigger, or model: {shipper_post}")
 
         # An unreachable inbox is recorded, not raised: the daemon keeps going.
         broken = {**CONFIG, "inbox": [str(tmp / "missing-inbox")]}
