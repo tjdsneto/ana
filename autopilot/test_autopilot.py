@@ -10,6 +10,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -2256,6 +2257,122 @@ else:
         core.route_items(config, "proj", root)
         check((issues / "closed" / "0021-sub.md").is_file() and (issues / "closed" / "0020-epic.md").is_file(),
               f"finished splits not closed: {sorted(p.name for p in issues.rglob('*.md'))}")
+
+
+def test_inbox_followup_dispatch() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {
+            "worker": {"triggerAssigned": "true"},
+            "reviewer": {"triggerAssigned": "true"},
+        })
+        path = root / ".ana" / "issues" / "0001-question.md"
+        path.write_text(core.ana_items.dump({
+            "id": "0001", "title": "Question", "state": "ready", "assignee": "human",
+            "handedBy": "worker", "inbox": "ib-7",
+        }, "\n"))
+        response = tmp / "entry.json"
+        config["inbox"] = [sys.executable, "-c", f"print(open({str(response)!r}).read())"]
+        entry = {"id": "ib-7", "state": "open", "asker": {"agent": "reviewer"}, "answer": None,
+                 "thread": [{"type": "followup", "seq": 42, "text": "Please explain the second option."}]}
+        response.write_text(json.dumps(entry))
+        state = core.empty_state()
+
+        def tick(*, dry_run=False):
+            return core.tick(config, state, registry, at(-1, "20:00"), dry_run=dry_run)
+
+        with patch.object(core, "dispatch") as dispatch:
+            check(actions(tick(dry_run=True)).get("proj/reviewer") == "fire", "dry run did not see the follow-up")
+            with patch.object(core, "max_agents", return_value=0):
+                check(actions(tick()).get("proj/reviewer") == "wait", "follow-up bypassed the slot limit")
+            check(not dispatch.called and "inboxFollowup" not in core.ana_items.read(path),
+                  "dry run or a full scheduler consumed the follow-up")
+            tick()
+            check(dispatch.call_count == 1, f"expected one follow-up launch: {dispatch.call_args_list}")
+            agent = dispatch.call_args.args[2]
+            goal = dispatch.call_args.kwargs["goal"]
+            check(agent.name == "reviewer" and "Please explain the second option." in goal, f"wrong launch: {agent.name}, {goal}")
+            prompt = core.run_context(agent, tmp / "run", goal=goal)
+            for expected in ("0001", "agt inbox update ib-7", "agt inbox reply ib-7", "keep the item waiting"):
+                check(expected in prompt, f"follow-up preamble missing {expected!r}: {prompt}")
+            meta = core.ana_items.read(path)
+            check((meta["assignee"], meta["inbox"], meta["inboxFollowup"]) == ("human", "ib-7", "42"),
+                  f"follow-up changed the hand-over or missed its sequence: {meta}")
+            state = core.empty_state()
+            tick()
+            check(dispatch.call_count == 1, f"follow-up ran twice: {dispatch.call_args_list}")
+
+            entry["asker"] = {}
+            entry["thread"] += [{"type": "reply", "seq": 43, "text": "Agent reply"},
+                                {"type": "followup", "seq": 44, "text": "Second request"}]
+            response.write_text(json.dumps(entry))
+            tick()
+            check(dispatch.call_count == 2 and dispatch.call_args.args[2].name == "worker",
+                  f"did not fall back to handedBy: {dispatch.call_args_list}")
+
+            entry["thread"].append({"type": "followup", "seq": 45, "text": "Superseded by answer"})
+            entry["answer"] = {"value": "continue"}
+            entry["state"] = "answered"
+            response.write_text(json.dumps(entry))
+            tick()
+            check(dispatch.call_count == 3 and dispatch.call_args.kwargs.get("items") == ["0001"],
+                  f"answer should start a normal item run: {dispatch.call_args_list}")
+            meta = core.ana_items.read(path)
+            check(meta.get("answered") == "ib-7" and "inboxFollowup" not in meta, f"answer route failed: {meta}")
+
+
+def test_inbox_followup_launch_failure() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"reviewer": {"triggerAssigned": "true"}})
+        path = root / ".ana" / "issues" / "0001-question.md"
+        path.write_text(core.ana_items.dump({
+            "id": "0001", "title": "Question", "state": "ready", "assignee": "human",
+            "handedBy": "reviewer", "inbox": "ib-7", "inboxFollowup": "41",
+        }, "\n"))
+        entry = {"id": "ib-7", "state": "open", "answer": None,
+                 "thread": [{"type": "followup", "seq": 42, "text": "Please explain."}]}
+        config["inbox"] = [sys.executable, "-c", f"print({json.dumps(entry)!r})"]
+        now = at(-1, "20:00")
+        real_popen = subprocess.Popen
+        attempts = []
+
+        def popen(cmd, *args, **kwargs):
+            if cmd[0] != "/bin/sh":
+                return real_popen(cmd, *args, **kwargs)
+            attempts.append(cmd)
+            if len(attempts) == 1:
+                raise OSError("simulated process creation failure")
+            (Path(cmd[3]) / "exit_code").write_text("0\n")
+            return SimpleNamespace(pid=12345)
+
+        with patch.object(subprocess, "Popen", side_effect=popen):
+            first = core.tick(config, core.empty_state(), registry, now)
+            check(actions(first).get("proj/reviewer") == "skip" and len(attempts) == 1,
+                  f"expected the simulated launch failure: {first}")
+            check(core.ana_items.read(path)["inboxFollowup"] == "41",
+                  "failed process creation consumed the follow-up")
+
+            state = core.empty_state()
+            second = core.tick(config, state, registry, now + timedelta(minutes=1))
+            check(actions(second).get("proj/reviewer") == "fire" and len(state["running"]) == 1,
+                  f"the next tick did not start the run: {second}")
+            check(core.ana_items.read(path)["inboxFollowup"] == "42", "retry did not record the sequence")
+            core.tick(config, core.empty_state(), registry, now + timedelta(minutes=2))
+            check(len(attempts) == 2, f"expected one failure and one successful launch, got {len(attempts)} attempts")
+
+            entry["thread"].append({"type": "followup", "seq": 43, "text": "One more question."})
+            config["inbox"] = [sys.executable, "-c", f"print({json.dumps(entry)!r})"]
+            state = core.empty_state()
+            with patch.object(core, "persist_state", side_effect=OSError("simulated state write failure")):
+                third = core.tick(config, state, registry, now + timedelta(minutes=3))
+            check(actions(third).get("proj/reviewer") == "fire" and len(state["running"]) == 1
+                  and any("bookkeeping failed: simulated state write failure" in decision.reason for decision in third),
+                  f"expected a bookkeeping failure after process creation: {third}")
+            check(core.ana_items.read(path)["inboxFollowup"] == "43",
+                  "bookkeeping failure released the reservation after process creation")
+            core.tick(config, core.empty_state(), registry, now + timedelta(minutes=4))
+            check(len(attempts) == 3, "the follow-up launched again after a bookkeeping failure")
 
 
 def test_answer_returns_item_to_asker() -> None:
@@ -4826,6 +4943,8 @@ def main() -> None:
     test_live_check_guards()
     test_reap_posts_to_inbox()
     test_assignment_and_hand_over()
+    test_inbox_followup_dispatch()
+    test_inbox_followup_launch_failure()
     test_answer_returns_item_to_asker()
     test_agent_templates()
     test_agent_drift()
