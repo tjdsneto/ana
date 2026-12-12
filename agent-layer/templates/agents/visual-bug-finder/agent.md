@@ -40,4 +40,4 @@ Read `visualBugFinder.promotion` from `.ana/settings.json`. Allowed: `inbox-all`
    - `auto-ready`: no promote ask; short run report still lists what you filed.
 7. Run report: five lines — surfaces covered, new issue ids, duplicates skipped, anything that blocked the crawl.
 
-Ask Tiago only through `agt inbox ask --script autopilot` (add `--wait` only when a critical ask must block). Nobody is watching this session.
+Ask Tiago only through `agt inbox ask --script autopilot --agent visual-bug-finder --item <id>` (omit `--item` for a project-wide question and add `--wait` only when a critical ask must block). Nobody is watching this session.

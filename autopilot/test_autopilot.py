@@ -10,6 +10,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -786,6 +787,11 @@ def test_preamble() -> None:
         check("regenerate the index" not in text and ".ana/mistakes.json" in text, "mistakes pasted instead of pointed to")
         check("$" not in text.replace("$(", ""), f"an unfilled placeholder: {text}")
         check(str(tmp / "run" / "report.md") in text and "--script autopilot" in text, "report path or ask rule missing")
+        check("two-line gist" in text and "the outcome" in text and "what Tiago needs to do" in text and "Nothing for you." in text,
+              "preamble does not ask for the outcome and needs-you lines")
+        check("--agent worker" in text and "--item <id>" in text and "agt inbox post" in text,
+              "unattended preamble lacks inbox attribution")
+        check("never with `--engine` or `--session-id`" in text, "unattended inbox routing guard missing")
         check("the decision is the comment" in text and "write the comment" in text, "an Other answer is not read as the comment")
         check("- Never push." in core.run_context(core.find_agent(registry, "proj", "other"), tmp / "run"), "boundaries not pasted for an engine that cannot import")
         check("hands work in through the item" in text and "No pull request is opened" in text and "wrong" not in text,
@@ -1660,6 +1666,30 @@ def test_codex_engine() -> None:
               f"codex subagent model missing or after the instructions: {codex[:240]}")
 
 
+def test_guard_rules_cover_linked_worktrees() -> None:
+    for wrapped in (False, True):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t).resolve()
+            root, registry, _ = make_world(tmp, {"worker": {}})
+            checkout = root / "repo" if wrapped else root
+            sibling = root.with_name(root.name + "-wt") / "linked"
+            nested = root / "checkouts" / "nested"
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            subprocess.run(["git", "-C", str(checkout), "-c", "user.name=Fixture", "-c",
+                            "user.email=fixture@example.com", "commit", "-qm", "initial",
+                            "--allow-empty", "--no-gpg-sign", "--no-verify"], check=True)
+            for worktree in (sibling, nested):
+                subprocess.run(["git", "-C", str(checkout), "worktree", "add", "-q", "--detach",
+                                str(worktree)], check=True)
+            rules = core.guard_rules(core.find_agent(registry, "proj", "worker"))
+            for base in (sibling, nested, root, root / "repo", root / "repo-wt" / "*"):
+                for tool in ("Edit", "Write", "MultiEdit"):
+                    for tail in (".claude/skills/**", ".claude/agents/**", "agent-layer/skills/**"):
+                        expected = f"{tool}(/{base}/{tail})"
+                        check(expected in rules, f"missing worktree guard: {expected}")
+            check(not any("/craft/" in rule for rule in rules), "the nested craft package was protected")
+
+
 def test_claude_ignores_allowed_tools_frontmatter() -> None:
     """An older agent file may still list allowedTools; Claude-family argv must not pass --allowedTools."""
     with tempfile.TemporaryDirectory() as t:
@@ -1728,6 +1758,8 @@ def test_dev_env_claims() -> None:
             time.sleep(0.1)
         env = json.loads((run_dir / "output.json").read_text())["env"]
         check(env.get("ANA_SESSION_ID") == run["sessionId"] and env.get("ANA_RUN_DIR") == str(run_dir), f"run env incomplete: {env}")
+        check(env.get("ANA_AGENT") == "shipper" and env.get("ANA_PROJECT") == "proj",
+              "run environment lacks the agent or project name")
         check(env.get("AGENT_REGISTRY_TITLE") == "shipper", f"run has no board title: {env.get('AGENT_REGISTRY_TITLE')}")
         check(core.guard_env(worker, "sid", items=["0210"]).get("AGENT_REGISTRY_TITLE") == "worker · 0210", "item not in the board title")
         check(env.get("ANA_RUN_PID") == str(run["pid"]), f"run pid is not the run's process: {env} vs {run['pid']}")
@@ -2172,8 +2204,10 @@ def test_reap_posts_to_inbox() -> None:
         check(len(posts) == 2, f"expected one post per finished run: {posts}")
         first, second = posts
         check(first["args"][:3] == ["post", "--script", "autopilot"] and first["args"][-1] == str(tmp / "proj"), f"post args wrong: {first['args']}")
-        check(first["request"]["title"] == "proj/project-manager finished (manual)", f"ok title wrong: {first['request']}")
-        check(first["request"]["summary"] == "Assessed 42 items; plan in .ana/plans.", f"summary is not the first paragraph: {first['request']}")
+        check(first["request"]["title"] == "proj/project-manager finished: Assessed 42 items; plan in .ana/plans.", f"ok title wrong: {first['request']}")
+        check("manual" not in first["request"]["title"] and "Trigger: manual" in first["request"]["detail"],
+              f"trigger leaked into title or missing from detail: {first['request']}")
+        check(first["request"]["summary"] == "Assessed 42 items; plan in .ana/plans.", f"summary is not the first line: {first['request']}")
         check("More detail." in first["request"]["detail"] and ok["runDir"] in first["request"]["detail"], "detail lacks the report or run folder")
         check(first["request"]["priority"] == "low", "a clean run is not low priority")
         check("failed" in second["request"]["title"] and second["request"]["priority"] == "normal", f"failed run not flagged: {second['request']}")
@@ -2184,13 +2218,92 @@ def test_reap_posts_to_inbox() -> None:
         core.reap({**core.empty_state(), "running": [ok]}, config)
         check(len(log.read_text().splitlines()) == 2, "a run was posted twice")
 
-        # A clean run's summary is the engine's final message when it has one.
+        # A report with no gist falls back to its first line, never the engine's last message or 1500 chars.
         result = finished_run(tmp, "d-result", "0", "- Read the index\n- Read 40 issues\n")
         (Path(result["runDir"]) / "output.json").write_text(json.dumps({"result": "Plan written; top five are 0062, 0113."}))
         core.reap({**core.empty_state(), "running": [result]}, config)
         last = json.loads(log.read_text().splitlines()[-1])["request"]
-        check(last["summary"] == "Plan written; top five are 0062, 0113.", f"summary is not the engine result: {last}")
+        check(last["summary"] == "Read the index", f"fallback used engine result instead of report first line: {last}")
         check("- Read 40 issues" in last["detail"], "detail lost the report")
+
+        # Unstructured multi-line and overlong reports without a gist fall back to the first line, capped at 300 chars.
+        plain = finished_run(tmp, "e-plain", "0", "First plain line.\nSecond plain line.\nThird plain line.\n")
+        core.reap({**core.empty_state(), "running": [plain]}, config)
+        plain_req = json.loads(log.read_text().splitlines()[-1])["request"]
+        check(plain_req["summary"] == "First plain line.", f"multi-line fallback did not pick first line: {plain_req}")
+
+        overlong_line = "Long outcome line " + ("x" * 600)
+        long_run = finished_run(tmp, "f-long", "0", overlong_line + "\n\nMore detail.\n")
+        core.reap({**core.empty_state(), "running": [long_run]}, config)
+        long_req = json.loads(log.read_text().splitlines()[-1])["request"]
+        check(len(long_req["summary"]) <= 300 and long_req["summary"].startswith("Long outcome line "),
+              f"fallback summary exceeded 300 chars: {len(long_req['summary'])}")
+
+        # Explicit two-line gist: outcome in title, gist in summary, trigger and engine/model only in detail.
+        gist_run = finished_run(
+            tmp,
+            "g-gist",
+            "0",
+            "Shipped 0458 and restarted the server.\nNothing for you.\n\nMerged tn/feat/0458 and ran tests.\n",
+        )
+        gist_meta = {"exitCode": "0", "trigger": "1 ready item assigned to it; claude/claude-opus-5-5",
+                     "engine": "claude", "model": "claude-opus-5-5"}
+        gist_post = core.run_post(gist_run, gist_meta)
+        check("proj" in gist_post["title"] and "project-manager" in gist_post["title"]
+              and "Shipped 0458" in gist_post["title"], f"gist title missing project, agent or outcome: {gist_post}")
+        check("claude/claude-opus-5-5" not in gist_post["title"] and "assigned to it" not in gist_post["title"],
+              f"trigger/model leaked into title: {gist_post}")
+        check("claude/claude-opus-5-5" not in gist_post["summary"] and "assigned to it" not in gist_post["summary"],
+              f"trigger/model leaked into summary: {gist_post}")
+        check("Trigger: 1 ready item assigned to it; claude/claude-opus-5-5" in gist_post["detail"]
+              and "Model: claude/claude-opus-5-5" in gist_post["detail"]
+              and "Merged tn/feat/0458" in gist_post["detail"],
+              f"detail missing trigger, model, or full report: {gist_post}")
+        check(gist_post["summary"] == "Shipped 0458 and restarted the server.\nNothing for you."
+              and len(gist_post["summary"]) <= 300, f"gist summary wrong: {gist_post}")
+
+        # Overlong explicit gist keeps total summary <= 300 chars and retains the needs-you line.
+        long_gist_run = finished_run(
+            tmp,
+            "h-long-gist",
+            "0",
+            ("Merged 0458 and verified " + ("every single detail " * 18)).strip()
+            + "\nAnswer ib-wup5 for 0433.\n\nDetails.\n",
+        )
+        long_gist_post = core.run_post(long_gist_run, {"exitCode": "0", "trigger": "manual"})
+        check(len(long_gist_post["summary"]) <= 300 and "ib-wup5" in long_gist_post["summary"],
+              f"long gist dropped needs-you or exceeded 300 chars: {long_gist_post}")
+
+        # Fixture from am-videos run 20261212-102654-shipper: summary names outcome + ib-wup5, <= 300 chars.
+        shipper_report = (
+            "# Shipper run 2026-12-12 10:27\n\n"
+            "- **Nothing shipped.** No merge, no reload, no worktree removed. I never got the claim on `repo/`, so nothing there was touched.\n"
+            "- **0462 deferred 15 min (until 10:43).** At 10:24 a reviewer live check of 0458 (session 15d9a976) claimed the main checkout. `dispatchAttempts` was already 3, which by the letter of my role means asking you. I deferred instead: you answered \"retry\" at 10:25, and this is a new, short claim held by someone else, not the old 7-hour hold. If the next run finds it busy again, it will ask you (attempt counter is now 4).\n"
+            "- **0433 is with you again, inbox ib-wup5** (http://localhost:8797/e/ib-wup5). Your answer to ib-8vn9 was \"why cant you? the shipper should be able to, right?\" `.ana/boundaries.md` (*Never without a human*) says the shipper does not merge a branch that adds a migration, and an inbox comment doesn't change the boundaries. The new question asks you to add an exception that names the order (merge, migrate, reload), or to merge it yourself, or to hold it. I read the migration: one new table, nullable `config_id` on `nodes` and `interactions`, one index. It drops nothing.\n"
+            "- **Unsure:** whether skipping the \"at 3 attempts, ask\" step on 0462 was what you wanted. I judged that your \"retry\" reset the count.\n"
+        )
+        shipper_dir = tmp / "am-videos" / ".ana" / "runs" / "20261212-102654-shipper"
+        shipper_dir.mkdir(parents=True)
+        (shipper_dir / "report.md").write_text(shipper_report)
+        shipper_run = {
+            "project": "am-videos", "agent": "shipper", "runDir": str(shipper_dir),
+            "pid": 999999, "trigger": "2 ready items assigned to it; claude/claude-opus-5-5",
+        }
+        shipper_meta = {"exitCode": "0", "engine": "claude", "model": "claude-opus-5-5",
+                        "trigger": "2 ready items assigned to it; claude/claude-opus-5-5"}
+        shipper_post = core.run_post(shipper_run, shipper_meta)
+        check("am-videos" in shipper_post["title"] and "shipper" in shipper_post["title"]
+              and "nothing shipped" in shipper_post["title"].lower(),
+              f"shipper fixture title wrong: {shipper_post}")
+        check("claude/claude-opus-5-5" not in shipper_post["title"] and "2 ready items" not in shipper_post["title"],
+              f"shipper fixture title kept trigger/model: {shipper_post}")
+        check("nothing shipped" in shipper_post["summary"].lower() and "ib-wup5" in shipper_post["summary"]
+              and len(shipper_post["summary"]) <= 300,
+              f"shipper fixture summary wrong ({len(shipper_post['summary'])} chars): {shipper_post['summary']}")
+        check(shipper_report.strip() in shipper_post["detail"]
+              and "Trigger: 2 ready items assigned to it; claude/claude-opus-5-5" in shipper_post["detail"]
+              and "Model: claude/claude-opus-5-5" in shipper_post["detail"],
+              f"shipper fixture detail missing report, trigger, or model: {shipper_post}")
 
         # An unreachable inbox is recorded, not raised: the daemon keeps going.
         broken = {**CONFIG, "inbox": [str(tmp / "missing-inbox")]}
@@ -2292,7 +2405,11 @@ else:
         check((meta["state"], meta["assignee"], meta["handedBy"], meta.get("inbox")) == ("ready", "human", "project-manager", "ib-7"),
               f"an item past the limit was not sent to Tiago: {meta}")
         asks = [json.loads(line) for line in inbox_log.read_text().splitlines() if json.loads(line)["verb"] == "ask"]
-        check(asks and asks[-1]["control"] == {"type": "text"} and "0003" in asks[-1]["title"], f"no question asked: {asks}")
+        check(asks and asks[-1]["control"]["type"] == "choice" and asks[-1]["title"].endswith("?")
+              and len(asks[-1]["title"]) <= 80 and not asks[-1]["title"].startswith(("0003", "proj"))
+              and "bouncing" in asks[-1]["detail"] and "notes" in asks[-1]["detail"]
+              and not asks[-1]["detail"].startswith("Item: /"),
+              f"unexpected handoff limit question: {asks}")
         core.route_items(config, "proj", root)
         check(core.ana_items.read(issues / "0003-bouncing.md")["assignee"] == "human", "routed back before he answered")
         answer.write_text(json.dumps({"id": "ib-7", "answer": {"value": "split it in two", "via": "web"}}))
@@ -2310,6 +2427,122 @@ else:
         core.route_items(config, "proj", root)
         check((issues / "closed" / "0021-sub.md").is_file() and (issues / "closed" / "0020-epic.md").is_file(),
               f"finished splits not closed: {sorted(p.name for p in issues.rglob('*.md'))}")
+
+
+def test_inbox_followup_dispatch() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {
+            "worker": {"triggerAssigned": "true"},
+            "reviewer": {"triggerAssigned": "true"},
+        })
+        path = root / ".ana" / "issues" / "0001-question.md"
+        path.write_text(core.ana_items.dump({
+            "id": "0001", "title": "Question", "state": "ready", "assignee": "human",
+            "handedBy": "worker", "inbox": "ib-7",
+        }, "\n"))
+        response = tmp / "entry.json"
+        config["inbox"] = [sys.executable, "-c", f"print(open({str(response)!r}).read())"]
+        entry = {"id": "ib-7", "state": "open", "asker": {"agent": "reviewer"}, "answer": None,
+                 "thread": [{"type": "followup", "seq": 42, "text": "Please explain the second option."}]}
+        response.write_text(json.dumps(entry))
+        state = core.empty_state()
+
+        def tick(*, dry_run=False):
+            return core.tick(config, state, registry, at(-1, "20:00"), dry_run=dry_run)
+
+        with patch.object(core, "dispatch") as dispatch:
+            check(actions(tick(dry_run=True)).get("proj/reviewer") == "fire", "dry run did not see the follow-up")
+            with patch.object(core, "max_agents", return_value=0):
+                check(actions(tick()).get("proj/reviewer") == "wait", "follow-up bypassed the slot limit")
+            check(not dispatch.called and "inboxFollowup" not in core.ana_items.read(path),
+                  "dry run or a full scheduler consumed the follow-up")
+            tick()
+            check(dispatch.call_count == 1, f"expected one follow-up launch: {dispatch.call_args_list}")
+            agent = dispatch.call_args.args[2]
+            goal = dispatch.call_args.kwargs["goal"]
+            check(agent.name == "reviewer" and "Please explain the second option." in goal, f"wrong launch: {agent.name}, {goal}")
+            prompt = core.run_context(agent, tmp / "run", goal=goal)
+            for expected in ("0001", "agt inbox update ib-7", "agt inbox reply ib-7", "keep the item waiting"):
+                check(expected in prompt, f"follow-up preamble missing {expected!r}: {prompt}")
+            meta = core.ana_items.read(path)
+            check((meta["assignee"], meta["inbox"], meta["inboxFollowup"]) == ("human", "ib-7", "42"),
+                  f"follow-up changed the hand-over or missed its sequence: {meta}")
+            state = core.empty_state()
+            tick()
+            check(dispatch.call_count == 1, f"follow-up ran twice: {dispatch.call_args_list}")
+
+            entry["asker"] = {}
+            entry["thread"] += [{"type": "reply", "seq": 43, "text": "Agent reply"},
+                                {"type": "followup", "seq": 44, "text": "Second request"}]
+            response.write_text(json.dumps(entry))
+            tick()
+            check(dispatch.call_count == 2 and dispatch.call_args.args[2].name == "worker",
+                  f"did not fall back to handedBy: {dispatch.call_args_list}")
+
+            entry["thread"].append({"type": "followup", "seq": 45, "text": "Superseded by answer"})
+            entry["answer"] = {"value": "continue"}
+            entry["state"] = "answered"
+            response.write_text(json.dumps(entry))
+            tick()
+            check(dispatch.call_count == 3 and dispatch.call_args.kwargs.get("items") == ["0001"],
+                  f"answer should start a normal item run: {dispatch.call_args_list}")
+            meta = core.ana_items.read(path)
+            check(meta.get("answered") == "ib-7" and "inboxFollowup" not in meta, f"answer route failed: {meta}")
+
+
+def test_inbox_followup_launch_failure() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"reviewer": {"triggerAssigned": "true"}})
+        path = root / ".ana" / "issues" / "0001-question.md"
+        path.write_text(core.ana_items.dump({
+            "id": "0001", "title": "Question", "state": "ready", "assignee": "human",
+            "handedBy": "reviewer", "inbox": "ib-7", "inboxFollowup": "41",
+        }, "\n"))
+        entry = {"id": "ib-7", "state": "open", "answer": None,
+                 "thread": [{"type": "followup", "seq": 42, "text": "Please explain."}]}
+        config["inbox"] = [sys.executable, "-c", f"print({json.dumps(entry)!r})"]
+        now = at(-1, "20:00")
+        real_popen = subprocess.Popen
+        attempts = []
+
+        def popen(cmd, *args, **kwargs):
+            if cmd[0] != "/bin/sh":
+                return real_popen(cmd, *args, **kwargs)
+            attempts.append(cmd)
+            if len(attempts) == 1:
+                raise OSError("simulated process creation failure")
+            (Path(cmd[3]) / "exit_code").write_text("0\n")
+            return SimpleNamespace(pid=12345)
+
+        with patch.object(subprocess, "Popen", side_effect=popen):
+            first = core.tick(config, core.empty_state(), registry, now)
+            check(actions(first).get("proj/reviewer") == "skip" and len(attempts) == 1,
+                  f"expected the simulated launch failure: {first}")
+            check(core.ana_items.read(path)["inboxFollowup"] == "41",
+                  "failed process creation consumed the follow-up")
+
+            state = core.empty_state()
+            second = core.tick(config, state, registry, now + timedelta(minutes=1))
+            check(actions(second).get("proj/reviewer") == "fire" and len(state["running"]) == 1,
+                  f"the next tick did not start the run: {second}")
+            check(core.ana_items.read(path)["inboxFollowup"] == "42", "retry did not record the sequence")
+            core.tick(config, core.empty_state(), registry, now + timedelta(minutes=2))
+            check(len(attempts) == 2, f"expected one failure and one successful launch, got {len(attempts)} attempts")
+
+            entry["thread"].append({"type": "followup", "seq": 43, "text": "One more question."})
+            config["inbox"] = [sys.executable, "-c", f"print({json.dumps(entry)!r})"]
+            state = core.empty_state()
+            with patch.object(core, "persist_state", side_effect=OSError("simulated state write failure")):
+                third = core.tick(config, state, registry, now + timedelta(minutes=3))
+            check(actions(third).get("proj/reviewer") == "fire" and len(state["running"]) == 1
+                  and any("bookkeeping failed: simulated state write failure" in decision.reason for decision in third),
+                  f"expected a bookkeeping failure after process creation: {third}")
+            check(core.ana_items.read(path)["inboxFollowup"] == "43",
+                  "bookkeeping failure released the reservation after process creation")
+            core.tick(config, core.empty_state(), registry, now + timedelta(minutes=4))
+            check(len(attempts) == 3, "the follow-up launched again after a bookkeeping failure")
 
 
 def test_answer_returns_item_to_asker() -> None:
@@ -2479,6 +2712,26 @@ def test_agent_drift() -> None:
         check(out.returncode == 1 and "0" * 64 in out.stderr and "no baseline is guessed" in out.stderr
               and not out.stdout, f"unmatched hash not explained: {out}")
         check(snapshot() == before, "drift wrote a project or template file")
+
+        # The registered project wins over the current directory when --dir is omitted.
+        cwd = tmp / "ana"
+        (cwd / ".ana").mkdir(parents=True)
+        registry = tmp / "registry.json"
+        registry.write_text(json.dumps({"protocolVersion": 1, "projects": [{
+            "name": "agent-tools", "path": str(root), "layout": "local",
+            "appliedVersion": 1, "appliedAt": "2026-11-27",
+        }]}))
+        command = [sys.executable, str(ana), "agent", "drift", "worker",
+                   "--registry", str(registry), "--templates", str(templates)]
+        out = subprocess.run([*command, "--project", "agent-tools"], cwd=cwd,
+                             capture_output=True, text=True, timeout=20)
+        check(out.returncode == 0 and "rendered for agent-tools" in out.stdout
+              and "+Take one item from the ana-wt worktree." in out.stdout,
+              f"drift did not read the registered copy: {out}")
+        out = subprocess.run([*command, "--project", "unknown"], cwd=cwd,
+                             capture_output=True, text=True, timeout=20)
+        check(out.returncode == 1 and "unknown project: unknown" in out.stderr
+              and not out.stdout, f"unknown project was not rejected: {out}")
 
         # --all --json covers every state without guessing baselines.
         (templates / "reviewer").mkdir(parents=True)
@@ -2737,6 +2990,12 @@ def test_subagents() -> None:
         check(meta["name"] == "project-manager" and "Argues a ranked weekly plan. Never writes code." in meta["description"], f"subagent frontmatter wrong: {meta}")
         check(meta["tools"] == "Read, Edit, Bash" and meta["model"] == "claude-opus-5-5", f"tools or model wrong: {meta}")
         check("Never push" not in body and ".claude/rules/ana.md" in body and "do the project-manager job" in body, "claude subagent pasted the boundaries, or lost its prompt")
+        check("--agent project-manager" in body and "--item <id>" in body
+              and "agt inbox ask" in body and "agt inbox post" in body,
+              "synced subagent lacks inbox attribution")
+        check("Route inbox work through the session that dispatched you" in body
+              and "Only when that session explicitly authorizes a direct command" in body,
+              "synced subagent allows direct inbox use without dispatching-session authorization")
         check(core.boundaries_in_instructions(root), "sync did not write the boundaries into the rules file")
         check("$" not in body and "inbox" not in body.split("# Your role")[1], "unfilled placeholder, or the chat preamble leaked into the role")
         codex = (root / ".codex" / "agents" / "project-manager.toml").read_text()
@@ -4809,7 +5068,158 @@ def test_validate_on_tick() -> None:
               f"failed validate not recorded as error: {failed}")
 
 
+def test_handoff_limit_question_reasons() -> None:
+    """Handoff-limit asks list each counted move from dispatch.jsonl + run report, call out a shared
+    cause in sentence 1, include title/summary/latest hand-over note, and follow 0100 title rules."""
+    ana_cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, _, config = make_world(tmp, {
+            "shipper": {"triggerAssigned": "true"},
+            "worker": {"triggerAssigned": "true", "takesUnassigned": "true"},
+            "reviewer": {"triggerAssigned": "true"},
+            "project-manager": {"triggerAssigned": "true"},
+        })
+        issues = root / ".ana" / "issues"
+        dispatch_log = tmp / "dispatch.jsonl"
+        inbox_log = tmp / "inbox.log"
+        inbox = tmp / "fake-inbox"
+        inbox.write_text(f"""#!{sys.executable}
+import json, sys
+if sys.argv[1] == "get":
+    print(json.dumps({{"id": sys.argv[2], "answer": None}}))
+else:
+    open({str(inbox_log)!r}, "a").write(json.dumps({{"verb": sys.argv[1], **json.loads(sys.stdin.read())}}) + "\\n")
+    print(json.dumps({{"entry": "ib-limit"}}))
+""")
+        inbox.chmod(0o755)
+        config = {**config, "inbox": [str(inbox)], "dispatchLog": str(dispatch_log)}
+
+        # Case 1: 0391 case — three shipper resets whose reports all say checkout busy.
+        (issues / "0391-kokoro-outside.md").write_text(core.ana_items.dump(
+            {
+                "id": "0391", "title": "Kokoro outside the image", "state": "ready",
+                "assignee": "shipper", "handedBy": "reviewer", "handoffs": "3",
+            },
+            "\n# 0391 — Kokoro outside the image\n\n"
+            "**Summary:** Run Kokoro TTS outside the worker Docker image.\n\n"
+            "## Hand-over to shipper (2026-12-08)\n\n"
+            "Review passed; ready to merge and reload once main checkout is free.\n",
+        ))
+        resets = [
+            ("2026-12-08T19:20:48", "20261208-191815-shipper", "# Shipper run 20261208-191815 — 0391 not shipped (checkout busy)\n\ndetails\n"),
+            ("2026-12-08T19:22:10", "20261208-192048-shipper", "# Shipper run 20261208-192048 — 0391 not shipped (checkout busy)\n\ndetails\n"),
+            ("2026-12-08T19:23:27", "20261208-192210-shipper", "# Shipper run 20261208-192210 — 0391 not shipped (checkout busy)\n\ndetails\n"),
+        ]
+        for ts, run_name, report_text in resets:
+            rdir = root / ".ana" / "runs" / run_name
+            rdir.mkdir(parents=True)
+            (rdir / "report.md").write_text(report_text)
+            dispatch_log.open("a").write(json.dumps({
+                "ts": ts, "event": "item.reset", "project": "am-videos",
+                "agent": "shipper", "item": "0391", "runDir": str(rdir),
+            }) + "\n")
+
+        core.route_items(config, "am-videos", root)
+        ask = json.loads(inbox_log.read_text().splitlines()[-1])
+        title = ask["title"]
+        check(title.endswith("?") and len(title) <= 80, f"title violates ? / 80-char rule: {title!r}")
+        check(not title.startswith(("0391", "am-videos")), f"title carries leading id or project prefix: {title!r}")
+        first_sentence = ask["summary"].split(". ", 1)[0]
+        check("same cause" in first_sentence.lower() and "checkout busy" in first_sentence.lower(),
+              f"first sentence missing shared cause: {first_sentence!r}")
+        detail = ask["detail"]
+        check("Item: /" not in detail, f"detail still points to a bare local path: {detail!r}")
+        check("Kokoro outside the image" in detail
+              and "Run Kokoro TTS outside the worker Docker image." in detail
+              and "Review passed; ready to merge and reload once main checkout is free." in detail,
+              f"detail missing title/summary/hand-over note: {detail!r}")
+        for hhmm, run_name in (("19:20", "20261208-191815"), ("19:22", "20261208-192048"), ("19:23", "20261208-192210")):
+            line = next((l for l in detail.splitlines() if hhmm in l and "shipper" in l and "reset" in l), "")
+            check(line and "checkout busy" in line and run_name in line, f"missing move line for {hhmm}: {detail!r}")
+        opts = ask["control"]["options"]
+        check(ask["control"]["type"] == "choice" and any(o.get("id") == "retry_later" and o.get("recommended") for o in opts)
+              and any(o.get("id") == "clear_holder" for o in opts),
+              f"checkout-busy choices wrong: {ask['control']}")
+
+        # Case 2: Mixed moves via cli/ana hand-over + verdict fail + item.reset, plus prior answered reset.
+        (issues / "0391-kokoro-outside.md").unlink()
+        long_title = "Refactor the authentication middleware token refresh loop across all background workers"
+        (issues / "0402-long-auth.md").write_text(core.ana_items.dump(
+            {"id": "0402", "title": long_title, "state": "ready", "assignee": "worker"},
+            "\n**Summary:** Prevent expired tokens from stalling worker retries.\n\n"
+            "## Hand-over to project-manager (2026-12-09)\n\n"
+            "Needs scope decision before touching OAuth refresh.\n",
+        ))
+        # Old pre-answer event must be ignored after item.answered.
+        old_run = root / ".ana" / "runs" / "20261207-080000-worker"
+        old_run.mkdir(parents=True)
+        (old_run / "report.md").write_text("Stale pre-answer reset that should not appear\n")
+        with dispatch_log.open("a") as fh:
+            fh.write(json.dumps({"ts": "2026-12-07T08:05:00", "event": "item.reset", "project": "am-videos",
+                                 "agent": "worker", "item": "0402", "runDir": str(old_run)}) + "\n")
+            fh.write(json.dumps({"ts": "2026-12-07T09:00:00", "event": "item.answered", "project": "am-videos",
+                                 "item": "0402", "inbox": "ib-old", "assignee": "worker"}) + "\n")
+
+        run1 = root / ".ana" / "runs" / "20261209-100000-worker"
+        run1.mkdir(parents=True)
+        (run1 / "report.md").write_text("Needs scope decision before OAuth changes\n")
+        env1 = {**os.environ, "ANA_PROJECT": "am-videos", "ANA_AGENT": "worker", "ANA_RUN_DIR": str(run1),
+                "ANA_DISPATCH_LOG": str(dispatch_log)}
+        res = subprocess.run([sys.executable, str(ana_cli), "issue", "hand-over", "0402", "--to", "project-manager",
+                              "--dir", str(root)], env=env1, capture_output=True, text=True)
+        check(res.returncode == 0, f"cli hand-over failed: {res.stderr}")
+        core.ana_items.update(issues, "0402", lambda m: m.update(assignee="reviewer"))
+        run2 = root / ".ana" / "runs" / "20261209-101000-reviewer"
+        run2.mkdir(parents=True)
+        (run2 / "report.md").write_text("Tests fail in test_refresh_token\n")
+        env2 = {**os.environ, "ANA_PROJECT": "am-videos", "ANA_AGENT": "reviewer", "ANA_RUN_DIR": str(run2),
+                "ANA_DISPATCH_LOG": str(dispatch_log)}
+        res = subprocess.run([sys.executable, str(ana_cli), "issue", "verdict", "0402", "fail",
+                              "--dir", str(root)], env=env2, capture_output=True, text=True)
+        check(res.returncode == 0, f"cli verdict fail failed: {res.stderr}")
+        run3 = root / ".ana" / "runs" / "20261209-102000-worker"
+        run3.mkdir(parents=True)
+        (run3 / "report.md").write_text("Worker hit rate limit before running tests\n")
+        core.ana_items.take(issues, "0402", "worker", run3.name)
+        (run3 / "exit_code").write_text("1\n")
+        core.save_json(run3 / "meta.json", {})
+        core.settle_items(config, {"project": "am-videos", "agent": "worker", "runDir": str(run3)}, {"exitCode": "1"})
+
+        core.route_items(config, "am-videos", root)
+        ask2 = json.loads(inbox_log.read_text().splitlines()[-1])
+        title2 = ask2["title"]
+        check(title2.endswith("?") and len(title2) <= 80, f"long title broke 80-char rule: {title2!r}")
+        check(not title2.startswith(("0402", "am-videos")), f"long title had prefix: {title2!r}")
+        first2 = ask2["summary"].split(". ", 1)[0]
+        check("same cause" not in first2.lower(), f"mixed causes falsely claimed same cause: {first2!r}")
+        detail2 = ask2["detail"]
+        check("Stale pre-answer reset" not in detail2, f"pre-answer move leaked into detail: {detail2!r}")
+        check("hand-over: Needs scope decision before OAuth changes" in detail2
+              and "review fail: Tests fail in test_refresh_token" in detail2
+              and "reset: Worker hit rate limit before running tests" in detail2,
+              f"mixed move lines missing expected kinds/causes: {detail2!r}")
+
+        # Case 3: Inherited ANA_DISPATCH_LOG + non-matching ANA_RUN_DIR on a temp dir must not log.
+        before_lines = dispatch_log.read_text()
+        unrelated_proj = tmp / "other"
+        unrelated_issues = unrelated_proj / ".ana" / "issues"
+        unrelated_issues.mkdir(parents=True)
+        (unrelated_issues / "0001-u.md").write_text(core.ana_items.dump(
+            {"id": "0001", "title": "Unrelated", "state": "ready", "assignee": "reviewer"}, "\n",
+        ))
+        res = subprocess.run(
+            [sys.executable, str(ana_cli), "issue", "verdict", "0001", "fail", "--dir", str(unrelated_proj)],
+            env={**os.environ, "ANA_AGENT": "reviewer", "ANA_RUN_DIR": str(run1),
+                 "ANA_DISPATCH_LOG": str(dispatch_log)},
+            capture_output=True, text=True,
+        )
+        check(res.returncode == 0, f"unrelated cli verdict failed: {res.stderr}")
+        check(dispatch_log.read_text() == before_lines, "non-matching ANA_RUN_DIR wrote to inherited ANA_DISPATCH_LOG")
+
+
 def main() -> None:
+    test_guard_rules_cover_linked_worktrees()
     test_cron()
     test_trigger_schedule_aliases_load()
     test_intensity()
@@ -4854,6 +5264,8 @@ def main() -> None:
     test_left_checkout_held_not_handed_on()
     test_reap_posts_to_inbox()
     test_assignment_and_hand_over()
+    test_inbox_followup_dispatch()
+    test_inbox_followup_launch_failure()
     test_answer_returns_item_to_asker()
     test_agent_templates()
     test_agent_drift()
@@ -4900,6 +5312,7 @@ def main() -> None:
     test_digest_needs_a_look_idempotency_and_retry()
     test_scheduled_digest_and_cli()
     test_drift_on_tick()
+    test_handoff_limit_question_reasons()
     print("ok: autopilot")
 
 

@@ -226,6 +226,10 @@ export interface IssueLastRun {
 	outcome: Outcome
 }
 
+export type IssueActivity =
+	| { kind: "run"; run: { name: string; agent: string; engine: string | null; model: string | null; started: string | null } }
+	| { kind: "session"; sessionId: string | null }
+
 // Read off the frontmatter by the server; unset on an item that does not carry the key.
 export interface IssueMetadata {
 	type: string | null
@@ -244,6 +248,7 @@ export interface IssueRow extends IssueIndexEntry, IssueMetadata {
 	inbox: string | null
 	oddAssignee: boolean
 	lastRun: IssueLastRun | null
+	activity: IssueActivity | null
 }
 
 export interface IssueRelated {

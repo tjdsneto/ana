@@ -820,6 +820,14 @@ function itemFiles(dir: string): string[] {
 	}
 }
 
+export function issueFileSnapshot(project: Project): unknown {
+	const dir = join(project.path, ".ana", "issues")
+	return itemFiles(dir).sort().map((file) => {
+		const stat = statSync(join(dir, file), { throwIfNoEntry: false })
+		return [file, stat?.mtimeMs, stat?.ino, stat?.size]
+	})
+}
+
 // What a project's own folder says about it: whether .ana/ is there, its autopilot switch, its agents, and its
 // items by state. Item files are read only for their frontmatter.
 export function readProjectInfo(project: Project): ProjectInfo {
@@ -928,6 +936,25 @@ export interface IssueLastRun {
 	outcome: Outcome
 }
 
+export interface IssueLiveRun {
+	name: string
+	agent: string
+	engine: string | null
+	model: string | null
+	started: string | null
+}
+
+export type IssueActivity =
+	| { kind: "run"; run: IssueLiveRun }
+	| { kind: "session"; sessionId: string | null }
+
+interface IssueEnrichmentOptions {
+	at?: Date
+	localWallMs?: number
+	lastRuns?: Map<string, IssueLastRun>
+	liveRuns?: Map<string, IssueLiveRun & { items: string[] }>
+}
+
 // The planning metadata from 0099 and the existing tags, read off the frontmatter. Each is absent on older
 // items: type null, tags [], priority and size null.
 export interface IssueMetadata {
@@ -947,6 +974,7 @@ export interface EnrichedIssue extends IssueIndexEntry, IssueMetadata {
 	inbox: string | null
 	oddAssignee: boolean
 	lastRun: IssueLastRun | null
+	activity: IssueActivity | null
 }
 
 export interface IssueRelated {
@@ -1249,7 +1277,7 @@ export function issueMetadata(meta: Record<string, string>): IssueMetadata {
 export function enrichIssues(
 	projectName: string,
 	entries: IssueIndexEntry[],
-	options: { at?: Date; localWallMs?: number; lastRuns?: Map<string, IssueLastRun> } = {},
+	options: IssueEnrichmentOptions = {},
 ): EnrichedIssue[] {
 	const at = options.at ?? new Date()
 	const localWallMs = options.localWallMs ?? localWallTimeMs(at)
@@ -1269,6 +1297,18 @@ export function enrichIssues(
 		const oddAssignee = !entry.closed && state === "backlog" && assignee === "human"
 		const inbox = meta.inbox?.trim() || null
 		const lastRun = options.lastRuns?.get(entry.id) ?? null
+		let activity: IssueActivity | null = null
+		if (!entry.closed && state === "in-progress") {
+			if (assignee === "interactive-session") {
+				activity = { kind: "session", sessionId: meta.takenBy || null }
+			} else {
+				const live = options.liveRuns?.get(`${projectName}/${meta.takenBy}`)
+				if (live && live.agent === assignee && live.items.includes(entry.id)) {
+					const { items, ...run } = live
+					activity = { kind: "run", run }
+				}
+			}
+		}
 		return {
 			...entry,
 			...issueMetadata(meta),
@@ -1281,6 +1321,7 @@ export function enrichIssues(
 			inbox,
 			oddAssignee,
 			lastRun,
+			activity,
 		}
 	})
 }
@@ -1422,7 +1463,7 @@ export function readIssueDetail(
 // issues (index only; open items stay as the short open subset for the facts strip).
 export function readProjectDetail(
 	project: Project,
-	options: { at?: Date; localWallMs?: number; lastRuns?: Map<string, IssueLastRun> } = {},
+	options: IssueEnrichmentOptions = {},
 ): ProjectDetail {
 	const ana = join(project.path, ".ana")
 	const boundaries = readText(join(ana, "boundaries.md"))

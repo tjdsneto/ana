@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -23,6 +24,10 @@ import ana_items  # noqa: E402
 import ana_registry  # noqa: E402
 import harnesses  # noqa: E402
 from cron import Cron, CronError, expand_schedule  # noqa: E402
+
+# The helper ships inside the plugin so its hook can import it from the installed cache.
+sys.path.insert(0, str(HERE.parent / "agent-layer" / "plugins" / "claude" / "hooks"))
+from ana_worktrees import LEGACY_WORKTREES, project_checkouts  # noqa: E402
 
 INTENSITIES = ("off", "low", "medium", "high")
 DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
@@ -618,24 +623,219 @@ def checkout_dirt_runs(root: Path) -> dict[str, str]:
     return matches
 
 
+GIST_LIMIT = 300
+TITLE_OUTCOME_LIMIT = 100
+
+_INBOX_ID_RE = re.compile(r"\bib-[a-z0-9]{4,}\b", re.IGNORECASE)
+_GIST_OUTCOME_PREFIX_RE = re.compile(r"^(?:\*\*|__)?outcome(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*", re.IGNORECASE)
+_GIST_NEEDS_PREFIX_RE = re.compile(
+    r"^(?:\*\*|__)?(?:needs you|for you|action)(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*",
+    re.IGNORECASE,
+)
+_NEEDS_LINE_RE = re.compile(
+    r"^(?:nothing for you\b|no action\b|needs you\b|for you\b|answer\b|approve\b|review\b|check\b|decide\b|merge\b|restart\b|tiago\b)"
+    r"|\bib-[a-z0-9]{4,}\b",
+    re.IGNORECASE,
+)
+
+
+def _clean_md_line(line: str) -> str:
+    """Strip list prefixes and inline emphasis from one Markdown line."""
+    text = re.sub(r"^(?:[-*+]|\d+\.)\s+", "", line.strip())
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    text = re.sub(r"__(.+?)__", r"\1", text)
+    return " ".join(text.split())
+
+
+def _is_plain_prose_line(raw: str) -> bool:
+    s = raw.strip()
+    return bool(
+        s
+        and not s.startswith("#")
+        and not re.match(r"^(?:[-*+]|\d+\.)\s+", s)
+        and not s.startswith(">")
+        and not s.startswith("```")
+        and not re.match(r"^(?:---+|===+|\*\*\*+)$", s)
+    )
+
+
+def _truncate(text: str, limit: int) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+def _first_sentence(text: str) -> str:
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return ""
+    parts = re.split(r"(?<=[.!?])\s+", cleaned, maxsplit=1)
+    first = parts[0].strip()
+    return first if len(first) >= 4 else cleaned
+
+
+def _question_lead(line: str) -> str:
+    lead = _first_sentence(_clean_md_line(line))
+    return re.sub(r"\s*\(https?://[^)]+\)\.?$", "", lead).strip()
+
+
+def _compose_summary(outcome: str, needs: str, limit: int = GIST_LIMIT) -> str:
+    """Format outcome + needs-you lines within `limit`, preserving `needs` when `outcome` is long."""
+    if not needs:
+        return _truncate(outcome, limit)
+    combined = f"{outcome}\n{needs}"
+    if len(combined) <= limit:
+        return combined
+    short_outcome = _first_sentence(outcome)
+    if len(short_outcome) + 1 + len(needs) <= limit:
+        return f"{short_outcome}\n{needs}"
+    if len(needs) <= limit - 20:
+        return f"{_truncate(short_outcome or outcome, limit - 1 - len(needs))}\n{needs}"
+    return _truncate(combined, limit)
+
+
+def _extract_explicit_gist(lines: list[str]) -> tuple[str, str] | None:
+    """Extract an explicit (outcome, needs-you) two-line gist from the top of `report.md`."""
+    idx = 0
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    # Allow an optional leading title heading if prose follows it.
+    if idx < len(lines) and lines[idx].strip().startswith("#"):
+        probe = idx + 1
+        while probe < len(lines) and (not lines[probe].strip() or lines[probe].strip().startswith("#")):
+            probe += 1
+        if probe < len(lines):
+            idx = probe
+    block: list[str] = []
+    while idx < len(lines) and lines[idx].strip():
+        block.append(lines[idx])
+        idx += 1
+    if not block:
+        return None
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    has_rest = idx < len(lines)
+
+    if _GIST_OUTCOME_PREFIX_RE.match(block[0].strip()):
+        outcome = _GIST_OUTCOME_PREFIX_RE.sub("", _clean_md_line(block[0])).strip()
+        if outcome:
+            if len(block) >= 2 and _GIST_NEEDS_PREFIX_RE.match(block[1].strip()):
+                return outcome, _GIST_NEEDS_PREFIX_RE.sub("", _clean_md_line(block[1])).strip()
+            if len(block) == 2 and _is_plain_prose_line(block[1]):
+                return outcome, _clean_md_line(block[1])
+            if len(block) == 1 and has_rest and _GIST_NEEDS_PREFIX_RE.match(lines[idx].strip()):
+                return outcome, _GIST_NEEDS_PREFIX_RE.sub("", _clean_md_line(lines[idx])).strip()
+
+    if len(block) == 2 and _is_plain_prose_line(block[0]) and _is_plain_prose_line(block[1]):
+        line1 = _GIST_OUTCOME_PREFIX_RE.sub("", _clean_md_line(block[0])).strip()
+        line2_raw = _clean_md_line(block[1])
+        if has_rest or _GIST_NEEDS_PREFIX_RE.match(line2_raw) or _NEEDS_LINE_RE.search(line2_raw):
+            line2 = _GIST_NEEDS_PREFIX_RE.sub("", line2_raw).strip()
+            if line1:
+                return line1, line2
+
+    if len(block) == 1 and _is_plain_prose_line(block[0]) and has_rest:
+        next_block: list[str] = []
+        probe = idx
+        while probe < len(lines) and lines[probe].strip():
+            next_block.append(lines[probe])
+            probe += 1
+        if len(next_block) == 1 and _is_plain_prose_line(next_block[0]):
+            line2_raw = _clean_md_line(next_block[0])
+            if (
+                _GIST_NEEDS_PREFIX_RE.match(line2_raw)
+                or re.match(r"^(?:nothing for you\b|no action\b)", line2_raw, re.IGNORECASE)
+                or (_INBOX_ID_RE.search(line2_raw) and "completion report" not in line2_raw.lower())
+            ):
+                line1 = _GIST_OUTCOME_PREFIX_RE.sub("", _clean_md_line(block[0])).strip()
+                line2 = _GIST_NEEDS_PREFIX_RE.sub("", line2_raw).strip()
+                if line1:
+                    return line1, line2
+    return None
+
+
+def _report_gist(report: str, limit: int = GIST_LIMIT) -> tuple[str, str]:
+    """Return `(title_outcome, summary)` from a run report, falling back to its first line."""
+    lines = report.splitlines()
+    explicit = _extract_explicit_gist(lines)
+    if explicit is not None:
+        outcome, needs = explicit
+        return _one_line(_first_sentence(outcome), limit=TITLE_OUTCOME_LIMIT), _compose_summary(outcome, needs, limit)
+
+    first_idx = None
+    first_line = ""
+    in_fence = False
+    for i, raw in enumerate(lines):
+        stripped = raw.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not stripped or stripped.startswith("#") or re.match(r"^(?:---+|===+|\*\*\*+)$", stripped):
+            continue
+        first_idx = i
+        first_line = _clean_md_line(stripped)
+        if first_line:
+            break
+    if not first_line:
+        for raw in lines:
+            stripped = raw.strip().lstrip("#").strip()
+            if stripped:
+                first_line = _clean_md_line(stripped)
+                break
+    if not first_line:
+        return "", "Report written; see detail."
+
+    needs_leads: list[str] = []
+    seen_ids = {m.lower() for m in _INBOX_ID_RE.findall(first_line)}
+    if first_idx is not None:
+        for raw in lines[first_idx + 1 :]:
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            lead = _question_lead(stripped)
+            if not lead or "completion report" in lead.lower():
+                continue
+            ids = [m.lower() for m in _INBOX_ID_RE.findall(lead)]
+            if any(eid not in seen_ids for eid in ids):
+                seen_ids.update(ids)
+                needs_leads.append(lead)
+
+    summary = _compose_summary(first_line, "; ".join(needs_leads), limit)
+    title_outcome = _one_line(_first_sentence(first_line), limit=TITLE_OUTCOME_LIMIT)
+    return title_outcome, summary
+
+
 def run_post(run: dict, meta: dict) -> dict:
-    """The inbox post for a finished run: its report, or why there is none."""
+    """The inbox post for a finished run: its gist and outcome, or why there is none."""
     run_dir = Path(run["runDir"])
     report_path = run_dir / "report.md"
     report = report_path.read_text() if report_path.is_file() else ""
     code = meta.get("exitCode")
     ok = code == "0" and report.strip() != ""
-    # The engine's final message is written as a summary for Tiago; the report's first block may be a list.
-    result = engine_result(run_dir)
-    if ok and result:
-        summary = result if len(result) <= 1500 else result[:1500].rstrip() + "…"
-    elif report.strip():
-        summary = _first_paragraph(report) or "Report written; see detail."
+    if report.strip():
+        title_outcome, summary = _report_gist(report)
     else:
         stderr = run_dir / "stderr.log"
         tail = stderr.read_text().strip().splitlines()[-5:] if stderr.is_file() else []
         summary = f"Exit {code}, no report.md written." + ("\n\n```\n" + "\n".join(tail) + "\n```" if tail else "")
-    detail = (report.strip() + "\n\n" if report.strip() else "") + f"Run folder: `{run_dir}`"
+        title_outcome = f"exit {code}, no report.md" if code is not None else "no report.md"
+
+    trigger = meta.get("trigger") or run.get("trigger")
+    engine = meta.get("engine") or run.get("engine")
+    model = meta.get("model") or run.get("model")
+    meta_lines = []
+    if trigger:
+        meta_lines.append(f"- Trigger: {trigger}")
+    if engine and model:
+        meta_lines.append(f"- Model: {engine}/{model}")
+    elif engine:
+        meta_lines.append(f"- Engine: {engine}")
+    elif model:
+        meta_lines.append(f"- Model: {model}")
+    meta_lines.append(f"- Run folder: `{run_dir}`")
+    detail = (report.strip() + "\n\n" if report.strip() else "") + "\n".join(meta_lines)
+
     paths = meta.get("dirtiedMainCheckout")
     if paths:
         item_ids = run_taken(run_dir) or _items(run.get("items"))
@@ -661,8 +861,10 @@ def run_post(run: dict, meta: dict) -> dict:
             "detail": detail,
             "priority": "normal",
         }
+    status_word = "finished" if ok else "failed"
+    title = f"{run['project']}/{run['agent']} {status_word}" + (f": {title_outcome}" if title_outcome else "")
     return {
-        "title": f"{run['project']}/{run['agent']} {'finished' if ok else 'failed'} ({run.get('trigger', 'run')})",
+        "title": title,
         "summary": summary,
         "detail": detail,
         "priority": "low" if ok else "normal",
@@ -696,16 +898,58 @@ def post_entry(config: dict, root: Path, entry: dict, verb: str = "post") -> str
         return f"error: unexpected output: {out.stdout.strip()[:300]}"
 
 
-def inbox_answer(config: dict, entry_id: str) -> dict | None:
-    """The answer to an inbox question, or None while it is open or the inbox cannot be read."""
+def inbox_entry(config: dict, entry_id: str) -> dict:
+    """Read the question and its thread in one request."""
     import subprocess
 
     try:
         out = subprocess.run([*config["inbox"], "get", entry_id], capture_output=True, text=True, timeout=30)
-        answer = json.loads(out.stdout).get("answer") if out.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, AttributeError):
+        entry = json.loads(out.stdout) if out.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return {}
+    return entry if isinstance(entry, dict) else {}
+
+
+@dataclass(frozen=True)
+class InboxFollowup:
+    item: str
+    entry: str
+    seq: int
+    text: str
+
+    def goal(self) -> str:
+        return (
+            f"Respond to Tiago's inbox follow-up on item {self.item}, question {self.entry}. "
+            "Read the item and the current inbox entry for context. If the entry is already answered or closed, "
+            "report that and stop. If Tiago asked for more information "
+            f"or a simpler version, revise that entry using `agt inbox update {self.entry}` with JSON on stdin. "
+            f"Otherwise respond with `agt inbox reply {self.entry} --text TEXT`. "
+            "Do not open a second question. Work only on this response and keep the item waiting on "
+            f"the same inbox entry.\n\nTiago's follow-up:\n{self.text}"
+        )
+
+
+def followup_sequence(item: dict) -> int:
+    try:
+        return int(item.get("inboxFollowup", "0"))
+    except ValueError:
+        return 0
+
+
+def pending_followup(item: dict, entry: dict) -> InboxFollowup | None:
+    thread = entry.get("thread")
+    if entry.get("state") != "open" or not isinstance(thread, list):
         return None
-    return answer if isinstance(answer, dict) and answer.get("value") not in (None, "") else None
+    seen = followup_sequence(item)
+    messages = (
+        event for event in thread if isinstance(event, dict) and event.get("type") == "followup"
+        and type(event.get("seq")) is int and event["seq"] > seen
+        and isinstance(event.get("text"), str) and event["text"].strip()
+    )
+    event = min(messages, key=lambda event: event["seq"], default=None)
+    if event is None:
+        return None
+    return InboxFollowup(item["id"], item["inbox"], event["seq"], event["text"])
 
 
 # ---------- routing items between agents and Tiago ----------
@@ -804,38 +1048,409 @@ def settle_items(config: dict, run: dict, meta: dict) -> None:
         })
 
 
-def route_items(config: dict, project: str, root: Path, state: dict | None = None) -> None:
+def _format_move_time(ts: str) -> str:
+    """Format an ISO timestamp from dispatch.jsonl into local YYYY-MM-DD HH:MM, or 'unknown time'."""
+    if not ts:
+        return "unknown time"
+    try:
+        return datetime.fromisoformat(ts).strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return ts[:16].replace("T", " ")
+
+
+def _move_report_line(run_dir_str: str, fallback: str = "") -> str:
+    """First usable line of a run's `report.md`, or a fallback note when no report was written."""
+    if run_dir_str:
+        run_dir = Path(run_dir_str)
+        report = run_dir / "report.md"
+        if report.is_file():
+            try:
+                lines = report.read_text().splitlines()
+            except OSError:
+                lines = []
+            for raw in lines:
+                stripped = raw.strip().lstrip("#").strip()
+                if not stripped or re.match(r"^(?:---+|===+|\*\*\*+)$", stripped):
+                    continue
+                cleaned = _GIST_OUTCOME_PREFIX_RE.sub("", _clean_md_line(stripped)).strip()
+                if cleaned:
+                    return _truncate(cleaned, 180)
+        if fallback:
+            return _truncate(_clean_md_line(fallback), 180)
+        code = None
+        exit_file = run_dir / "exit_code"
+        if exit_file.is_file():
+            try:
+                code = exit_file.read_text().strip()
+            except OSError:
+                code = None
+        if not code:
+            code = load_json(run_dir / "meta.json", {}).get("exitCode")
+        return f"no report written (exit {code})" if code else "no report written"
+    return _truncate(_clean_md_line(fallback), 180) if fallback else "no run report"
+
+
+def _counted_moves(config: dict, project: str, item_id: str, count: int) -> list[dict]:
+    """Read counted hand-over moves for `(project, item_id)` since the last answer/limit reset."""
+    log_path = dispatch_log_path(config)
+    if log_path is None or not log_path.is_file():
+        return []
+    try:
+        lines = log_path.read_text().splitlines()
+    except OSError:
+        return []
+    moves: list[dict] = []
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict) or entry.get("project") != project or str(entry.get("item") or "") != item_id:
+            continue
+        ev = entry.get("event")
+        if ev in ("item.answered", "item.limit"):
+            moves.clear()
+            continue
+        if ev == "item.reset":
+            kind = "reset"
+            default_agent = "unknown"
+        elif (ev == "item.verdict" and entry.get("verdict") == "fail") or ev in ("item.verdict.fail", "verdict fail") or (ev == "verdict" and entry.get("verdict") == "fail"):
+            kind = "review fail"
+            default_agent = "reviewer"
+        elif ev in ("item.hand_over", "hand-over", "item.hand-over"):
+            kind = "hand-over"
+            default_agent = "unknown"
+        else:
+            continue
+        moves.append({
+            "kind": kind,
+            "agent": entry.get("agent") or default_agent,
+            "to": entry.get("to") or "",
+            "ts": entry.get("ts") or "",
+            "run_dir": entry.get("runDir") or "",
+            "reason": entry.get("reason") or entry.get("cause") or "",
+        })
+    if count > 0 and len(moves) > count:
+        moves = moves[-count:]
+    for move in moves:
+        move["when"] = _format_move_time(move["ts"])
+        move["report"] = _move_report_line(move["run_dir"], move["reason"])
+    return moves
+
+
+def _classify_cause(report_line: str) -> tuple[str | None, str]:
+    """Classify a move's report line into `(cause_key, label)` for same-cause detection."""
+    if not report_line or report_line == "no run report":
+        return None, report_line
+    low = report_line.lower()
+    if ("checkout" in low or "claim" in low) and ("busy" in low or "held by" in low):
+        return "checkout_busy", "checkout busy"
+    if ("dirty" in low or "uncommitted" in low or "tracked changes" in low) and ("checkout" in low or "master" in low or "main" in low):
+        return "checkout_dirty", "dirty main checkout"
+    if any(token in low for token in ("rate limit", "quota", "budget unavailable", "budget exhausted", "window limit")):
+        return "quota_limit", "quota / rate limit"
+    norm = re.sub(r"\b20\d{6}-\d{6}(?:-[a-z0-9_-]+)?\b", "", low)
+    norm = re.sub(r"\b\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}(?::\d{2})?\b", "", norm)
+    norm = " ".join(norm.split()).rstrip(".;:")
+    if not norm:
+        return None, report_line
+    return f"text:{norm}", report_line
+
+
+def _same_cause(moves: list[dict], count: int) -> tuple[str, str] | None:
+    """Return `(cause_key, cause_display)` when every counted move shares the same cause."""
+    if len(moves) < max(2, count):
+        return None
+    classified = [_classify_cause(m["report"]) for m in moves]
+    keys = {key for key, _ in classified}
+    if len(keys) != 1:
+        return None
+    key = next(iter(keys))
+    if key is None:
+        return None
+    stripped = {
+        " ".join(re.sub(r"\b20\d{6}-\d{6}(?:-[a-z0-9_-]+)?\b", "", m["report"]).split()).strip()
+        for m in moves
+    }
+    display = moves[0]["report"] if len(stripped) == 1 else classified[0][1]
+    return key, display
+
+
+def _item_summary_and_note(path: Path) -> tuple[str, tuple[str, str] | None]:
+    """Extract the item's summary paragraph and its latest hand-over (or review) note."""
+    try:
+        _, body = ana_items.parse(path.read_text())
+    except (OSError, ana_items.ItemError):
+        return "", None
+    lines = body.splitlines()
+    summary = ""
+    for i, raw in enumerate(lines):
+        match = re.match(r"^\s*(?:\*\*Summary:\*\*|Summary:)\s*(.*)$", raw)
+        if not match:
+            continue
+        parts = [match.group(1).strip()] if match.group(1).strip() else []
+        for nxt in lines[i + 1:]:
+            s = nxt.strip()
+            if not s or s.startswith("## ") or re.match(r"^\*\*[A-Za-z][^*]*:\*\*", s):
+                break
+            parts.append(s)
+        summary = _truncate(_clean_md_line(" ".join(parts)), 400)
+        break
+    if not summary:
+        match = re.search(r"^## Summary[ \t]*\n(.*?)(?=^## |\Z)", body, re.MULTILINE | re.DOTALL)
+        if match:
+            summary = _truncate(_clean_md_line(" ".join(match.group(1).split())), 400)
+    if not summary:
+        para: list[str] = []
+        for raw in lines:
+            s = raw.strip()
+            if not s:
+                if para:
+                    break
+                continue
+            if s.startswith("#") or re.match(r"^(?:---+|===+|\*\*\*+)$", s) or re.match(r"^\*\*[A-Za-z][^*]*:\*\*", s):
+                if para:
+                    break
+                continue
+            para.append(_clean_md_line(s))
+        if para:
+            summary = _truncate(" ".join(para), 400)
+
+    headings = list(re.finditer(r"^##\s+([^\n]+?)\s*$", body, re.MULTILINE))
+    handovers: list[tuple[str, str]] = []
+    reviews: list[tuple[str, str]] = []
+    for idx, match in enumerate(headings):
+        heading = match.group(1).strip()
+        start = match.end()
+        end = headings[idx + 1].start() if idx + 1 < len(headings) else len(body)
+        content = body[start:end].strip()
+        if not content:
+            continue
+        low = heading.lower()
+        if low.startswith("hand-over") or low.startswith("hand-back"):
+            handovers.append((heading, _truncate(content, 600)))
+        elif low.startswith("review"):
+            reviews.append((heading, _truncate(content, 600)))
+    note = handovers[-1] if handovers else (reviews[-1] if reviews else None)
+    return summary, note
+
+
+def _fit_question(prefix: str, subject: str, suffix: str, limit: int = 80) -> str:
+    """Format a single-line question ending in `?` within `limit` characters."""
+    cleaned = " ".join((subject or "").replace('"', "'").split()).strip() or "this item"
+    budget = limit - len(prefix) - len(suffix)
+    if budget < 4:
+        return _truncate(f"{prefix}{suffix}", limit - 1) + "?"
+    return f"{prefix}{_truncate(cleaned, budget)}{suffix}"
+
+
+def _limit_question_title(item_title: str, same_cause_key: str | None) -> str:
+    """Build a decision-first title <= 80 chars, ending with `?`, without project or id prefix."""
+    if same_cause_key == "checkout_busy":
+        return _fit_question('Retry "', item_title, '" later, or clear the checkout hold?')
+    if same_cause_key == "checkout_dirty":
+        return _fit_question('Clean the checkout to retry "', item_title, '", or pause it?')
+    if same_cause_key == "quota_limit":
+        return _fit_question('Retry "', item_title, '" after quota resets, or pause it?')
+    if same_cause_key is not None:
+        return _fit_question('Retry "', item_title, '" after repeated stops, or redirect it?')
+    return _fit_question('Should "', item_title, '" retry, redirect, or pause?')
+
+
+def _limit_options(who: str, same_cause_key: str | None) -> list[dict]:
+    if same_cause_key == "checkout_busy":
+        return [
+            {
+                "id": "retry_later",
+                "label": "Retry once the checkout is free",
+                "description": f"Resets the counter so {who} tries again after the current checkout holder finishes.",
+                "recommended": True,
+            },
+            {
+                "id": "clear_holder",
+                "label": "Clear the stale checkout hold",
+                "description": f"Directs {who} to clear a stale hold if no active session is still using the checkout.",
+            },
+            {
+                "id": "pause",
+                "label": "Move back to backlog",
+                "description": "Stops autopilot retries until you mark the item ready again.",
+            },
+        ]
+    if same_cause_key == "checkout_dirty":
+        return [
+            {
+                "id": "retry_after_clean",
+                "label": "Clean the checkout and retry",
+                "description": f"Resets the counter so {who} tries again once the checkout is clean.",
+                "recommended": True,
+            },
+            {
+                "id": "pause",
+                "label": "Move back to backlog",
+                "description": "Stops autopilot retries until you mark the item ready again.",
+            },
+        ]
+    if same_cause_key == "quota_limit":
+        return [
+            {
+                "id": "retry_later",
+                "label": "Retry after the quota window resets",
+                "description": f"Resets the counter so {who} retries when budget is available.",
+                "recommended": True,
+            },
+            {
+                "id": "pause",
+                "label": "Move back to backlog",
+                "description": "Holds this item out of the queue until you mark it ready.",
+            },
+        ]
+    if same_cause_key is not None:
+        return [
+            {
+                "id": "retry",
+                "label": f"Retry with {who}",
+                "description": f"Resets the counter and sends the item back to {who} to try again.",
+                "recommended": True,
+            },
+            {
+                "id": "redirect",
+                "label": "Hand to project manager to reassess or split",
+                "description": f"Asks {who} to pass this item to project-manager instead of looping on the same blocker.",
+            },
+            {
+                "id": "pause",
+                "label": "Move back to backlog",
+                "description": "Stops autopilot retries until you mark the item ready again.",
+            },
+        ]
+    return [
+        {
+            "id": "redirect",
+            "label": "Hand to project manager to clarify or split",
+            "description": f"Resets the counter so {who} hands this item to project-manager to break the loop.",
+            "recommended": True,
+        },
+        {
+            "id": "retry",
+            "label": f"Retry with {who}",
+            "description": f"Resets the counter and gives {who} another attempt as-is.",
+        },
+        {
+            "id": "pause",
+            "label": "Move back to backlog",
+            "description": "Stops autopilot retries until you decide how to proceed.",
+        },
+    ]
+
+
+def _handoff_limit_entry(config: dict, project: str, path: Path, item: dict) -> dict:
+    """Build the self-contained inbox question when an item hits `handoffLimit`."""
+    count = ana_items.handoffs(item)
+    who = item.get("assignee") or "worker"
+    item_title = (item.get("title") or "").strip() or f"item {item['id']}"
+    moves = _counted_moves(config, project, item["id"], count)
+    same = _same_cause(moves, count)
+    same_key = same[0] if same else None
+    title = _limit_question_title(item_title, same_key)
+
+    if same:
+        _, cause_display = same
+        kinds = {m["kind"] for m in moves}
+        kind_label = (
+            {"reset": "resets", "review fail": "review fails", "hand-over": "hand-overs"}.get(next(iter(kinds)), "counted moves")
+            if len(kinds) == 1 else "counted moves"
+        )
+        summary = (
+            f'All {len(moves)} {kind_label} hit the same cause: {cause_display}, so "{item_title}" is paused for {who}. '
+            f"Pick how to unblock it; your answer returns it to {who}."
+        )
+    elif moves:
+        last = moves[-1]
+        summary = (
+            f'"{item_title}" hit {count} counted moves and is paused for {who} until you decide. '
+            f"The latest move was {last['agent']} ({last['kind']}: {last['report']}); your answer returns it to {who}."
+        )
+    else:
+        summary = (
+            f'"{item_title}" reached {count} counted moves and is paused for {who} until you decide. '
+            f"Review the item context below; your answer returns it to {who}."
+        )
+
+    item_summary, note = _item_summary_and_note(path)
+    detail_parts = [f"**Item:** {item['id']} — {item_title}" + (f"\n\n{item_summary}" if item_summary else "")]
+    if moves:
+        move_lines = []
+        for m in moves:
+            actor = f"{m['agent']} -> {m['to']}" if m.get("to") and m["kind"] == "hand-over" else m["agent"]
+            move_lines.append(f"- {m['when']} — {actor} — {m['kind']}: {m['report']}")
+        detail_parts.append(f"### Counted moves ({len(moves)})\n\n" + "\n".join(move_lines))
+    else:
+        detail_parts.append(
+            f"### Counted moves ({count})\n\n"
+            f"- No move events found in the dispatch log (last handed by {item.get('handedBy') or 'unknown'} to {who})."
+        )
+    if note:
+        heading, note_body = note
+        detail_parts.append(f"### Latest hand-over note\n\n**{heading}:**\n{note_body}")
+    else:
+        detail_parts.append("### Latest hand-over note\n\nNo hand-over note recorded on the item.")
+    detail_parts.append(f"Your answer returns this item to {who} with the bounce counter reset to 0.")
+
+    return {
+        "title": title,
+        "summary": summary,
+        "detail": "\n\n".join(detail_parts),
+        "priority": "normal",
+        "control": {"type": "choice", "options": _limit_options(who, same_key)},
+        "source": {"kind": "file", "ref": str(path)},
+    }
+
+
+def route_items(config: dict, project: str, root: Path, state: dict | None = None,
+                *, dry_run: bool = False) -> dict[str, InboxFollowup]:
     """Between runs: an item handed over `handoffLimit` times (default 3) goes to Tiago with a question, an
     item waiting on his answer goes back to whoever asked him once he has answered, and a split item whose
-    parts are all done is closed."""
+    parts are all done is closed. Return the next unanswered follow-up for each asking agent."""
+    followups: dict[str, InboxFollowup] = {}
     limit = int(config.get("handoffLimit", 3))
     for path, item in _open_items(root):
         who = item.get("assignee")
         event = {"project": project, "item": item["id"]}
-        if item["state"] == "ready" and who and who != ana_items.HUMAN and ana_items.handoffs(item) >= limit:
+        if (not dry_run and item["state"] == "ready" and who and who != ana_items.HUMAN
+                and ana_items.handoffs(item) >= limit):
             asked = None
             if config.get("inbox"):
-                asked = post_entry(config, root, {
-                    "title": f"{project} {item['id']} keeps moving between agents: what should happen?",
-                    "summary": (f"{item['id']} ({item['title']}) was handed over {item['handoffs']} times, last by "
-                                f"{item.get('handedBy', 'a run that stopped')} to {who}. Read its hand-over notes and say what "
-                                f"to do; your answer goes back to {who}."),
-                    "detail": f"Item: `{path}`", "priority": "normal", "control": {"type": "text"},
-                    "source": {"kind": "file", "ref": str(path)},
-                }, verb="ask")
+                asked = post_entry(config, root, _handoff_limit_entry(config, project, path, item), verb="ask")
             asked = asked if asked and not asked.startswith("error:") else None
 
             def to_human(m: dict, who=who, asked=asked) -> None:
-                m.update(state="ready", assignee=ana_items.HUMAN, handedBy=who, inbox=asked, takenBy=None)
+                m.update(state="ready", assignee=ana_items.HUMAN, handedBy=who, inbox=asked, takenBy=None,
+                         inboxFollowup=None)
             _item_change(config, root, item["id"], to_human, {**event, "event": "item.limit", "inbox": asked})
         elif (item["state"] == "ready" and who == ana_items.HUMAN and item.get("inbox")
               and config.get("inbox")):
-            if inbox_answer(config, item["inbox"]) is None:
+            entry = inbox_entry(config, item["inbox"])
+            answer = entry.get("answer")
+            if not isinstance(answer, dict) or answer.get("value") in (None, ""):
+                followup = pending_followup(item, entry)
+                identity = entry.get("asker")
+                agent_name = (identity.get("agent") if isinstance(identity, dict) else None) or item.get("handedBy")
+                if followup and isinstance(agent_name, str):
+                    previous = followups.get(agent_name)
+                    if previous is None or followup.seq < previous.seq:
+                        followups[agent_name] = followup
                 continue
 
+            if dry_run:
+                continue
             asker = item.get("handedBy")
 
             def back(m: dict) -> None:
+                if m.get("state") != "ready" or m.get("assignee") != ana_items.HUMAN or m.get("inbox") != item["inbox"]:
+                    raise ana_items.ItemError("the item no longer waits on this question")
                 # handedBy is cleared: the item is the asker's own again, not one handed to it to hand back.
                 # It is always ready again: a review is `ready` for the reviewer, so nothing else to resume.
                 m.update(
@@ -845,6 +1460,7 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
                     handoffs="0",
                     answered=m["inbox"],
                     inbox=None,
+                    inboxFollowup=None,
                 )
                 for key in ("resumeState", "dispatchAfter", "dispatchDeferReason", "dispatchAttempts"):
                     m.pop(key, None)
@@ -857,6 +1473,8 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
                     seen = state.setdefault("lastItems", {})
                     if asker:
                         seen.pop(f"{project}/{asker}", None)
+    if dry_run:
+        return followups
     # A split item is finished when all its parts are; a closed split can finish its own parent in turn.
     issues = root / ".ana" / "issues"
     for _ in range(10):
@@ -872,6 +1490,7 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
             break
         if not finished:
             break
+    return followups
 
 
 def run_outcome(meta: dict, exit_code: str | None, has_report: bool) -> str:
@@ -1749,10 +2368,18 @@ def engine_session_id(run_dir: Path, engine: str) -> str | None:
     return None
 
 
+def dispatch_log_path(config: dict | None) -> Path | None:
+    """The configured dispatch log path, resolved relative to this folder, or None."""
+    if not config or not config.get("dispatchLog"):
+        return None
+    path = Path(config["dispatchLog"])
+    return path if path.is_absolute() else HERE / path
+
+
 def open_dispatch_log(config: dict):
     """Open the configured dispatch log for append, relative to this folder."""
-    path = Path(config["dispatchLog"])
-    path = path if path.is_absolute() else HERE / path
+    path = dispatch_log_path(config)
+    assert path is not None
     path.parent.mkdir(parents=True, exist_ok=True)
     return path.open("a")
 
@@ -2191,7 +2818,7 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, eng
         extra += (f"\n## This run\n\nYou were started for {'item' if len(items) == 1 else 'items'} {', '.join(items)}, "
                   "waiting for you now. Your prompt says how to choose among them.\n")
     elif goal:
-        extra += (f"\n## This run\n\nYour sole focus for this run is this goal from Tiago (not an item in `.ana/issues/`):\n\n"
+        extra += (f"\n## This run\n\nYour sole focus for this run is this goal from Tiago:\n\n"
                   f"{goal}\n\nWork only on this goal; do not take or modify ready items.\n")
     if agent.name == "shipper":
         extra += (
@@ -2241,9 +2868,8 @@ def guard_rules(agent: Agent) -> list[str]:
     project's Claude, Codex and Cursor agents and skills. Edit, Write and MultiEdit. They hold in every
     permission mode. The agent-guard hook covers Bash and the same paths. Further denies are added when a
     run shows they are needed."""
-    root = f"//{str(agent.root.resolve()).lstrip('/')}"
-    # The project root, its main checkout, and a worktree. A nested package's own .claude is not listed.
-    bases = ["", "/repo", "/repo-wt/*"]
+    root = agent.root.resolve()
+    bases = (*project_checkouts(root), root / LEGACY_WORKTREES / "*")
     tails = [
         ".ana/agents/**/agent.md", ".ana/agents/**/SKILL.md",
         ".claude/agents/**", ".claude/skills/**",
@@ -2252,11 +2878,11 @@ def guard_rules(agent: Agent) -> list[str]:
         ".agents/skills/**",
         "agent-layer/skills/**", "agent-layer/plugins/**/skills/**",
     ]
-    edits = [f"Edit({root}{base}/{tail})" for base in bases for tail in tails]
-    rules = list(edits)
-    for tool in ("Write", "MultiEdit"):
-        rules += [rule.replace("Edit(", f"{tool}(", 1) for rule in edits]
-    return rules
+    return [
+        f"{tool}(//{str(base).lstrip('/')}/{tail})"
+        for tool in ("Edit", "Write", "MultiEdit")
+        for base in bases for tail in tails
+    ]
 
 
 RUN_ENV = ("ANA_SESSION_ID", "ANA_RUN_DIR", "ANA_RUN_PID")
@@ -2289,13 +2915,14 @@ def read_dotenv(path: Path) -> dict:
 
 
 def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None = None,
-              items: list[str] | None = None, goal: str | None = None) -> dict:
+              items: list[str] | None = None, goal: str | None = None,
+              dispatch_log: str | Path | None = None) -> dict:
     """The environment of an autopilot run: names the agent for the ana plugin's agent-guard hook, passes
     the agent's opt-in to edit the project's .claude/skills|commands|agents folders, and names the run's
     session and folder for `autopilot claim`. ANA_RUN_PID is set by whoever owns the run's process.
     AGENT_REGISTRY_TITLE is the board name, since a headless run has no session title of its own."""
     env = {**read_dotenv(DOTENV), **os.environ, "ANA_AGENT": agent.name, "ANA_PROJECT": agent.project, "ANA_ROOT": str(agent.root)}
-    for key in ("ANA_EDIT_CLAUDE_FOLDERS", "ANA_NO_MERGE", *RUN_ENV):
+    for key in ("ANA_EDIT_CLAUDE_FOLDERS", "ANA_NO_MERGE", "ANA_DISPATCH_LOG", *RUN_ENV):
         env.pop(key, None)  # never inherited from whoever started the daemon
     if agent.flag("editClaudeFolders"):
         env["ANA_EDIT_CLAUDE_FOLDERS"] = "1"
@@ -2310,6 +2937,8 @@ def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None 
         env["ANA_SESSION_ID"] = session_id
     if run_dir:
         env["ANA_RUN_DIR"] = str(run_dir)
+    if dispatch_log:
+        env["ANA_DISPATCH_LOG"] = str(dispatch_log)
     title = agent.name
     if items:
         title = f"{agent.name} · {', '.join(items)}"
@@ -2733,7 +3362,8 @@ def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path, it
 
 def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: str, dry_run: bool,
              items: list[str] | None = None, choice: tuple[str, str | None] | None = None,
-             role: str | None = None, meta_extra: dict | None = None, goal: str | None = None) -> dict:
+             role: str | None = None, meta_extra: dict | None = None, goal: str | None = None,
+             on_spawn: Callable[[], None] | None = None) -> dict:
     if items and goal:
         raise AutopilotError("cannot set both items and goal on one run")
     engine, model = choice if choice is not None else (agent.meta.get("engine", "claude"), agent.meta.get("model"))
@@ -2791,13 +3421,17 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
         shell = 'ANA_RUN_PID=$$; export ANA_RUN_PID; "$@" < "$0/prompt.md" > "$0/output.json" 2> "$0/stderr.log"; echo $? > "$0/exit_code"'
     proc = subprocess.Popen(
         ["/bin/sh", "-c", shell, str(run_dir), *cmd],
-        cwd=agent.root, env=guard_env(agent, session_id, run_dir, items, goal=goal), start_new_session=True,
+        cwd=agent.root,
+        env=guard_env(agent, session_id, run_dir, items, goal=goal, dispatch_log=dispatch_log_path(config)),
+        start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
+    if on_spawn is not None:
+        on_spawn()
     run["pid"] = proc.pid
+    state.setdefault("running", []).append(run)
     meta["pid"] = proc.pid
     save_json(run_dir / "meta.json", meta)
-    state.setdefault("running", []).append(run)
     if persist_state is not None:
         persist_state(state)
     log_event(config, {
@@ -2899,7 +3533,10 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
         "sessionId": session_id, "trigger": meta["trigger"], "model": agent.meta.get("model"),
     })
     # Asked in the foreground: this process lives as long as the asked session, so it is the run's pid.
-    env = {**guard_env(agent, session_id, run_dir), "ANA_RUN_PID": str(os.getpid())}
+    env = {
+        **guard_env(agent, session_id, run_dir, dispatch_log=dispatch_log_path(config)),
+        "ANA_RUN_PID": str(os.getpid()),
+    }
     # Codex, Cursor, Antigravity and DeepSeek Harness have no system-prompt flag, so the ask context rides in
     # front of the question. Antigravity takes the whole prompt as the value of --print, as an argument.
     prompt = f"{ASK_CONTEXT}\n\n{question}" if engine in ("codex", "cursor", "agy", "dsh") else question
@@ -2949,12 +3586,66 @@ class Candidate:
     agent: Agent
     settings: dict
     seq: int
-    kind: str  # item | schedule
+    kind: str  # item | schedule | followup
     reason: str
     waiting: list[Path] = field(default_factory=list)
     fingerprint: str = ""
     unchanged: bool = False
     due: datetime | None = None
+    followup: InboxFollowup | None = None
+
+
+def fire_followup(config: dict, state: dict, agent: Agent, followup: InboxFollowup,
+                  choice: tuple[str, str | None], picked: str, now: datetime, dry_run: bool) -> Decision:
+    trigger = f"inbox follow-up on item {followup.item}; {picked}"
+    if dry_run:
+        return Decision(agent.key, "fire", trigger)
+
+    issues = agent.root / ".ana" / "issues"
+    previous_sequence = None
+    spawned = False
+
+    # Keep the reservation through launch, even if bookkeeping after process creation fails.
+    def reserve(meta: dict) -> None:
+        nonlocal previous_sequence
+        if (meta.get("state") != "ready" or meta.get("assignee") != ana_items.HUMAN
+                or meta.get("inbox") != followup.entry or followup_sequence(meta) >= followup.seq):
+            raise ana_items.ItemError("the item no longer waits for this follow-up")
+        previous_sequence = meta.get("inboxFollowup")
+        meta["inboxFollowup"] = str(followup.seq)
+
+    def release(meta: dict) -> None:
+        if (meta.get("state") != "ready" or meta.get("assignee") != ana_items.HUMAN
+                or meta.get("inbox") != followup.entry or followup_sequence(meta) != followup.seq):
+            raise ana_items.ItemError("the follow-up reservation changed")
+        meta["inboxFollowup"] = previous_sequence
+
+    def mark_spawned() -> None:
+        nonlocal spawned
+        spawned = True
+
+    event = {"project": agent.project, "agent": agent.name, "item": followup.item,
+             "inbox": followup.entry, "seq": followup.seq}
+    try:
+        ana_items.update(issues, followup.item, reserve)
+    except (OSError, ana_items.ItemError) as err:
+        return Decision(agent.key, "wait", str(err))
+
+    try:
+        dispatch(config, state, agent, now, trigger, False, choice=choice, goal=followup.goal(),
+                 on_spawn=mark_spawned)
+    except (OSError, AutopilotError) as err:
+        error = str(err)
+        if not spawned:
+            try:
+                ana_items.update(issues, followup.item, release)
+            except (OSError, ana_items.ItemError) as release_err:
+                error += f"; could not release follow-up reservation: {release_err}"
+        phase = "bookkeeping" if spawned else "launch"
+        log_event(config, {**event, "event": "item.followup", "error": error})
+        return Decision(agent.key, "fire" if spawned else "skip", f"inbox follow-up {phase} failed: {error}")
+    log_event(config, {**event, "event": "item.followup"})
+    return Decision(agent.key, "fire", trigger)
 
 
 def project_caps(settings: dict) -> tuple[int, int]:
@@ -3002,6 +3693,8 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
         if cand.kind == "item":
             return fire_item(config, state, cand, choice, picked, now, dry_run)
         agent = cand.agent
+        if cand.followup is not None:
+            return fire_followup(config, state, agent, cand.followup, choice, picked, now, dry_run)
         trigger = f"schedule {agent.cron.expr} due {cand.due:%Y-%m-%d %H:%M}; {picked}"
         dispatch(config, state, agent, now, trigger, dry_run, choice=choice)
         if not dry_run:
@@ -3011,11 +3704,12 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
     for project, root in registry_projects(registry):
         settings = project_settings(root)
         enabled = bool(settings.get("enabled"))
+        followups = {}
         if enabled:
             order.append(project)
             if not dry_run:
                 report_unreadable_items(config, project, root, state)
-                route_items(config, project, root, state)
+            followups = route_items(config, project, root, state, dry_run=dry_run)
         for agent in load_agents(project, root):
             active = enabled and not agent.problems and agent.meta.get("enabled", "true").lower() != "false"
             if agent.cron is not None and not dry_run:
@@ -3033,7 +3727,13 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
                 continue
             cand: Candidate | None = None
             assigned = None
-            if agent.flag("triggerAssigned"):
+            followup = followups.get(agent.name)
+            if followup:
+                if any(r["project"] == project and r["agent"] == agent.name for r in state.get("running", [])):
+                    decided.append((seq, Decision(agent.key, "wait", "its previous run is still going")))
+                    continue
+                cand = Candidate(agent, settings, seq, "followup", "", followup=followup)
+            elif agent.flag("triggerAssigned"):
                 # Items handed to it fire it at once; its schedule, if it has one, still runs on its own.
                 found = item_candidate(config, state, agent, settings, seq, now, dry_run)
                 busy = any(r["project"] == project and r["agent"] == agent.name for r in state.get("running", []))
@@ -3084,7 +3784,10 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
             if choice is None:
                 decided.append((cand.seq, Decision(cand.agent.key, "wait", picked)))
                 continue
-            decided.append((cand.seq, launch(cand, choice, picked)))
+            decision = launch(cand, choice, picked)
+            decided.append((cand.seq, decision))
+            if decision.action != "fire":
+                continue
             held[project] += 1
             capacity -= 1
             fired_at[project] = now.isoformat(timespec="seconds")

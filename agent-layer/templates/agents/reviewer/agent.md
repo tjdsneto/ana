@@ -35,7 +35,7 @@ Replace each line with how $project does it, then delete this sentence.
 A temporary blocker is one that clears on its own: a refused claim (the main checkout, or a dev-env slot, busy), a dirty or wrong-branch checkout you will not fix, or a missing worktree you will not recreate. An incomplete `dependsOn` is not one: the autopilot holds the item until it passes review. When you stop on one, defer the item rather than handing it over or leaving it in progress: a deferral is not a hand-over, and the daemon will not start you again before the time you set.
 
 - Read `dispatchAttempts` (default 0); the cap is this agent's `retries` or 3.
-- Under the cap: `ana issue defer <id> --minutes <n> --reason "<short>"` with minutes `15`, `30`, then `60` by attempt. If a human must act (a dirty tree only Tiago can fix), also `agt inbox ask --script autopilot`, but leave the item as it is.
-- At the cap: `agt inbox ask --script autopilot`, then `ana issue hand-over <id> --to human --inbox <entry>` (his answer makes it `ready` for you again).
+- Under the cap: `ana issue defer <id> --minutes <n> --reason "<short>"` with minutes `15`, `30`, then `60` by attempt. If a human must act (a dirty tree only Tiago can fix), also `agt inbox ask --script autopilot --agent reviewer --item <id>`, but leave the item as it is.
+- At the cap: `agt inbox ask --script autopilot --agent reviewer --item <id>`, then `ana issue hand-over <id> --to human --inbox <entry>` (his answer makes it `ready` for you again).
 
 Your run report is the verdict and the top three findings, in Tiago's terms: what it costs him, not the mechanism.

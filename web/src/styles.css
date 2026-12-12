@@ -838,6 +838,23 @@ select:hover {
 	margin: 0;
 }
 
+.issue-activity {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+	gap: 16px;
+}
+.issue-activity > * {
+	min-width: 0;
+	margin: 0;
+}
+.issue-activity .list {
+	max-height: 15rem;
+	overflow: auto;
+}
+.issue-activity .row-sub {
+	overflow-wrap: anywhere;
+}
+
 .issue-controls {
 	display: flex;
 	flex-direction: column;
