@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -2669,7 +2670,8 @@ def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path, it
 
 def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: str, dry_run: bool,
              items: list[str] | None = None, choice: tuple[str, str | None] | None = None,
-             role: str | None = None, meta_extra: dict | None = None, goal: str | None = None) -> dict:
+             role: str | None = None, meta_extra: dict | None = None, goal: str | None = None,
+             on_spawn: Callable[[], None] | None = None) -> dict:
     if items and goal:
         raise AutopilotError("cannot set both items and goal on one run")
     engine, model = choice if choice is not None else (agent.meta.get("engine", "claude"), agent.meta.get("model"))
@@ -2730,10 +2732,12 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
         cwd=agent.root, env=guard_env(agent, session_id, run_dir, items, goal=goal), start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
+    if on_spawn is not None:
+        on_spawn()
     run["pid"] = proc.pid
+    state.setdefault("running", []).append(run)
     meta["pid"] = proc.pid
     save_json(run_dir / "meta.json", meta)
-    state.setdefault("running", []).append(run)
     if persist_state is not None:
         persist_state(state)
     log_event(config, {
@@ -2900,25 +2904,49 @@ def fire_followup(config: dict, state: dict, agent: Agent, followup: InboxFollow
     if dry_run:
         return Decision(agent.key, "fire", trigger)
 
-    # Reserve the sequence before launching, so concurrent ticks or a daemon restart cannot replay it.
+    issues = agent.root / ".ana" / "issues"
+    previous_sequence = None
+    spawned = False
+
+    # Keep the reservation through launch, even if bookkeeping after process creation fails.
     def reserve(meta: dict) -> None:
+        nonlocal previous_sequence
         if (meta.get("state") != "ready" or meta.get("assignee") != ana_items.HUMAN
                 or meta.get("inbox") != followup.entry or followup_sequence(meta) >= followup.seq):
             raise ana_items.ItemError("the item no longer waits for this follow-up")
+        previous_sequence = meta.get("inboxFollowup")
         meta["inboxFollowup"] = str(followup.seq)
+
+    def release(meta: dict) -> None:
+        if (meta.get("state") != "ready" or meta.get("assignee") != ana_items.HUMAN
+                or meta.get("inbox") != followup.entry or followup_sequence(meta) != followup.seq):
+            raise ana_items.ItemError("the follow-up reservation changed")
+        meta["inboxFollowup"] = previous_sequence
+
+    def mark_spawned() -> None:
+        nonlocal spawned
+        spawned = True
 
     event = {"project": agent.project, "agent": agent.name, "item": followup.item,
              "inbox": followup.entry, "seq": followup.seq}
     try:
-        ana_items.update(agent.root / ".ana" / "issues", followup.item, reserve)
+        ana_items.update(issues, followup.item, reserve)
     except (OSError, ana_items.ItemError) as err:
         return Decision(agent.key, "wait", str(err))
 
     try:
-        dispatch(config, state, agent, now, trigger, False, choice=choice, goal=followup.goal())
+        dispatch(config, state, agent, now, trigger, False, choice=choice, goal=followup.goal(),
+                 on_spawn=mark_spawned)
     except (OSError, AutopilotError) as err:
-        log_event(config, {**event, "event": "item.followup", "error": str(err)})
-        return Decision(agent.key, "skip", f"inbox follow-up launch failed: {err}")
+        error = str(err)
+        if not spawned:
+            try:
+                ana_items.update(issues, followup.item, release)
+            except (OSError, ana_items.ItemError) as release_err:
+                error += f"; could not release follow-up reservation: {release_err}"
+        phase = "bookkeeping" if spawned else "launch"
+        log_event(config, {**event, "event": "item.followup", "error": error})
+        return Decision(agent.key, "fire" if spawned else "skip", f"inbox follow-up {phase} failed: {error}")
     log_event(config, {**event, "event": "item.followup"})
     return Decision(agent.key, "fire", trigger)
 

@@ -10,6 +10,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -2235,6 +2236,60 @@ def test_inbox_followup_dispatch() -> None:
                   f"answer should start a normal item run: {dispatch.call_args_list}")
             meta = core.ana_items.read(path)
             check(meta.get("answered") == "ib-7" and "inboxFollowup" not in meta, f"answer route failed: {meta}")
+
+
+def test_inbox_followup_launch_failure() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"reviewer": {"triggerAssigned": "true"}})
+        path = root / ".ana" / "issues" / "0001-question.md"
+        path.write_text(core.ana_items.dump({
+            "id": "0001", "title": "Question", "state": "ready", "assignee": "human",
+            "handedBy": "reviewer", "inbox": "ib-7", "inboxFollowup": "41",
+        }, "\n"))
+        entry = {"id": "ib-7", "state": "open", "answer": None,
+                 "thread": [{"type": "followup", "seq": 42, "text": "Please explain."}]}
+        config["inbox"] = [sys.executable, "-c", f"print({json.dumps(entry)!r})"]
+        now = at(-1, "20:00")
+        real_popen = subprocess.Popen
+        attempts = []
+
+        def popen(cmd, *args, **kwargs):
+            if cmd[0] != "/bin/sh":
+                return real_popen(cmd, *args, **kwargs)
+            attempts.append(cmd)
+            if len(attempts) == 1:
+                raise OSError("simulated process creation failure")
+            (Path(cmd[3]) / "exit_code").write_text("0\n")
+            return SimpleNamespace(pid=12345)
+
+        with patch.object(subprocess, "Popen", side_effect=popen):
+            first = core.tick(config, core.empty_state(), registry, now)
+            check(actions(first).get("proj/reviewer") == "skip" and len(attempts) == 1,
+                  f"expected the simulated launch failure: {first}")
+            check(core.ana_items.read(path)["inboxFollowup"] == "41",
+                  "failed process creation consumed the follow-up")
+
+            state = core.empty_state()
+            second = core.tick(config, state, registry, now + timedelta(minutes=1))
+            check(actions(second).get("proj/reviewer") == "fire" and len(state["running"]) == 1,
+                  f"the next tick did not start the run: {second}")
+            check(core.ana_items.read(path)["inboxFollowup"] == "42", "retry did not record the sequence")
+            core.tick(config, core.empty_state(), registry, now + timedelta(minutes=2))
+            check(len(attempts) == 2, f"expected one failure and one successful launch, got {len(attempts)} attempts")
+
+            entry["thread"].append({"type": "followup", "seq": 43, "text": "One more question."})
+            config["inbox"] = [sys.executable, "-c", f"print({json.dumps(entry)!r})"]
+            state = core.empty_state()
+            with patch.object(core, "persist_state", side_effect=OSError("simulated state write failure")):
+                third = core.tick(config, state, registry, now + timedelta(minutes=3))
+            check(actions(third).get("proj/reviewer") == "fire" and len(state["running"]) == 1
+                  and any("bookkeeping failed: simulated state write failure" in decision.reason for decision in third),
+                  f"expected a bookkeeping failure after process creation: {third}")
+            check(core.ana_items.read(path)["inboxFollowup"] == "43",
+                  "bookkeeping failure released the reservation after process creation")
+            core.tick(config, core.empty_state(), registry, now + timedelta(minutes=4))
+            check(len(attempts) == 3, "the follow-up launched again after a bookkeeping failure")
 
 
 def test_answer_returns_item_to_asker() -> None:
@@ -4806,6 +4861,7 @@ def main() -> None:
     test_reap_posts_to_inbox()
     test_assignment_and_hand_over()
     test_inbox_followup_dispatch()
+    test_inbox_followup_launch_failure()
     test_answer_returns_item_to_asker()
     test_agent_templates()
     test_agent_drift()
