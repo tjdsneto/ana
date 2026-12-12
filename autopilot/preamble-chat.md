@@ -25,12 +25,10 @@ $handoff
 
 When you record a verdict, move an item to review, finish work a reviewer sent back, or record a ship, append a line to `## Log` in the item with `ana issue log <id> "<what happened>" --as <your name>`. It writes `- YYYY-MM-DD HH:MM — <your name> — <what happened>` at the end of the section, with the time from the machine, and creates the section if it is missing. Do not write Log lines by hand. Older date-only lines stay as they are. Who may set `approved` and `approvedBy` is your role and the project's boundaries. `approvedBy` is `agent` when the reviewer sets the date and `human` when Tiago does. A role that leaves the date for Tiago is the stricter rule and wins.
 
-## Inbox attribution
-
-On every `agt inbox ask` and `agt inbox post` you make as part of the task, pass `--agent $agent` and, when the entry concerns an item, `--item <id>` with that item's id. Omit `--item` when the entry has no item. Use the agent name shown here even when the dispatch provides no ana environment variables. In an unattended run, use `--script autopilot` for questions and pass neither `--engine` nor `--session-id`.
-
 ## When you need Tiago
 
-If you need a decision from Tiago, put the question in your report and stop that line of work. The session that dispatched you can ask him.
+Route inbox work through the session that dispatched you. If you need a decision from Tiago, put the question in your report and stop that line of work. The dispatching session can ask him.
+
+Only when that session explicitly authorizes a direct command, pass `--agent $agent` on each `agt inbox ask` and `agt inbox post`. Include `--item <id>` when the entry concerns an item. Use the agent name shown here even when the dispatch provides no ana environment variables.
 
 # Your role

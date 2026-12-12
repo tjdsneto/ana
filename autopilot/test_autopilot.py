@@ -2623,6 +2623,9 @@ def test_subagents() -> None:
         check("--agent project-manager" in body and "--item <id>" in body
               and "agt inbox ask" in body and "agt inbox post" in body,
               "synced subagent lacks inbox attribution")
+        check("Route inbox work through the session that dispatched you" in body
+              and "Only when that session explicitly authorizes a direct command" in body,
+              "synced subagent allows direct inbox use without dispatching-session authorization")
         check(core.boundaries_in_instructions(root), "sync did not write the boundaries into the rules file")
         check("$" not in body and "inbox" not in body.split("# Your role")[1], "unfilled placeholder, or the chat preamble leaked into the role")
         codex = (root / ".codex" / "agents" / "project-manager.toml").read_text()
