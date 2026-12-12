@@ -18,6 +18,7 @@ HOOKS_JSON = ROOT / "plugins" / "claude" / "hooks" / "hooks.json"
 _loader = SourceFileLoader("agent_guard", str(GUARD_PATH))
 _spec = importlib.util.spec_from_loader(_loader.name, _loader)
 guard = importlib.util.module_from_spec(_spec)
+sys.path.insert(0, str(GUARD_PATH.parent))
 _loader.exec_module(guard)
 
 FAILURES: list[str] = []
@@ -212,6 +213,38 @@ def test_subagents(root: Path) -> None:
     check(decision(root, "Edit", {"file_path": craft}, opted) == "allow", "opted-in agent not allowed its craft skill")
 
 
+def test_linked_worktrees(root: Path) -> None:
+    checkout = root / "repo"
+    sibling = root.with_name(root.name + "-wt") / "linked"
+    nested = root / "checkouts" / "nested"
+    unrelated = sibling.with_name("unrelated")
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    subprocess.run(["git", "-C", str(checkout), "-c", "user.name=Fixture", "-c",
+                    "user.email=fixture@example.com", "commit", "-qm", "initial",
+                    "--allow-empty", "--no-gpg-sign", "--no-verify"], check=True)
+    for worktree in (sibling, nested):
+        subprocess.run(["git", "-C", str(checkout), "worktree", "add", "-q", "--detach",
+                        str(worktree)], check=True)
+    subprocess.run(["git", "init", "-q", str(unrelated)], check=True)
+    agent = {"ANA_AGENT": "worker", "ANA_EDIT_CLAUDE_FOLDERS": "1"}
+    for base in (sibling, nested, root / "repo-wt" / "legacy"):
+        for tail in (".claude/skills/peer/SKILL.md", ".claude/agents/peer.md"):
+            path = os.path.relpath(base / tail, root)
+            check(decision(root, "Edit", {"file_path": path}, agent) == "deny",
+                  f"worktree Edit not denied: {path}")
+            check(decision(root, "Bash", {"command": f"echo x >>{path}"}, agent) == "deny",
+                  f"worktree Bash write not denied: {path}")
+    for path, expected in (
+        (os.path.relpath(unrelated / ".claude/skills/peer/SKILL.md", root), None),
+        (os.path.relpath(unrelated / ".claude/agents/peer.md", root), None),
+        ("repo/craft/.claude/skills/edit/SKILL.md", "allow"),
+    ):
+        check(decision(root, "Edit", {"file_path": path}, agent) == expected,
+              f"unexpected Edit verdict for {path}")
+        check(decision(root, "Bash", {"command": f"echo x >> {path}"}, agent) is None,
+              f"unexpected Bash denial for {path}")
+
+
 def test_hook_output(root: Path) -> None:
     """The script end to end: PreToolUse answers with a permissionDecision, PermissionRequest with a decision."""
     env = {**os.environ, "ANA_AGENT": "worker", "ANA_EDIT_CLAUDE_FOLDERS": "1", "CLAUDE_PROJECT_DIR": str(root)}
@@ -272,6 +305,7 @@ def main() -> int:
         test_bash(root)
         test_subagents(root)
         test_hook_output(root)
+        test_linked_worktrees(root)
     test_registered()
     for msg in FAILURES:
         print(f"FAIL: {msg}")

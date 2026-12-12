@@ -1660,6 +1660,30 @@ def test_codex_engine() -> None:
               f"codex subagent model missing or after the instructions: {codex[:240]}")
 
 
+def test_guard_rules_cover_linked_worktrees() -> None:
+    for wrapped in (False, True):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t).resolve()
+            root, registry, _ = make_world(tmp, {"worker": {}})
+            checkout = root / "repo" if wrapped else root
+            sibling = root.with_name(root.name + "-wt") / "linked"
+            nested = root / "checkouts" / "nested"
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            subprocess.run(["git", "-C", str(checkout), "-c", "user.name=Fixture", "-c",
+                            "user.email=fixture@example.com", "commit", "-qm", "initial",
+                            "--allow-empty", "--no-gpg-sign", "--no-verify"], check=True)
+            for worktree in (sibling, nested):
+                subprocess.run(["git", "-C", str(checkout), "worktree", "add", "-q", "--detach",
+                                str(worktree)], check=True)
+            rules = core.guard_rules(core.find_agent(registry, "proj", "worker"))
+            for base in (sibling, nested, root, root / "repo", root / "repo-wt" / "*"):
+                for tool in ("Edit", "Write", "MultiEdit"):
+                    for tail in (".claude/skills/**", ".claude/agents/**", "agent-layer/skills/**"):
+                        expected = f"{tool}(/{base}/{tail})"
+                        check(expected in rules, f"missing worktree guard: {expected}")
+            check(not any("/craft/" in rule for rule in rules), "the nested craft package was protected")
+
+
 def test_claude_ignores_allowed_tools_frontmatter() -> None:
     """An older agent file may still list allowedTools; Claude-family argv must not pass --allowedTools."""
     with tempfile.TemporaryDirectory() as t:
@@ -4644,6 +4668,7 @@ def test_validate_on_tick() -> None:
 
 
 def main() -> None:
+    test_guard_rules_cover_linked_worktrees()
     test_cron()
     test_trigger_schedule_aliases_load()
     test_intensity()
