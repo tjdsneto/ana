@@ -34,6 +34,7 @@ import os
 import re
 import shlex
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 from ana_worktrees import LEGACY_WORKTREES, project_checkouts
@@ -340,15 +341,29 @@ def runs_autopilot_agent(command: str) -> bool:
     return False
 
 
+def _engine_paths(command: str) -> Iterator[str]:
+    """Keep complete shell path arguments, including quoted redirection targets."""
+    try:
+        tokens = _tokens(command)
+    except ValueError:
+        tokens = []
+    for word, is_operator in tokens:
+        if not is_operator and ENGINE_MENTION.search(word):
+            yield word
+    # Also recognize mentions inside script arguments and other command text.
+    for match in ENGINE_MENTION.finditer(command):
+        yield match.group(1)
+
+
 def bash_touches_protected(command: str, cwd: str, root: str) -> bool:
     sensitive = runs_autopilot_agent(command)
     sensitive = sensitive or any(_sensitive_agents_mention(m.group(0)) for m in AGENTS_MENTION.finditer(command))
-    for m in ENGINE_MENTION.finditer(command):
-        path = m.group(1)
+    for path in _engine_paths(command):
         target = os.path.realpath(os.path.join(cwd, os.path.expanduser(path)))
         if ("/.ana/agents/" in target.lower() + "/" or generated_subagent(target)
                 or parent_engine_agent_or_skill(path, cwd, root)):
             sensitive = True
+            break
     for m in ANA_SKILL_MENTION.finditer(command):
         if ana_skill_source(m.group(1), cwd):
             sensitive = True

@@ -215,9 +215,9 @@ def test_subagents(root: Path) -> None:
 
 def test_linked_worktrees(root: Path) -> None:
     checkout = root / "repo"
-    sibling = root.with_name(root.name + "-wt") / "linked"
+    sibling = root.with_name(root.name + "-wt") / "linked checkout"
     nested = root / "checkouts" / "nested"
-    unrelated = sibling.with_name("unrelated")
+    unrelated = sibling.with_name("unrelated checkout")
     subprocess.run(["git", "init", "-q", str(checkout)], check=True)
     subprocess.run(["git", "-C", str(checkout), "-c", "user.name=Fixture", "-c",
                     "user.email=fixture@example.com", "commit", "-qm", "initial",
@@ -232,8 +232,12 @@ def test_linked_worktrees(root: Path) -> None:
             path = os.path.relpath(base / tail, root)
             check(decision(root, "Edit", {"file_path": path}, agent) == "deny",
                   f"worktree Edit not denied: {path}")
-            check(decision(root, "Bash", {"command": f"echo x >>{path}"}, agent) == "deny",
-                  f"worktree Bash write not denied: {path}")
+            for target in (f"'{path}'", f'"{base / tail}"'):
+                check(decision(root, "Bash", {"command": f"echo x >>{target}"}, agent) == "deny",
+                      f"worktree Bash write not denied: {target}")
+            if " " not in path:
+                check(decision(root, "Bash", {"command": f"echo x >>{path}"}, agent) == "deny",
+                      f"unquoted worktree Bash write not denied: {path}")
     for path, expected in (
         (os.path.relpath(unrelated / ".claude/skills/peer/SKILL.md", root), None),
         (os.path.relpath(unrelated / ".claude/agents/peer.md", root), None),
@@ -241,7 +245,7 @@ def test_linked_worktrees(root: Path) -> None:
     ):
         check(decision(root, "Edit", {"file_path": path}, agent) == expected,
               f"unexpected Edit verdict for {path}")
-        check(decision(root, "Bash", {"command": f"echo x >> {path}"}, agent) is None,
+        check(decision(root, "Bash", {"command": f"echo x >> '{path}'"}, agent) is None,
               f"unexpected Bash denial for {path}")
 
 
