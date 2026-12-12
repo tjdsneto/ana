@@ -2175,6 +2175,68 @@ else:
               f"finished splits not closed: {sorted(p.name for p in issues.rglob('*.md'))}")
 
 
+def test_inbox_followup_dispatch() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {
+            "worker": {"triggerAssigned": "true"},
+            "reviewer": {"triggerAssigned": "true"},
+        })
+        path = root / ".ana" / "issues" / "0001-question.md"
+        path.write_text(core.ana_items.dump({
+            "id": "0001", "title": "Question", "state": "ready", "assignee": "human",
+            "handedBy": "worker", "inbox": "ib-7",
+        }, "\n"))
+        response = tmp / "entry.json"
+        config["inbox"] = [sys.executable, "-c", f"print(open({str(response)!r}).read())"]
+        entry = {"id": "ib-7", "state": "open", "asker": {"agent": "reviewer"}, "answer": None,
+                 "thread": [{"type": "followup", "seq": 42, "text": "Please explain the second option."}]}
+        response.write_text(json.dumps(entry))
+        state = core.empty_state()
+
+        def tick(*, dry_run=False):
+            return core.tick(config, state, registry, at(-1, "20:00"), dry_run=dry_run)
+
+        with patch.object(core, "dispatch") as dispatch:
+            check(actions(tick(dry_run=True)).get("proj/reviewer") == "fire", "dry run did not see the follow-up")
+            with patch.object(core, "max_agents", return_value=0):
+                check(actions(tick()).get("proj/reviewer") == "wait", "follow-up bypassed the slot limit")
+            check(not dispatch.called and "inboxFollowup" not in core.ana_items.read(path),
+                  "dry run or a full scheduler consumed the follow-up")
+            tick()
+            check(dispatch.call_count == 1, f"expected one follow-up launch: {dispatch.call_args_list}")
+            agent = dispatch.call_args.args[2]
+            goal = dispatch.call_args.kwargs["goal"]
+            check(agent.name == "reviewer" and "Please explain the second option." in goal, f"wrong launch: {agent.name}, {goal}")
+            prompt = core.run_context(agent, tmp / "run", goal=goal)
+            for expected in ("0001", "agt inbox update ib-7", "agt inbox reply ib-7", "keep the item waiting"):
+                check(expected in prompt, f"follow-up preamble missing {expected!r}: {prompt}")
+            meta = core.ana_items.read(path)
+            check((meta["assignee"], meta["inbox"], meta["inboxFollowup"]) == ("human", "ib-7", "42"),
+                  f"follow-up changed the hand-over or missed its sequence: {meta}")
+            state = core.empty_state()
+            tick()
+            check(dispatch.call_count == 1, f"follow-up ran twice: {dispatch.call_args_list}")
+
+            entry["asker"] = {}
+            entry["thread"] += [{"type": "reply", "seq": 43, "text": "Agent reply"},
+                                {"type": "followup", "seq": 44, "text": "Second request"}]
+            response.write_text(json.dumps(entry))
+            tick()
+            check(dispatch.call_count == 2 and dispatch.call_args.args[2].name == "worker",
+                  f"did not fall back to handedBy: {dispatch.call_args_list}")
+
+            entry["thread"].append({"type": "followup", "seq": 45, "text": "Superseded by answer"})
+            entry["answer"] = {"value": "continue"}
+            entry["state"] = "answered"
+            response.write_text(json.dumps(entry))
+            tick()
+            check(dispatch.call_count == 3 and dispatch.call_args.kwargs.get("items") == ["0001"],
+                  f"answer should start a normal item run: {dispatch.call_args_list}")
+            meta = core.ana_items.read(path)
+            check(meta.get("answered") == "ib-7" and "inboxFollowup" not in meta, f"answer route failed: {meta}")
+
+
 def test_answer_returns_item_to_asker() -> None:
     """A shipper that asked Tiago gets the item back ready when he answers; no state to resume."""
     with tempfile.TemporaryDirectory() as t:
@@ -4743,6 +4805,7 @@ def main() -> None:
     test_live_check_guards()
     test_reap_posts_to_inbox()
     test_assignment_and_hand_over()
+    test_inbox_followup_dispatch()
     test_answer_returns_item_to_asker()
     test_agent_templates()
     test_agent_drift()

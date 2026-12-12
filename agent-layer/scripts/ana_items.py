@@ -1048,6 +1048,7 @@ def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | Non
             meta.update(
                 assignee=target, handedBy=by, handoffs=str(handoffs(meta) + 1),
                 state="ready", takenBy=None, answered=None, inbox=inbox,
+                inboxFollowup=meta.get("inboxFollowup") if meta.get("inbox") == inbox else None,
                 resumeState=None, dispatchAfter=None,
             )
         else:

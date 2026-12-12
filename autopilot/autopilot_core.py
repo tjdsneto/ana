@@ -700,16 +700,58 @@ def post_entry(config: dict, root: Path, entry: dict, verb: str = "post") -> str
         return f"error: unexpected output: {out.stdout.strip()[:300]}"
 
 
-def inbox_answer(config: dict, entry_id: str) -> dict | None:
-    """The answer to an inbox question, or None while it is open or the inbox cannot be read."""
+def inbox_entry(config: dict, entry_id: str) -> dict:
+    """Read the question and its thread in one request."""
     import subprocess
 
     try:
         out = subprocess.run([*config["inbox"], "get", entry_id], capture_output=True, text=True, timeout=30)
-        answer = json.loads(out.stdout).get("answer") if out.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, AttributeError):
+        entry = json.loads(out.stdout) if out.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return {}
+    return entry if isinstance(entry, dict) else {}
+
+
+@dataclass(frozen=True)
+class InboxFollowup:
+    item: str
+    entry: str
+    seq: int
+    text: str
+
+    def goal(self) -> str:
+        return (
+            f"Respond to Tiago's inbox follow-up on item {self.item}, question {self.entry}. "
+            "Read the item and the current inbox entry for context. If the entry is already answered or closed, "
+            "report that and stop. If Tiago asked for more information "
+            f"or a simpler version, revise that entry using `agt inbox update {self.entry}` with JSON on stdin. "
+            f"Otherwise respond with `agt inbox reply {self.entry} --text TEXT`. "
+            "Do not open a second question. Work only on this response and keep the item waiting on "
+            f"the same inbox entry.\n\nTiago's follow-up:\n{self.text}"
+        )
+
+
+def followup_sequence(item: dict) -> int:
+    try:
+        return int(item.get("inboxFollowup", "0"))
+    except ValueError:
+        return 0
+
+
+def pending_followup(item: dict, entry: dict) -> InboxFollowup | None:
+    thread = entry.get("thread")
+    if entry.get("state") != "open" or not isinstance(thread, list):
         return None
-    return answer if isinstance(answer, dict) and answer.get("value") not in (None, "") else None
+    seen = followup_sequence(item)
+    messages = (
+        event for event in thread if isinstance(event, dict) and event.get("type") == "followup"
+        and type(event.get("seq")) is int and event["seq"] > seen
+        and isinstance(event.get("text"), str) and event["text"].strip()
+    )
+    event = min(messages, key=lambda event: event["seq"], default=None)
+    if event is None:
+        return None
+    return InboxFollowup(item["id"], item["inbox"], event["seq"], event["text"])
 
 
 # ---------- routing items between agents and Tiago ----------
@@ -808,15 +850,18 @@ def settle_items(config: dict, run: dict, meta: dict) -> None:
         })
 
 
-def route_items(config: dict, project: str, root: Path, state: dict | None = None) -> None:
+def route_items(config: dict, project: str, root: Path, state: dict | None = None,
+                *, dry_run: bool = False) -> dict[str, InboxFollowup]:
     """Between runs: an item handed over `handoffLimit` times (default 3) goes to Tiago with a question, an
     item waiting on his answer goes back to whoever asked him once he has answered, and a split item whose
-    parts are all done is closed."""
+    parts are all done is closed. Return the next unanswered follow-up for each asking agent."""
+    followups: dict[str, InboxFollowup] = {}
     limit = int(config.get("handoffLimit", 3))
     for path, item in _open_items(root):
         who = item.get("assignee")
         event = {"project": project, "item": item["id"]}
-        if item["state"] == "ready" and who and who != ana_items.HUMAN and ana_items.handoffs(item) >= limit:
+        if (not dry_run and item["state"] == "ready" and who and who != ana_items.HUMAN
+                and ana_items.handoffs(item) >= limit):
             asked = None
             if config.get("inbox"):
                 asked = post_entry(config, root, {
@@ -830,16 +875,30 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
             asked = asked if asked and not asked.startswith("error:") else None
 
             def to_human(m: dict, who=who, asked=asked) -> None:
-                m.update(state="ready", assignee=ana_items.HUMAN, handedBy=who, inbox=asked, takenBy=None)
+                m.update(state="ready", assignee=ana_items.HUMAN, handedBy=who, inbox=asked, takenBy=None,
+                         inboxFollowup=None)
             _item_change(config, root, item["id"], to_human, {**event, "event": "item.limit", "inbox": asked})
         elif (item["state"] == "ready" and who == ana_items.HUMAN and item.get("inbox")
               and config.get("inbox")):
-            if inbox_answer(config, item["inbox"]) is None:
+            entry = inbox_entry(config, item["inbox"])
+            answer = entry.get("answer")
+            if not isinstance(answer, dict) or answer.get("value") in (None, ""):
+                followup = pending_followup(item, entry)
+                identity = entry.get("asker")
+                agent_name = (identity.get("agent") if isinstance(identity, dict) else None) or item.get("handedBy")
+                if followup and isinstance(agent_name, str):
+                    previous = followups.get(agent_name)
+                    if previous is None or followup.seq < previous.seq:
+                        followups[agent_name] = followup
                 continue
 
+            if dry_run:
+                continue
             asker = item.get("handedBy")
 
             def back(m: dict) -> None:
+                if m.get("state") != "ready" or m.get("assignee") != ana_items.HUMAN or m.get("inbox") != item["inbox"]:
+                    raise ana_items.ItemError("the item no longer waits on this question")
                 # handedBy is cleared: the item is the asker's own again, not one handed to it to hand back.
                 # It is always ready again: a review is `ready` for the reviewer, so nothing else to resume.
                 m.update(
@@ -849,6 +908,7 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
                     handoffs="0",
                     answered=m["inbox"],
                     inbox=None,
+                    inboxFollowup=None,
                 )
                 for key in ("resumeState", "dispatchAfter", "dispatchDeferReason", "dispatchAttempts"):
                     m.pop(key, None)
@@ -861,6 +921,8 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
                     seen = state.setdefault("lastItems", {})
                     if asker:
                         seen.pop(f"{project}/{asker}", None)
+    if dry_run:
+        return followups
     # A split item is finished when all its parts are; a closed split can finish its own parent in turn.
     issues = root / ".ana" / "issues"
     for _ in range(10):
@@ -876,6 +938,7 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
             break
         if not finished:
             break
+    return followups
 
 
 def run_outcome(meta: dict, exit_code: str | None, has_report: bool) -> str:
@@ -2193,7 +2256,7 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, eng
         extra += (f"\n## This run\n\nYou were started for {'item' if len(items) == 1 else 'items'} {', '.join(items)}, "
                   "waiting for you now. Your prompt says how to choose among them.\n")
     elif goal:
-        extra += (f"\n## This run\n\nYour sole focus for this run is this goal from Tiago (not an item in `.ana/issues/`):\n\n"
+        extra += (f"\n## This run\n\nYour sole focus for this run is this goal from Tiago:\n\n"
                   f"{goal}\n\nWork only on this goal; do not take or modify ready items.\n")
     if agent.name == "shipper":
         extra += (
@@ -2822,12 +2885,42 @@ class Candidate:
     agent: Agent
     settings: dict
     seq: int
-    kind: str  # item | schedule
+    kind: str  # item | schedule | followup
     reason: str
     waiting: list[Path] = field(default_factory=list)
     fingerprint: str = ""
     unchanged: bool = False
     due: datetime | None = None
+    followup: InboxFollowup | None = None
+
+
+def fire_followup(config: dict, state: dict, agent: Agent, followup: InboxFollowup,
+                  choice: tuple[str, str | None], picked: str, now: datetime, dry_run: bool) -> Decision:
+    trigger = f"inbox follow-up on item {followup.item}; {picked}"
+    if dry_run:
+        return Decision(agent.key, "fire", trigger)
+
+    # Reserve the sequence before launching, so concurrent ticks or a daemon restart cannot replay it.
+    def reserve(meta: dict) -> None:
+        if (meta.get("state") != "ready" or meta.get("assignee") != ana_items.HUMAN
+                or meta.get("inbox") != followup.entry or followup_sequence(meta) >= followup.seq):
+            raise ana_items.ItemError("the item no longer waits for this follow-up")
+        meta["inboxFollowup"] = str(followup.seq)
+
+    event = {"project": agent.project, "agent": agent.name, "item": followup.item,
+             "inbox": followup.entry, "seq": followup.seq}
+    try:
+        ana_items.update(agent.root / ".ana" / "issues", followup.item, reserve)
+    except (OSError, ana_items.ItemError) as err:
+        return Decision(agent.key, "wait", str(err))
+
+    try:
+        dispatch(config, state, agent, now, trigger, False, choice=choice, goal=followup.goal())
+    except (OSError, AutopilotError) as err:
+        log_event(config, {**event, "event": "item.followup", "error": str(err)})
+        return Decision(agent.key, "skip", f"inbox follow-up launch failed: {err}")
+    log_event(config, {**event, "event": "item.followup"})
+    return Decision(agent.key, "fire", trigger)
 
 
 def project_caps(settings: dict) -> tuple[int, int]:
@@ -2875,6 +2968,8 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
         if cand.kind == "item":
             return fire_item(config, state, cand, choice, picked, now, dry_run)
         agent = cand.agent
+        if cand.followup is not None:
+            return fire_followup(config, state, agent, cand.followup, choice, picked, now, dry_run)
         trigger = f"schedule {agent.cron.expr} due {cand.due:%Y-%m-%d %H:%M}; {picked}"
         dispatch(config, state, agent, now, trigger, dry_run, choice=choice)
         if not dry_run:
@@ -2884,11 +2979,12 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
     for project, root in registry_projects(registry):
         settings = project_settings(root)
         enabled = bool(settings.get("enabled"))
+        followups = {}
         if enabled:
             order.append(project)
             if not dry_run:
                 report_unreadable_items(config, project, root, state)
-                route_items(config, project, root, state)
+            followups = route_items(config, project, root, state, dry_run=dry_run)
         for agent in load_agents(project, root):
             active = enabled and not agent.problems and agent.meta.get("enabled", "true").lower() != "false"
             if agent.cron is not None and not dry_run:
@@ -2906,7 +3002,13 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
                 continue
             cand: Candidate | None = None
             assigned = None
-            if agent.flag("triggerAssigned"):
+            followup = followups.get(agent.name)
+            if followup:
+                if any(r["project"] == project and r["agent"] == agent.name for r in state.get("running", [])):
+                    decided.append((seq, Decision(agent.key, "wait", "its previous run is still going")))
+                    continue
+                cand = Candidate(agent, settings, seq, "followup", "", followup=followup)
+            elif agent.flag("triggerAssigned"):
                 # Items handed to it fire it at once; its schedule, if it has one, still runs on its own.
                 found = item_candidate(config, state, agent, settings, seq, now, dry_run)
                 busy = any(r["project"] == project and r["agent"] == agent.name for r in state.get("running", []))
@@ -2957,7 +3059,10 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
             if choice is None:
                 decided.append((cand.seq, Decision(cand.agent.key, "wait", picked)))
                 continue
-            decided.append((cand.seq, launch(cand, choice, picked)))
+            decision = launch(cand, choice, picked)
+            decided.append((cand.seq, decision))
+            if decision.action != "fire":
+                continue
             held[project] += 1
             capacity -= 1
             fired_at[project] = now.isoformat(timespec="seconds")
