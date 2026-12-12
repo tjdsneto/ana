@@ -32,7 +32,7 @@ Required shape (use these headings; omit a subsection only when it truly does no
 - **Decisions** — meaningful choices and why
 - **Tests** — commands actually run and their results
 - **Limitations** — gaps, skips, anything awaiting review, shipping, install, or restart
-- **Evidence** — screenshots, video, sound, or embeds via the inbox artifact store (`agt inbox post --agent worker --item <id> --attach` / `--embed`, or the same flags on `ana issue report-post`); captions say what each shows. For a visual diff, follow the screenshot requirement above. Say when other evidence was skipped or unavailable.
+- **Evidence** — screenshots, video, sound, or embeds via the inbox artifact store (`agt inbox post --agent worker --item <id> --attach` / `--embed`, or `ana issue report-post` with `--attach` / `--embed`); captions say what each shows. For a visual diff, follow the screenshot requirement above. Say when other evidence was skipped or unavailable.
 - **Done criteria** — each criterion and how you checked it
 - Branch, commits, and (when `reviewMode` is `pull-request`) the pull request URL and tested revision
 
