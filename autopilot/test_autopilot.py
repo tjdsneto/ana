@@ -1802,6 +1802,167 @@ def test_dev_env_claims() -> None:
         check(held(run_dir) == [], "a claim is still held after reap")
 
 
+FAKE_DEV_ENV = r'''
+import json, os, sys
+store = os.environ["FAKE_DEV_ENV_STORE"]
+data = json.load(open(store))
+args = sys.argv[1:]
+open(store + ".log", "a").write(json.dumps(args) + "\n")
+def opt(name):
+    return args[args.index(name) + 1] if name in args else None
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+def free(x):
+    x.update(status="free", holder=None, task=None, pid=None)
+    # dev-env reserves a freed dir for its queue head and dials it; the head claims at once.
+    if x["queue"]:
+        head = x["queue"].pop(0)
+        x.update(status="claimed", holder=head["who"], task=head["task"], pid=head["pid"])
+cmd = args[0]
+x = next((d for d in data if d["dir"] == (args[1] if len(args) > 1 else None)), None)
+code = 0
+if cmd == "status":
+    print(json.dumps(data))
+elif cmd == "claim":
+    if x["status"] == "claimed" and "--force" not in args:
+        code = 2
+    else:
+        x.update(status="claimed", holder=opt("--who"), task=opt("--task"), pid=int(opt("--pid")) if opt("--pid") else None)
+elif cmd == "release":
+    free(x)
+elif cmd == "reap":
+    for d in data:
+        if d["status"] == "claimed" and not alive(d["pid"]):
+            free(d)
+json.dump(data, open(store, "w"))
+sys.exit(code)
+'''
+
+
+def test_left_checkout_held_not_handed_on() -> None:
+    """A run that ends with its claimed checkout off the ref it was claimed on does not hand the claim to the
+    queue head: the autopilot keeps it claimed with its own pid (so dev-env's reaper does not free it), asks
+    Tiago naming who holds it, and releases it to the queue only once it is back on that ref and he answered."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"reviewer": {"devEnv": "true"}})
+        main = tmp / "main"
+        git = lambda *a: subprocess.run(["git", "-C", str(main), *a], capture_output=True, text=True, check=True).stdout.strip()
+        main.mkdir()
+        git("init", "-q", "-b", "master")
+        git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "base")
+        git("branch", "feat")
+
+        store = tmp / "registry.json"
+        queued = {"who": "sid-next", "task": "next session's live check", "pid": os.getpid()}
+        core.save_json(store, [{"dir": str(main), "status": "free", "holder": None, "task": None, "pid": None, "queue": []}])
+        fake = tmp / "fake-dev-env"
+        fake.write_text(f"#!{sys.executable}\n{FAKE_DEV_ENV}")
+        fake.chmod(0o755)
+        inbox_log = tmp / "inbox.log"
+        answer = tmp / "answer.json"
+        inbox = tmp / "fake-inbox"
+        inbox.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                         f"verb = sys.argv[1]\n"
+                         f"if verb == 'get':\n"
+                         f"    print(open({str(answer)!r}).read() if os.path.exists({str(answer)!r}) else json.dumps({{}}))\n"
+                         f"    sys.exit(0)\n"
+                         f"open({str(inbox_log)!r}, 'a').write(json.dumps({{'verb': verb, **json.loads(sys.stdin.read())}}) + '\\n')\n"
+                         f"print(json.dumps({{'entry': 'ib-hold'}}))\n")
+        inbox.chmod(0o755)
+        config.update({"devEnv": [str(fake)], "inbox": [str(inbox)]})
+        os.environ["FAKE_DEV_ENV_STORE"] = str(store)
+        try:
+            registry_now = lambda: json.loads(store.read_text())[0]
+            run_dir = root / ".ana" / "runs" / "20261211-144415-reviewer"
+            run_dir.mkdir(parents=True)
+            env = {"ANA_PROJECT": "proj", "ANA_AGENT": "reviewer", "ANA_ROOT": str(root), "ANA_SESSION_ID": "sid-r",
+                   "ANA_RUN_DIR": str(run_dir), "ANA_RUN_PID": "999999"}
+            code, _ = core.claim(config, env, str(main), "live check 0457", branch="feat")
+            check(code == 0 and registry_now()["holder"] == "sid-r", f"claim not granted: {registry_now()}")
+            # A session queues behind the run, which detaches the checkout and then dies (its pid 999999 is gone).
+            data = json.loads(store.read_text())
+            data[0]["queue"].append(queued)
+            core.save_json(store, data)
+            git("checkout", "-q", "--detach", "feat")
+            (run_dir / "exit_code").write_text("1\n")
+            core.save_json(run_dir / "meta.json", {"agent": "reviewer"})
+            state = {"running": [{"project": "proj", "agent": "reviewer", "runDir": str(run_dir), "pid": 999999, "sessionId": "sid-r"}]}
+            core.reap(state, config)
+
+            now = registry_now()
+            check(now["holder"] == "sid-r" and now["pid"] == os.getpid(), f"left checkout not held by the autopilot: {now}")
+            check(now["queue"] == [queued], f"queue head lost its place or was granted: {now}")
+            check("HELD by the autopilot" in now["task"] and "detached" in now["task"], f"hold task does not say why: {now['task']}")
+            meta = json.loads((run_dir / "meta.json").read_text())
+            left = meta.get("checkoutsLeft") or [{}]
+            check(left[0].get("held") is True and "sid-r" in left[0].get("holder", ""), f"hold not recorded: {meta}")
+            check(not meta.get("claimsReleased"), f"a left checkout was released: {meta.get('claimsReleased')}")
+            asks = [json.loads(line) for line in inbox_log.read_text().splitlines() if line.strip()]
+            urgent = [a for a in asks if a.get("priority") == "urgent"]
+            check(len(urgent) == 1 and urgent[0]["verb"] == "ask", f"Tiago not asked once: {asks}")
+            check("sid-r" in urgent[0]["summary"] and "master" in urgent[0]["summary"] and "not been released" in urgent[0]["summary"],
+                  f"ask does not name the holder and the ref: {urgent[0]['summary']}")
+            holds = state.get("checkoutHolds") or []
+            check(len(holds) == 1 and holds[0]["inbox"] == "ib-hold" and holds[0]["ref"] == "refs/heads/master", f"hold not in state: {holds}")
+
+            # Anyone's `dev-env reap` leaves the hold alone: its pid is the daemon's, alive.
+            subprocess.run([str(fake), "reap"], check=True)
+            check(registry_now()["holder"] == "sid-r", f"reaper freed the hold to the queue: {registry_now()}")
+
+            # Ticks while it is still detached, answered or not: held, and an answer with it still off says so once.
+            core.tend_holds(state, config)
+            check(registry_now()["holder"] == "sid-r" and len(state["checkoutHolds"]) == 1, "hold dropped while still detached")
+            answer.write_text(json.dumps({"answer": {"value": "restored"}}))
+            core.tend_holds(state, config)
+            core.tend_holds(state, config)
+            check(registry_now()["holder"] == "sid-r", f"released while still detached: {registry_now()}")
+            stills = [a for a in (json.loads(line) for line in inbox_log.read_text().splitlines()) if "still off" in a.get("title", "")]
+            check(len(stills) == 1, f"still-off note not posted exactly once: {stills}")
+
+            # A daemon restart (a new pid) does not leave the hold on a dead pid.
+            data = json.loads(store.read_text())
+            data[0]["pid"] = 999999
+            core.save_json(store, data)
+            core.tend_holds(state, config)
+            check(registry_now()["pid"] == os.getpid() and registry_now()["holder"] == "sid-r", f"hold not re-asserted: {registry_now()}")
+
+            # Back on master and answered: released, and only now the queue head gets it.
+            git("checkout", "-q", "master")
+            core.tend_holds(state, config)
+            check(registry_now()["holder"] == "sid-next", f"restored checkout not handed to the queue head: {registry_now()}")
+            check(state["checkoutHolds"] == [], f"hold kept after release: {state['checkoutHolds']}")
+
+            # Released by hand instead: the hold is dropped and never taken back from whoever has it now.
+            core.save_json(store, [{"dir": str(main), "status": "claimed", "holder": "sid-other", "task": "manual", "pid": os.getpid(), "queue": []}])
+            state["checkoutHolds"] = [{"dir": str(main), "ref": "refs/heads/master", "sha": None, "who": "sid-r", "project": "proj",
+                                       "agent": "reviewer", "runDir": str(run_dir), "inbox": "ib-hold"}]
+            core.tend_holds(state, config)
+            check(state["checkoutHolds"] == [] and registry_now()["holder"] == "sid-other", f"hand release not respected: {registry_now()}")
+
+            # A run that ends detached after another live session already took the dir: not forced, not released,
+            # and the urgent entry names that session.
+            run2 = root / ".ana" / "runs" / "20261212-090000-reviewer"
+            run2.mkdir(parents=True)
+            git("checkout", "-q", "--detach", "feat")
+            core.save_json(run2 / "claims.json", [{"dir": str(main), "ref": "refs/heads/master", "sha": None, "released": False}])
+            (run2 / "exit_code").write_text("1\n")
+            core.save_json(run2 / "meta.json", {"agent": "reviewer"})
+            state = {"running": [{"project": "proj", "agent": "reviewer", "runDir": str(run2), "pid": 999999, "sessionId": "sid-r2"}]}
+            core.reap(state, config)
+            check(registry_now()["holder"] == "sid-other", f"another session's claim was taken or released: {registry_now()}")
+            last = [a for a in (json.loads(line) for line in inbox_log.read_text().splitlines()) if a.get("priority") == "urgent"][-1]
+            check(last["verb"] == "post" and "20261212-090000" in last["detail"] and "sid-other" in last["summary"],
+                  f"urgent post does not name the holder: {last}")
+            check(not state.get("checkoutHolds"), "a hold was recorded for a dir it does not hold")
+        finally:
+            del os.environ["FAKE_DEV_ENV_STORE"]
+
+
 def test_live_check_guards() -> None:
     """A claimed checkout must be back where it was claimed: release refuses otherwise, and a run that ends with
     it elsewhere is released anyway and reported urgently. Merge is not a tool deny."""
@@ -1841,19 +2002,24 @@ def test_live_check_guards() -> None:
         code, out = core.release(config, env, str(main))
         check(code == 0 and held(run_dir) == [], f"release refused after restore: {code} {out}")
 
-        # A run that ends with the checkout detached: released, and reported urgently.
+        # A run that ends with the checkout detached while dev-env's registry cannot be read (this fake prints
+        # nothing for `status --json`): it cannot be held safely, so it is released as before, and reported
+        # urgently with its holder unknown. test_left_checkout_held_not_handed_on covers the hold.
         core.claim(config, env, str(main), "live check again", branch="feat")
         git("checkout", "-q", "--detach", "feat")
         (run_dir / "exit_code").write_text("0\n")
         core.save_json(run_dir / "meta.json", {"agent": "reviewer"})
         state = {"running": [{"project": "proj", "agent": "reviewer", "runDir": str(run_dir), "pid": 999999, "sessionId": "sid-r"}]}
+        logged = len(log.read_text().splitlines())
         core.reap(state, config)
         meta = json.loads((run_dir / "meta.json").read_text())
         check(meta.get("checkoutsLeft") and meta["checkoutsLeft"][0]["dir"] == str(main), f"left checkout not recorded: {meta}")
         posts = [json.loads(line) for line in inbox_log.read_text().splitlines() if line.strip()]
         alert = [p for p in posts if p.get("priority") == "urgent"]
         check(alert and str(main) in alert[0]["summary"] and "master" in alert[0]["summary"], f"no urgent alert for the left checkout: {posts}")
-        check(json.loads(log.read_text().splitlines()[-1])[:2] == ["release", str(main)], "left checkout not released on reap")
+        check(["release", str(main), "--who", "sid-r"] in [json.loads(line) for line in log.read_text().splitlines()[logged:]],
+              "left checkout not released on reap")
+        check("unknown" in alert[0]["summary"], f"alert does not say who holds it: {alert[0]['summary']}")
 
         # Merge and push: denied to every agent but one with mayMerge.
         shipper = core.find_agent(registry, "proj", "shipper")
@@ -5095,6 +5261,7 @@ def main() -> None:
     test_claude_ignores_allowed_tools_frontmatter()
     test_dev_env_claims()
     test_live_check_guards()
+    test_left_checkout_held_not_handed_on()
     test_reap_posts_to_inbox()
     test_assignment_and_hand_over()
     test_inbox_followup_dispatch()

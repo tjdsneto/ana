@@ -2702,7 +2702,7 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
                         meta["dirtiedMainCheckout"] = sorted(changes)
                         meta["mainCheckoutDirtFingerprints"] = changes
             if config is not None:
-                settle_claims(config, run, meta)
+                settle_claims(config, run, meta, state)
             settle_items(config or {}, run, meta)
             if config and config.get("inbox") and "inboxPost" not in meta:
                 meta["inboxPost"] = post_to_inbox(config, run, meta)
@@ -2754,6 +2754,8 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
         else:
             still.append(run)
     state["running"] = still
+    if config is not None:
+        tend_holds(state, config)
     return done
 
 
@@ -2836,7 +2838,7 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, eng
                   "also when you stop early. The command names this run's session and process for you; never call `dev-env` "
                   "yourself. A refused claim means the dir is busy: that is a temporary blocker — defer the item (see your "
                   "role's \"Temporary blockers\" rule) and stop, rather than waiting or forcing it. Whatever you leave "
-                  "claimed is released when this run ends.\n"
+                  "claimed is released when this run ends, unless the checkout is not back where you claimed it (below).\n"
                   "\n### Testing a branch on a claimed dir\n\n"
                   "When your prompt has you check a branch live on a claimed checkout, do all of it, in this order:\n\n"
                   "1. Preflight, and release and report instead if any of it fails: the checkout is on its default branch and "
@@ -2845,10 +2847,12 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, eng
                   "2. `git -C <dir> checkout --detach <branch tip>`.\n"
                   "3. Rebuild only what the branch touched (`git diff --name-only <base>...<tip>`), the way your project says.\n"
                   "4. Run the checks your item names, with a time limit, and keep the evidence in this run's folder.\n"
-                  "5. Restore: check out the branch the checkout was on, rebuild the same parts, and confirm it is healthy.\n"
+                  "5. Restore: check out the branch the checkout was on, rebuild the same parts, and confirm it is healthy. "
+                  "Write the restored HEAD (`git -C <dir> rev-parse HEAD`) and the health result in your report.\n"
                   f"6. `ana release <dir>`. It refuses while the checkout is not back where you claimed it.\n\n"
                   "Never merge, push or commit there. If you cannot restore it, say so first in your report; when the run "
-                  "ends with the checkout elsewhere, Tiago gets an urgent inbox entry.\n")
+                  "ends with the checkout elsewhere, the autopilot keeps it claimed, so no queued session gets it, and asks "
+                  "Tiago to restore it.\n")
     # The file's engine is the primary. A fallback launch passes the engine it is actually starting.
     paste = (engine or agent.meta.get("engine", "claude")) not in CLAUDE_FAMILY
     return Template(PREAMBLE.read_text()).safe_substitute(
@@ -3065,11 +3069,55 @@ def release(config: dict, env: dict, directory: str) -> tuple[int, str]:
     return code, out
 
 
-def settle_claims(config: dict, run: dict, meta: dict) -> None:
-    """When a run ends: release what it still holds, and report urgently any checkout it left away from where
-    it claimed it (a live check that crashed mid-way), so nobody builds on a checkout left on a branch.
-    The release happens either way; dev-env's reaper would free a dead holder anyway, and every claimer's
-    preflight refuses a checkout that is not on its default branch."""
+def _dir_status(config: dict, directory: str) -> dict | None:
+    """The dev-env registry entry for a dir (status, holder, task, pid, queue), or None when it cannot be read."""
+    code, out = _dev_env(config, "status", "--json")
+    if code != 0:
+        return None
+    try:
+        dirs = json.loads(out)
+    except json.JSONDecodeError:
+        return None
+    return next((d for d in dirs if isinstance(d, dict) and d.get("dir") == directory), None) if isinstance(dirs, list) else None
+
+
+def _who_holds(status: dict | None) -> str:
+    """Who holds a dir now, in words for Tiago."""
+    if status is None:
+        return "unknown (dev-env status could not be read)"
+    if status.get("status") != "claimed":
+        return "nobody: it is free"
+    return f"session `{status.get('holder')}` (task: {status.get('task')})"
+
+
+def _taken_by_other(status: dict | None, session: str) -> bool:
+    return status is not None and status.get("status") == "claimed" and status.get("holder") != session
+
+
+def _hold(config: dict, run: dict, entry: dict, here: str) -> tuple[bool, dict | None]:
+    """Keep a checkout a run left off its claimed ref blocked: claim it again for the run's session with the
+    daemon's own pid, so dev-env's reaper does not free it to the queue when the run's process is gone. Never
+    takes a dir another live session already holds. Returns (held, the dir's dev-env status now)."""
+    directory, session = entry["dir"], run["sessionId"]
+    status = _dir_status(config, directory)
+    if status is None or _taken_by_other(status, session):
+        # Unreadable, or a live session has it already: forcing the claim could take it from that session.
+        return False, status
+    task = (f"HELD by the autopilot: {run['project']}/{run['agent']} run {Path(run['runDir']).name} left it on {here}, "
+            f"claimed on {_where(entry)}. Restore it, then answer the inbox or `dev-env release {directory}`")
+    code, _ = _dev_env(config, "claim", directory, "--who", session, "--pid", str(os.getpid()), "--task", task, "--force")
+    if code != 0:
+        return False, _dir_status(config, directory)
+    return True, _dir_status(config, directory) or {"status": "claimed", "holder": session, "task": task}
+
+
+def settle_claims(config: dict, run: dict, meta: dict, state: dict | None = None) -> None:
+    """When a run ends: release what it still holds when the checkout is back where it was claimed. A checkout
+    left away from that ref (a live check that crashed or ran out mid-way) is not released, because a release
+    grants it to the queue head, who would then build on a branch: it is held for Tiago, who is asked to
+    restore it (tend_holds releases it once he has). Only when it cannot be held is it released, and the
+    urgent entry names who holds it now. The daemon never restores or rebuilds itself: what to rebuild, and
+    whether a production is running, are the project's judgment."""
     run_dir = Path(run["runDir"])
     claims = _claims(run_dir)
     held = [c for c in claims if _holds(c)]
@@ -3079,27 +3127,110 @@ def settle_claims(config: dict, run: dict, meta: dict) -> None:
     for entry in held:
         ok, here = restored(entry)
         if not ok:
-            left.append({"dir": entry["dir"], "claimedOn": _where(entry), "leftOn": here})
+            kept, status = _hold(config, run, entry, here)
+            holder = (f"session `{run['sessionId']}` (the ended run's), kept alive by the autopilot" if kept
+                      else _who_holds(status))
+            left.append({"dir": entry["dir"], "claimedOn": _where(entry), "leftOn": here, "held": kept, "holder": holder})
+            if kept:
+                # Still held: the hold moves from the run to the daemon's state.
+                entry["released"] = True
+                entry["heldByAutopilot"] = True
+                continue
+            if _taken_by_other(status, run["sessionId"]):
+                # Another session took it already; releasing would free that session's claim.
+                entry["released"] = True
+                continue
         code, _ = _dev_env(config, "release", entry["dir"], "--who", run["sessionId"])
         released.append({"dir": entry["dir"], "exitCode": code})
         entry["released"] = True
-    meta["claimsReleased"] = meta.get("claimsReleased", []) + released
+        if not ok:
+            left[-1]["holder"] = _who_holds(_dir_status(config, entry["dir"]))
+    if released:
+        meta["claimsReleased"] = meta.get("claimsReleased", []) + released
     save_json(run_dir / "claims.json", claims)
     if not left:
         return
     meta["checkoutsLeft"] = meta.get("checkoutsLeft", []) + left
-    lines = [f"- `{c['dir']}` is on {c['leftOn']}; it was claimed on {c['claimedOn']}" for c in left]
-    request = {
-        "title": f"{run['project']}/{run['agent']} left a checkout off its branch",
-        "summary": "A run ended with a checkout it claimed not restored:\n" + "\n".join(lines)
-                   + "\n\nIt has been released. Restore it (check out the branch, rebuild) before anyone builds on it.",
-        "detail": f"Run folder: `{run_dir}`",
-        "priority": "urgent",
-    }
-    if config.get("inbox"):
-        meta["checkoutAlert"] = post_entry(config, run_dir.parents[2], request)
+    for c in left:
+        lines = (f"- `{c['dir']}` is on {c['leftOn']}; it was claimed on {c['claimedOn']}.\n"
+                 f"- It is held by {c['holder']}.")
+        if c["held"]:
+            request = {
+                "title": f"{run['project']}/{run['agent']} left a checkout off its branch: held, not handed on",
+                "summary": ("A run ended with a checkout it claimed not restored:\n" + lines
+                            + "\n\nIt has not been released, so no queued session gets it on a branch. Restore it: check out "
+                            f"{c['claimedOn']}, and rebuild what the branch changed once no production is running. Then answer "
+                            "here; the autopilot checks it is back and releases it to the queue. Or release it yourself: "
+                            f"`dev-env release {c['dir']}`."),
+                "detail": f"Run folder: `{run_dir}`",
+                "priority": "urgent",
+                "control": {"type": "text"},
+            }
+            verb = "ask"
+        else:
+            request = {
+                "title": f"{run['project']}/{run['agent']} left a checkout off its branch",
+                "summary": ("A run ended with a checkout it claimed not restored:\n" + lines
+                            + "\n\nIt could not be kept blocked. Ask whoever holds it to stop, and restore it (check out the "
+                            "branch, rebuild) before anyone builds on it."),
+                "detail": f"Run folder: `{run_dir}`",
+                "priority": "urgent",
+            }
+            verb = "post"
+        entry_id = post_entry(config, run_dir.parents[2], request, verb=verb) if config.get("inbox") else None
+        if entry_id:
+            meta.setdefault("checkoutAlerts", []).append(entry_id)
+            meta.setdefault("checkoutAlert", entry_id)
+        if c["held"] and state is not None:
+            source = next(e for e in held if e["dir"] == c["dir"])
+            state.setdefault("checkoutHolds", []).append({
+                "dir": c["dir"], "ref": source.get("ref"), "sha": source.get("sha"), "who": run["sessionId"],
+                "project": run["project"], "agent": run["agent"], "runDir": str(run_dir),
+                "inbox": entry_id if entry_id and str(entry_id).startswith("ib-") else None,
+                "since": datetime.now().isoformat(timespec="seconds"),
+            })
     log_event(config, {"event": "checkout.left", "project": run["project"], "agent": run["agent"],
                        "runDir": str(run_dir), "checkouts": left, "inboxPost": meta.get("checkoutAlert")})
+
+
+def tend_holds(state: dict, config: dict) -> None:
+    """Each tick, for every checkout the autopilot holds for Tiago: drop the hold once somebody else released or
+    took the dir; release it to the queue once it is back on its claimed ref and Tiago has answered; otherwise
+    keep it claimed with the daemon's current pid, so a daemon restart does not let the reaper free it."""
+    holds = state.get("checkoutHolds") or []
+    if not holds:
+        return
+    kept = []
+    for hold in holds:
+        status = _dir_status(config, hold["dir"])
+        if status is None:
+            kept.append(hold)
+            continue
+        event = {"project": hold["project"], "agent": hold["agent"], "dir": hold["dir"], "runDir": hold["runDir"]}
+        if status.get("status") != "claimed" or status.get("holder") != hold["who"]:
+            log_event(config, {**event, "event": "checkout.hold.ended", "holder": status.get("holder")})
+            continue
+        ok, here = restored(hold)
+        answer = inbox_entry(config, hold["inbox"]).get("answer") if hold.get("inbox") else None
+        answered = isinstance(answer, dict) and answer.get("value") not in (None, "")
+        if ok and answered:
+            code, _ = _dev_env(config, "release", hold["dir"], "--who", hold["who"])
+            if code == 0:
+                log_event(config, {**event, "event": "checkout.hold.released", "inbox": hold["inbox"]})
+                continue
+        elif answered and not hold.get("stillOff"):
+            # Answered, but the checkout is still elsewhere: say so once, and keep it held.
+            hold["stillOff"] = post_entry(config, Path(hold["runDir"]).parents[2], {
+                "title": f"{hold['project']}: the held checkout is still off {_where(hold)}",
+                "summary": (f"`{hold['dir']}` is on {here}, not {_where(hold)}, so the autopilot keeps holding it. Check out "
+                            f"{_where(hold)} and rebuild, or release it yourself: `dev-env release {hold['dir']}`."),
+                "detail": f"Run folder: `{hold['runDir']}`", "priority": "urgent",
+            }) if config.get("inbox") else True
+        if str(status.get("pid")) != str(os.getpid()):
+            _dev_env(config, "claim", hold["dir"], "--who", hold["who"], "--pid", str(os.getpid()),
+                     "--task", status.get("task") or "HELD by the autopilot", "--force")
+        kept.append(hold)
+    state["checkoutHolds"] = kept
 
 
 def engine_options(agent: Agent, engine: str | None = None) -> list[str]:
