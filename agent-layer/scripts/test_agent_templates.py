@@ -105,8 +105,9 @@ def test_temporary_blocker_rule_shared() -> None:
 		check("ana issue hand-over <id> --to human --inbox" in text, f"template {name} lacks the cap hand-over to Tiago")
 	# The shipper claims before it commits to the item.
 	shipper = (TEMPLATES / "shipper" / "agent.md").read_text()
-	check("Claim the main checkout now" in shipper and "before `ana issue working`" in shipper,
+	check("names a claim that guards the main checkout, take it now, before `ana issue working`" in shipper,
 		  "the shipper does not claim before it commits")
+	check("if it names none, skip this" in shipper, "the shipper does not skip the claim when the project names none")
 
 
 def test_templates_dependency_rule() -> None:
