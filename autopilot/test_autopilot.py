@@ -786,6 +786,9 @@ def test_preamble() -> None:
         check("regenerate the index" not in text and ".ana/mistakes.json" in text, "mistakes pasted instead of pointed to")
         check("$" not in text.replace("$(", ""), f"an unfilled placeholder: {text}")
         check(str(tmp / "run" / "report.md") in text and "--script autopilot" in text, "report path or ask rule missing")
+        check("--agent worker" in text and "--item <id>" in text and "agt inbox post" in text,
+              "unattended preamble lacks inbox attribution")
+        check("never with `--engine` or `--session-id`" in text, "unattended inbox routing guard missing")
         check("the decision is the comment" in text and "write the comment" in text, "an Other answer is not read as the comment")
         check("- Never push." in core.run_context(core.find_agent(registry, "proj", "other"), tmp / "run"), "boundaries not pasted for an engine that cannot import")
         check("hands work in through the item" in text and "No pull request is opened" in text and "wrong" not in text,
@@ -1752,6 +1755,8 @@ def test_dev_env_claims() -> None:
             time.sleep(0.1)
         env = json.loads((run_dir / "output.json").read_text())["env"]
         check(env.get("ANA_SESSION_ID") == run["sessionId"] and env.get("ANA_RUN_DIR") == str(run_dir), f"run env incomplete: {env}")
+        check(env.get("ANA_AGENT") == "shipper" and env.get("ANA_PROJECT") == "proj",
+              "run environment lacks the agent or project name")
         check(env.get("AGENT_REGISTRY_TITLE") == "shipper", f"run has no board title: {env.get('AGENT_REGISTRY_TITLE')}")
         check(core.guard_env(worker, "sid", items=["0210"]).get("AGENT_REGISTRY_TITLE") == "worker · 0210", "item not in the board title")
         check(env.get("ANA_RUN_PID") == str(run["pid"]), f"run pid is not the run's process: {env} vs {run['pid']}")
@@ -2615,6 +2620,12 @@ def test_subagents() -> None:
         check(meta["name"] == "project-manager" and "Argues a ranked weekly plan. Never writes code." in meta["description"], f"subagent frontmatter wrong: {meta}")
         check(meta["tools"] == "Read, Edit, Bash" and meta["model"] == "claude-opus-5-5", f"tools or model wrong: {meta}")
         check("Never push" not in body and ".claude/rules/ana.md" in body and "do the project-manager job" in body, "claude subagent pasted the boundaries, or lost its prompt")
+        check("--agent project-manager" in body and "--item <id>" in body
+              and "agt inbox ask" in body and "agt inbox post" in body,
+              "synced subagent lacks inbox attribution")
+        check("Route inbox work through the session that dispatched you" in body
+              and "Only when that session explicitly authorizes a direct command" in body,
+              "synced subagent allows direct inbox use without dispatching-session authorization")
         check(core.boundaries_in_instructions(root), "sync did not write the boundaries into the rules file")
         check("$" not in body and "inbox" not in body.split("# Your role")[1], "unfilled placeholder, or the chat preamble leaked into the role")
         codex = (root / ".codex" / "agents" / "project-manager.toml").read_text()

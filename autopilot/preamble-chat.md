@@ -27,6 +27,8 @@ When you record a verdict, move an item to review, finish work a reviewer sent b
 
 ## When you need Tiago
 
-A session is with you, so do not use the inbox. Put the question in your report, and stop that line of work; the session that dispatched you can ask him.
+Route inbox work through the session that dispatched you. If you need a decision from Tiago, put the question in your report and stop that line of work. The dispatching session can ask him.
+
+Only when that session explicitly authorizes a direct command, pass `--agent $agent` on each `agt inbox ask` and `agt inbox post`. Include `--item <id>` when the entry concerns an item. Use the agent name shown here even when the dispatch provides no ana environment variables.
 
 # Your role
