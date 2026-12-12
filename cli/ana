@@ -611,7 +611,13 @@ def cmd_agent_drift(args) -> int:
     if not args.all and not args.name:
         raise ana_items.ItemError("name an agent, or pass --all")
 
-    root = project_root(args.dir)
+    if args.dir is None and args.project is not None:
+        projects = dict(autopilot_core.registry_projects(args.registry))
+        if args.project not in projects:
+            raise ana_items.ItemError(f"unknown project: {args.project}")
+        root = projects[args.project]
+    else:
+        root = project_root(args.dir)
     templates = args.templates or TEMPLATES
     project = args.project or root.name
 
@@ -1496,7 +1502,8 @@ def main() -> int:
     p.add_argument("name", nargs="?")
     p.add_argument("--all", action="store_true", help="check every installed agent in this project")
     p.add_argument("--json", action="store_true", help="print JSON output")
-    p.add_argument("--project", help="the name the copy was rendered with (default: the project folder's name)")
+    p.add_argument("--project", help="select a registered project, or set the rendering name with --dir (default: the project folder's name)")
+    p.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY, help="project registry (default: this repo's)")
     p.add_argument("--templates", type=Path, help="the templates folder (default: this repo's)")
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
     p.set_defaults(handler=cmd_agent_drift)

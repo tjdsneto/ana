@@ -2314,6 +2314,26 @@ def test_agent_drift() -> None:
               and not out.stdout, f"unmatched hash not explained: {out}")
         check(snapshot() == before, "drift wrote a project or template file")
 
+        # The registered project wins over the current directory when --dir is omitted.
+        cwd = tmp / "ana"
+        (cwd / ".ana").mkdir(parents=True)
+        registry = tmp / "registry.json"
+        registry.write_text(json.dumps({"protocolVersion": 1, "projects": [{
+            "name": "agent-tools", "path": str(root), "layout": "local",
+            "appliedVersion": 1, "appliedAt": "2026-11-27",
+        }]}))
+        command = [sys.executable, str(ana), "agent", "drift", "worker",
+                   "--registry", str(registry), "--templates", str(templates)]
+        out = subprocess.run([*command, "--project", "agent-tools"], cwd=cwd,
+                             capture_output=True, text=True, timeout=20)
+        check(out.returncode == 0 and "rendered for agent-tools" in out.stdout
+              and "+Take one item from the ana-wt worktree." in out.stdout,
+              f"drift did not read the registered copy: {out}")
+        out = subprocess.run([*command, "--project", "unknown"], cwd=cwd,
+                             capture_output=True, text=True, timeout=20)
+        check(out.returncode == 1 and "unknown project: unknown" in out.stderr
+              and not out.stdout, f"unknown project was not rejected: {out}")
+
         # --all --json covers every state without guessing baselines.
         (templates / "reviewer").mkdir(parents=True)
         rev_text = "---\nenabled: false\n---\n\nReview for $project.\n"
