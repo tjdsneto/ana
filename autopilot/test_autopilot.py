@@ -2238,7 +2238,11 @@ else:
         check((meta["state"], meta["assignee"], meta["handedBy"], meta.get("inbox")) == ("ready", "human", "project-manager", "ib-7"),
               f"an item past the limit was not sent to Tiago: {meta}")
         asks = [json.loads(line) for line in inbox_log.read_text().splitlines() if json.loads(line)["verb"] == "ask"]
-        check(asks and asks[-1]["control"] == {"type": "text"} and "0003" in asks[-1]["title"], f"no question asked: {asks}")
+        check(asks and asks[-1]["control"]["type"] == "choice" and asks[-1]["title"].endswith("?")
+              and len(asks[-1]["title"]) <= 80 and not asks[-1]["title"].startswith(("0003", "proj"))
+              and "bouncing" in asks[-1]["detail"] and "notes" in asks[-1]["detail"]
+              and not asks[-1]["detail"].startswith("Item: /"),
+              f"unexpected handoff limit question: {asks}")
         core.route_items(config, "proj", root)
         check(core.ana_items.read(issues / "0003-bouncing.md")["assignee"] == "human", "routed back before he answered")
         answer.write_text(json.dumps({"id": "ib-7", "answer": {"value": "split it in two", "via": "web"}}))
@@ -4781,6 +4785,139 @@ def test_validate_on_tick() -> None:
               f"failed validate not recorded as error: {failed}")
 
 
+def test_handoff_limit_question_reasons() -> None:
+    """Handoff-limit asks list each counted move from dispatch.jsonl + run report, call out a shared
+    cause in sentence 1, include title/summary/latest hand-over note, and follow 0100 title rules."""
+    ana_cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, _, config = make_world(tmp, {
+            "shipper": {"triggerAssigned": "true"},
+            "worker": {"triggerAssigned": "true", "takesUnassigned": "true"},
+            "reviewer": {"triggerAssigned": "true"},
+            "project-manager": {"triggerAssigned": "true"},
+        })
+        issues = root / ".ana" / "issues"
+        dispatch_log = tmp / "dispatch.jsonl"
+        inbox_log = tmp / "inbox.log"
+        inbox = tmp / "fake-inbox"
+        inbox.write_text(f"""#!{sys.executable}
+import json, sys
+if sys.argv[1] == "get":
+    print(json.dumps({{"id": sys.argv[2], "answer": None}}))
+else:
+    open({str(inbox_log)!r}, "a").write(json.dumps({{"verb": sys.argv[1], **json.loads(sys.stdin.read())}}) + "\\n")
+    print(json.dumps({{"entry": "ib-limit"}}))
+""")
+        inbox.chmod(0o755)
+        config = {**config, "inbox": [str(inbox)], "dispatchLog": str(dispatch_log)}
+
+        # Case 1: 0391 case — three shipper resets whose reports all say checkout busy.
+        (issues / "0391-kokoro-outside.md").write_text(core.ana_items.dump(
+            {
+                "id": "0391", "title": "Kokoro outside the image", "state": "ready",
+                "assignee": "shipper", "handedBy": "reviewer", "handoffs": "3",
+            },
+            "\n# 0391 — Kokoro outside the image\n\n"
+            "**Summary:** Run Kokoro TTS outside the worker Docker image.\n\n"
+            "## Hand-over to shipper (2026-12-08)\n\n"
+            "Review passed; ready to merge and reload once main checkout is free.\n",
+        ))
+        resets = [
+            ("2026-12-08T19:20:48", "20261208-191815-shipper", "# Shipper run 20261208-191815 — 0391 not shipped (checkout busy)\n\ndetails\n"),
+            ("2026-12-08T19:22:10", "20261208-192048-shipper", "# Shipper run 20261208-192048 — 0391 not shipped (checkout busy)\n\ndetails\n"),
+            ("2026-12-08T19:23:27", "20261208-192210-shipper", "# Shipper run 20261208-192210 — 0391 not shipped (checkout busy)\n\ndetails\n"),
+        ]
+        for ts, run_name, report_text in resets:
+            rdir = root / ".ana" / "runs" / run_name
+            rdir.mkdir(parents=True)
+            (rdir / "report.md").write_text(report_text)
+            dispatch_log.open("a").write(json.dumps({
+                "ts": ts, "event": "item.reset", "project": "am-videos",
+                "agent": "shipper", "item": "0391", "runDir": str(rdir),
+            }) + "\n")
+
+        core.route_items(config, "am-videos", root)
+        ask = json.loads(inbox_log.read_text().splitlines()[-1])
+        title = ask["title"]
+        check(title.endswith("?") and len(title) <= 80, f"title violates ? / 80-char rule: {title!r}")
+        check(not title.startswith(("0391", "am-videos")), f"title carries leading id or project prefix: {title!r}")
+        first_sentence = ask["summary"].split(". ", 1)[0]
+        check("same cause" in first_sentence.lower() and "checkout busy" in first_sentence.lower(),
+              f"first sentence missing shared cause: {first_sentence!r}")
+        detail = ask["detail"]
+        check("Item: /" not in detail, f"detail still points to a bare local path: {detail!r}")
+        check("Kokoro outside the image" in detail
+              and "Run Kokoro TTS outside the worker Docker image." in detail
+              and "Review passed; ready to merge and reload once main checkout is free." in detail,
+              f"detail missing title/summary/hand-over note: {detail!r}")
+        for hhmm, run_name in (("19:20", "20261208-191815"), ("19:22", "20261208-192048"), ("19:23", "20261208-192210")):
+            line = next((l for l in detail.splitlines() if hhmm in l and "shipper" in l and "reset" in l), "")
+            check(line and "checkout busy" in line and run_name in line, f"missing move line for {hhmm}: {detail!r}")
+        opts = ask["control"]["options"]
+        check(ask["control"]["type"] == "choice" and any(o.get("id") == "retry_later" and o.get("recommended") for o in opts)
+              and any(o.get("id") == "clear_holder" for o in opts),
+              f"checkout-busy choices wrong: {ask['control']}")
+
+        # Case 2: Mixed moves via cli/ana hand-over + verdict fail + item.reset, plus prior answered reset.
+        (issues / "0391-kokoro-outside.md").unlink()
+        long_title = "Refactor the authentication middleware token refresh loop across all background workers"
+        (issues / "0402-long-auth.md").write_text(core.ana_items.dump(
+            {"id": "0402", "title": long_title, "state": "ready", "assignee": "worker"},
+            "\n**Summary:** Prevent expired tokens from stalling worker retries.\n\n"
+            "## Hand-over to project-manager (2026-12-09)\n\n"
+            "Needs scope decision before touching OAuth refresh.\n",
+        ))
+        # Old pre-answer event must be ignored after item.answered.
+        old_run = root / ".ana" / "runs" / "20261207-080000-worker"
+        old_run.mkdir(parents=True)
+        (old_run / "report.md").write_text("Stale pre-answer reset that should not appear\n")
+        with dispatch_log.open("a") as fh:
+            fh.write(json.dumps({"ts": "2026-12-07T08:05:00", "event": "item.reset", "project": "am-videos",
+                                 "agent": "worker", "item": "0402", "runDir": str(old_run)}) + "\n")
+            fh.write(json.dumps({"ts": "2026-12-07T09:00:00", "event": "item.answered", "project": "am-videos",
+                                 "item": "0402", "inbox": "ib-old", "assignee": "worker"}) + "\n")
+
+        run1 = root / ".ana" / "runs" / "20261209-100000-worker"
+        run1.mkdir(parents=True)
+        (run1 / "report.md").write_text("Needs scope decision before OAuth changes\n")
+        env1 = {**os.environ, "ANA_PROJECT": "am-videos", "ANA_AGENT": "worker", "ANA_RUN_DIR": str(run1),
+                "ANA_DISPATCH_LOG": str(dispatch_log)}
+        res = subprocess.run([sys.executable, str(ana_cli), "issue", "hand-over", "0402", "--to", "project-manager",
+                              "--dir", str(root)], env=env1, capture_output=True, text=True)
+        check(res.returncode == 0, f"cli hand-over failed: {res.stderr}")
+        core.ana_items.update(issues, "0402", lambda m: m.update(assignee="reviewer"))
+        run2 = root / ".ana" / "runs" / "20261209-101000-reviewer"
+        run2.mkdir(parents=True)
+        (run2 / "report.md").write_text("Tests fail in test_refresh_token\n")
+        env2 = {**os.environ, "ANA_PROJECT": "am-videos", "ANA_AGENT": "reviewer", "ANA_RUN_DIR": str(run2),
+                "ANA_DISPATCH_LOG": str(dispatch_log)}
+        res = subprocess.run([sys.executable, str(ana_cli), "issue", "verdict", "0402", "fail",
+                              "--dir", str(root)], env=env2, capture_output=True, text=True)
+        check(res.returncode == 0, f"cli verdict fail failed: {res.stderr}")
+        run3 = root / ".ana" / "runs" / "20261209-102000-worker"
+        run3.mkdir(parents=True)
+        (run3 / "report.md").write_text("Worker hit rate limit before running tests\n")
+        core.ana_items.take(issues, "0402", "worker", run3.name)
+        (run3 / "exit_code").write_text("1\n")
+        core.save_json(run3 / "meta.json", {})
+        core.settle_items(config, {"project": "am-videos", "agent": "worker", "runDir": str(run3)}, {"exitCode": "1"})
+
+        core.route_items(config, "am-videos", root)
+        ask2 = json.loads(inbox_log.read_text().splitlines()[-1])
+        title2 = ask2["title"]
+        check(title2.endswith("?") and len(title2) <= 80, f"long title broke 80-char rule: {title2!r}")
+        check(not title2.startswith(("0402", "am-videos")), f"long title had prefix: {title2!r}")
+        first2 = ask2["summary"].split(". ", 1)[0]
+        check("same cause" not in first2.lower(), f"mixed causes falsely claimed same cause: {first2!r}")
+        detail2 = ask2["detail"]
+        check("Stale pre-answer reset" not in detail2, f"pre-answer move leaked into detail: {detail2!r}")
+        check("hand-over: Needs scope decision before OAuth changes" in detail2
+              and "review fail: Tests fail in test_refresh_token" in detail2
+              and "reset: Worker hit rate limit before running tests" in detail2,
+              f"mixed move lines missing expected kinds/causes: {detail2!r}")
+
+
 def main() -> None:
     test_guard_rules_cover_linked_worktrees()
     test_cron()
@@ -4872,6 +5009,7 @@ def main() -> None:
     test_digest_needs_a_look_idempotency_and_retry()
     test_scheduled_digest_and_cli()
     test_drift_on_tick()
+    test_handoff_limit_question_reasons()
     print("ok: autopilot")
 
 

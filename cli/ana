@@ -283,8 +283,69 @@ def cmd_working(args) -> int:
     return 0
 
 
+def _event_context(folder: Path) -> tuple[dict, str, str | None]:
+    """Return `(dispatch_config, project_name, run_dir)` when item moves should log to dispatch.jsonl."""
+    root = folder.parent.parent if folder.name == "issues" else project_root()
+    try:
+        resolved_root = root.resolve()
+    except OSError:
+        resolved_root = root
+    run_dir_raw = os.environ.get("ANA_RUN_DIR", "").strip()
+    run_belongs = False
+    if run_dir_raw:
+        try:
+            run_belongs = Path(run_dir_raw).resolve().is_relative_to(resolved_root)
+        except OSError:
+            run_belongs = False
+    reg_name = None
+    try:
+        for pname, proot in autopilot_core.registry_projects(DEFAULT_REGISTRY):
+            if proot.resolve() == resolved_root:
+                reg_name = pname
+                break
+    except (OSError, autopilot_core.ana_registry.RegistryError):
+        reg_name = None
+
+    explicit_log = os.environ.get("ANA_DISPATCH_LOG", "").strip()
+    if explicit_log:
+        config = {"dispatchLog": explicit_log}
+    elif run_belongs or reg_name is not None:
+        config = autopilot_core.load_json(ROOT / "autopilot" / "config.json", {})
+    else:
+        config = {}
+
+    project = (
+        os.environ.get("ANA_PROJECT")
+        if run_belongs and os.environ.get("ANA_PROJECT")
+        else (reg_name or root.name)
+    )
+    run_dir = run_dir_raw if (run_dir_raw and (run_belongs or explicit_log)) else None
+    return config, project, run_dir
+
+
+def _log_item_event(folder: Path, event: dict) -> None:
+    config, project, run_dir = _event_context(folder)
+    if not config or not config.get("dispatchLog"):
+        return
+    payload = {"project": project, **event}
+    if run_dir:
+        payload["runDir"] = run_dir
+    try:
+        autopilot_core.log_event(config, payload)
+    except OSError:
+        pass
+
+
 def cmd_hand_over(args) -> int:
-    meta = ana_items.hand_over(issues_dir(args.dir), args.id, _as(args), args.to, args.inbox)
+    folder = issues_dir(args.dir)
+    by = _as(args)
+    meta = ana_items.hand_over(folder, args.id, by, args.to, args.inbox)
+    _log_item_event(folder, {
+        "event": "item.hand_over",
+        "agent": by,
+        "to": meta["assignee"],
+        "item": meta["id"],
+    })
     print(f"{meta['id']} handed to {meta['assignee']} by {meta['handedBy']}; state {meta['state']}, hand-over {meta['handoffs']}")
     return 0
 
@@ -296,8 +357,17 @@ def cmd_review(args) -> int:
 
 
 def cmd_verdict(args) -> int:
-    meta = ana_items.verdict(issues_dir(args.dir), args.id, _as(args), args.value, approve=args.approve)
+    folder = issues_dir(args.dir)
+    by = _as(args)
+    meta = ana_items.verdict(folder, args.id, by, args.value, approve=args.approve)
     _note_this_run(meta["id"])
+    _log_item_event(folder, {
+        "event": "item.verdict",
+        "verdict": meta["reviewVerdict"],
+        "agent": by,
+        "to": meta["assignee"],
+        "item": meta["id"],
+    })
     print(f"{meta['id']} {meta['reviewVerdict']}; state {meta['state']}, waiting for {meta['assignee']}")
     return 0
 
