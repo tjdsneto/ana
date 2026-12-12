@@ -32,7 +32,7 @@ Required shape (use these headings; omit a subsection only when it truly does no
 - **Decisions** — meaningful choices and why
 - **Tests** — commands actually run and their results
 - **Limitations** — gaps, skips, anything awaiting review, shipping, install, or restart
-- **Evidence** — screenshots, video, sound, or embeds via the inbox artifact store (`agt inbox post --attach` / `--embed`, or the same flags on `ana issue report-post`); captions say what each shows. For a visual diff, follow the screenshot requirement above. Say when other evidence was skipped or unavailable.
+- **Evidence** — screenshots, video, sound, or embeds via the inbox artifact store (`agt inbox post --agent worker --item <id> --attach` / `--embed`, or the same flags on `ana issue report-post`); captions say what each shows. For a visual diff, follow the screenshot requirement above. Say when other evidence was skipped or unavailable.
 - **Done criteria** — each criterion and how you checked it
 - Branch, commits, and (when `reviewMode` is `pull-request`) the pull request URL and tested revision
 
@@ -65,7 +65,7 @@ A completed-work report is historical. If Tiago (or a chat session) decides the 
 A temporary blocker is one that clears on its own: a refused claim (the main checkout, or a dev-env slot, busy), a dirty or wrong-branch checkout you will not fix, or a missing worktree you will not recreate. An incomplete `dependsOn` is not one: the autopilot holds the item until it passes review. When you stop on one, defer the item rather than handing it over or leaving it in progress: a deferral is not a hand-over, and the daemon will not start you again before the time you set.
 
 - Read `dispatchAttempts` (default 0); the cap is this agent's `retries` or 3.
-- Under the cap: `ana issue defer <id> --minutes <n> --reason "<short>"` with minutes `15`, `30`, then `60` by attempt. If a human must act (a dirty tree only Tiago can fix), also `agt inbox ask --script autopilot`, but leave the item as it is.
-- At the cap: `agt inbox ask --script autopilot`, then `ana issue hand-over <id> --to human --inbox <entry>` (his answer makes it `ready` for you again).
+- Under the cap: `ana issue defer <id> --minutes <n> --reason "<short>"` with minutes `15`, `30`, then `60` by attempt. If a human must act (a dirty tree only Tiago can fix), also `agt inbox ask --script autopilot --agent worker --item <id>`, but leave the item as it is.
+- At the cap: `agt inbox ask --script autopilot --agent worker --item <id>`, then `ana issue hand-over <id> --to human --inbox <entry>` (his answer makes it `ready` for you again).
 
 Your run report is five lines covering the same ground as the completed-work report (outcome, before/after, tests, limitations, unsure), plus the inbox entry id when you posted.

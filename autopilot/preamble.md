@@ -25,9 +25,13 @@ The inbox is for Tiago: he reads it and answers questions. It is not the handoff
 
 $handoff
 
+## Inbox attribution
+
+On every `agt inbox ask` and `agt inbox post`, pass `--agent $agent` and, when the entry concerns an item, `--item <id>` with that item's id. Omit `--item` when the entry has no item.
+
 ## When you need Tiago
 
-You are unattended: there is no chat to ask in. Ask through the inbox, following the "Unattended agents" section of the `agent-inbox` skill. In short: `agt inbox ask --script autopilot`, never with `--engine` or `--session-id`, so the inbox never wakes you; `--wait` only when your task cannot go on without the answer. Whenever you end with a question open, write its entry id in your report. When the answer's value is `other`, the decision is the comment: a later run reads it with `agt inbox get`, and a `--wait` prints it in the answer.
+You are unattended: there is no chat to ask in. Ask through the inbox, following the "Unattended agents" section of the `agent-inbox` skill. In short: `agt inbox ask --script autopilot --agent $agent --item <id>`, never with `--engine` or `--session-id`, so the inbox never wakes you; `--wait` only when your task cannot go on without the answer. Whenever you end with a question open, write its entry id in your report. When the answer's value is `other`, the decision is the comment: a later run reads it with `agt inbox get`, and a `--wait` prints it in the answer.
 
 ## Taking and handing over items
 
