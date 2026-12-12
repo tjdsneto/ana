@@ -5,7 +5,8 @@ import pg from "pg"
 import { WebSocketServer } from "ws"
 import { handle } from "./api.js"
 import { loadConfig } from "./config.js"
-import { CHANNEL, connect, migrate } from "./db.js"
+import { CHANNEL, connect, migrate, notify } from "./db.js"
+import { issueFileSnapshot, readRegistry } from "./files.js"
 import { ingestOnce } from "./ingest.js"
 
 // The ana server: ingests what the autopilot daemon writes into Postgres, serves the read API and the
@@ -42,11 +43,19 @@ async function main(): Promise<void> {
 	}
 	let pass = 0
 	let busy = false
+	let previousIssues: string | undefined
 	const tick = async (): Promise<void> => {
 		if (busy) return
 		busy = true
 		try {
-			await refresh(pass % FULL_SCAN_EVERY === 0)
+			const nextIssues = JSON.stringify(readRegistry(config.registry).map((project) => [
+				project.name, project.path, issueFileSnapshot(project),
+			]))
+			const changed = await refresh(pass % FULL_SCAN_EVERY === 0)
+			if (!changed && previousIssues !== undefined && previousIssues !== nextIssues) {
+				await notify(db, "changed")
+			}
+			previousIssues = nextIssues
 		} catch (err) {
 			console.error(`ingest: ${(err as Error).message}`)
 		} finally {
