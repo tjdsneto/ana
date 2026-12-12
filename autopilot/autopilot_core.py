@@ -1048,6 +1048,367 @@ def settle_items(config: dict, run: dict, meta: dict) -> None:
         })
 
 
+def _format_move_time(ts: str) -> str:
+    """Format an ISO timestamp from dispatch.jsonl into local YYYY-MM-DD HH:MM, or 'unknown time'."""
+    if not ts:
+        return "unknown time"
+    try:
+        return datetime.fromisoformat(ts).strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return ts[:16].replace("T", " ")
+
+
+def _move_report_line(run_dir_str: str, fallback: str = "") -> str:
+    """First usable line of a run's `report.md`, or a fallback note when no report was written."""
+    if run_dir_str:
+        run_dir = Path(run_dir_str)
+        report = run_dir / "report.md"
+        if report.is_file():
+            try:
+                lines = report.read_text().splitlines()
+            except OSError:
+                lines = []
+            for raw in lines:
+                stripped = raw.strip().lstrip("#").strip()
+                if not stripped or re.match(r"^(?:---+|===+|\*\*\*+)$", stripped):
+                    continue
+                cleaned = _GIST_OUTCOME_PREFIX_RE.sub("", _clean_md_line(stripped)).strip()
+                if cleaned:
+                    return _truncate(cleaned, 180)
+        if fallback:
+            return _truncate(_clean_md_line(fallback), 180)
+        code = None
+        exit_file = run_dir / "exit_code"
+        if exit_file.is_file():
+            try:
+                code = exit_file.read_text().strip()
+            except OSError:
+                code = None
+        if not code:
+            code = load_json(run_dir / "meta.json", {}).get("exitCode")
+        return f"no report written (exit {code})" if code else "no report written"
+    return _truncate(_clean_md_line(fallback), 180) if fallback else "no run report"
+
+
+def _counted_moves(config: dict, project: str, item_id: str, count: int) -> list[dict]:
+    """Read counted hand-over moves for `(project, item_id)` since the last answer/limit reset."""
+    log_path = dispatch_log_path(config)
+    if log_path is None or not log_path.is_file():
+        return []
+    try:
+        lines = log_path.read_text().splitlines()
+    except OSError:
+        return []
+    moves: list[dict] = []
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict) or entry.get("project") != project or str(entry.get("item") or "") != item_id:
+            continue
+        ev = entry.get("event")
+        if ev in ("item.answered", "item.limit"):
+            moves.clear()
+            continue
+        if ev == "item.reset":
+            kind = "reset"
+            default_agent = "unknown"
+        elif (ev == "item.verdict" and entry.get("verdict") == "fail") or ev in ("item.verdict.fail", "verdict fail") or (ev == "verdict" and entry.get("verdict") == "fail"):
+            kind = "review fail"
+            default_agent = "reviewer"
+        elif ev in ("item.hand_over", "hand-over", "item.hand-over"):
+            kind = "hand-over"
+            default_agent = "unknown"
+        else:
+            continue
+        moves.append({
+            "kind": kind,
+            "agent": entry.get("agent") or default_agent,
+            "to": entry.get("to") or "",
+            "ts": entry.get("ts") or "",
+            "run_dir": entry.get("runDir") or "",
+            "reason": entry.get("reason") or entry.get("cause") or "",
+        })
+    if count > 0 and len(moves) > count:
+        moves = moves[-count:]
+    for move in moves:
+        move["when"] = _format_move_time(move["ts"])
+        move["report"] = _move_report_line(move["run_dir"], move["reason"])
+    return moves
+
+
+def _classify_cause(report_line: str) -> tuple[str | None, str]:
+    """Classify a move's report line into `(cause_key, label)` for same-cause detection."""
+    if not report_line or report_line == "no run report":
+        return None, report_line
+    low = report_line.lower()
+    if ("checkout" in low or "claim" in low) and ("busy" in low or "held by" in low):
+        return "checkout_busy", "checkout busy"
+    if ("dirty" in low or "uncommitted" in low or "tracked changes" in low) and ("checkout" in low or "master" in low or "main" in low):
+        return "checkout_dirty", "dirty main checkout"
+    if any(token in low for token in ("rate limit", "quota", "budget unavailable", "budget exhausted", "window limit")):
+        return "quota_limit", "quota / rate limit"
+    norm = re.sub(r"\b20\d{6}-\d{6}(?:-[a-z0-9_-]+)?\b", "", low)
+    norm = re.sub(r"\b\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}(?::\d{2})?\b", "", norm)
+    norm = " ".join(norm.split()).rstrip(".;:")
+    if not norm:
+        return None, report_line
+    return f"text:{norm}", report_line
+
+
+def _same_cause(moves: list[dict], count: int) -> tuple[str, str] | None:
+    """Return `(cause_key, cause_display)` when every counted move shares the same cause."""
+    if len(moves) < max(2, count):
+        return None
+    classified = [_classify_cause(m["report"]) for m in moves]
+    keys = {key for key, _ in classified}
+    if len(keys) != 1:
+        return None
+    key = next(iter(keys))
+    if key is None:
+        return None
+    stripped = {
+        " ".join(re.sub(r"\b20\d{6}-\d{6}(?:-[a-z0-9_-]+)?\b", "", m["report"]).split()).strip()
+        for m in moves
+    }
+    display = moves[0]["report"] if len(stripped) == 1 else classified[0][1]
+    return key, display
+
+
+def _item_summary_and_note(path: Path) -> tuple[str, tuple[str, str] | None]:
+    """Extract the item's summary paragraph and its latest hand-over (or review) note."""
+    try:
+        _, body = ana_items.parse(path.read_text())
+    except (OSError, ana_items.ItemError):
+        return "", None
+    lines = body.splitlines()
+    summary = ""
+    for i, raw in enumerate(lines):
+        match = re.match(r"^\s*(?:\*\*Summary:\*\*|Summary:)\s*(.*)$", raw)
+        if not match:
+            continue
+        parts = [match.group(1).strip()] if match.group(1).strip() else []
+        for nxt in lines[i + 1:]:
+            s = nxt.strip()
+            if not s or s.startswith("## ") or re.match(r"^\*\*[A-Za-z][^*]*:\*\*", s):
+                break
+            parts.append(s)
+        summary = _truncate(_clean_md_line(" ".join(parts)), 400)
+        break
+    if not summary:
+        match = re.search(r"^## Summary[ \t]*\n(.*?)(?=^## |\Z)", body, re.MULTILINE | re.DOTALL)
+        if match:
+            summary = _truncate(_clean_md_line(" ".join(match.group(1).split())), 400)
+    if not summary:
+        para: list[str] = []
+        for raw in lines:
+            s = raw.strip()
+            if not s:
+                if para:
+                    break
+                continue
+            if s.startswith("#") or re.match(r"^(?:---+|===+|\*\*\*+)$", s) or re.match(r"^\*\*[A-Za-z][^*]*:\*\*", s):
+                if para:
+                    break
+                continue
+            para.append(_clean_md_line(s))
+        if para:
+            summary = _truncate(" ".join(para), 400)
+
+    headings = list(re.finditer(r"^##\s+([^\n]+?)\s*$", body, re.MULTILINE))
+    handovers: list[tuple[str, str]] = []
+    reviews: list[tuple[str, str]] = []
+    for idx, match in enumerate(headings):
+        heading = match.group(1).strip()
+        start = match.end()
+        end = headings[idx + 1].start() if idx + 1 < len(headings) else len(body)
+        content = body[start:end].strip()
+        if not content:
+            continue
+        low = heading.lower()
+        if low.startswith("hand-over") or low.startswith("hand-back"):
+            handovers.append((heading, _truncate(content, 600)))
+        elif low.startswith("review"):
+            reviews.append((heading, _truncate(content, 600)))
+    note = handovers[-1] if handovers else (reviews[-1] if reviews else None)
+    return summary, note
+
+
+def _fit_question(prefix: str, subject: str, suffix: str, limit: int = 80) -> str:
+    """Format a single-line question ending in `?` within `limit` characters."""
+    cleaned = " ".join((subject or "").replace('"', "'").split()).strip() or "this item"
+    budget = limit - len(prefix) - len(suffix)
+    if budget < 4:
+        return _truncate(f"{prefix}{suffix}", limit - 1) + "?"
+    return f"{prefix}{_truncate(cleaned, budget)}{suffix}"
+
+
+def _limit_question_title(item_title: str, same_cause_key: str | None) -> str:
+    """Build a decision-first title <= 80 chars, ending with `?`, without project or id prefix."""
+    if same_cause_key == "checkout_busy":
+        return _fit_question('Retry "', item_title, '" later, or clear the checkout hold?')
+    if same_cause_key == "checkout_dirty":
+        return _fit_question('Clean the checkout to retry "', item_title, '", or pause it?')
+    if same_cause_key == "quota_limit":
+        return _fit_question('Retry "', item_title, '" after quota resets, or pause it?')
+    if same_cause_key is not None:
+        return _fit_question('Retry "', item_title, '" after repeated stops, or redirect it?')
+    return _fit_question('Should "', item_title, '" retry, redirect, or pause?')
+
+
+def _limit_options(who: str, same_cause_key: str | None) -> list[dict]:
+    if same_cause_key == "checkout_busy":
+        return [
+            {
+                "id": "retry_later",
+                "label": "Retry once the checkout is free",
+                "description": f"Resets the counter so {who} tries again after the current checkout holder finishes.",
+                "recommended": True,
+            },
+            {
+                "id": "clear_holder",
+                "label": "Clear the stale checkout hold",
+                "description": f"Directs {who} to clear a stale hold if no active session is still using the checkout.",
+            },
+            {
+                "id": "pause",
+                "label": "Move back to backlog",
+                "description": "Stops autopilot retries until you mark the item ready again.",
+            },
+        ]
+    if same_cause_key == "checkout_dirty":
+        return [
+            {
+                "id": "retry_after_clean",
+                "label": "Clean the checkout and retry",
+                "description": f"Resets the counter so {who} tries again once the checkout is clean.",
+                "recommended": True,
+            },
+            {
+                "id": "pause",
+                "label": "Move back to backlog",
+                "description": "Stops autopilot retries until you mark the item ready again.",
+            },
+        ]
+    if same_cause_key == "quota_limit":
+        return [
+            {
+                "id": "retry_later",
+                "label": "Retry after the quota window resets",
+                "description": f"Resets the counter so {who} retries when budget is available.",
+                "recommended": True,
+            },
+            {
+                "id": "pause",
+                "label": "Move back to backlog",
+                "description": "Holds this item out of the queue until you mark it ready.",
+            },
+        ]
+    if same_cause_key is not None:
+        return [
+            {
+                "id": "retry",
+                "label": f"Retry with {who}",
+                "description": f"Resets the counter and sends the item back to {who} to try again.",
+                "recommended": True,
+            },
+            {
+                "id": "redirect",
+                "label": "Hand to project manager to reassess or split",
+                "description": f"Asks {who} to pass this item to project-manager instead of looping on the same blocker.",
+            },
+            {
+                "id": "pause",
+                "label": "Move back to backlog",
+                "description": "Stops autopilot retries until you mark the item ready again.",
+            },
+        ]
+    return [
+        {
+            "id": "redirect",
+            "label": "Hand to project manager to clarify or split",
+            "description": f"Resets the counter so {who} hands this item to project-manager to break the loop.",
+            "recommended": True,
+        },
+        {
+            "id": "retry",
+            "label": f"Retry with {who}",
+            "description": f"Resets the counter and gives {who} another attempt as-is.",
+        },
+        {
+            "id": "pause",
+            "label": "Move back to backlog",
+            "description": "Stops autopilot retries until you decide how to proceed.",
+        },
+    ]
+
+
+def _handoff_limit_entry(config: dict, project: str, path: Path, item: dict) -> dict:
+    """Build the self-contained inbox question when an item hits `handoffLimit`."""
+    count = ana_items.handoffs(item)
+    who = item.get("assignee") or "worker"
+    item_title = (item.get("title") or "").strip() or f"item {item['id']}"
+    moves = _counted_moves(config, project, item["id"], count)
+    same = _same_cause(moves, count)
+    same_key = same[0] if same else None
+    title = _limit_question_title(item_title, same_key)
+
+    if same:
+        _, cause_display = same
+        kinds = {m["kind"] for m in moves}
+        kind_label = (
+            {"reset": "resets", "review fail": "review fails", "hand-over": "hand-overs"}.get(next(iter(kinds)), "counted moves")
+            if len(kinds) == 1 else "counted moves"
+        )
+        summary = (
+            f'All {len(moves)} {kind_label} hit the same cause: {cause_display}, so "{item_title}" is paused for {who}. '
+            f"Pick how to unblock it; your answer returns it to {who}."
+        )
+    elif moves:
+        last = moves[-1]
+        summary = (
+            f'"{item_title}" hit {count} counted moves and is paused for {who} until you decide. '
+            f"The latest move was {last['agent']} ({last['kind']}: {last['report']}); your answer returns it to {who}."
+        )
+    else:
+        summary = (
+            f'"{item_title}" reached {count} counted moves and is paused for {who} until you decide. '
+            f"Review the item context below; your answer returns it to {who}."
+        )
+
+    item_summary, note = _item_summary_and_note(path)
+    detail_parts = [f"**Item:** {item['id']} — {item_title}" + (f"\n\n{item_summary}" if item_summary else "")]
+    if moves:
+        move_lines = []
+        for m in moves:
+            actor = f"{m['agent']} -> {m['to']}" if m.get("to") and m["kind"] == "hand-over" else m["agent"]
+            move_lines.append(f"- {m['when']} — {actor} — {m['kind']}: {m['report']}")
+        detail_parts.append(f"### Counted moves ({len(moves)})\n\n" + "\n".join(move_lines))
+    else:
+        detail_parts.append(
+            f"### Counted moves ({count})\n\n"
+            f"- No move events found in the dispatch log (last handed by {item.get('handedBy') or 'unknown'} to {who})."
+        )
+    if note:
+        heading, note_body = note
+        detail_parts.append(f"### Latest hand-over note\n\n**{heading}:**\n{note_body}")
+    else:
+        detail_parts.append("### Latest hand-over note\n\nNo hand-over note recorded on the item.")
+    detail_parts.append(f"Your answer returns this item to {who} with the bounce counter reset to 0.")
+
+    return {
+        "title": title,
+        "summary": summary,
+        "detail": "\n\n".join(detail_parts),
+        "priority": "normal",
+        "control": {"type": "choice", "options": _limit_options(who, same_key)},
+        "source": {"kind": "file", "ref": str(path)},
+    }
+
+
 def route_items(config: dict, project: str, root: Path, state: dict | None = None,
                 *, dry_run: bool = False) -> dict[str, InboxFollowup]:
     """Between runs: an item handed over `handoffLimit` times (default 3) goes to Tiago with a question, an
@@ -1062,14 +1423,7 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
                 and ana_items.handoffs(item) >= limit):
             asked = None
             if config.get("inbox"):
-                asked = post_entry(config, root, {
-                    "title": f"{project} {item['id']} keeps moving between agents: what should happen?",
-                    "summary": (f"{item['id']} ({item['title']}) was handed over {item['handoffs']} times, last by "
-                                f"{item.get('handedBy', 'a run that stopped')} to {who}. Read its hand-over notes and say what "
-                                f"to do; your answer goes back to {who}."),
-                    "detail": f"Item: `{path}`", "priority": "normal", "control": {"type": "text"},
-                    "source": {"kind": "file", "ref": str(path)},
-                }, verb="ask")
+                asked = post_entry(config, root, _handoff_limit_entry(config, project, path, item), verb="ask")
             asked = asked if asked and not asked.startswith("error:") else None
 
             def to_human(m: dict, who=who, asked=asked) -> None:
@@ -2014,10 +2368,18 @@ def engine_session_id(run_dir: Path, engine: str) -> str | None:
     return None
 
 
+def dispatch_log_path(config: dict | None) -> Path | None:
+    """The configured dispatch log path, resolved relative to this folder, or None."""
+    if not config or not config.get("dispatchLog"):
+        return None
+    path = Path(config["dispatchLog"])
+    return path if path.is_absolute() else HERE / path
+
+
 def open_dispatch_log(config: dict):
     """Open the configured dispatch log for append, relative to this folder."""
-    path = Path(config["dispatchLog"])
-    path = path if path.is_absolute() else HERE / path
+    path = dispatch_log_path(config)
+    assert path is not None
     path.parent.mkdir(parents=True, exist_ok=True)
     return path.open("a")
 
@@ -2549,13 +2911,14 @@ def read_dotenv(path: Path) -> dict:
 
 
 def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None = None,
-              items: list[str] | None = None, goal: str | None = None) -> dict:
+              items: list[str] | None = None, goal: str | None = None,
+              dispatch_log: str | Path | None = None) -> dict:
     """The environment of an autopilot run: names the agent for the ana plugin's agent-guard hook, passes
     the agent's opt-in to edit the project's .claude/skills|commands|agents folders, and names the run's
     session and folder for `autopilot claim`. ANA_RUN_PID is set by whoever owns the run's process.
     AGENT_REGISTRY_TITLE is the board name, since a headless run has no session title of its own."""
     env = {**read_dotenv(DOTENV), **os.environ, "ANA_AGENT": agent.name, "ANA_PROJECT": agent.project, "ANA_ROOT": str(agent.root)}
-    for key in ("ANA_EDIT_CLAUDE_FOLDERS", "ANA_NO_MERGE", *RUN_ENV):
+    for key in ("ANA_EDIT_CLAUDE_FOLDERS", "ANA_NO_MERGE", "ANA_DISPATCH_LOG", *RUN_ENV):
         env.pop(key, None)  # never inherited from whoever started the daemon
     if agent.flag("editClaudeFolders"):
         env["ANA_EDIT_CLAUDE_FOLDERS"] = "1"
@@ -2570,6 +2933,8 @@ def guard_env(agent: Agent, session_id: str | None = None, run_dir: Path | None 
         env["ANA_SESSION_ID"] = session_id
     if run_dir:
         env["ANA_RUN_DIR"] = str(run_dir)
+    if dispatch_log:
+        env["ANA_DISPATCH_LOG"] = str(dispatch_log)
     title = agent.name
     if items:
         title = f"{agent.name} · {', '.join(items)}"
@@ -2926,7 +3291,9 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
         shell = 'ANA_RUN_PID=$$; export ANA_RUN_PID; "$@" < "$0/prompt.md" > "$0/output.json" 2> "$0/stderr.log"; echo $? > "$0/exit_code"'
     proc = subprocess.Popen(
         ["/bin/sh", "-c", shell, str(run_dir), *cmd],
-        cwd=agent.root, env=guard_env(agent, session_id, run_dir, items, goal=goal), start_new_session=True,
+        cwd=agent.root,
+        env=guard_env(agent, session_id, run_dir, items, goal=goal, dispatch_log=dispatch_log_path(config)),
+        start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     if on_spawn is not None:
@@ -3036,7 +3403,10 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
         "sessionId": session_id, "trigger": meta["trigger"], "model": agent.meta.get("model"),
     })
     # Asked in the foreground: this process lives as long as the asked session, so it is the run's pid.
-    env = {**guard_env(agent, session_id, run_dir), "ANA_RUN_PID": str(os.getpid())}
+    env = {
+        **guard_env(agent, session_id, run_dir, dispatch_log=dispatch_log_path(config)),
+        "ANA_RUN_PID": str(os.getpid()),
+    }
     # Codex, Cursor, Antigravity and DeepSeek Harness have no system-prompt flag, so the ask context rides in
     # front of the question. Antigravity takes the whole prompt as the value of --print, as an argument.
     prompt = f"{ASK_CONTEXT}\n\n{question}" if engine in ("codex", "cursor", "agy", "dsh") else question
