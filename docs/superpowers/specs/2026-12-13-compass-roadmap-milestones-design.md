@@ -91,7 +91,6 @@ reviewBy: ""             # goal milestones: when the planner looks again if it i
 status: open             # open | done | dropped
 lockedAt: 2026-12-20
 lockedBy: claude:6fec8cdb-…   # the session that locked it, from the agent registry
-maintenanceShare: 20%    # the part of the week reserved for maintenance while this is active
 ---
 
 ## Why
@@ -118,18 +117,18 @@ One frontmatter key, `milestone`, naming a milestone id or `maintenance`. One mi
 
 ### 5.4 Maintenance lane
 
-Maintenance (breakage, bugs in what already works, keeping the system running) always has a reserved lane and never gets an "opa" (Tiago). An issue in the lane carries `milestone: maintenance`. The planner sets the lane's share in each date milestone (`maintenanceShare`), and the project-manager respects it when it ranks the week. The share is a floor (proposal): when there is maintenance work, it gets at least that part of the week; it is not a cap on maintenance. When nested milestones both set it, the most specific active one applies.
+Maintenance (breakage, bugs in what already works, keeping the system running) always has its own lane, which the "opa" never stops (Tiago). An issue in the lane carries `milestone: maintenance`. No share of time is reserved for it (Tiago): a bug in the lane is always on-plan, so the gate never holds it, and how soon it is done follows its `priority`, as today (the worker takes the lowest priority number first). A share would add nothing the worker acts on, ana has no unit to measure it in, and it would put a count of issue work into the planner's milestones, which do not know issues.
 
 Who may put an issue in the lane (Tiago): anyone filing it, but only for `type: bug`. The gate counts `milestone: maintenance` as on-plan only on a bug, so the lane cannot carry new work around the "opa"; on any other type it is a validation warning and the item is treated as off-plan. The project-manager audits the lane on each visit and moves out what is not really maintenance.
 
 ### 5.5 The "opa": leaving the plan
 
-Tiago: any work that deviates from the roadmap gets interrupted and needs explicit certainty before it goes on.
+Tiago: any work that deviates from the roadmap gets interrupted and needs explicit certainty before it goes on. The "opa" is about taking the work on now, or marking it ready for the ana worker to take on; it is not about filing the issue.
 
 An issue is **on-plan** when it is a bug whose milestone is `maintenance`, or its milestone names an active milestone, or the issue carries a recorded deviation. Proposal for where the check fires, all deterministic:
 
-- **Capture is never checked.** `ana issue new` files anything, linked or not.
-- **`ana issue ready` (for the worker) and `ana issue start` refuse an off-plan issue.** The message names the active milestones, says the issue serves none of them, and says how to go ahead: `--deviate "<reason>"`. That flag records the deviation on the issue (a key written only by the CLI) and as a line in `.ana/roadmap/deviations.md`, the roadmap's log of deviations, then proceeds.
+- **Filing is never checked and never asks.** `ana issue new` files anything, linked or not, and no session or agent asks Tiago about a milestone when an issue is filed.
+- **`ana issue ready` (for the worker) and `ana issue start` refuse an off-plan issue.** The message names the active milestones, says the issue is linked to none of them, and gives the two ways to go ahead, in this order (proposal). If the issue does serve one of them and was only never linked, link it on the same command (`--milestone <id>`); that is not a deviation. If it serves none, `--deviate "<reason>"`. That flag records the deviation on the issue (a key written only by the CLI) and as a line in `.ana/roadmap/deviations.md`, the roadmap's log of deviations, then proceeds.
 - **The daemon holds an off-plan ready item** before starting the worker on it, the way `dependency_held` holds an item on an unshipped dependency, and logs why. That catches hand edits and items that became off-plan while ready because their milestone ended. Only the worker is held.
 - **Work already under way is not stopped.** An item in progress, in review, approved to ship, or sent back to the worker by a failed review keeps going when its milestone ends; the reviewer and the shipper are never held by this.
 
@@ -178,7 +177,7 @@ Proposed changes to its weekly visit:
 - It also reads `.ana/compass.md` and the open milestones.
 - **Value** (its point 2) asks first which active milestone an item serves, then which recurring problem it fixes.
 - It may set `milestone` on items, in addition to the keys it may already change. It files the issues an active milestone is missing.
-- Its ranked week draws from the active milestones and the maintenance lane, within the lane's share. It audits the lane: an item there that is not maintenance goes back to unplanned, with a Log line saying why.
+- Its ranked week draws from the active milestones and the maintenance lane. It audits the lane: an item there that is not maintenance goes back to unplanned, with a Log line saying why.
 - Its plan gains three parts: **Milestones** (progress per active milestone, and the ones ending within a week), **Off-plan** (held items and unlinked ready ones, each with a question), and **Ended** (the batch from 5.6).
 - When no milestone is active or due soon, or a goal milestone passed `reviewBy`, it asks Tiago through the inbox to hold a planner session.
 - It asks the "opa" questions for held items, and the end-of-milestone batch (5.6), through the inbox, and carries out his answers: it may record a deviation with `--inbox`, relink, move an item back to `backlog`, or close it as discarded or deferred, only as an answer of his says. This widens its template, which today changes no item's state except through a split.
@@ -186,7 +185,7 @@ Proposed changes to its weekly visit:
 
 ### 6.3 Others
 
-- **Coordinator and issue-writer:** unchanged, except that when they file an item they may propose its milestone, and Tiago confirms.
+- **Coordinator and issue-writer:** unchanged. They file without asking about a milestone; the link is made on the project-manager's visit, or at the "opa" when the item is made ready or started.
 - **Worker, reviewer, shipper:** unchanged. The worker only receives on-plan items when the gate is on.
 - **Daemon:** one new deterministic hold (5.5). It reads milestone files and dates; it decides nothing else.
 
