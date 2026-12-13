@@ -190,6 +190,28 @@ def test_issue_writer_template() -> None:
 		check(needle in text, f"issue-writer template lost {needle!r}")
 
 
+def test_coordinator_template() -> None:
+	"""The coordinator is a role a session takes: off like every template, never dispatched by the daemon."""
+	path = TEMPLATES / "coordinator" / "agent.md"
+	check(path.exists(), "coordinator template is missing")
+	if not path.exists():
+		return
+	text = path.read_text()
+	meta = frontmatter(text)
+	check(meta.get("name") == "coordinator", f"coordinator name is {meta.get('name')!r}")
+	check(meta.get("description"), "coordinator has no description")
+	check(meta.get("enabled") == "false", f"coordinator enabled is {meta.get('enabled')!r}, want false")
+	for key in ("triggerSchedule", "triggerAssigned", "engine", "allowedTools"):
+		check(key not in meta, f"coordinator lists {key}")
+	for needle in ("never edits project code", "handful of tool calls", "ana run <project> worker --issue <id>",
+				   "ana issue coordinate <id>", "ana issue mine", "--via chat", "At the start of each reply",
+				   "only reads", "issue-writer"):
+		check(needle in text, f"coordinator template lost {needle!r}")
+	watch = next((para for para in text.split("\n\n") if "ana runs --poll" in para), "")
+	check(watch, "coordinator template has no background watch on ana runs --poll")
+	check("wait in the background" in watch, f"the background watch is not marked as for harnesses that can wait: {watch!r}")
+
+
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
 	test_shipper_baselines_before_merge_and_does_not_false_revert()
@@ -200,6 +222,7 @@ def main() -> int:
 	test_project_manager_status_section()
 	test_changelog_flow_across_templates()
 	test_issue_writer_template()
+	test_coordinator_template()
 	if FAILURES:
 		for f in FAILURES:
 			print(f"FAIL: {f}", file=sys.stderr)

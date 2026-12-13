@@ -2597,7 +2597,7 @@ def test_agent_templates() -> None:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {})
         names = sorted(p.parent.name for p in (HERE.parent / "agent-layer" / "templates" / "agents").glob("*/agent.md"))
-        check(names == ["issue-writer", "project-manager", "reviewer", "shipper", "visual-bug-finder", "worker"], f"templates: {names}")
+        check(names == ["coordinator", "issue-writer", "project-manager", "reviewer", "shipper", "visual-bug-finder", "worker"], f"templates: {names}")
         for name in names:
             out = subprocess.run([sys.executable, str(ana), "agent", "add", name, "--dir", str(root), "--project", "demo"], capture_output=True, text=True)
             check(out.returncode == 0, f"add {name} failed: {out.stderr}")
@@ -2650,6 +2650,41 @@ def test_agent_templates() -> None:
                     check(needle in agent.prompt or needle.lower() in agent.prompt.lower(),
                           f"template visual-bug-finder missing {needle!r}")
         check(core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True) == [], "a template agent decided while off")
+
+
+def test_coordinator_template() -> None:
+    """The coordinator is a role a session takes: its copy loads clean, the daemon never starts it even when it
+    is on and an item names it, and sync still gives it its Claude slash entry."""
+    ana = HERE.parent / "agent-layer" / "bin" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {})
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        out = subprocess.run([sys.executable, str(ana), "agent", "add", "coordinator", "--dir", str(root), "--project", "proj"],
+                             capture_output=True, text=True)
+        check(out.returncode == 0, f"add coordinator failed: {out.stderr}")
+        path = core.agent_file(root, "coordinator")
+        # Turned on, so a tick has every chance to start it.
+        path.write_text(path.read_text().replace("enabled: false", "enabled: true", 1))
+        agent = next(a for a in core.load_agents("proj", root) if a.name == "coordinator")
+        check(agent.problems == [], f"coordinator copy has problems: {agent.problems}")
+        check(agent.meta.get("enabled") == "true" and agent.cron is None and not agent.flag("triggerAssigned")
+              and "engine" not in agent.meta, f"coordinator routing: {agent.meta}")
+        check(core.agent_candidates(agent)[0][0] == "claude", f"a missing engine is not read as claude: {core.agent_candidates(agent)}")
+        issues = root / ".ana" / "issues"
+        (issues / "0001-x.md").write_text(core.ana_items.dump({"id": "0001", "title": "x", "state": "ready", "assignee": "coordinator"}, "\n"))
+        (issues / "0002-y.md").write_text(core.ana_items.dump({"id": "0002", "title": "y", "state": "ready"}, "\n"))
+        state = core.empty_state()
+        for when in (at(-1, "20:00"), at(-1, "21:05"), at(5, "10:00"), at(6, "09:00")):
+            got = [d for d in core.tick(config, state, registry, when, dry_run=True) if d.agent == "proj/coordinator"]
+            check(got == [], f"the daemon decided on the coordinator at {when}: {got}")
+
+        subagents.sync("proj", root)
+        skill = root / ".claude" / "skills" / "coordinator" / "SKILL.md"
+        check(skill.is_file(), "sync wrote no slash entry for the coordinator")
+        meta, body = core.ana_items.parse(skill.read_text())
+        check(meta["name"] == "coordinator" and "Run /coordinator" in meta["description"], f"slash frontmatter wrong: {meta}")
+        check("You are the coordinator for proj" in body and "`/coordinator`" in body, "slash entry lacks the role or the $ARGUMENTS line")
 
 
 def test_agent_drift() -> None:
@@ -5272,6 +5307,7 @@ def main() -> None:
     test_inbox_followup_launch_failure()
     test_answer_returns_item_to_asker()
     test_agent_templates()
+    test_coordinator_template()
     test_agent_drift()
     test_agent_caught_up()
     test_agent_template_from_a_merge()
