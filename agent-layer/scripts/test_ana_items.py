@@ -364,6 +364,38 @@ def test_log() -> None:
         check(out.returncode == 1 and "no open file" in out.stderr, f"cli unknown item not refused: {out}")
 
 
+def test_new_shape_skeleton() -> None:
+    """`ana issue new` writes the requirement and eval skeleton only where the issue writer is on."""
+    plain = "\n# 0001 — T\n\n**Summary:** \n"
+    with tempfile.TemporaryDirectory() as tmp:
+        project = Path(tmp)
+        (project / ".ana" / "issues").mkdir(parents=True)
+        agent = project / ".ana" / "agents" / "issue-writer" / "agent.md"
+
+        def new(slug: str) -> str:
+            out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "new", slug, "T", "--dir", str(project)],
+                                 capture_output=True, text=True)
+            check(out.returncode == 0, f"issue new failed: {out.stderr}")
+            return ana_items.parse(Path(out.stdout.strip()).read_text())[1]
+
+        check(new("a") == plain, "without an issue writer the body is not today's")
+        agent.parent.mkdir(parents=True)
+        agent.write_text("---\nname: issue-writer\n---\nWrite issues.\n")
+        body = new("b")
+        for needle in ("**Summary:** ", "## Why", "## Requirements", "## Out of scope", "## Affected areas", "## Decisions",
+                       "**Agreed with Tiago**", "**Decided by the writer — please confirm**", "## Eval", "**Setup:** ", "**Checks**",
+                       "**Edge cases:** ", "**Done:** every check passes, and nothing under Out of scope was built.", "**Open questions:** "):
+            check(needle in body, f"skeleton lacks {needle!r}")
+        check(body.startswith("\n# 0002 — T\n"), f"title line wrong: {body[:30]!r}")
+        check(ana_items.is_new_shape(body), "skeleton is not new shape")
+        check(ana_items.eval_problems(body) == [], f"skeleton has eval problems: {ana_items.eval_problems(body)}")
+        check(not ana_items.writer_decisions_pending(body), "empty skeleton has pending writer decisions")
+        agent.write_text("---\nname: issue-writer\nenabled: false\n---\nWrite issues.\n")
+        check(new("c") == plain.replace("0001", "0003"), "a disabled issue writer still got the skeleton")
+        agent.write_bytes(b"\xff\xfe not text")
+        check(new("d") == plain.replace("0001", "0004"), "an unreadable agent file broke issue new")
+
+
 def test_interactive_start() -> None:
     """A session Tiago drives starts on any open item, holds it as interactive-session, and keeps runs off it."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -1868,6 +1900,7 @@ def main() -> None:
     test_new_item_and_duplicates()
     test_take_and_hand_over()
     test_interactive_start()
+    test_new_shape_skeleton()
     test_coordinate_and_mine()
     test_log()
     test_review_and_ship_path()

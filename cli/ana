@@ -204,8 +204,9 @@ def cmd_issues(args) -> int:
 
 
 def cmd_new(args) -> int:
+    folder = issues_dir(args.dir)
     print(ana_items.new_item(
-        issues_dir(args.dir),
+        folder,
         args.slug,
         args.title,
         args.state,
@@ -215,6 +216,7 @@ def cmd_new(args) -> int:
         item_type=args.type,
         priority=args.priority,
         size=args.size,
+        eval_shape=ana_items.issue_writer_enabled(folder.parent),
     ))
     return 0
 

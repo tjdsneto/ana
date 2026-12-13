@@ -450,13 +450,17 @@ def new_item(
     item_type: str | None = None,
     priority: str | int | None = None,
     size: str | int | None = None,
+    eval_shape: bool = False,
 ) -> Path:
     """Create the next item file and return its path. Two sessions filing at once took the same number when
     each picked max + 1 and wrote the file later; here the number is picked and the file created under one
     lock, so the next caller sees it.
 
     With `parent`, the new item is a part of that open item, which becomes `split` (if it is not already):
-    it keeps the why and waits for its parts, and nobody holds it any more."""
+    it keeps the why and waits for its parts, and nobody holds it any more.
+
+    With `eval_shape`, the body is the empty requirement and eval skeleton (`NEW_SHAPE_BODY`) instead of a
+    bare summary line."""
     if not SLUG_RE.match(slug):
         raise ItemError(f"slug {slug!r} must be lowercase letters, digits and dashes")
     if state not in STATES or state == "done":
@@ -489,7 +493,7 @@ def new_item(
         taken = [int(FILE_RE.match(p.name).group(2)) for p in item_paths(issues_dir)]
         meta["id"] = f"{max(taken, default=0) + 1:04d}"
         path = issues_dir / f"{meta['id']}-{slug}.md"
-        path.write_text(dump(meta, f"\n# {meta['id']} — {title}\n\n**Summary:** \n"))
+        path.write_text(dump(meta, f"\n# {meta['id']} — {title}\n\n" + (NEW_SHAPE_BODY if eval_shape else "**Summary:** \n")))
         if parent and parent_meta["state"] != "split":
             parent_meta.update(state="split")
             for key in ("assignee", "takenBy"):
@@ -965,6 +969,44 @@ def append_log(body: str, who: str, what: str, today: str | None = None) -> str:
 
 NEW_SHAPE = "## Eval"
 WRITER_DECISIONS_LINE = "**Decided by the writer — please confirm**"
+
+NEW_SHAPE_BODY = f"""**Summary:** 
+
+## Why
+
+## Requirements
+
+## Out of scope
+
+## Affected areas
+
+## Decisions
+
+**Agreed with Tiago**
+
+{WRITER_DECISIONS_LINE}
+
+## Eval
+
+**Setup:** 
+
+**Checks**
+
+**Edge cases:** 
+
+**Done:** every check passes, and nothing under Out of scope was built.
+
+**Open questions:** 
+"""
+
+
+def issue_writer_enabled(ana_dir: Path) -> bool:
+    """True when `.ana/agents/issue-writer/agent.md` exists and does not say `enabled: false`."""
+    try:
+        meta, _ = parse((ana_dir / "agents" / "issue-writer" / "agent.md").read_text())
+    except (OSError, ValueError):
+        return False
+    return str(meta.get("enabled", "")).strip().lower() != "false"
 
 
 def section(body: str, heading: str) -> str | None:
