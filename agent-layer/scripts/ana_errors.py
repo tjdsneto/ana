@@ -260,8 +260,10 @@ def attempt(
             raise ItemError(f"item {meta.get('id')} is {meta.get('state')}, not {' or '.join(ATTEMPT_STATES)}")
         hand = f"ask Tiago (agt inbox ask --script autopilot), then ana issue hand-over {meta.get('id')} --to human --inbox <entry id>"
         if stop is not None:
+            steps = stop["steps"].rstrip()
+            steps += "" if steps.endswith((".", "!", "?")) else "."
             raise MustStop(
-                f"{key} is a stop in the {stop['scope']} error registry: {stop['steps']} "
+                f"{key} is a stop in the {stop['scope']} error registry: {steps} "
                 f"Fail the run with your diagnosis: {hand}.",
                 f"stopped on {key} (the registry says stop): {what}",
             )
@@ -286,6 +288,32 @@ def attempt(
     pending_note = " (its registry entry is pending approval, so it counts as unknown)" if pending else ""
     ana_items.log(issues_dir, item_id, by, f"attempt {result['count']} of {limit} on {key}{pending_note}: {what}")
     return result
+
+
+def give_up(
+    issues_dir: Path,
+    item_id: str,
+    *,
+    error: str,
+    what: str,
+    by: str,
+    project: dict,
+    world: dict,
+) -> None:
+    """The agent stops on `error` before its attempts are used (the fix would be irreversible, or outside the
+    item). Logs `stopped on <error>: <what>`, the line the project manager and Tiago's session look for."""
+    key = (error or "").strip()
+    what = " ".join((what or "").split())
+    if not key:
+        raise ItemError("name the error with --error <slug>, or --error unknown")
+    if not what:
+        raise ItemError("say what you saw: the exact error, in one line")
+    if key != UNKNOWN and lookup(key, project, world) is None:
+        raise ItemError(f"the registry has no entry {key}: name it `{UNKNOWN}`")
+    meta = ana_items.read(ana_items.find(issues_dir, item_id))
+    if meta.get("state") not in ATTEMPT_STATES:
+        raise ItemError(f"item {meta.get('id')} is {meta.get('state')}, not {' or '.join(ATTEMPT_STATES)}")
+    ana_items.log(issues_dir, item_id, by, f"stopped on {key}: {what}")
 
 
 def resolved(issues_dir: Path, item_id: str, *, by: str) -> dict:

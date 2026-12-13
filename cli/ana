@@ -32,7 +32,7 @@
   ana error list [--all] [--json]                             the error registry: what an agent may resolve, and what stops it
   ana error add --slug S --class resolve|stop --signature … --steps … [--attempts N] [--global]  record an error class
   ana error approve <slug> [--global] [--inbox ib-…]          Tiago approves a pending resolve entry
-  ana issue attempt <id> --error <slug|unknown> "<what>" | --resolved   count one attempt at an error, before it
+  ana issue attempt <id> --error <slug|unknown> "<what>" [--stop] | --resolved   count one attempt at an error, before it
   ana runs [--poll] [--json]                                  needs a look, running, then the newest finished runs
   ana runs look [project/name | path] [--all]                 mark runs looked at, so they leave needs a look
   ana runs digest [--project P] [--dry-run] [--json]          post one inbox summary for new needs-a-look runs
@@ -1130,8 +1130,9 @@ def cmd_error_list(args) -> int:
 
 def cmd_attempt(args) -> int:
     """Count one attempt at an error on the item, before it is made, or clear the count once it worked."""
-    if (args.error is None) == (not args.resolved):
-        raise ana_items.ItemError("pass --error <slug|unknown> with what you are about to try, or --resolved")
+    if (args.error is None) == (not args.resolved) or (args.stop and args.error is None):
+        raise ana_items.ItemError("pass --error <slug|unknown> with what you are about to try (or, with --stop, "
+                                  "what you saw), or --resolved")
     who = _as(args)
     folder = issues_dir(args.dir)
     if args.resolved:
@@ -1140,6 +1141,12 @@ def cmd_attempt(args) -> int:
         return 0
     args.dir = folder.parent.parent if folder.name == "issues" else args.dir
     _, project, _, world = _error_stores(args)
+    hand = f"ask Tiago (agt inbox ask --script autopilot), then ana issue hand-over {args.id} --to human --inbox <entry id>"
+    if args.stop:
+        ana_errors.give_up(folder, args.id, error=args.error, what=" ".join(args.what), by=who,
+                           project=project, world=world)
+        print(f"stop: recorded. Fail the run with your diagnosis (what you saw, what you tried, what you think the cause is): {hand}.")
+        return 3
     try:
         got = ana_errors.attempt(folder, args.id, error=args.error, what=" ".join(args.what), by=who,
                                  project=project, world=world)
@@ -1771,6 +1778,7 @@ def main() -> int:
     p.add_argument("what", nargs="*", help="what this attempt does, one line")
     p.add_argument("--error", help="the registry slug of the error, or `unknown` (ana error list)")
     p.add_argument("--resolved", action="store_true", help="the last attempt worked: clear the item's count")
+    p.add_argument("--stop", action="store_true", help="you stop on this error before its attempts are used: log it, exit 3")
     p.add_argument("--as", "--by", dest="who", help="who is acting (default: $ANA_AGENT)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_attempt)

@@ -103,11 +103,24 @@ def test_temporary_blocker_rule_shared() -> None:
 		for minutes in ("15", "30", "60"):
 			check(f"`{minutes}`" in text, f"template {name} lacks the {minutes}-minute backoff")
 		check("ana issue hand-over <id> --to human --inbox" in text, f"template {name} lacks the cap hand-over to Tiago")
+		check("`temporary-blocker` entries" in text and "ana error list" in text,
+			  f"template {name} does not read which errors are temporary blockers from the error registry")
+		check("Unexpected errors" in text, f"template {name} does not point other errors at the preamble's Unexpected errors")
 	# The shipper claims before it commits to the item.
 	shipper = (TEMPLATES / "shipper" / "agent.md").read_text()
 	check("names a claim that guards the main checkout, take it now, before `ana issue working`" in shipper,
 		  "the shipper does not claim before it commits")
 	check("if it names none, skip this" in shipper, "the shipper does not skip the claim when the project names none")
+
+
+def test_project_manager_error_backstop() -> None:
+	"""The project manager proposes a registry entry for an error case Tiago resolved that no entry cites, and
+	records his approval only from his inbox answer."""
+	text = (TEMPLATES / "project-manager" / "agent.md").read_text()
+	check("## Errors that reached Tiago" in text, "project-manager template has no error-registry backstop section")
+	for needle in ("limit of", "stopped on", "ana error list --all --json", "ana error add --class stop",
+				   "ana error add --class resolve", "ana error approve <slug> --inbox <entry id>", "`approve`"):
+		check(needle in text, f"project-manager backstop lacks {needle!r}")
 
 
 def test_templates_dependency_rule() -> None:
@@ -264,6 +277,7 @@ def main() -> int:
 	test_templates_omit_allowed_tools()
 	test_worker_finishes_a_shipper_conflict_back_in_review()
 	test_temporary_blocker_rule_shared()
+	test_project_manager_error_backstop()
 	test_templates_dependency_rule()
 	test_project_manager_status_section()
 	test_changelog_flow_across_templates()

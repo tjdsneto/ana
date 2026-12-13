@@ -190,6 +190,23 @@ def test_attempt_uses_entry_policy() -> None:
                                                  project=project, world=world)), f"an attempt on a closed item ({closed.name}) was accepted")
 
 
+def test_give_up_is_logged() -> None:
+    """An agent that stops on an error before its attempts are used records it, so the case can be found later."""
+    project, world = _stores()
+    with tempfile.TemporaryDirectory() as t:
+        issues = Path(t) / ".ana" / "issues"
+        path = make_item(issues, errorSlug="unknown", errorAttempts="1")
+        ana_errors.give_up(issues, "0001", error="unknown", what="the fix would rewrite a migration", by="worker",
+                           project=project, world=world)
+        body = path.read_text()
+        check("stopped on unknown: the fix would rewrite a migration" in body, f"giving up was not logged: {body}")
+        check(ana_items.read(path).get("errorAttempts") == "1", "giving up changed the count")
+        check(refuses(lambda: ana_errors.give_up(issues, "0001", error="no-such-error", what="x", by="worker",
+                                                 project=project, world=world)), "giving up on an unknown slug was accepted")
+        check(refuses(lambda: ana_errors.give_up(issues, "0001", error="unknown", what="", by="worker",
+                                                 project=project, world=world)), "giving up without saying what was seen was accepted")
+
+
 def test_transitions_reset_the_count() -> None:
     """Handing the item to Tiago, an interactive start, and closing all clear the count: his answer starts fresh."""
     with tempfile.TemporaryDirectory() as t:
@@ -281,6 +298,9 @@ def test_cli() -> None:
               f"--resolved did not clear: {out.stdout}{out.stderr}")
         out = _cli(root, "issue", "attempt", "0001", env=worker_env)
         check(out.returncode != 0, "attempt with neither --error nor --resolved was accepted")
+        out = _cli(root, "issue", "attempt", "0001", "--error", "unknown", "--stop", "disk full on the build host", env=worker_env)
+        check(out.returncode == 3 and "human" in out.stdout and "stopped on unknown: disk full on the build host"
+              in (issues / "0001-thing.md").read_text(), f"--stop did not record and exit 3: {out.returncode} {out.stdout}{out.stderr}")
 
 
 def test_global_registry() -> None:
@@ -301,15 +321,35 @@ def test_global_registry() -> None:
         check(ana_errors.problem(entry) is None, f"global entry {entry.get('slug')} is invalid: {ana_errors.problem(entry)}")
 
 
+def test_instructions() -> None:
+    """Every run's preamble, the ana-project skill and the design say how the registry is used."""
+    preamble = (ROOT / "autopilot" / "preamble.md").read_text()
+    for needle in ("## Unexpected errors", "ana error list", 'ana issue attempt <id> --error unknown "',
+                   "exits 3", "ana issue attempt <id> --resolved", "--stop", "two attempts", "reversible",
+                   "ana error add --class stop", "fresh peer"):
+        check(needle in preamble, f"the preamble lacks {needle!r}")
+    check("$" not in preamble.split("## Unexpected errors", 1)[1].split("\n## ", 1)[0],
+          "the Unexpected errors section has a $, which the daemon's template fill would eat")
+    skill = (SCRIPTS.parent / "skills" / "ana-project" / "SKILL.md").read_text()
+    for needle in ("### The error registry", ".ana/errors.json", "agent-layer/errors.json", "ana error add",
+                   "ana error approve", "ana issue attempt", "Dissect", "approve it only on his yes"):
+        check(needle in skill, f"the ana-project skill lacks {needle!r}")
+    design = (ROOT / "docs" / "autonomous-backlog-design.md").read_text()
+    for needle in ("errors.json", "Unexpected errors", "ana issue attempt", "dissect"):
+        check(needle in design, f"the design doc lacks {needle!r}")
+
+
 def main() -> None:
     test_add_and_status()
     test_approve_and_loosening()
     test_load_and_lookup()
     test_attempt_unknown_counts_per_item()
     test_attempt_uses_entry_policy()
+    test_give_up_is_logged()
     test_transitions_reset_the_count()
     test_cli()
     test_global_registry()
+    test_instructions()
     print("ok: ana errors")
 
 
