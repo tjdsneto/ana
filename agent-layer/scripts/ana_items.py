@@ -913,7 +913,8 @@ def update(
 ) -> dict[str, str]:
     """Apply `change(meta)` to one item under the lock and write it back. `change` edits `meta` in place and
     may raise ItemError to refuse; a key set to None is removed. Optionally transform the body and regenerate
-    index.md under the same lock. Returns the new frontmatter."""
+    index.md under the same lock. `body_change(body, meta)` may also add or change `meta` keys: `meta` is
+    dumped after it runs. Returns the new frontmatter."""
     with _locked(issues_dir):
         path = find(issues_dir, item_id)
         meta, body = parse(path.read_text())
@@ -1069,6 +1070,50 @@ def _live_holder(issues_dir: Path, meta: dict[str, str]) -> str | None:
     return f"live run {taken_by} (pid {pid_int})"
 
 
+def _freeze_on_start(by: str):
+    """A `body_change` for take and start: the first time work starts on an item with `## Eval`, record the
+    eval's fingerprint as `evalHash` and log it. Later starts keep the recorded one, so an edit the worker
+    made in between stays visible to `eval_status`."""
+    def body_change(body: str, meta: dict) -> str:
+        current = eval_fingerprint(body)
+        if current is None or meta.get("evalHash"):
+            return body
+        meta["evalHash"] = current
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+        return with_log_line(body, f"- {stamp} — {by} — eval frozen ({current})")
+    return body_change
+
+
+def freeze_eval(issues_dir: Path, item_id: str, by: str, now: datetime | None = None) -> dict[str, str]:
+    """Record the current eval fingerprint as `evalHash` and log the change. Anyone but the worker may do it:
+    the worker is the one the freeze guards against."""
+    if by == WORKER:
+        raise ItemError("the worker may not re-freeze the eval")
+    stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M")
+
+    def body_change(body: str, meta: dict) -> str:
+        current = eval_fingerprint(body)
+        if current is None:
+            raise ItemError(f"item {meta.get('id')} has no {NEW_SHAPE}")
+        old = meta.get("evalHash") or "none"
+        meta["evalHash"] = current
+        return with_log_line(body, f"- {stamp} — {by} — eval re-frozen ({old} → {current})")
+    return update(issues_dir, item_id, lambda meta: None, body_change=body_change)
+
+
+def eval_status(meta: dict[str, str], body: str) -> tuple[str, str]:
+    """(status, detail): none (no `## Eval`), unfrozen (no fingerprint recorded), unchanged or changed."""
+    current = eval_fingerprint(body)
+    if current is None:
+        return "none", f"no {NEW_SHAPE}"
+    recorded = meta.get("evalHash")
+    if not recorded:
+        return "unfrozen", "no fingerprint recorded"
+    if recorded == current:
+        return "unchanged", current
+    return "changed", f"recorded {recorded}, now {current}"
+
+
 def take(issues_dir: Path, item_id: str, agent: str, run: str) -> dict[str, str]:
     """`agent` starts on a ready item in run `run`: it becomes in-progress and theirs."""
     def change(meta: dict) -> None:
@@ -1078,7 +1123,7 @@ def take(issues_dir: Path, item_id: str, agent: str, run: str) -> dict[str, str]
         if meta.get("assignee") not in (None, "", agent):
             raise ItemError(f"item {meta['id']} is assigned to {meta['assignee']}, not {agent}")
         meta.update(state="in-progress", assignee=agent, takenBy=run)
-    return update(issues_dir, item_id, change)
+    return update(issues_dir, item_id, change, body_change=_freeze_on_start(agent))
 
 
 # A session Tiago drives is not an agent the autopilot dispatches: it works on whatever item he names, in
@@ -1099,7 +1144,7 @@ def start(issues_dir: Path, item_id: str, session: str) -> dict[str, str]:
             raise ItemError(f"item {meta.get('id')} is in progress, taken by {taken_by}")
         meta.update(state="in-progress", assignee=INTERACTIVE, takenBy=session, inbox=None, answered=None,
                     resumeState=None, dispatchAfter=None, dispatchAttempts=None, dispatchDeferReason=None)
-    return update(issues_dir, item_id, change)
+    return update(issues_dir, item_id, change, body_change=_freeze_on_start(session))
 
 
 def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | None = None) -> dict[str, str]:

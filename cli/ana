@@ -272,6 +272,20 @@ def cmd_start(args) -> int:
     return 0
 
 
+def cmd_eval_freeze(args) -> int:
+    meta = ana_items.freeze_eval(issues_dir(args.dir), args.id, _as(args))
+    print(f"{meta['id']} eval frozen ({meta['evalHash']})")
+    return 0
+
+
+def cmd_eval_check(args) -> int:
+    folder = issues_dir(args.dir)
+    meta, body = ana_items.parse(ana_items.find(folder, args.id).read_text())
+    status, detail = ana_items.eval_status(meta, body)
+    print(f"{status}: {detail}")
+    return 1 if status == "changed" else 0
+
+
 def cmd_working(args) -> int:
     """Name the issue this run is on, without taking it. A review or a ship is not a take."""
     run_dir = os.environ.get("ANA_RUN_DIR")
@@ -1495,6 +1509,15 @@ def main() -> int:
     p.add_argument("--session", help="the session taking it (default: $CLAUDE_CODE_SESSION_ID, else $ANA_SESSION_ID)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_start)
+    p = issue.add_parser("eval-freeze", help="record the item's current ## Eval fingerprint (anyone but the worker)")
+    p.add_argument("id")
+    p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_eval_freeze)
+    p = issue.add_parser("eval-check", help="compare the ## Eval to its recorded fingerprint; exit 1 if it changed")
+    p.add_argument("id")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_eval_check)
     p = issue.add_parser("working", help="record the issue this run is on, without taking it")
     p.add_argument("id")
     p.add_argument("--dir", type=Path)

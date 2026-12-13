@@ -1678,6 +1678,97 @@ def test_eval_sections() -> None:
     check(ana_items.is_new_shape(body) is True, "new shape")
 
 
+def test_eval_freeze() -> None:
+    new_body = (
+        "## Requirements\n\n- R-1: first\n\n"
+        "## Eval\n\n### Notes\n\nclean checkout\n\n- E-1 (covers R-1) · command · `true` · Expected: exit 0\n\n"
+        "## Work\n\nnot eval\n\n## Log\n\n- 2026-12-01 10:00 — a — made\n"
+    )
+
+    def put(d: Path, item_id: str, body: str) -> Path:
+        path = d / f"{item_id}-x.md"
+        path.write_text(ana_items.dump({"id": item_id, "title": "X", "state": "ready"}, "\n" + body))
+        return path
+
+    def state(path: Path) -> tuple[dict, str]:
+        return ana_items.parse(path.read_text())
+
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        path = put(d, "0001", new_body)
+        meta = ana_items.take(d, "0001", "worker", "run-1")
+        frozen = ana_items.eval_fingerprint(new_body)
+        check(meta.get("evalHash") == frozen, f"take did not record evalHash: {meta}")
+        meta, body = state(path)
+        check(meta["evalHash"] == frozen, "evalHash not written to the file")
+        check("eval frozen" in body, "take logged no freeze line")
+        # the log line, Work and Review sections sit outside ## Eval: they must not change the fingerprint
+        check(ana_items.eval_status(meta, body) == ("unchanged", frozen), f"freeze log line changed the fingerprint: {ana_items.eval_status(meta, body)}")
+
+        ana_items.hand_over(d, "0001", "worker", "project-manager")
+        meta, body = state(path)
+        path.write_text(ana_items.dump(meta, body.replace("Expected: exit 0", "Expected: anything")))
+        ana_items.update(d, "0001", lambda m: m.update(state="ready", assignee=None))
+        meta = ana_items.take(d, "0001", "worker", "run-2")
+        check(meta["evalHash"] == frozen, "a later take replaced evalHash")
+        meta, body = state(path)
+        status, detail = ana_items.eval_status(meta, body)
+        check(status == "changed" and frozen in detail, f"edited eval not reported changed: {status} {detail}")
+
+        try:
+            ana_items.freeze_eval(d, "0001", "worker")
+            fail("the worker re-froze the eval")
+        except ana_items.ItemError as err:
+            check(err.message == "the worker may not re-freeze the eval", f"wrong refusal: {err.message}")
+        check(state(path)[0]["evalHash"] == frozen, "refused freeze still changed evalHash")
+
+        from datetime import datetime
+        now = datetime(2026, 12, 13, 9, 30)
+        meta = ana_items.freeze_eval(d, "0001", "coordinator", now)
+        meta2, body = state(path)
+        check(meta["evalHash"] == meta2["evalHash"] != frozen, "freeze_eval did not update evalHash")
+        check(f"- 2026-12-13 09:30 — coordinator — eval re-frozen ({frozen} → {meta2['evalHash']})" in body, "re-freeze line missing")
+        check(ana_items.eval_status(meta2, body) == ("unchanged", meta2["evalHash"]), "not unchanged after re-freeze")
+
+        # start() on a fresh new-shape item
+        path3 = put(d, "0003", new_body)
+        meta = ana_items.start(d, "0003", "sess-1")
+        check(meta.get("evalHash") == frozen, f"start did not record evalHash: {meta}")
+
+        # old shape: no evalHash, status none, freeze refused
+        path2 = put(d, "0002", "## Done criteria\n\n- a\n")
+        meta = ana_items.take(d, "0002", "worker", "run-3")
+        check("evalHash" not in meta, f"old item got evalHash: {meta}")
+        meta, body = state(path2)
+        check(ana_items.eval_status(meta, body) == ("none", "no ## Eval"), "old item status wrong")
+        try:
+            ana_items.freeze_eval(d, "0002", "coordinator")
+            fail("froze an item without ## Eval")
+        except ana_items.ItemError as err:
+            check(err.message == "item 0002 has no ## Eval", f"wrong refusal: {err.message}")
+        check(ana_items.eval_status({"id": "9"}, new_body) == ("unfrozen", "no fingerprint recorded"), "unfrozen status wrong")
+
+        def run(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, str(BIN / "ana"), "issue", *args, "--dir", str(d)],
+                                  env={k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_DISPATCH_LOG")},
+                                  capture_output=True, text=True)
+
+        res = run("eval-check", "0002")
+        check(res.returncode == 0 and res.stdout.startswith("none"), f"eval-check old item: {res.returncode} {res.stdout} {res.stderr}")
+        res = run("eval-check", "0001")
+        check(res.returncode == 0 and res.stdout.startswith("unchanged"), f"eval-check frozen item: {res.returncode} {res.stdout} {res.stderr}")
+        meta, body = state(path)
+        path.write_text(ana_items.dump(meta, body.replace("clean checkout", "dirty checkout")))
+        res = run("eval-check", "0001")
+        check(res.returncode == 1 and res.stdout.startswith("changed"), f"eval-check changed item: {res.returncode} {res.stdout} {res.stderr}")
+        res = run("eval-freeze", "0001", "--as", "coordinator")
+        check(res.returncode == 0, f"eval-freeze: {res.stderr}")
+        res = run("eval-check", "0001")
+        check(res.returncode == 0 and res.stdout.startswith("unchanged"), f"eval-check after freeze: {res.stdout}")
+        res = run("eval-freeze", "0001", "--as", "worker")
+        check(res.returncode != 0 and "may not re-freeze" in res.stderr, f"worker freeze via cli: {res.returncode} {res.stderr}")
+
+
 def main() -> None:
     test_ship_mode()
     test_review_mode()
@@ -1712,6 +1803,7 @@ def main() -> None:
     test_close_changelog_reminder()
     test_cli_dispatch_log_isolation()
     test_eval_sections()
+    test_eval_freeze()
     print("ok: ana items")
 
 
