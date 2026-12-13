@@ -273,6 +273,8 @@ def cmd_start(args) -> int:
 
 
 def cmd_eval_freeze(args) -> int:
+    if os.environ.get("ANA_AGENT") == ana_items.WORKER:
+        raise ana_items.ItemError("the worker may not re-freeze the eval")  # whatever --as says
     meta = ana_items.freeze_eval(issues_dir(args.dir), args.id, _as(args))
     print(f"{meta['id']} eval frozen ({meta['evalHash']})")
     return 0

@@ -1765,6 +1765,16 @@ def test_eval_freeze() -> None:
         check(res.returncode == 0, f"eval-freeze: {res.stderr}")
         res = run("eval-check", "0001")
         check(res.returncode == 0 and res.stdout.startswith("unchanged"), f"eval-check after freeze: {res.stdout}")
+        res = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "eval-freeze", "0001", "--as", "coordinator", "--dir", str(d)],
+                             env={**os.environ, "ANA_AGENT": "worker"}, capture_output=True, text=True)
+        check(res.returncode != 0 and "the worker may not re-freeze the eval" in res.stderr, f"worker env + --as coordinator: {res.returncode} {res.stderr}")
+        # a removed ## Eval after the freeze is a change, not "none"
+        meta, body = state(path)
+        stripped = body.split("## Eval")[0] + "## Work" + body.split("## Work", 1)[1]
+        check(ana_items.eval_status(meta, stripped)[0] == "changed", f"removed eval: {ana_items.eval_status(meta, stripped)}")
+        path.write_text(ana_items.dump(meta, stripped))
+        res = run("eval-check", "0001")
+        check(res.returncode == 1 and res.stdout.startswith("changed"), f"eval-check removed eval: {res.returncode} {res.stdout}")
         res = run("eval-freeze", "0001", "--as", "worker")
         check(res.returncode != 0 and "may not re-freeze" in res.stderr, f"worker freeze via cli: {res.returncode} {res.stderr}")
 

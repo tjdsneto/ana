@@ -1104,9 +1104,11 @@ def freeze_eval(issues_dir: Path, item_id: str, by: str, now: datetime | None = 
 def eval_status(meta: dict[str, str], body: str) -> tuple[str, str]:
     """(status, detail): none (no `## Eval`), unfrozen (no fingerprint recorded), unchanged or changed."""
     current = eval_fingerprint(body)
-    if current is None:
-        return "none", f"no {NEW_SHAPE}"
     recorded = meta.get("evalHash")
+    if current is None:
+        if recorded:
+            return "changed", f"recorded {recorded}, {NEW_SHAPE} removed"
+        return "none", f"no {NEW_SHAPE}"
     if not recorded:
         return "unfrozen", "no fingerprint recorded"
     if recorded == current:
