@@ -210,6 +210,9 @@ def test_coordinator_template() -> None:
 	watch = next((para for para in text.split("\n\n") if "ana runs --poll" in para), "")
 	check(watch, "coordinator template has no background watch on ana runs --poll")
 	check("wait in the background" in watch, f"the background watch is not marked as for harnesses that can wait: {watch!r}")
+	# A run that asks with --wait leaves the run list unchanged, so only an inbox watch sees its question.
+	check("agt inbox poll --kind ask --state open --project <path> --follow" in watch,
+		  f"the background watch does not watch the inbox for questions: {watch!r}")
 
 
 def main() -> int:
