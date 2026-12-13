@@ -1,6 +1,6 @@
 # Compass, roadmap and milestones: the direction above issues — design
 
-*From the brainstorm on 2026-12-13 (session 6fec8cdb-80f3-4daa-9213-b0bed9b96abc, intent "intent hierarchy above issues"). Decisions marked "Tiago" were his in that session; everything else is the brainstorm's proposal, marked "proposal", and open to his correction. Nothing is built. The provenance half of the idea is already filed as item 0119.*
+*From the brainstorm on 2026-12-13 (session 6fec8cdb-80f3-4daa-9213-b0bed9b96abc, intent "intent hierarchy above issues"). Decisions marked "Tiago" were his in that session; everything else is the brainstorm's proposal, marked "proposal". Tiago approved the design, proposals included, on 2026-12-13. Nothing is built yet: the work is item 0121 and its parts 0122 to 0126, one per rollout step (section 7). The provenance half of the idea is item 0119.*
 
 ## 1. Why
 
