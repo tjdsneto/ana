@@ -1985,6 +1985,7 @@ def test_new_shape_validation() -> None:
     uncovered = "R-2 is covered by no check"
     pending = "ready with writer decisions to confirm"
     no_eval = "ready with ## Requirements but no ## Eval"
+    empty_eval = "ready with an empty ## Eval (no checks)"
     shaped = (
         "\n# 0001 — Shaped\n\n## Requirements\n\n- R-1: one\n- R-2: two\n\n## Decisions\n\n"
         f"**Agreed with Tiago**\n\n{ana_items.WRITER_DECISIONS_LINE}\n\n- picked a name\n\n"
@@ -2042,6 +2043,33 @@ def test_new_shape_validation() -> None:
         path.write_text(ana_items.dump({**base, "state": "ready", "assignee": ana_items.HUMAN}, reqs_only))
         _, got, _ = messages(root, registry)
         check(got == [no_eval], f"requirements without eval: {got}")
+
+        # The skeleton with done criteria written instead of checks (a split part): ready warns, backlog does
+        # not, and an item waiting for the issue writer, which fills the eval, does not.
+        empty = "\n# 0001 — Shaped\n\n" + ana_items.NEW_SHAPE_BODY.replace(
+            "**Summary:** \n", "**Summary:** do part one.\n\n**Done criteria:**\n- it works (unit test)\n", 1)
+        path.write_text(ana_items.dump({**base, "state": "ready", "assignee": ana_items.HUMAN}, empty))
+        proc, got, data = messages(root, registry)
+        check(proc.returncode == 0 and data["ok"] is True and got == [empty_eval], f"ready empty eval: {got} {proc.stdout}")
+        path.write_text(ana_items.dump({**base, "state": "ready", "assignee": "issue-writer"}, empty))
+        _, got, _ = messages(root, registry)
+        check(got == [], f"empty eval waiting for the writer warned: {got}")
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, empty))
+        _, got, _ = messages(root, registry)
+        check(got == [], f"backlog empty eval warned: {got}")
+        proc = subprocess.run(
+            [sys.executable, str(ana_cli), "issue", "ready", "0001", "--dir", str(root)],
+            env={k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_DISPATCH_LOG")},
+            capture_output=True, text=True,
+        )
+        check(proc.returncode == 0 and f"ana: warning: {empty_eval}" in proc.stderr, f"ready stderr missed the empty eval: {proc.stderr}")
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, empty))
+        proc = subprocess.run(
+            [sys.executable, str(ana_cli), "issue", "ready", "0001", "--assignee", "issue-writer", "--dir", str(root)],
+            env={k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_DISPATCH_LOG")},
+            capture_output=True, text=True,
+        )
+        check(proc.returncode == 0 and "warning" not in proc.stderr, f"ready for the writer warned: {proc.stderr}")
 
         # ana issue ready: warns on stderr, still moves it, exits 0
         path.write_text(ana_items.dump({**base, "state": "backlog"}, shaped))

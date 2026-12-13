@@ -222,6 +222,9 @@ def test_new_shape_in_role_templates() -> None:
 	worker = (TEMPLATES / "worker" / "agent.md").read_text()
 	for needle in ("## Eval", "by check id", "never edit the ## Eval section", "E-3-", "**Done criteria**"):
 		check(needle in worker, f"worker template lost new-shape detail {needle!r}")
+	# The empty skeleton next to a done-criteria list (a split part) is an old item to the worker.
+	check("An `## Eval` with no check line (`- E-n …`) counts as absent: work from the done criteria." in worker,
+		  "worker template does not treat an eval with no checks as absent")
 	reviewer = (TEMPLATES / "reviewer" / "agent.md").read_text()
 	for needle in ("ana issue eval-check <id>", "Out of scope", "manual", "base branch", "unfrozen", "eval re-frozen", "--approve"):
 		check(needle in reviewer, f"reviewer template lost new-shape detail {needle!r}")
@@ -231,6 +234,9 @@ def test_new_shape_in_role_templates() -> None:
 	manager = (TEMPLATES / "project-manager" / "agent.md").read_text()
 	for needle in ("--assignee issue-writer", "Decided by the writer", ".ana/agents/issue-writer/agent.md", "ana-project", "ana issue hand-over <id> --to issue-writer", "write no hand-back"):
 		check(needle in manager, f"project-manager template lost new-shape detail {needle!r}")
+	split = manager[manager.index("**Too big for one run:**"):manager.index("**Needs a decision only Tiago can make**")]
+	check("fill its requirements and eval instead of done criteria" in split and "hand the part to the writer" in split,
+		  "project-manager split step still writes done criteria into a part with the eval skeleton")
 
 
 def main() -> int:

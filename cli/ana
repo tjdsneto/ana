@@ -445,6 +445,9 @@ def new_shape_warnings(meta: dict, body: str) -> list[str]:
     messages: list[str] = []
     if ana_items.is_new_shape(body):
         messages.extend(ana_items.eval_problems(body))
+        # An item waiting for the issue writer is ready so the writer can fill its eval: no warning there.
+        if meta.get("state") == "ready" and meta.get("assignee") != "issue-writer" and not ana_items.has_eval_checks(body):
+            messages.append("ready with an empty ## Eval (no checks)")
         if meta.get("state") == "ready" and ana_items.writer_decisions_pending(body):
             messages.append("ready with writer decisions to confirm")
     elif meta.get("state") == "ready" and ana_items.section(body, "Requirements") is not None:
