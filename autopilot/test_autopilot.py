@@ -2399,11 +2399,14 @@ else:
         core.route_items(config, "proj", root)  # a hand-edited count that is not a number must not crash the tick
         check(core.ana_items.read(issues / "0004-odd.md")["state"] == "ready", "a non-numeric count was routed")
         (issues / "0004-odd.md").unlink()
-        item("bouncing", id="0003", state="ready", assignee="project-manager", handedBy="worker", handoffs="3")
+        item("bouncing", id="0003", state="ready", assignee="project-manager", handedBy="worker", handoffs="3",
+             errorSlug="unknown", errorAttempts="2")
         core.route_items(config, "proj", root)
         meta = core.ana_items.read(issues / "0003-bouncing.md")
         check((meta["state"], meta["assignee"], meta["handedBy"], meta.get("inbox")) == ("ready", "human", "project-manager", "ib-7"),
               f"an item past the limit was not sent to Tiago: {meta}")
+        check("errorAttempts" not in meta and "errorSlug" not in meta,
+              f"sending it to Tiago kept the error-registry attempt count, so his answer would not start fresh: {meta}")
         asks = [json.loads(line) for line in inbox_log.read_text().splitlines() if json.loads(line)["verb"] == "ask"]
         check(asks and asks[-1]["control"]["type"] == "choice" and asks[-1]["title"].endswith("?")
               and len(asks[-1]["title"]) <= 80 and not asks[-1]["title"].startswith(("0003", "proj"))

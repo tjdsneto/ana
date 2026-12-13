@@ -1428,7 +1428,7 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
 
             def to_human(m: dict, who=who, asked=asked) -> None:
                 m.update(state="ready", assignee=ana_items.HUMAN, handedBy=who, inbox=asked, takenBy=None,
-                         inboxFollowup=None)
+                         inboxFollowup=None, errorSlug=None, errorAttempts=None)
             _item_change(config, root, item["id"], to_human, {**event, "event": "item.limit", "inbox": asked})
         elif (item["state"] == "ready" and who == ana_items.HUMAN and item.get("inbox")
               and config.get("inbox")):
