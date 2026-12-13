@@ -42,7 +42,7 @@ An item is in the new shape when it has a `## Eval` heading. `ana issue new <slu
    - **Unattended**, you cannot ask. Take the recommended default for every open choice and list it under **Decided by the writer — please confirm**.
 6. **In a session**, finish with a final message that lists the items you wrote (id and title) and every question you could not settle. Ask one question per entry, give the options, and say which you recommend and why. The coordinator asks Tiago and sends the answers back to you with the item. When you are called again with answers, move each answered choice under **Agreed with Tiago**, update the requirements and checks it changes, and return any new questions the same way. The item stays in the state it has.
 7. **Unattended**, when the item is written, log what you did (`ana issue log <id> "wrote the requirements and eval"`), then run `ana issue backlog <id>`. Do not hand it back to the agent that gave it to you: a hand-back makes the item `ready` again, and unconfirmed writer decisions forbid that. The decisions reach Tiago through the project manager's next plan.
-8. After you edit an item's `## Eval`, run `ana issue eval-check <id>`. When it reports `changed`, run `ana issue eval-freeze <id> --as issue-writer`: it re-records the eval's fingerprint and logs that you did. Any other result needs nothing.
+8. After you edit an item's `## Eval`, run `ana issue eval-check <id>`. When it reports `changed`, run `ana issue eval-freeze <id> --as issue-writer`: it re-records the eval's fingerprint and logs that you did. Anyone but the worker may re-freeze, and a `changed` eval fails review until someone does. Any other result needs nothing.
 
 ## Hard rules
 

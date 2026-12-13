@@ -233,7 +233,13 @@ def test_new_shape_in_role_templates() -> None:
 	reviewer = (TEMPLATES / "reviewer" / "agent.md").read_text()
 	for needle in ("ana issue eval-check <id>", "Out of scope", "manual", "base branch", "unfrozen", "eval re-frozen", "--approve"):
 		check(needle in reviewer, f"reviewer template lost new-shape detail {needle!r}")
+	# A re-freeze updates the fingerprint, so a `changed` eval is never excused by a log line.
+	check("fails the review, with no exception" in reviewer and "unless the item's `## Log` has" not in reviewer,
+		  "reviewer template still excuses a changed eval")
 	writer = (TEMPLATES / "issue-writer" / "agent.md").read_text()
+	skill = (TEMPLATES.parents[1] / "skills" / "ana-project" / "SKILL.md").read_text()
+	for name, text in (("reviewer", reviewer), ("issue-writer", writer), ("ana-project skill", skill)):
+		check("anyone but the worker" in text.lower(), f"{name} does not say anyone but the worker may re-freeze")
 	check("## Hand-over to issue-writer" in writer, "issue-writer template does not read its hand-over")
 	check("requirements and checks" in worker, "worker step 2 does not cover an eval item")
 	manager = (TEMPLATES / "project-manager" / "agent.md").read_text()
