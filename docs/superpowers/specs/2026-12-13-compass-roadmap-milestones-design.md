@@ -144,6 +144,8 @@ A deviation lasts as long as the plan it left (proposal): its record names the t
 
 The planner reads `.ana/roadmap/deviations.md` at every lock: work that kept leaving the plan says something about the plan.
 
+**When no milestone is active at all** (the plan lapsed before the next planner session), the gate steps aside (Tiago): the worker goes on taking what the project-manager ranked, as it does today, and the project-manager asks Tiago through the inbox to hold a planner session. The gate comes back as soon as a milestone is active again. A lapsed plan is the calendar running out, not a decision to deviate, so it does not freeze the backlog.
+
 The gate is opt-in per project (proposal): a setting in `.ana/settings.json` turns it on. Without it, a project whose first milestone was just locked would see every ready item held at once. The intended order: the planner locks the first milestones, the project-manager links the backlog, then Tiago turns the gate on.
 
 ### 5.6 When a milestone ends
@@ -212,4 +214,4 @@ Steps 1–3 are useful with the gate off: the project-manager can rank the week 
 
 ## 9. Open questions
 
-1. With the gate on and no milestone active (the plan lapsed between two planner sessions), does everything outside maintenance stop until a planner session, or does the gate step aside until a milestone is active again?
+None. Tiago settled the two the builder check raised: the maintenance lane (5.4) and a lapsed plan (5.5).
