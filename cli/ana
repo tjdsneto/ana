@@ -450,7 +450,9 @@ def cmd_ready(args) -> int:
 
 
 def cmd_backlog(args) -> int:
-    meta = ana_items.backlog(issues_dir(args.dir), args.id)
+    run = Path(os.environ.get("ANA_RUN_DIR", "")).name
+    by = args.who or os.environ.get("ANA_AGENT") or ana_items.HUMAN
+    meta = ana_items.backlog(issues_dir(args.dir), args.id, by=by, run=run or None)
     print(f"{meta['id']} moved to backlog")
     return 0
 
@@ -1612,6 +1614,7 @@ def main() -> int:
     p.set_defaults(handler=cmd_ready)
     p = issue.add_parser("backlog", help="move a ready (or stale in-progress) item back to backlog")
     p.add_argument("id")
+    p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT, else human)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_backlog)
     p = issue.add_parser("approve", help="Tiago approves a passed item: approvedBy human, ready for the shipper")

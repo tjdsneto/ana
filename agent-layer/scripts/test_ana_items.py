@@ -963,6 +963,19 @@ def test_ready_and_backlog() -> None:
         write("0009", "in-progress", assignee="worker", takenBy=live_run)
         check("live run" in refused(ana_items.backlog, "0009"), "backlog moved live-run item")
 
+        # The run that holds the item may move it itself; another run may not; the hand-over count goes.
+        check("live run" in refused(ana_items.backlog, "0009", run="other-run"), "backlog moved item for a run that does not hold it")
+        check("live run" in refused(ana_items.backlog, "0009", run=""), "backlog treated an empty run as the holder")
+        write("0013", "in-progress", assignee="issue-writer", takenBy=live_run, handoffs="2", handedBy="project-manager")
+        check("live run" in refused(ana_items.backlog, "0013", run="run-x"), "backlog moved item for run-x")
+        meta = ana_items.backlog(d, "0013", by="issue-writer", today="2026-12-10", run=live_run)
+        check(meta["state"] == "backlog" and "handoffs" not in meta and "takenBy" not in meta, f"own-run backlog wrong: {meta}")
+        check("- 2026-12-10 — issue-writer — moved to backlog" in (d / "0013-item.md").read_text(), "own-run backlog Log missing")
+        write("0014", "in-progress", assignee="interactive-session", takenBy=live_run)
+        check("interactive session" in refused(ana_items.backlog, "0014", run=live_run), "run moved an interactive-session item")
+        write("0015", "ready", assignee="worker", handoffs="3")
+        check("handoffs" not in ana_items.backlog(d, "0015", today="2026-12-10"), "backlog kept handoffs on a ready item")
+
         # backlog allows stale in-progress: run exited (exit_code), ended in meta, dead pid, or missing run dir.
         (runs / live_run / "exit_code").write_text("0\n")
         meta = ana_items.backlog(d, "0009", today="2026-12-10")
@@ -998,6 +1011,19 @@ def test_ready_and_backlog() -> None:
         check("assignee" not in ana_items.read(d / "0006-item.md"), "cli backlog left assignee")
         out = cli("backlog", "8")
         check(out.returncode == 1 and "interactive session" in out.stderr, f"cli backlog live session not refused: {out}")
+        cli_run = "20261210-0103-issue-writer"
+        (runs / cli_run).mkdir()
+        (runs / cli_run / "meta.json").write_text(json.dumps({"pid": os.getpid()}))
+        write("0016", "in-progress", assignee="issue-writer", takenBy=cli_run, handoffs="1")
+        env = {**os.environ, "ANA_AGENT": "issue-writer", "ANA_RUN_DIR": str(runs / "other-run")}
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "backlog", "16", "--dir", str(root)],
+                             capture_output=True, text=True, env=env)
+        check(out.returncode == 1 and "live run" in out.stderr, f"cli backlog from another run not refused: {out}")
+        env["ANA_RUN_DIR"] = str(runs / cli_run)
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "backlog", "16", "--dir", str(root)],
+                             capture_output=True, text=True, env=env)
+        check(out.returncode == 0, f"cli backlog from the holding run failed: {out}")
+        check("— issue-writer — moved to backlog" in (d / "0016-item.md").read_text(), "cli backlog did not log the agent")
 
 
 def test_dependencies() -> None:

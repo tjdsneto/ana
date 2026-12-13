@@ -1322,8 +1322,10 @@ def backlog(
     item_id: str,
     by: str = HUMAN,
     today: str | None = None,
+    run: str | None = None,
 ) -> dict[str, str]:
-    """Move a `ready` (or stale `in-progress`) item to `backlog`, clear assignment/run fields, log, and reindex."""
+    """Move a `ready` (or stale `in-progress`) item to `backlog`, clear assignment/run fields and the hand-over
+    count, log, and reindex. The live run that holds the item (`run` equals `takenBy`) may move it itself."""
     today = today or date.today().isoformat()
 
     def change(meta: dict) -> None:
@@ -1332,12 +1334,14 @@ def backlog(
             raise ItemError(f"item {meta.get('id')} is {state}, not ready or in-progress")
         if state == "in-progress":
             holder = _live_holder(issues_dir, meta)
-            if holder:
+            own_run = bool(run) and meta.get("assignee") != INTERACTIVE and (meta.get("takenBy") or "").strip() == run
+            if holder and not own_run:
                 raise ItemError(f"item {meta.get('id')} is in-progress, held by {holder}")
         meta.update(
             state="backlog",
             assignee=None,
             handedBy=None,
+            handoffs=None,
             **{key: None for key in STALE_TRANSITION_KEYS},
         )
 
