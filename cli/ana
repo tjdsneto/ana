@@ -322,8 +322,11 @@ def cmd_start(args) -> int:
 def cmd_eval_freeze(args) -> int:
     if os.environ.get("ANA_AGENT") == ana_items.WORKER:
         raise ana_items.ItemError("the worker may not re-freeze the eval")  # whatever --as says
-    meta = ana_items.freeze_eval(issues_dir(args.dir), args.id, _as(args))
-    print(f"{meta['id']} eval frozen ({meta['evalHash']})")
+    folder = issues_dir(args.dir)
+    old = ana_items.parse(ana_items.find(folder, args.id).read_text())[0].get("evalHash") or "none"
+    by = args.who or os.environ.get("ANA_AGENT") or ana_items.HUMAN
+    meta = ana_items.freeze_eval(folder, args.id, by)
+    print(f"{meta['id']} eval re-frozen ({old} → {meta['evalHash']})")
     return 0
 
 
@@ -1596,7 +1599,7 @@ def main() -> int:
     p.set_defaults(handler=cmd_mine)
     p = issue.add_parser("eval-freeze", help="record the item's current ## Eval fingerprint (anyone but the worker)")
     p.add_argument("id")
-    p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
+    p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT, else human)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_eval_freeze)
     p = issue.add_parser("eval-check", help="compare the ## Eval to its recorded fingerprint; exit 1 if it changed")

@@ -1882,6 +1882,19 @@ def test_eval_freeze() -> None:
         check(res.returncode == 0, f"eval-freeze: {res.stderr}")
         res = run("eval-check", "0001")
         check(res.returncode == 0 and res.stdout.startswith("unchanged"), f"eval-check after freeze: {res.stdout}")
+        # Outside an autopilot run, with no --as and no $ANA_AGENT, the actor is human, and the command prints
+        # the wording the Log line uses.
+        meta, body = state(path)
+        old = meta["evalHash"]
+        path.write_text(ana_items.dump(meta, body.replace("dirty checkout", "fresh checkout")))
+        res = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "eval-freeze", "0001", "--dir", str(d)],
+                             env={k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_DISPATCH_LOG", "ANA_AGENT")},
+                             capture_output=True, text=True)
+        meta, body = state(path)
+        new = meta["evalHash"]
+        check(res.returncode == 0 and new != old, f"eval-freeze with no actor: {res.returncode} {res.stderr}")
+        check(res.stdout.strip() == f"0001 eval re-frozen ({old} → {new})", f"eval-freeze output differs from the Log: {res.stdout!r}")
+        check(f"— human — eval re-frozen ({old} → {new})" in body, f"no-actor re-freeze not logged as human: {body}")
         res = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "eval-freeze", "0001", "--as", "coordinator", "--dir", str(d)],
                              env={**os.environ, "ANA_AGENT": "worker"}, capture_output=True, text=True)
         check(res.returncode != 0 and "the worker may not re-freeze the eval" in res.stderr, f"worker env + --as coordinator: {res.returncode} {res.stderr}")
