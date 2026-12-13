@@ -2,6 +2,7 @@
 """Read and write .ana/issues item files: flat YAML frontmatter plus a markdown body."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -449,13 +450,17 @@ def new_item(
     item_type: str | None = None,
     priority: str | int | None = None,
     size: str | int | None = None,
+    eval_shape: bool = False,
 ) -> Path:
     """Create the next item file and return its path. Two sessions filing at once took the same number when
     each picked max + 1 and wrote the file later; here the number is picked and the file created under one
     lock, so the next caller sees it.
 
     With `parent`, the new item is a part of that open item, which becomes `split` (if it is not already):
-    it keeps the why and waits for its parts, and nobody holds it any more."""
+    it keeps the why and waits for its parts, and nobody holds it any more.
+
+    With `eval_shape`, the body is the empty requirement and eval skeleton (`NEW_SHAPE_BODY`) instead of a
+    bare summary line."""
     if not SLUG_RE.match(slug):
         raise ItemError(f"slug {slug!r} must be lowercase letters, digits and dashes")
     if state not in STATES or state == "done":
@@ -488,7 +493,7 @@ def new_item(
         taken = [int(FILE_RE.match(p.name).group(2)) for p in item_paths(issues_dir)]
         meta["id"] = f"{max(taken, default=0) + 1:04d}"
         path = issues_dir / f"{meta['id']}-{slug}.md"
-        path.write_text(dump(meta, f"\n# {meta['id']} — {title}\n\n**Summary:** \n"))
+        path.write_text(dump(meta, f"\n# {meta['id']} — {title}\n\n" + (NEW_SHAPE_BODY if eval_shape else "**Summary:** \n")))
         if parent and parent_meta["state"] != "split":
             parent_meta.update(state="split")
             for key in ("assignee", "takenBy"):
@@ -912,7 +917,8 @@ def update(
 ) -> dict[str, str]:
     """Apply `change(meta)` to one item under the lock and write it back. `change` edits `meta` in place and
     may raise ItemError to refuse; a key set to None is removed. Optionally transform the body and regenerate
-    index.md under the same lock. Returns the new frontmatter."""
+    index.md under the same lock. `body_change(body, meta)` may also add or change `meta` keys: `meta` is
+    dumped after it runs. Returns the new frontmatter."""
     with _locked(issues_dir):
         path = find(issues_dir, item_id)
         meta, body = parse(path.read_text())
@@ -961,6 +967,120 @@ def append_log(body: str, who: str, what: str, today: str | None = None) -> str:
     return before + sep + entry + "\n\n" + after
 
 
+NEW_SHAPE = "## Eval"
+WRITER_DECISIONS_LINE = "**Decided by the writer — please confirm**"
+
+NEW_SHAPE_BODY = f"""**Summary:** 
+
+## Why
+
+## Requirements
+
+## Out of scope
+
+## Affected areas
+
+## Decisions
+
+**Agreed with Tiago**
+
+{WRITER_DECISIONS_LINE}
+
+## Eval
+
+**Setup:** 
+
+**Checks**
+
+**Edge cases:** 
+
+**Done:** every check passes, and nothing under Out of scope was built.
+
+**Open questions:** 
+"""
+
+
+def issue_writer_enabled(ana_dir: Path) -> bool:
+    """True when `.ana/agents/issue-writer/agent.md` exists and does not say `enabled: false`."""
+    try:
+        meta, _ = parse((ana_dir / "agents" / "issue-writer" / "agent.md").read_text())
+    except (OSError, ValueError, ItemError):
+        return False
+    return str(meta.get("enabled", "")).strip().lower() != "false"
+
+
+def section(body: str, heading: str) -> str | None:
+    """Text under `## <heading>` up to the next `## ` line (a `###` does not end it), or None."""
+    match = re.search(r"^## " + re.escape(heading) + r"[ \t]*\r?$", body or "", re.MULTILINE)
+    if match is None:
+        return None
+    rest = body[match.end():]
+    end = re.search(r"^## ", rest, re.MULTILINE)
+    return rest if end is None else rest[:end.start()]
+
+
+def is_new_shape(body: str) -> bool:
+    return section(body, NEW_SHAPE[3:]) is not None
+
+
+def eval_fingerprint(body: str) -> str | None:
+    """First 12 hex of sha256 over the normalized `## Eval` section, or None without one."""
+    text = section(body, "Eval")
+    if text is None:
+        return None
+    lines = [line.rstrip() for line in text.replace("\r\n", "\n").split("\n")]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:12]
+
+
+CHECK_RE = re.compile(r"^- (E-\d+)\b([^\n]*)", re.MULTILINE)
+
+
+def has_eval_checks(body: str) -> bool:
+    """True when `## Eval` has at least one check line (`- E-n …`); the empty skeleton has none."""
+    return CHECK_RE.search(section(body, "Eval") or "") is not None
+
+
+def eval_problems(body: str) -> list[str]:
+    """Requirements no check covers, checks that cover a missing requirement or none."""
+    reqs_text = section(body, "Requirements")
+    eval_text = section(body, "Eval")
+    problems: list[str] = []
+    reqs = re.findall(r"^- (R-\d+):", reqs_text or "", re.MULTILINE)
+    covered: set[str] = set()
+    for check_id, covers in CHECK_RE.findall(eval_text or ""):
+        match = re.match(r"\s*\(covers ([^)]*)\)", covers)
+        if match is None:
+            problems.append(f"{check_id} names no requirement it covers")
+            continue
+        for rid in re.findall(r"R-\d+", match.group(1)):
+            covered.add(rid)
+            if rid not in reqs:
+                problems.append(f"{check_id} covers {rid}, which is not a requirement")
+    uncovered = [f"{rid} is covered by no check" for rid in reqs if rid not in covered]
+    return uncovered + problems
+
+
+def writer_decisions_pending(body: str) -> bool:
+    """True when `## Decisions` has a non-empty bullet under the writer line."""
+    text = section(body, "Decisions")
+    if text is None:
+        return False
+    on = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == WRITER_DECISIONS_LINE:
+            on = True
+        elif on and re.fullmatch(r"\*\*.*\*\*", stripped):
+            return False
+        elif on and stripped.startswith("- ") and stripped[2:].strip():
+            return True
+    return False
+
+
 def _pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -1000,8 +1120,84 @@ def _live_holder(issues_dir: Path, meta: dict[str, str]) -> str | None:
     return f"live run {taken_by} (pid {pid_int})"
 
 
-def take(issues_dir: Path, item_id: str, agent: str, run: str) -> dict[str, str]:
-    """`agent` starts on a ready item in run `run`: it becomes in-progress and theirs."""
+def _freeze_on_start(by: str, now: datetime | None = None):
+    """A `body_change` for the worker's take and a session's start: the first time work starts on an item
+    whose `## Eval` has a check line, record the eval's fingerprint as `evalHash` and log it. An eval with no
+    check yet (the empty skeleton, before the issue writer fills it) records nothing, so the writer's edit is
+    not a change. Later starts keep the recorded one, so an edit the worker made in between stays visible to
+    `eval_status`."""
+    def body_change(body: str, meta: dict) -> str:
+        if meta.get("evalHash") or not has_eval_checks(body):
+            return body
+        current = eval_fingerprint(body)
+        meta["evalHash"] = current
+        stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M")
+        return with_log_line(body, f"- {stamp} — {by} — eval frozen ({current})")
+    return body_change
+
+
+def freeze_eval(issues_dir: Path, item_id: str, by: str, now: datetime | None = None) -> dict[str, str]:
+    """Record the current eval fingerprint as `evalHash` and log the change. Anyone but the worker may do it:
+    the worker is the one the freeze guards against."""
+    if by == WORKER:
+        raise ItemError("the worker may not re-freeze the eval")
+    stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M")
+
+    def body_change(body: str, meta: dict) -> str:
+        current = eval_fingerprint(body)
+        if current is None:
+            raise ItemError(f"item {meta.get('id')} has no {NEW_SHAPE}")
+        old = meta.get("evalHash") or "none"
+        meta["evalHash"] = current
+        return with_log_line(body, f"- {stamp} — {by} — eval re-frozen ({old} → {current})")
+    return update(issues_dir, item_id, lambda meta: None, body_change=body_change)
+
+
+def coordinate(issues_dir: Path, item_id: str, session: str, now: datetime | None = None) -> dict[str, str]:
+    """`session` coordinates the item: `coordinatedBy` names it, and the Log says so the first time, or says
+    which session it was adopted from. A session that already holds it changes nothing. It never refuses an
+    open item and touches nothing else (state, assignee and the hand-off stay as they are); a closed one is
+    refused."""
+    stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M")
+    old: list[str | None] = []
+
+    def change(meta: dict) -> None:
+        if meta.get("state") == "done":
+            raise ItemError(f"item {meta.get('id')} is closed; a closed item has no coordinator")
+        old.append(meta.get("coordinatedBy"))
+        meta["coordinatedBy"] = session
+
+    def body_change(body: str, meta: dict) -> str:
+        if old[0] == session:
+            return body
+        what = f"adopted from session {old[0]} by session {session}" if old[0] else f"coordinated by session {session}"
+        return with_log_line(body, f"- {stamp} — coordinator — {what}")
+    try:
+        return update(issues_dir, item_id, change, body_change=body_change)
+    except ItemError as err:
+        if "no open file" in err.message and list((issues_dir / CLOSED_DIR).glob(f"{item_id.zfill(4)}-*.md")):
+            raise ItemError(f"item {item_id.zfill(4)} is closed; a closed item has no coordinator")
+        raise
+
+
+def eval_status(meta: dict[str, str], body: str) -> tuple[str, str]:
+    """(status, detail): none (no `## Eval`), unfrozen (no fingerprint recorded), unchanged or changed."""
+    current = eval_fingerprint(body)
+    recorded = meta.get("evalHash")
+    if current is None:
+        if recorded:
+            return "changed", f"recorded {recorded}, {NEW_SHAPE} removed"
+        return "none", f"no {NEW_SHAPE}"
+    if not recorded:
+        return "unfrozen", "no fingerprint recorded"
+    if recorded == current:
+        return "unchanged", current
+    return "changed", f"recorded {recorded}, now {current}"
+
+
+def take(issues_dir: Path, item_id: str, agent: str, run: str, now: datetime | None = None) -> dict[str, str]:
+    """`agent` starts on a ready item in run `run`: it becomes in-progress and theirs. Only the worker's take
+    freezes the eval: the project manager and the issue writer take an item to shape it, not to build it."""
     def change(meta: dict) -> None:
         if meta.get("state") != "ready":
             by = f", taken by run {meta['takenBy']}" if meta.get("takenBy") else ""
@@ -1009,7 +1205,8 @@ def take(issues_dir: Path, item_id: str, agent: str, run: str) -> dict[str, str]
         if meta.get("assignee") not in (None, "", agent):
             raise ItemError(f"item {meta['id']} is assigned to {meta['assignee']}, not {agent}")
         meta.update(state="in-progress", assignee=agent, takenBy=run)
-    return update(issues_dir, item_id, change)
+    freeze = _freeze_on_start(agent, now) if agent == WORKER else None
+    return update(issues_dir, item_id, change, body_change=freeze)
 
 
 # A session Tiago drives is not an agent the autopilot dispatches: it works on whatever item he names, in
@@ -1017,7 +1214,7 @@ def take(issues_dir: Path, item_id: str, agent: str, run: str) -> dict[str, str]
 INTERACTIVE = "interactive-session"
 
 
-def start(issues_dir: Path, item_id: str, session: str) -> dict[str, str]:
+def start(issues_dir: Path, item_id: str, session: str, now: datetime | None = None) -> dict[str, str]:
     """An interactive session starts on an item now: in-progress, assigned to `interactive-session`, taken by
     `session`. Unlike `take`, the item need not be ready, since Tiago picked it. It refuses a closed or split
     item, and one another run or session is working on. An open question to Tiago is dropped: he is now
@@ -1030,7 +1227,7 @@ def start(issues_dir: Path, item_id: str, session: str) -> dict[str, str]:
             raise ItemError(f"item {meta.get('id')} is in progress, taken by {taken_by}")
         meta.update(state="in-progress", assignee=INTERACTIVE, takenBy=session, inbox=None, answered=None,
                     resumeState=None, dispatchAfter=None, dispatchAttempts=None, dispatchDeferReason=None)
-    return update(issues_dir, item_id, change)
+    return update(issues_dir, item_id, change, body_change=_freeze_on_start(session, now))
 
 
 def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | None = None) -> dict[str, str]:
@@ -1179,8 +1376,10 @@ def backlog(
     item_id: str,
     by: str = HUMAN,
     today: str | None = None,
+    run: str | None = None,
 ) -> dict[str, str]:
-    """Move a `ready` (or stale `in-progress`) item to `backlog`, clear assignment/run fields, log, and reindex."""
+    """Move a `ready` (or stale `in-progress`) item to `backlog`, clear assignment/run fields and the hand-over
+    count, log, and reindex. The live run that holds the item (`run` equals `takenBy`) may move it itself."""
     today = today or date.today().isoformat()
 
     def change(meta: dict) -> None:
@@ -1189,12 +1388,14 @@ def backlog(
             raise ItemError(f"item {meta.get('id')} is {state}, not ready or in-progress")
         if state == "in-progress":
             holder = _live_holder(issues_dir, meta)
-            if holder:
+            own_run = bool(run) and meta.get("assignee") != INTERACTIVE and (meta.get("takenBy") or "").strip() == run
+            if holder and not own_run:
                 raise ItemError(f"item {meta.get('id')} is in-progress, held by {holder}")
         meta.update(
             state="backlog",
             assignee=None,
             handedBy=None,
+            handoffs=None,
             **{key: None for key in STALE_TRANSITION_KEYS},
         )
 

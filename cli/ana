@@ -71,6 +71,7 @@ import ana_report  # noqa: E402
 import ana_rules  # noqa: E402
 import ana_status  # noqa: E402
 import autopilot_core  # noqa: E402
+import harnesses  # noqa: E402
 
 
 TEMPLATES = ROOT / "agent-layer" / "templates" / "agents"
@@ -203,8 +204,9 @@ def cmd_issues(args) -> int:
 
 
 def cmd_new(args) -> int:
+    folder = issues_dir(args.dir)
     print(ana_items.new_item(
-        issues_dir(args.dir),
+        folder,
         args.slug,
         args.title,
         args.state,
@@ -214,6 +216,7 @@ def cmd_new(args) -> int:
         item_type=args.type,
         priority=args.priority,
         size=args.size,
+        eval_shape=ana_items.issue_writer_enabled(folder.parent),
     ))
     return 0
 
@@ -259,17 +262,80 @@ def cmd_take(args) -> int:
     return 0
 
 
+def _session(args) -> str:
+    """The session acting: --session, else $CLAUDE_CODE_SESSION_ID, else $ANA_SESSION_ID, else the first
+    session variable set among the harnesses' engines (Cursor, Codex, Antigravity, DeepSeek)."""
+    names = ["CLAUDE_CODE_SESSION_ID", "ANA_SESSION_ID", *(e["session_env"] for e in harnesses.engines().values() if e.get("session_env"))]
+    session = args.session or next((os.environ[n] for n in names if os.environ.get(n)), None)
+    if not session:
+        raise ana_items.ItemError("name the session with --session <id> (no session variable here)")
+    return session
+
+
+def cmd_coordinate(args) -> int:
+    """This session coordinates the item: it stamps coordinatedBy and changes nothing else."""
+    session = _session(args)
+    meta = ana_items.coordinate(issues_dir(args.dir), args.id, session)
+    print(f"{meta['id']} coordinated by session {session}")
+    return 0
+
+
+def _last_log_line(body: str) -> str:
+    """The last non-blank line of `## Log`, which ends at the next `## ` heading; "" without one."""
+    log = ana_items.section(body, ana_items.LOG_HEADING[3:]) or ""
+    return next((text.strip() for text in reversed(log.split("\n")) if text.strip()), "")
+
+
+def cmd_mine(args) -> int:
+    """List the open items this session coordinates, with where each stands."""
+    session = _session(args)
+    rows = []
+    found, _ = ana_items.readable_items(issues_dir(args.dir))
+    for path, meta in found:
+        if path.parent.name == ana_items.CLOSED_DIR or meta.get("state") == "done" or meta.get("coordinatedBy") != session:
+            continue
+        rows.append({"id": meta.get("id"), "title": meta.get("title"), "state": meta.get("state"),
+                     "assignee": meta.get("assignee"), "reviewVerdict": meta.get("reviewVerdict"),
+                     "inbox": meta.get("inbox"), "lastLog": _last_log_line(ana_items.parse(path.read_text())[1])})
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+    for r in rows:
+        extra = [f"verdict {r['reviewVerdict']}" if r["reviewVerdict"] else "", f"inbox {r['inbox']}" if r["inbox"] else ""]
+        print(f"{r['id']}  {r['state']}  {r['assignee'] or '-'}  {r['title']}" + "".join(f"  [{e}]" for e in extra if e))
+        if r["lastLog"]:
+            print(f"      {r['lastLog']}")
+    return 0
+
+
 def cmd_start(args) -> int:
     """An interactive session starts on an item Tiago named, whatever its open state."""
     if os.environ.get("ANA_RUN_DIR"):
         raise ana_items.ItemError("ana issue start is for an interactive session; an autopilot run uses ana issue take")
-    session = args.session or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("ANA_SESSION_ID")
-    if not session:
-        raise ana_items.ItemError("name the session with --session <id> (no $CLAUDE_CODE_SESSION_ID here)")
+    session = _session(args)
     meta = ana_items.start(issues_dir(args.dir), args.id, session)
     ana_items.write_index(issues_dir(args.dir))
     print(f"{meta['id']} in-progress, assigned to {meta['assignee']} (session {session})")
     return 0
+
+
+def cmd_eval_freeze(args) -> int:
+    if os.environ.get("ANA_AGENT") == ana_items.WORKER:
+        raise ana_items.ItemError("the worker may not re-freeze the eval")  # whatever --as says
+    folder = issues_dir(args.dir)
+    old = ana_items.parse(ana_items.find(folder, args.id).read_text())[0].get("evalHash") or "none"
+    by = args.who or os.environ.get("ANA_AGENT") or ana_items.HUMAN
+    meta = ana_items.freeze_eval(folder, args.id, by)
+    print(f"{meta['id']} eval re-frozen ({old} → {meta['evalHash']})")
+    return 0
+
+
+def cmd_eval_check(args) -> int:
+    folder = issues_dir(args.dir)
+    meta, body = ana_items.parse(ana_items.find(folder, args.id).read_text())
+    status, detail = ana_items.eval_status(meta, body)
+    print(f"{status}: {detail}")
+    return 1 if status == "changed" else 0
 
 
 def cmd_working(args) -> int:
@@ -375,14 +441,37 @@ def cmd_verdict(args) -> int:
     return 0
 
 
+def new_shape_warnings(meta: dict, body: str) -> list[str]:
+    """Why a new-shape item is not really ready; warnings only, never problems. Done items and old-shape items give none."""
+    if meta.get("state") == "done":
+        return []
+    messages: list[str] = []
+    if ana_items.is_new_shape(body):
+        messages.extend(ana_items.eval_problems(body))
+        # An item waiting for the issue writer is ready so the writer can fill its eval: no warning there.
+        if meta.get("state") == "ready" and meta.get("assignee") != "issue-writer" and not ana_items.has_eval_checks(body):
+            messages.append("ready with an empty ## Eval (no checks)")
+        if meta.get("state") == "ready" and ana_items.writer_decisions_pending(body):
+            messages.append("ready with writer decisions to confirm")
+    elif meta.get("state") == "ready" and ana_items.section(body, "Requirements") is not None:
+        messages.append("ready with ## Requirements but no ## Eval")
+    return messages
+
+
 def cmd_ready(args) -> int:
-    meta = ana_items.ready(issues_dir(args.dir), args.id, assignee=args.assignee)
+    folder = issues_dir(args.dir)
+    meta = ana_items.ready(folder, args.id, assignee=args.assignee)
     print(f"{meta['id']} ready, waiting for {meta['assignee']}")
+    moved, body = ana_items.parse(ana_items.find(folder, meta["id"]).read_text())
+    for message in new_shape_warnings(moved, body):
+        print(f"ana: warning: {message}", file=sys.stderr)
     return 0
 
 
 def cmd_backlog(args) -> int:
-    meta = ana_items.backlog(issues_dir(args.dir), args.id)
+    run = Path(os.environ.get("ANA_RUN_DIR", "")).name
+    by = args.who or os.environ.get("ANA_AGENT") or ana_items.HUMAN
+    meta = ana_items.backlog(issues_dir(args.dir), args.id, by=by, run=run or None)
     print(f"{meta['id']} moved to backlog")
     return 0
 
@@ -1335,16 +1424,16 @@ def _validate_issues(
     issues = root / ".ana" / "issues"
     if not issues.is_dir():
         return
-    entries: list[tuple[Path, dict | None, str | None]] = []
+    entries: list[tuple[Path, dict | None, str | None, str]] = []
     for path in ana_items.item_paths(issues):
         try:
-            meta, _ = ana_items.parse(path.read_text())
+            meta, body = ana_items.parse(path.read_text())
         except (OSError, ana_items.ItemError) as err:
-            entries.append((path, None, str(err)))
+            entries.append((path, None, str(err), ""))
         else:
-            entries.append((path, meta, None))
+            entries.append((path, meta, None, body))
     ids: set[str] = set()
-    for path, meta, err in entries:
+    for path, meta, err, body in entries:
         if err is not None:
             problems.append({"area": "issues", "ref": path.name, "message": err})
             continue
@@ -1353,12 +1442,15 @@ def _validate_issues(
             problems.append({"area": "issues", "ref": path.name, "message": reason})
         if warnings is not None:
             warnings.extend(ana_items.unknown_tag_warnings(meta, catalog, ref=path.name))
+            warnings.extend(
+                {"area": "issues", "ref": path.name, "message": message} for message in new_shape_warnings(meta, body)
+            )
         ids.add(meta["id"])
     for item_id, names in ana_items.duplicate_ids(issues).items():
         problems.append({"area": "issues", "ref": item_id, "message": f"duplicate id used by {', '.join(names)}"})
-    by_id = {meta["id"]: meta for _, meta, err in entries if err is None and meta is not None}
+    by_id = {meta["id"]: meta for _, meta, err, _body in entries if err is None and meta is not None}
     parts: dict[str, list[dict]] = {}
-    for path, meta, err in entries:
+    for path, meta, err, _body in entries:
         if err is not None or meta is None:
             continue
         parent = meta.get("parent")
@@ -1382,7 +1474,7 @@ def _validate_issues(
             except ValueError:
                 problems.append({"area": "issues", "ref": meta["id"],
                                  "message": f"dispatchAfter is not an ISO timestamp: {meta['dispatchAfter']!r}"})
-    for path, meta, err in entries:
+    for path, meta, err, _body in entries:
         if err is not None or meta is None or meta["state"] != "split":
             continue
         children = parts.get(meta["id"], [])
@@ -1495,6 +1587,25 @@ def main() -> int:
     p.add_argument("--session", help="the session taking it (default: $CLAUDE_CODE_SESSION_ID, else $ANA_SESSION_ID)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_start)
+    p = issue.add_parser("coordinate", help="this session coordinates an item: stamps coordinatedBy, changes nothing else (adopts it from another session)")
+    p.add_argument("id")
+    p.add_argument("--session", help="the session (default: $CLAUDE_CODE_SESSION_ID, $ANA_SESSION_ID, then the harness's own variable)")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_coordinate)
+    p = issue.add_parser("mine", help="list the open items this session coordinates")
+    p.add_argument("--session", help="the session (default: $CLAUDE_CODE_SESSION_ID, $ANA_SESSION_ID, then the harness's own variable)")
+    p.add_argument("--json", action="store_true", help="print JSON output")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_mine)
+    p = issue.add_parser("eval-freeze", help="record the item's current ## Eval fingerprint (anyone but the worker)")
+    p.add_argument("id")
+    p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT, else human)")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_eval_freeze)
+    p = issue.add_parser("eval-check", help="compare the ## Eval to its recorded fingerprint; exit 1 if it changed")
+    p.add_argument("id")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_eval_check)
     p = issue.add_parser("working", help="record the issue this run is on, without taking it")
     p.add_argument("id")
     p.add_argument("--dir", type=Path)
@@ -1525,6 +1636,7 @@ def main() -> int:
     p.set_defaults(handler=cmd_ready)
     p = issue.add_parser("backlog", help="move a ready (or stale in-progress) item back to backlog")
     p.add_argument("id")
+    p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT, else human)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_backlog)
     p = issue.add_parser("approve", help="Tiago approves a passed item: approvedBy human, ready for the shipper")

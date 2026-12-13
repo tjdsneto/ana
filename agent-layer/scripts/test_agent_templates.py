@@ -169,6 +169,95 @@ def test_changelog_flow_across_templates() -> None:
 		check(needle in shipper_step, f"shipper template step 8 lost changelog detail {needle!r}")
 
 
+def test_issue_writer_template() -> None:
+	path = TEMPLATES / "issue-writer" / "agent.md"
+	check(path.exists(), "issue-writer template is missing")
+	if not path.exists():
+		return
+	text = path.read_text()
+	meta = frontmatter(text)
+	check(meta.get("name") == "issue-writer", f"issue-writer name is {meta.get('name')!r}")
+	check(meta.get("description"), "issue-writer has no description")
+	check(meta.get("enabled") == "false", f"issue-writer enabled is {meta.get('enabled')!r}, want false")
+	check(meta.get("triggerAssigned") == "true", "issue-writer is not triggerAssigned: true")
+	check("allowedTools" not in meta, "issue-writer lists allowedTools")
+	worker = frontmatter((TEMPLATES / "worker" / "agent.md").read_text())
+	for key in ("engine", "model"):
+		check(meta.get(key) == worker.get(key), f"issue-writer {key} differs from the worker's")
+	for needle in ("## This project", "## Steps", "In a session", "Unattended", "Decided by the writer \u2014 please confirm",
+				   "ana issue backlog <id>", "ana issue eval-freeze <id> --as issue-writer", "one question",
+				   "ana issue new", "never write code", ".ana/issues/", "ana issue eval-check <id>"):
+		check(needle in text, f"issue-writer template lost {needle!r}")
+	# The writer re-freezes after every eval edit that eval-check reports changed, started or not.
+	check("has not started" not in text, "issue-writer still skips the re-freeze on an item that has not started")
+
+
+def test_coordinator_template() -> None:
+	"""The coordinator is a role a session takes: off like every template, never dispatched by the daemon."""
+	path = TEMPLATES / "coordinator" / "agent.md"
+	check(path.exists(), "coordinator template is missing")
+	if not path.exists():
+		return
+	text = path.read_text()
+	meta = frontmatter(text)
+	check(meta.get("name") == "coordinator", f"coordinator name is {meta.get('name')!r}")
+	check(meta.get("description"), "coordinator has no description")
+	check(meta.get("enabled") == "false", f"coordinator enabled is {meta.get('enabled')!r}, want false")
+	for key in ("triggerSchedule", "triggerAssigned", "engine", "allowedTools"):
+		check(key not in meta, f"coordinator lists {key}")
+	for needle in ("never edits project code", "handful of tool calls", "ana run <project> worker --issue <id>",
+				   "ana issue coordinate <id>", "ana issue mine", "--via chat", "At the start of each reply",
+				   "only reads", "issue-writer"):
+		check(needle in text, f"coordinator template lost {needle!r}")
+	# The generated preamble is written for a dispatched agent; the role overrides it.
+	for needle in ("If another session started you as a subagent, you are not the coordinator: start no runs, stamp nothing, say that the role is taken with `/coordinator`, and stop.",
+				   "When Tiago's session took the role (`/coordinator`), you are the coordinator.",
+				   "that does not apply: you are that session, so ask Tiago in chat."):
+		check(needle in text, f"coordinator template lost role sentence {needle!r}")
+	check("ana agent add issue-writer" in text, "coordinator template does not say what to do with no issue writer")
+	watch = next((para for para in text.split("\n\n") if "ana runs --poll" in para), "")
+	check(watch, "coordinator template has no background watch on ana runs --poll")
+	check("wait in the background" in watch, f"the background watch is not marked as for harnesses that can wait: {watch!r}")
+	# A run that asks with --wait leaves the run list unchanged, so only an inbox watch sees its question.
+	check("agt inbox poll --kind ask --state open --project <path> --follow" in watch,
+		  f"the background watch does not watch the inbox for questions: {watch!r}")
+
+
+def test_new_shape_in_role_templates() -> None:
+	"""Worker runs the eval, reviewer grades against it, the manager hands thin items to the writer."""
+	worker = (TEMPLATES / "worker" / "agent.md").read_text()
+	for needle in ("## Eval", "by check id", "never edit the ## Eval section", "E-3-", "**Done criteria**"):
+		check(needle in worker, f"worker template lost new-shape detail {needle!r}")
+	# The empty skeleton next to a done-criteria list (a split part) is an old item to the worker.
+	check("An `## Eval` with no check line (`- E-n …`) counts as absent: work from the done criteria." in worker,
+		  "worker template does not treat an eval with no checks as absent")
+	reviewer = (TEMPLATES / "reviewer" / "agent.md").read_text()
+	for needle in ("ana issue eval-check <id>", "Out of scope", "manual", "base branch", "unfrozen", "eval re-frozen", "--approve"):
+		check(needle in reviewer, f"reviewer template lost new-shape detail {needle!r}")
+	# A re-freeze updates the fingerprint, so a `changed` eval is never excused by a log line.
+	check("fails the review, with no exception" in reviewer and "unless the item's `## Log` has" not in reviewer,
+		  "reviewer template still excuses a changed eval")
+	writer = (TEMPLATES / "issue-writer" / "agent.md").read_text()
+	skill = (TEMPLATES.parents[1] / "skills" / "ana-project" / "SKILL.md").read_text()
+	for name, text in (("reviewer", reviewer), ("issue-writer", writer), ("ana-project skill", skill)):
+		check("anyone but the worker" in text.lower(), f"{name} does not say anyone but the worker may re-freeze")
+	# Spec 6.3: on the base branch a `test` check should fail or not exist; run it away from the main checkout.
+	check("should fail or not exist" in reviewer and "throwaway worktree" in reviewer and "must fail there" not in reviewer,
+		  "reviewer template's base-branch run does not match spec 6.3")
+	check("no `- none` bullet" in writer, "issue-writer template lets an empty writer-decision list hold a bullet")
+	# Every project reads the skill, so an ana-repo doc is named by its ana path.
+	check("~/projects/ana/docs/superpowers/specs/2026-12-13-session-coordinator-and-issue-writer-design.md" in skill,
+		  "ana-project skill names the design doc relative to the ana repo")
+	check("## Hand-over to issue-writer" in writer, "issue-writer template does not read its hand-over")
+	check("requirements and checks" in worker, "worker step 2 does not cover an eval item")
+	manager = (TEMPLATES / "project-manager" / "agent.md").read_text()
+	for needle in ("--assignee issue-writer", "Decided by the writer", ".ana/agents/issue-writer/agent.md", "ana-project", "ana issue hand-over <id> --to issue-writer", "write no hand-back"):
+		check(needle in manager, f"project-manager template lost new-shape detail {needle!r}")
+	split = manager[manager.index("**Too big for one run:**"):manager.index("**Needs a decision only Tiago can make**")]
+	check("fill its requirements and eval instead of done criteria" in split and "hand the part to the writer" in split,
+		  "project-manager split step still writes done criteria into a part with the eval skeleton")
+
+
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
 	test_shipper_baselines_before_merge_and_does_not_false_revert()
@@ -178,6 +267,9 @@ def main() -> int:
 	test_templates_dependency_rule()
 	test_project_manager_status_section()
 	test_changelog_flow_across_templates()
+	test_issue_writer_template()
+	test_coordinator_template()
+	test_new_shape_in_role_templates()
 	if FAILURES:
 		for f in FAILURES:
 			print(f"FAIL: {f}", file=sys.stderr)
