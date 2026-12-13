@@ -2597,7 +2597,7 @@ def test_agent_templates() -> None:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {})
         names = sorted(p.parent.name for p in (HERE.parent / "agent-layer" / "templates" / "agents").glob("*/agent.md"))
-        check(names == ["project-manager", "reviewer", "shipper", "visual-bug-finder", "worker"], f"templates: {names}")
+        check(names == ["issue-writer", "project-manager", "reviewer", "shipper", "visual-bug-finder", "worker"], f"templates: {names}")
         for name in names:
             out = subprocess.run([sys.executable, str(ana), "agent", "add", name, "--dir", str(root), "--project", "demo"], capture_output=True, text=True)
             check(out.returncode == 0, f"add {name} failed: {out.stderr}")

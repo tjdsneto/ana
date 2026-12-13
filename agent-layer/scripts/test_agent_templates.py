@@ -169,6 +169,27 @@ def test_changelog_flow_across_templates() -> None:
 		check(needle in shipper_step, f"shipper template step 8 lost changelog detail {needle!r}")
 
 
+def test_issue_writer_template() -> None:
+	path = TEMPLATES / "issue-writer" / "agent.md"
+	check(path.exists(), "issue-writer template is missing")
+	if not path.exists():
+		return
+	text = path.read_text()
+	meta = frontmatter(text)
+	check(meta.get("name") == "issue-writer", f"issue-writer name is {meta.get('name')!r}")
+	check(meta.get("description"), "issue-writer has no description")
+	check(meta.get("enabled") == "false", f"issue-writer enabled is {meta.get('enabled')!r}, want false")
+	check(meta.get("triggerAssigned") == "true", "issue-writer is not triggerAssigned: true")
+	check("allowedTools" not in meta, "issue-writer lists allowedTools")
+	worker = frontmatter((TEMPLATES / "worker" / "agent.md").read_text())
+	for key in ("engine", "model"):
+		check(meta.get(key) == worker.get(key), f"issue-writer {key} differs from the worker's")
+	for needle in ("## This project", "## Steps", "In a session", "Unattended", "Decided by the writer \u2014 please confirm",
+				   "ana issue backlog <id>", "ana issue eval-freeze <id> --as issue-writer", "one question",
+				   "ana issue new", "never write code", ".ana/issues/"):
+		check(needle in text, f"issue-writer template lost {needle!r}")
+
+
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
 	test_shipper_baselines_before_merge_and_does_not_false_revert()
@@ -178,6 +199,7 @@ def main() -> int:
 	test_templates_dependency_rule()
 	test_project_manager_status_section()
 	test_changelog_flow_across_templates()
+	test_issue_writer_template()
 	if FAILURES:
 		for f in FAILURES:
 			print(f"FAIL: {f}", file=sys.stderr)
