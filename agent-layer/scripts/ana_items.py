@@ -2,6 +2,7 @@
 """Read and write .ana/issues item files: flat YAML frontmatter plus a markdown body."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -959,6 +960,74 @@ def append_log(body: str, who: str, what: str, today: str | None = None) -> str:
     header_only = body[:match.end()].rstrip("\n")
     sep = "\n\n" if before == header_only else "\n"
     return before + sep + entry + "\n\n" + after
+
+
+NEW_SHAPE = "## Eval"
+WRITER_DECISIONS_LINE = "**Decided by the writer — please confirm**"
+
+
+def section(body: str, heading: str) -> str | None:
+    """Text under `## <heading>` up to the next `## ` line (a `###` does not end it), or None."""
+    match = re.search(r"^## " + re.escape(heading) + r"[ \t]*\r?$", body or "", re.MULTILINE)
+    if match is None:
+        return None
+    rest = body[match.end():]
+    end = re.search(r"^## ", rest, re.MULTILINE)
+    return rest if end is None else rest[:end.start()]
+
+
+def is_new_shape(body: str) -> bool:
+    return section(body, NEW_SHAPE[3:]) is not None
+
+
+def eval_fingerprint(body: str) -> str | None:
+    """First 12 hex of sha256 over the normalized `## Eval` section, or None without one."""
+    text = section(body, "Eval")
+    if text is None:
+        return None
+    lines = [line.rstrip() for line in text.replace("\r\n", "\n").split("\n")]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:12]
+
+
+def eval_problems(body: str) -> list[str]:
+    """Requirements no check covers, checks that cover a missing requirement or none."""
+    reqs_text = section(body, "Requirements")
+    eval_text = section(body, "Eval")
+    problems: list[str] = []
+    reqs = re.findall(r"^- (R-\d+):", reqs_text or "", re.MULTILINE)
+    covered: set[str] = set()
+    for check_id, covers in re.findall(r"^- (E-\d+)\b([^\n]*)", eval_text or "", re.MULTILINE):
+        match = re.match(r"\s*\(covers ([^)]*)\)", covers)
+        if match is None:
+            problems.append(f"{check_id} names no requirement it covers")
+            continue
+        for rid in re.findall(r"R-\d+", match.group(1)):
+            covered.add(rid)
+            if rid not in reqs:
+                problems.append(f"{check_id} covers {rid}, which is not a requirement")
+    uncovered = [f"{rid} is covered by no check" for rid in reqs if rid not in covered]
+    return uncovered + problems
+
+
+def writer_decisions_pending(body: str) -> bool:
+    """True when `## Decisions` has a non-empty bullet under the writer line."""
+    text = section(body, "Decisions")
+    if text is None:
+        return False
+    on = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == WRITER_DECISIONS_LINE:
+            on = True
+        elif on and re.fullmatch(r"\*\*.*\*\*", stripped):
+            return False
+        elif on and stripped.startswith("- ") and stripped[2:].strip():
+            return True
+    return False
 
 
 def _pid_alive(pid: int) -> bool:

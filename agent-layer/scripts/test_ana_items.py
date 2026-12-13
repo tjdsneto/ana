@@ -1645,6 +1645,39 @@ def test_cli_dispatch_log_isolation() -> None:
         check(not log.exists() or log.read_text() == "", f"temp cli call leaked into inherited ANA_DISPATCH_LOG: {log.read_text() if log.exists() else ''}")
 
 
+def test_eval_sections() -> None:
+    body = (
+        "## Requirements\n\n- R-1: first thing\n- R-2: second thing\n\n"
+        "## Eval\n\n### Notes\n\nrun in a clean checkout\n\n"
+        "- E-1 (covers R-1) · command · `true` · Expected: exit 0\n\n"
+        "## Work\n\nnot eval\n\n## Log\n\n- 2026-12-01 — a — b\n"
+    )
+    sec = ana_items.section(body, "Eval")
+    check(sec is not None and "### Notes" in sec and "## Work" not in sec, "section keeps ### and stops at ## ")
+    check(ana_items.section(body, "Nope") is None, "missing section is None")
+    fp = ana_items.eval_fingerprint(body)
+    check(fp is not None and re.fullmatch(r"[0-9a-f]{12}", fp) is not None, "fingerprint is 12 hex")
+    noisy = body.replace("## Eval\n\n", "## Eval\n\n\n\n").replace("exit 0\n", "exit 0   \n\n\n")
+    noisy = noisy.replace("\n", "\r\n")
+    check(ana_items.eval_fingerprint(noisy) == fp, "whitespace and CRLF do not change fingerprint")
+    check(ana_items.eval_fingerprint(body.replace("exit 0", "exit 1")) != fp, "content change changes fingerprint")
+    check(ana_items.eval_fingerprint(ana_items.append_log(body, "x", "y")) == fp, "log line keeps fingerprint")
+    check(ana_items.eval_problems(body) == ["R-2 is covered by no check"], "uncovered requirement")
+    bad = body.replace("## Work", "- E-2 (covers R-9) · command · x\n\n## Work")
+    check("E-2 covers R-9, which is not a requirement" in ana_items.eval_problems(bad), "unknown requirement")
+    nocover = body.replace("## Work", "- E-4 · command · x\n\n## Work")
+    check("E-4 names no requirement it covers" in ana_items.eval_problems(nocover), "no covers")
+    dec = "## Decisions\n\n**Decided by the writer — please confirm**\n\n- picked X\n\n**Agreed with Tiago**\n\n- Y\n"
+    check(ana_items.writer_decisions_pending(dec), "writer decision pending")
+    agreed = "## Decisions\n\n**Decided by the writer — please confirm**\n\n**Agreed with Tiago**\n\n- Y\n"
+    check(not ana_items.writer_decisions_pending(agreed), "only agreed bullets")
+    old = "## Goal\n\nx\n\n**Done criteria:**\n\n- one\n- two\n"
+    check(ana_items.eval_fingerprint(old) is None, "old: no fingerprint")
+    check(ana_items.eval_problems(old) == [], "old: no problems")
+    check(ana_items.is_new_shape(old) is False, "old: not new shape")
+    check(ana_items.is_new_shape(body) is True, "new shape")
+
+
 def main() -> None:
     test_ship_mode()
     test_review_mode()
@@ -1678,6 +1711,7 @@ def main() -> None:
     test_changelog_lists_item_matches_server_whitespace()
     test_close_changelog_reminder()
     test_cli_dispatch_log_isolation()
+    test_eval_sections()
     print("ok: ana items")
 
 
