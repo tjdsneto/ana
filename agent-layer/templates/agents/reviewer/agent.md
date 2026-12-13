@@ -33,7 +33,7 @@ Replace each line with how $project does it, then delete this sentence.
 
 ## Temporary blockers
 
-A temporary blocker is one that clears on its own: a refused claim (the main checkout, or a dev-env slot, busy), a dirty or wrong-branch checkout you will not fix, or a missing worktree you will not recreate. An incomplete `dependsOn` is not one: the autopilot holds the item until it passes review. When you stop on one, defer the item rather than handing it over or leaving it in progress: a deferral is not a hand-over, and the daemon will not start you again before the time you set.
+A temporary blocker is one that clears on its own. Which errors count are the error registry's `temporary-blocker` entries (`ana error list`): today a refused claim (the main checkout, or a dev-env slot, busy), a dirty or wrong-branch checkout you will not fix, or a missing worktree you will not recreate. An incomplete `dependsOn` is not one: the autopilot holds the item until it passes review. When you stop on one, defer the item rather than handing it over or leaving it in progress: a deferral is not a hand-over, and the daemon will not start you again before the time you set. Any other error follows the preamble's Unexpected errors.
 
 - Read `dispatchAttempts` (default 0); the cap is this agent's `retries` or 3.
 - Under the cap: `ana issue defer <id> --minutes <n> --reason "<short>"` with minutes `15`, `30`, then `60` by attempt. If a human must act (a dirty tree only Tiago can fix), also `agt inbox ask --script autopilot --agent reviewer --item <id>`, but leave the item as it is.

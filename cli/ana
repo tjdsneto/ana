@@ -29,6 +29,10 @@
   ana note add "<line>"                                       append a bullet to today's note
   ana memory                                                  print .ana/memory/MEMORY.md
   ana mistake add --slug <slug> --text "<sentence>"           count a mistake and append its learning
+  ana error list [--all] [--json]                             the error registry: what an agent may resolve, and what stops it
+  ana error add --slug S --class resolve|stop --signature … --steps … [--attempts N] [--global]  record an error class
+  ana error approve <slug> [--global] [--inbox ib-…]          Tiago approves a pending resolve entry
+  ana issue attempt <id> --error <slug|unknown> "<what>" [--stop] | --resolved   count one attempt at an error, before it
   ana runs [--poll] [--json]                                  needs a look, running, then the newest finished runs
   ana runs look [project/name | path] [--all]                 mark runs looked at, so they leave needs a look
   ana runs digest [--project P] [--dry-run] [--json]          post one inbox summary for new needs-a-look runs
@@ -66,6 +70,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "agent-layer" / "scripts"))
 sys.path.insert(0, str(ROOT / "autopilot"))
 import ana_items  # noqa: E402
+import ana_errors  # noqa: E402
 import ana_registry  # noqa: E402
 import ana_report  # noqa: E402
 import ana_rules  # noqa: E402
@@ -1043,6 +1048,117 @@ def cmd_mistake_add(args) -> int:
     return 0
 
 
+def _error_stores(args) -> tuple[Path, dict, Path, dict]:
+    """The project's error registry and the global one (ANA_ERRORS_GLOBAL overrides its path, for tests)."""
+    root = project_root(getattr(args, "dir", None))
+    project_path = root / ".ana" / "errors.json"
+    global_path = Path(os.environ.get("ANA_ERRORS_GLOBAL") or ROOT / "agent-layer" / "errors.json")
+    return (project_path, ana_errors.load(project_path, "project", root.name),
+            global_path, ana_errors.load(global_path, "global"))
+
+
+def _no_global_in_run(args) -> None:
+    if args.global_ and os.environ.get("ANA_RUN_DIR"):
+        raise ana_items.ItemError("a run may not write the global error registry, which is versioned in the ana repo; "
+                                  "propose the entry in your report, or record it in this project's registry")
+
+
+def cmd_error_add(args) -> int:
+    """Record an error class in the project's registry (or, attended, the global one). A stop is active at once;
+    a resolve waits for Tiago's approval."""
+    _no_global_in_run(args)
+    project_path, project, global_path, world = _error_stores(args)
+    path, store = (global_path, world) if args.global_ else (project_path, project)
+    entry = ana_errors.add(store, slug=args.slug, error_class=args.error_class, signature=args.signature,
+                           steps=args.steps, today=_today(), attempts=args.attempts, cause=args.cause,
+                           source=args.source, kind=args.kind)
+    ana_errors.save(path, store)
+    print(f"{entry['slug']}: {entry['class']}, {entry['status']} in {path}")
+    if entry["status"] == "pending":
+        print(f"  agents treat it as unknown until Tiago approves it: ana error approve {entry['slug']}"
+              + (" --global" if args.global_ else ""))
+    if args.global_:
+        print(f"  {path} is versioned: commit it in the ana repo")
+    return 0
+
+
+def cmd_error_approve(args) -> int:
+    """Tiago approves a pending resolve entry. A run may record his approval only from his inbox answer."""
+    _no_global_in_run(args)
+    via = args.inbox
+    if os.environ.get("ANA_RUN_DIR"):
+        if not via:
+            raise ana_items.ItemError("inside a run, approve only on Tiago's answer: pass --inbox <entry id> "
+                                      "of the question he answered `approve`")
+        entry = autopilot_core.inbox_entry({"inbox": _inbox_command(args.inbox_command)}, via)
+        answer = entry.get("answer") if isinstance(entry, dict) else None
+        value = answer.get("value") if isinstance(answer, dict) else None
+        if value != "approve":
+            raise ana_items.ItemError(f"inbox entry {via} is not answered `approve` (its answer is {value!r}); "
+                                      "the entry stays pending")
+    project_path, project, global_path, world = _error_stores(args)
+    path, store = (global_path, world) if args.global_ else (project_path, project)
+    entry = ana_errors.approve(store, args.slug, by="human", today=_today(), via=via)
+    ana_errors.save(path, store)
+    print(f"{entry['slug']}: active in {path} (approved {entry['approved']} by human"
+          + (f", via {via}" if via else "") + ")")
+    return 0
+
+
+def cmd_error_list(args) -> int:
+    """The registry an agent reads on an unexpected error: the project's entries, then the global ones."""
+    _, project, _, world = _error_stores(args)
+    entries = ana_errors.listing(project, world, include_pending=args.all)
+    if args.json:
+        print(json.dumps(entries, indent=2, ensure_ascii=False))
+        return 0
+    if not entries:
+        print(f"no entries; an error is unknown: {ana_errors.UNKNOWN_ATTEMPTS} attempts per item, then stop")
+        return 0
+    for e in entries:
+        limit = f", {e['attempts']} attempt{'s' if e.get('attempts') != 1 else ''} per item" if e.get("attempts") else ""
+        kind = f", {e['kind']}" if e.get("kind") else ""
+        status = "" if e.get("status") == "active" else f" ({e.get('status')}: counts as unknown)"
+        print(f"{e['slug']}  [{e['scope']}] {e['class']}{limit}{kind}{status}")
+        print(f"    when: {e['signature']}")
+        if e.get("cause"):
+            print(f"    cause: {e['cause']}")
+        print(f"    do: {e['steps']}")
+    print(f"anything else is unknown: {ana_errors.UNKNOWN_ATTEMPTS} attempts per item, then stop")
+    return 0
+
+
+def cmd_attempt(args) -> int:
+    """Count one attempt at an error on the item, before it is made, or clear the count once it worked."""
+    if (args.error is None) == (not args.resolved) or (args.stop and args.error is None):
+        raise ana_items.ItemError("pass --error <slug|unknown> with what you are about to try (or, with --stop, "
+                                  "what you saw), or --resolved")
+    who = _as(args)
+    folder = issues_dir(args.dir)
+    if args.resolved:
+        done = ana_errors.resolved(folder, args.id, by=who)
+        print(f"{args.id}: resolved {done['error']}; the count is cleared")
+        return 0
+    args.dir = folder.parent.parent if folder.name == "issues" else args.dir
+    _, project, _, world = _error_stores(args)
+    hand = f"ask Tiago (agt inbox ask --script autopilot), then ana issue hand-over {args.id} --to human --inbox <entry id>"
+    if args.stop:
+        ana_errors.give_up(folder, args.id, error=args.error, what=" ".join(args.what), by=who,
+                           project=project, world=world)
+        print(f"stop: recorded. Fail the run with your diagnosis (what you saw, what you tried, what you think the cause is): {hand}.")
+        return 3
+    try:
+        got = ana_errors.attempt(folder, args.id, error=args.error, what=" ".join(args.what), by=who,
+                                 project=project, world=world)
+    except ana_errors.MustStop as err:
+        print(f"stop: {err.message}")
+        return 3
+    note = " (pending entry, counted as unknown)" if got["pending"] else ""
+    print(f"{args.id}: attempt {got['count']} of {got['limit']} on {got['error']}{note}. "
+          f"When it works: ana issue attempt {args.id} --resolved")
+    return 0
+
+
 def load_daemon():
     import types
     path = ROOT / "autopilot" / "autopilot"
@@ -1657,6 +1773,15 @@ def main() -> int:
     p.add_argument("--attempts", type=int, help="set dispatchAttempts explicitly (tests)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_defer)
+    p = issue.add_parser("attempt", help="count one attempt at an error on the item, before it (error registry); exit 3 means stop")
+    p.add_argument("id")
+    p.add_argument("what", nargs="*", help="what this attempt does, one line")
+    p.add_argument("--error", help="the registry slug of the error, or `unknown` (ana error list)")
+    p.add_argument("--resolved", action="store_true", help="the last attempt worked: clear the item's count")
+    p.add_argument("--stop", action="store_true", help="you stop on this error before its attempts are used: log it, exit 3")
+    p.add_argument("--as", "--by", dest="who", help="who is acting (default: $ANA_AGENT)")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_attempt)
     p = issue.add_parser("report-post", help="publish the latest ## Work as an inbox info post for a tested commit")
     p.add_argument("id")
     p.add_argument("--commit", required=True, help="the tested revision (git sha)")
@@ -1741,6 +1866,31 @@ def main() -> int:
     p.add_argument("--task", help="the learning's Task line: what was being done")
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
     p.set_defaults(handler=cmd_mistake_add)
+    error = sub.add_parser("error", help="the error registry (.ana/errors.json, and the global agent-layer/errors.json)").add_subparsers(dest="action", required=True)
+    p = error.add_parser("list", help="what an agent may resolve on its own and how, and what stops it")
+    p.add_argument("--all", action="store_true", help="include entries pending approval")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
+    p.set_defaults(handler=cmd_error_list)
+    p = error.add_parser("add", help="record an error class: stop is active at once, resolve waits for Tiago")
+    p.add_argument("--slug", required=True, help="kebab-case name of the error class")
+    p.add_argument("--class", dest="error_class", required=True, choices=ana_errors.CLASSES)
+    p.add_argument("--signature", required=True, help="how to recognize it: the message, command, or situation")
+    p.add_argument("--steps", required=True, help="resolve: what to do; stop: what Tiago needs to know")
+    p.add_argument("--attempts", type=int, help=f"resolve: attempts per item (default {ana_errors.UNKNOWN_ATTEMPTS})")
+    p.add_argument("--cause", help="why it happens")
+    p.add_argument("--source", help="the case it came from: item id, run, inbox entry")
+    p.add_argument("--kind", help="a grouping, such as temporary-blocker")
+    p.add_argument("--global", dest="global_", action="store_true", help="the ana repo's global registry (attended only)")
+    p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
+    p.set_defaults(handler=cmd_error_add)
+    p = error.add_parser("approve", help="Tiago approves a pending resolve entry; inside a run only from his inbox answer")
+    p.add_argument("slug")
+    p.add_argument("--inbox", help="the inbox entry Tiago answered `approve` (required inside a run)")
+    p.add_argument("--inbox-command", nargs="+", help=argparse.SUPPRESS)
+    p.add_argument("--global", dest="global_", action="store_true", help="the ana repo's global registry (attended only)")
+    p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
+    p.set_defaults(handler=cmd_error_approve)
     p = sub.add_parser("runs", help="needs a look, what is running, then the newest finished runs")
     p.add_argument("--poll", action="store_true", help="keep printing a snapshot whenever the list changes")
     p.add_argument("--interval", type=float, default=2, help="seconds between polls (default 2)")

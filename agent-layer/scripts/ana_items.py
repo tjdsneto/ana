@@ -512,7 +512,7 @@ def close_item(issues_dir: Path, item_id: str, closed_as: str = "completed") -> 
         meta, body = parse(path.read_text())
         meta.update(state="done", closedAs=closed_as)
         for key in ("assignee", "takenBy", "dispatchAfter", "dispatchAttempts",
-                    "dispatchDeferReason", "resumeState"):
+                    "dispatchDeferReason", "resumeState", "errorSlug", "errorAttempts"):
             meta.pop(key, None)
         closed = issues_dir / CLOSED_DIR / FILE_PREFIX_RE.sub("", path.name)
         if closed.exists():
@@ -942,6 +942,8 @@ STALE_TRANSITION_KEYS = (
     "dispatchAttempts",
     "dispatchDeferReason",
     "resumeState",
+    "errorSlug",
+    "errorAttempts",
 )
 
 
@@ -1226,7 +1228,8 @@ def start(issues_dir: Path, item_id: str, session: str, now: datetime | None = N
         if state == "in-progress" and taken_by not in (None, "", session):
             raise ItemError(f"item {meta.get('id')} is in progress, taken by {taken_by}")
         meta.update(state="in-progress", assignee=INTERACTIVE, takenBy=session, inbox=None, answered=None,
-                    resumeState=None, dispatchAfter=None, dispatchAttempts=None, dispatchDeferReason=None)
+                    resumeState=None, dispatchAfter=None, dispatchAttempts=None, dispatchDeferReason=None,
+                    errorSlug=None, errorAttempts=None)
     return update(issues_dir, item_id, change, body_change=_freeze_on_start(session, now))
 
 
@@ -1247,6 +1250,9 @@ def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | Non
                 state="ready", takenBy=None, answered=None, inbox=inbox,
                 inboxFollowup=meta.get("inboxFollowup") if meta.get("inbox") == inbox else None,
                 resumeState=None, dispatchAfter=None,
+                # The error-registry attempt count served its purpose: it brought Tiago in. His answer
+                # starts a fresh count (ana_errors).
+                errorSlug=None, errorAttempts=None,
             )
         else:
             meta.update(
