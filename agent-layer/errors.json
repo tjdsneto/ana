@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "scope": "global",
+  "errors": [
+    {
+      "slug": "claim-refused-busy",
+      "class": "resolve",
+      "kind": "temporary-blocker",
+      "signature": "A claim is refused because the dir is busy: `ana claim`, or `dev-env claim` on the main checkout or a dev-env slot, says another run or session holds it.",
+      "cause": "Another run or session is testing there. The dir frees on its own when it releases.",
+      "steps": "Stop work on the item without handing it over or leaving it in progress: `ana issue defer <id> --minutes <n> --reason \"<dir> busy\"` with 15, 30, then 60 minutes by the item's `dispatchAttempts` (the defer counts these, not `ana issue attempt`). At the cap, ask Tiago (`agt inbox ask --script autopilot --agent <you> --item <id>`) and `ana issue hand-over <id> --to human --inbox <entry>`. Your role's Temporary blockers rule has the details.",
+      "attempts": 3,
+      "status": "active",
+      "source": "ana 0059 (am-videos 0391, inbox ib-ce34)",
+      "count": 1,
+      "first_seen": "2026-12-08",
+      "last_seen": "2026-12-13",
+      "approved": "2026-12-09",
+      "approvedBy": "human"
+    },
+    {
+      "slug": "checkout-dirty-or-wrong-branch",
+      "class": "resolve",
+      "kind": "temporary-blocker",
+      "signature": "The checkout you need has uncommitted changes, or is on another branch, and they are not yours to fix.",
+      "cause": "Another run or session, or Tiago, is working in that checkout.",
+      "steps": "Do not clean, stash, reset or switch it. Defer the item: `ana issue defer <id> --minutes <n> --reason \"checkout dirty\"` with 15, 30, then 60 minutes by `dispatchAttempts`. When only Tiago can fix it, also ask him (`agt inbox ask --script autopilot --agent <you> --item <id>`) and leave the item as it is. At the cap, ask him and `ana issue hand-over <id> --to human --inbox <entry>`.",
+      "attempts": 3,
+      "status": "active",
+      "source": "ana 0059",
+      "count": 1,
+      "first_seen": "2026-12-09",
+      "last_seen": "2026-12-13",
+      "approved": "2026-12-09",
+      "approvedBy": "human"
+    },
+    {
+      "slug": "worktree-missing",
+      "class": "resolve",
+      "kind": "temporary-blocker",
+      "signature": "The item names a `worktree` that is not on disk, and your role does not recreate it.",
+      "cause": "It was removed by hand or by a ship, or the item points at another machine.",
+      "steps": "Defer the item: `ana issue defer <id> --minutes <n> --reason \"worktree missing\"` with 15, 30, then 60 minutes by `dispatchAttempts`. At the cap, ask Tiago (`agt inbox ask --script autopilot --agent <you> --item <id>`) and `ana issue hand-over <id> --to human --inbox <entry>`. A worker whose role recreates worktrees does that instead.",
+      "attempts": 3,
+      "status": "active",
+      "source": "ana 0059",
+      "count": 1,
+      "first_seen": "2026-12-09",
+      "last_seen": "2026-12-13",
+      "approved": "2026-12-09",
+      "approvedBy": "human"
+    }
+  ]
+}
