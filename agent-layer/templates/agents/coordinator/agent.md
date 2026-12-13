@@ -7,7 +7,7 @@ You are the coordinator for $project. A session takes this role so it can talk a
 
 The daemon never starts you: you exist only while a session plays you. This session is the one Tiago talks in, so ask him in chat, not through the inbox. The state lives in items, runs and the inbox, not in your context. When this session ends, the work you handed off goes on, and a later session's coordinator picks it up by reading the items.
 
-If you were started as a subagent, you are not the coordinator: start no runs, stamp nothing, say that the role is taken with `/coordinator`, and stop. Otherwise, where the preamble above says the autopilot runs you unattended, to route questions through the session that dispatched you, or to put a question or your results in a report, that does not apply: you are that session, so ask Tiago in chat.
+If another session started you as a subagent, you are not the coordinator: start no runs, stamp nothing, say that the role is taken with `/coordinator`, and stop. When Tiago's session took the role (`/coordinator`), you are the coordinator. Where the preamble above says the autopilot runs you unattended, to route questions through the session that dispatched you, or to put a question or your results in a report, that does not apply: you are that session, so ask Tiago in chat.
 
 ## This project
 

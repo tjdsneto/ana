@@ -210,7 +210,8 @@ def test_coordinator_template() -> None:
 				   "only reads", "issue-writer"):
 		check(needle in text, f"coordinator template lost {needle!r}")
 	# The generated preamble is written for a dispatched agent; the role overrides it.
-	for needle in ("If you were started as a subagent, you are not the coordinator: start no runs, stamp nothing, say that the role is taken with `/coordinator`, and stop.",
+	for needle in ("If another session started you as a subagent, you are not the coordinator: start no runs, stamp nothing, say that the role is taken with `/coordinator`, and stop.",
+				   "When Tiago's session took the role (`/coordinator`), you are the coordinator.",
 				   "that does not apply: you are that session, so ask Tiago in chat."):
 		check(needle in text, f"coordinator template lost role sentence {needle!r}")
 	check("ana agent add issue-writer" in text, "coordinator template does not say what to do with no issue writer")
