@@ -240,6 +240,13 @@ def test_new_shape_in_role_templates() -> None:
 	skill = (TEMPLATES.parents[1] / "skills" / "ana-project" / "SKILL.md").read_text()
 	for name, text in (("reviewer", reviewer), ("issue-writer", writer), ("ana-project skill", skill)):
 		check("anyone but the worker" in text.lower(), f"{name} does not say anyone but the worker may re-freeze")
+	# Spec 6.3: on the base branch a `test` check should fail or not exist; run it away from the main checkout.
+	check("should fail or not exist" in reviewer and "throwaway worktree" in reviewer and "must fail there" not in reviewer,
+		  "reviewer template's base-branch run does not match spec 6.3")
+	check("no `- none` bullet" in writer, "issue-writer template lets an empty writer-decision list hold a bullet")
+	# Every project reads the skill, so an ana-repo doc is named by its ana path.
+	check("~/projects/ana/docs/superpowers/specs/2026-12-13-session-coordinator-and-issue-writer-design.md" in skill,
+		  "ana-project skill names the design doc relative to the ana repo")
 	check("## Hand-over to issue-writer" in writer, "issue-writer template does not read its hand-over")
 	check("requirements and checks" in worker, "worker step 2 does not cover an eval item")
 	manager = (TEMPLATES / "project-manager" / "agent.md").read_text()

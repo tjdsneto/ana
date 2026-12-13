@@ -28,7 +28,7 @@ An item is in the new shape when it has a `## Eval` heading. `ana issue new <slu
 - A check gives a pass or fail without the person running it having to judge: exact steps, exact expected result. A check that needs a person's taste is `manual`, and says what to look at.
 - The eval scales with the item. A size-1 item has one requirement and one check. A page of eval on a one-line fix is wrong.
 - **Out of scope** lists what the item must not do or touch. **Done** reads: every check passes, and nothing under Out of scope was built.
-- **Decisions** has two lists. Under **Agreed with Tiago**, put each decision he made. Under **Decided by the writer — please confirm**, put each choice you made yourself, with the default you took.
+- **Decisions** has two lists. Under **Agreed with Tiago**, put each decision he made. Under **Decided by the writer — please confirm**, put each choice you made yourself, with the default you took. When you decided nothing, leave that list empty, with no `- none` bullet: any bullet there counts as a decision to confirm.
 - Put **Open questions** at the end of the eval only while the item is not ready.
 
 ## Steps
