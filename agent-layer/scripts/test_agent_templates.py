@@ -186,8 +186,10 @@ def test_issue_writer_template() -> None:
 		check(meta.get(key) == worker.get(key), f"issue-writer {key} differs from the worker's")
 	for needle in ("## This project", "## Steps", "In a session", "Unattended", "Decided by the writer \u2014 please confirm",
 				   "ana issue backlog <id>", "ana issue eval-freeze <id> --as issue-writer", "one question",
-				   "ana issue new", "never write code", ".ana/issues/"):
+				   "ana issue new", "never write code", ".ana/issues/", "ana issue eval-check <id>"):
 		check(needle in text, f"issue-writer template lost {needle!r}")
+	# The writer re-freezes after every eval edit that eval-check reports changed, started or not.
+	check("has not started" not in text, "issue-writer still skips the re-freeze on an item that has not started")
 
 
 def test_coordinator_template() -> None:

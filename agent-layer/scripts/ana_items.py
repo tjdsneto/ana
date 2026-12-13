@@ -1036,6 +1036,14 @@ def eval_fingerprint(body: str) -> str | None:
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:12]
 
 
+CHECK_RE = re.compile(r"^- (E-\d+)\b([^\n]*)", re.MULTILINE)
+
+
+def has_eval_checks(body: str) -> bool:
+    """True when `## Eval` has at least one check line (`- E-n …`); the empty skeleton has none."""
+    return CHECK_RE.search(section(body, "Eval") or "") is not None
+
+
 def eval_problems(body: str) -> list[str]:
     """Requirements no check covers, checks that cover a missing requirement or none."""
     reqs_text = section(body, "Requirements")
@@ -1043,7 +1051,7 @@ def eval_problems(body: str) -> list[str]:
     problems: list[str] = []
     reqs = re.findall(r"^- (R-\d+):", reqs_text or "", re.MULTILINE)
     covered: set[str] = set()
-    for check_id, covers in re.findall(r"^- (E-\d+)\b([^\n]*)", eval_text or "", re.MULTILINE):
+    for check_id, covers in CHECK_RE.findall(eval_text or ""):
         match = re.match(r"\s*\(covers ([^)]*)\)", covers)
         if match is None:
             problems.append(f"{check_id} names no requirement it covers")
@@ -1112,16 +1120,18 @@ def _live_holder(issues_dir: Path, meta: dict[str, str]) -> str | None:
     return f"live run {taken_by} (pid {pid_int})"
 
 
-def _freeze_on_start(by: str):
-    """A `body_change` for take and start: the first time work starts on an item with `## Eval`, record the
-    eval's fingerprint as `evalHash` and log it. Later starts keep the recorded one, so an edit the worker
-    made in between stays visible to `eval_status`."""
+def _freeze_on_start(by: str, now: datetime | None = None):
+    """A `body_change` for the worker's take and a session's start: the first time work starts on an item
+    whose `## Eval` has a check line, record the eval's fingerprint as `evalHash` and log it. An eval with no
+    check yet (the empty skeleton, before the issue writer fills it) records nothing, so the writer's edit is
+    not a change. Later starts keep the recorded one, so an edit the worker made in between stays visible to
+    `eval_status`."""
     def body_change(body: str, meta: dict) -> str:
-        current = eval_fingerprint(body)
-        if current is None or meta.get("evalHash"):
+        if meta.get("evalHash") or not has_eval_checks(body):
             return body
+        current = eval_fingerprint(body)
         meta["evalHash"] = current
-        stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+        stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M")
         return with_log_line(body, f"- {stamp} — {by} — eval frozen ({current})")
     return body_change
 
@@ -1185,8 +1195,9 @@ def eval_status(meta: dict[str, str], body: str) -> tuple[str, str]:
     return "changed", f"recorded {recorded}, now {current}"
 
 
-def take(issues_dir: Path, item_id: str, agent: str, run: str) -> dict[str, str]:
-    """`agent` starts on a ready item in run `run`: it becomes in-progress and theirs."""
+def take(issues_dir: Path, item_id: str, agent: str, run: str, now: datetime | None = None) -> dict[str, str]:
+    """`agent` starts on a ready item in run `run`: it becomes in-progress and theirs. Only the worker's take
+    freezes the eval: the project manager and the issue writer take an item to shape it, not to build it."""
     def change(meta: dict) -> None:
         if meta.get("state") != "ready":
             by = f", taken by run {meta['takenBy']}" if meta.get("takenBy") else ""
@@ -1194,7 +1205,8 @@ def take(issues_dir: Path, item_id: str, agent: str, run: str) -> dict[str, str]
         if meta.get("assignee") not in (None, "", agent):
             raise ItemError(f"item {meta['id']} is assigned to {meta['assignee']}, not {agent}")
         meta.update(state="in-progress", assignee=agent, takenBy=run)
-    return update(issues_dir, item_id, change, body_change=_freeze_on_start(agent))
+    freeze = _freeze_on_start(agent, now) if agent == WORKER else None
+    return update(issues_dir, item_id, change, body_change=freeze)
 
 
 # A session Tiago drives is not an agent the autopilot dispatches: it works on whatever item he names, in
@@ -1202,7 +1214,7 @@ def take(issues_dir: Path, item_id: str, agent: str, run: str) -> dict[str, str]
 INTERACTIVE = "interactive-session"
 
 
-def start(issues_dir: Path, item_id: str, session: str) -> dict[str, str]:
+def start(issues_dir: Path, item_id: str, session: str, now: datetime | None = None) -> dict[str, str]:
     """An interactive session starts on an item now: in-progress, assigned to `interactive-session`, taken by
     `session`. Unlike `take`, the item need not be ready, since Tiago picked it. It refuses a closed or split
     item, and one another run or session is working on. An open question to Tiago is dropped: he is now
@@ -1215,7 +1227,7 @@ def start(issues_dir: Path, item_id: str, session: str) -> dict[str, str]:
             raise ItemError(f"item {meta.get('id')} is in progress, taken by {taken_by}")
         meta.update(state="in-progress", assignee=INTERACTIVE, takenBy=session, inbox=None, answered=None,
                     resumeState=None, dispatchAfter=None, dispatchAttempts=None, dispatchDeferReason=None)
-    return update(issues_dir, item_id, change, body_change=_freeze_on_start(session))
+    return update(issues_dir, item_id, change, body_change=_freeze_on_start(session, now))
 
 
 def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | None = None) -> dict[str, str]:

@@ -1888,6 +1888,90 @@ def test_eval_freeze() -> None:
         check(res.returncode != 0 and "may not re-freeze" in res.stderr, f"worker freeze via cli: {res.returncode} {res.stderr}")
 
 
+def test_eval_freeze_seam() -> None:
+    """The eval freezes when the worker starts on written checks, not when the project manager or the issue
+    writer takes the item while its `## Eval` is still the empty skeleton."""
+    checks = "- E-1 (covers R-1) · command · Steps: `true` · Expected: exit 0\n"
+
+    def fill(path: Path) -> None:
+        meta, body = ana_items.parse(path.read_text())
+        body = body.replace("## Requirements\n", "## Requirements\n\n- R-1: the thing works\n", 1)
+        body = body.replace("**Checks**\n", "**Checks**\n\n" + checks, 1)
+        path.write_text(ana_items.dump(meta, body))
+
+    def status(path: Path) -> tuple[dict, str, tuple[str, str]]:
+        meta, body = ana_items.parse(path.read_text())
+        return meta, body, ana_items.eval_status(meta, body)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        d = root / ".ana" / "issues"
+        d.mkdir(parents=True)
+        run_dir = root / ".ana" / "runs" / "run-w"
+        run_dir.mkdir(parents=True)
+        (run_dir / "meta.json").write_text(json.dumps({"pid": os.getpid()}))
+        now = datetime(2026, 12, 13, 9, 30)
+
+        # The weekly visit: the manager readies a thin item for the writer, the writer takes it in its run,
+        # fills the eval and moves it to backlog, Tiago readies it, and the worker takes it.
+        path = ana_items.new_item(d, "thin", "Thin", eval_shape=True)
+        ana_items.ready(d, "1", assignee="issue-writer")
+        meta = ana_items.take(d, "1", "issue-writer", "run-w")
+        check("evalHash" not in meta and "eval frozen" not in path.read_text(), f"the writer's take froze the skeleton: {meta}")
+        fill(path)
+        ana_items.backlog(d, "1", by="issue-writer", run="run-w")
+        ana_items.ready(d, "1")
+        ana_items.take(d, "1", "worker", "run-1", now=now)
+        meta, body, got = status(path)
+        check(got == ("unchanged", ana_items.eval_fingerprint(body)), f"weekly-visit seam: {got}")
+        check(f"- 2026-12-13 09:30 — worker — eval frozen ({meta.get('evalHash')})" in body, f"worker freeze not logged: {body}")
+
+        # A handed item: the worker hands a thin ready item to the manager without taking it, the manager
+        # takes it and hands it to the writer, and the writer fills the eval and moves it to backlog.
+        path = ana_items.new_item(d, "handed", "Handed", state="ready", eval_shape=True)
+        ana_items.hand_over(d, "2", "worker", "project-manager")
+        meta = ana_items.take(d, "2", "project-manager", "run-pm")
+        check("evalHash" not in meta, f"the manager's take froze the skeleton: {meta}")
+        ana_items.hand_over(d, "2", "project-manager", "issue-writer")
+        fill(path)
+        ana_items.backlog(d, "2", by="issue-writer")
+        ana_items.ready(d, "2")
+        ana_items.take(d, "2", "worker", "run-2")
+        _, body, got = status(path)
+        check(got == ("unchanged", ana_items.eval_fingerprint(body)), f"hand-over seam: {got}")
+
+        # A non-worker take records no evalHash, even with written checks.
+        path = ana_items.new_item(d, "written", "Written", state="ready", assignee="project-manager", eval_shape=True)
+        fill(path)
+        meta = ana_items.take(d, "3", "project-manager", "run-pm2")
+        check("evalHash" not in meta and "eval frozen" not in path.read_text(), f"a non-worker take froze the eval: {meta}")
+
+        # A skeleton with no check lines records nothing on a worker take or a start.
+        path = ana_items.new_item(d, "bare", "Bare", state="ready", eval_shape=True)
+        meta = ana_items.take(d, "4", "worker", "run-3")
+        _, _, got = status(path)
+        check("evalHash" not in meta and got == ("unfrozen", "no fingerprint recorded"), f"worker take froze an empty eval: {meta} {got}")
+        path = ana_items.new_item(d, "solo", "Solo", eval_shape=True)
+        meta = ana_items.start(d, "5", "sess-1")
+        _, _, got = status(path)
+        check("evalHash" not in meta and got == ("unfrozen", "no fingerprint recorded"), f"start froze an empty eval: {meta} {got}")
+
+        # start on an old-shape item: no evalHash, no eval.
+        path = d / "0006-old.md"
+        path.write_text(ana_items.dump({"id": "0006", "title": "Old", "state": "backlog"}, "\n**Done criteria:**\n- it works\n"))
+        meta = ana_items.start(d, "6", "sess-1")
+        _, _, got = status(path)
+        check("evalHash" not in meta and got == ("none", "no ## Eval"), f"start on an old item: {meta} {got}")
+
+        # start on written checks still freezes.
+        path = ana_items.new_item(d, "session", "Session", eval_shape=True)
+        fill(path)
+        meta = ana_items.start(d, "7", "sess-2", now=now)
+        _, body, got = status(path)
+        check(meta.get("evalHash") == ana_items.eval_fingerprint(body) and got[0] == "unchanged", f"start did not freeze written checks: {meta} {got}")
+        check(f"- 2026-12-13 09:30 — sess-2 — eval frozen ({meta.get('evalHash')})" in body, f"start freeze not logged: {body}")
+
+
 def test_new_shape_validation() -> None:
     ana_cli = BIN / "ana"
     uncovered = "R-2 is covered by no check"
@@ -2013,6 +2097,7 @@ def main() -> None:
     test_cli_dispatch_log_isolation()
     test_eval_sections()
     test_eval_freeze()
+    test_eval_freeze_seam()
     test_new_shape_validation()
     print("ok: ana items")
 
