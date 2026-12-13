@@ -160,7 +160,7 @@ When work starts on the item (`ana issue take` or `ana issue start`), the comman
 
 A deliberate change to the eval after work started (Tiago corrects it, the coordinator relays a new decision, the issue writer answers a question) re-records the fingerprint through its own `ana issue` command, which logs who did it. The worker never runs that command.
 
-The reviewer compares the section with the fingerprint. A changed eval with no logged re-record fails the review. An item with no fingerprint (started before this existed) is graded as today, and the review says so.
+The reviewer compares the section with the fingerprint. A changed eval fails the review, with no exception: a deliberate change is re-recorded before review, by anyone but the worker, and then reads as unchanged. An item with no fingerprint (started before this existed, or taken before its eval had checks) is graded as today, and the review says so.
 
 The fingerprint covers what the eval asks, not the test code a check runs; the worker usually writes those tests. For a `test` check, the reviewer judges the test's strength as it does today and, where it is cheap, runs it on the base branch, where it should fail or not exist (builder-check call).
 
