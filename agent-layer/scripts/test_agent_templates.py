@@ -209,6 +209,11 @@ def test_coordinator_template() -> None:
 				   "ana issue coordinate <id>", "ana issue mine", "--via chat", "At the start of each reply",
 				   "only reads", "issue-writer"):
 		check(needle in text, f"coordinator template lost {needle!r}")
+	# The generated preamble is written for a dispatched agent; the role overrides it.
+	for needle in ("If you were started as a subagent, you are not the coordinator: start no runs, stamp nothing, say that the role is taken with `/coordinator`, and stop.",
+				   "that does not apply: you are that session, so ask Tiago in chat."):
+		check(needle in text, f"coordinator template lost role sentence {needle!r}")
+	check("ana agent add issue-writer" in text, "coordinator template does not say what to do with no issue writer")
 	watch = next((para for para in text.split("\n\n") if "ana runs --poll" in para), "")
 	check(watch, "coordinator template has no background watch on ana runs --poll")
 	check("wait in the background" in watch, f"the background watch is not marked as for harnesses that can wait: {watch!r}")
