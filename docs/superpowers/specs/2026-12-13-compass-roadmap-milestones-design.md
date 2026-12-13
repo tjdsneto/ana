@@ -118,13 +118,15 @@ One frontmatter key, `milestone`, naming a milestone id or `maintenance`. One mi
 
 ### 5.4 Maintenance lane
 
-Maintenance (breakage, bugs in what already works, keeping the system running) always has a reserved lane and never gets an "opa" (Tiago). An issue in the lane carries `milestone: maintenance`. The planner sets the lane's share in each date milestone (`maintenanceShare`), and the project-manager respects it when it ranks the week. The share is a floor (proposal): when there is maintenance work, it gets at least that part of the week; it is not a cap on maintenance. When nested milestones both set it, the most specific active one applies. Who may put an issue in the lane is an open question (section 9).
+Maintenance (breakage, bugs in what already works, keeping the system running) always has a reserved lane and never gets an "opa" (Tiago). An issue in the lane carries `milestone: maintenance`. The planner sets the lane's share in each date milestone (`maintenanceShare`), and the project-manager respects it when it ranks the week. The share is a floor (proposal): when there is maintenance work, it gets at least that part of the week; it is not a cap on maintenance. When nested milestones both set it, the most specific active one applies.
+
+Who may put an issue in the lane (Tiago): anyone filing it, but only for `type: bug`. The gate counts `milestone: maintenance` as on-plan only on a bug, so the lane cannot carry new work around the "opa"; on any other type it is a validation warning and the item is treated as off-plan. The project-manager audits the lane on each visit and moves out what is not really maintenance.
 
 ### 5.5 The "opa": leaving the plan
 
 Tiago: any work that deviates from the roadmap gets interrupted and needs explicit certainty before it goes on.
 
-An issue is **on-plan** when its milestone is `maintenance`, or names an active milestone, or the issue carries a recorded deviation. Proposal for where the check fires, all deterministic:
+An issue is **on-plan** when it is a bug whose milestone is `maintenance`, or its milestone names an active milestone, or the issue carries a recorded deviation. Proposal for where the check fires, all deterministic:
 
 - **Capture is never checked.** `ana issue new` files anything, linked or not.
 - **`ana issue ready` (for the worker) and `ana issue start` refuse an off-plan issue.** The message names the active milestones, says the issue serves none of them, and says how to go ahead: `--deviate "<reason>"`. That flag records the deviation on the issue (a key written only by the CLI) and as a line in `.ana/roadmap/deviations.md`, the roadmap's log of deviations, then proceeds.
@@ -174,7 +176,7 @@ Proposed changes to its weekly visit:
 - It also reads `.ana/compass.md` and the open milestones.
 - **Value** (its point 2) asks first which active milestone an item serves, then which recurring problem it fixes.
 - It may set `milestone` on items, in addition to the keys it may already change. It files the issues an active milestone is missing.
-- Its ranked week draws from the active milestones and the maintenance lane, within the lane's share.
+- Its ranked week draws from the active milestones and the maintenance lane, within the lane's share. It audits the lane: an item there that is not maintenance goes back to unplanned, with a Log line saying why.
 - Its plan gains three parts: **Milestones** (progress per active milestone, and the ones ending within a week), **Off-plan** (held items and unlinked ready ones, each with a question), and **Ended** (the batch from 5.6).
 - When no milestone is active or due soon, or a goal milestone passed `reviewBy`, it asks Tiago through the inbox to hold a planner session.
 - It asks the "opa" questions for held items, and the end-of-milestone batch (5.6), through the inbox, and carries out his answers: it may record a deviation with `--inbox`, relink, move an item back to `backlog`, or close it as discarded or deferred, only as an answer of his says. This widens its template, which today changes no item's state except through a split.
@@ -210,5 +212,4 @@ Steps 1–3 are useful with the gate off: the project-manager can rank the week 
 
 ## 9. Open questions
 
-1. Who may put an issue in the maintenance lane? The lane skips the "opa", so it is also the easiest way around it. But the project-manager visits weekly, so if only it may set the lane, a bug filed on a Monday cannot be readied for up to a week, which breaks "maintenance never waits".
-2. With the gate on and no milestone active (the plan lapsed between two planner sessions), does everything outside maintenance stop until a planner session, or does the gate step aside until a milestone is active again?
+1. With the gate on and no milestone active (the plan lapsed between two planner sessions), does everything outside maintenance stop until a planner session, or does the gate step aside until a milestone is active again?
