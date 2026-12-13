@@ -9,13 +9,16 @@ import re
 import subprocess
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(SCRIPTS.parent.parent / "autopilot"))
 import ana_items
 import ana_rules
 import ana_status
+import harnesses
 
 MIGRATE = SCRIPTS / "migrate-issues"
 MIGRATE_SHIP_MODE = SCRIPTS / "migrate-ship-mode"
@@ -396,7 +399,8 @@ def test_interactive_start() -> None:
         check("inbox" not in meta and meta["assignee"] == "interactive-session", f"open question kept after start: {meta}")
 
         # Through the command line: refused inside an autopilot run, session from the environment otherwise.
-        base = {k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_AGENT", "CLAUDE_CODE_SESSION_ID", "ANA_SESSION_ID")}
+        base = {k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_AGENT", "CLAUDE_CODE_SESSION_ID", "ANA_SESSION_ID",
+                                                                 *(e["session_env"] for e in harnesses.engines().values()))}
         (d / "0006-y.md").write_text(ana_items.dump({"id": "0006", "title": "Y", "state": "backlog"}, "\n"))
         run = {**base, "ANA_RUN_DIR": "/x/runs/20261126-1300-worker", "CLAUDE_CODE_SESSION_ID": "s"}
         out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "start", "6", "--dir", str(d)], env=run, capture_output=True, text=True)
@@ -406,6 +410,51 @@ def test_interactive_start() -> None:
         out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "start", "6", "--dir", str(d)],
                              env={**base, "CLAUDE_CODE_SESSION_ID": "sess-c"}, capture_output=True, text=True)
         check(out.returncode == 0 and ana_items.read(d / "0006-y.md")["takenBy"] == "sess-c", f"cli start: {out}")
+
+
+def test_coordinate_and_mine() -> None:
+    """A session owns an item with coordinate; mine lists the open items it owns."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "0001-x.md").write_text(ana_items.dump({"id": "0001", "title": "X", "state": "ready", "assignee": "worker",
+                                                     "handedBy": "coordinator", "handoffs": "1"}, "\n## Log\n\n- 2026-12-01 10:00 — a — made\n"))
+        (d / "closed").mkdir()
+        (d / "closed" / "0002-y.md").write_text(ana_items.dump({"id": "0002", "title": "Y", "state": "done"}, "\n"))
+        now = datetime(2026, 12, 13, 9, 30)
+        meta = ana_items.coordinate(d, "1", "s1", now)
+        check(meta["coordinatedBy"] == "s1", f"coordinatedBy not set: {meta}")
+        check((meta["state"], meta["assignee"], meta["handedBy"], meta["handoffs"]) == ("ready", "worker", "coordinator", "1")
+              and "takenBy" not in meta, f"coordinate changed the hand-off: {meta}")
+        text = (d / "0001-x.md").read_text()
+        check("coordinated by session s1" in text, f"first coordinate not logged: {text}")
+        ana_items.coordinate(d, "1", "s1", now)
+        check((d / "0001-x.md").read_text() == text, "the same session coordinating again changed the file")
+        ana_items.coordinate(d, "1", "s2", now)
+        text = (d / "0001-x.md").read_text()
+        check("adopted from session s1 by session s2" in text and ana_items.read(d / "0001-x.md")["coordinatedBy"] == "s2",
+              f"adoption not recorded: {text}")
+        try:
+            ana_items.coordinate(d, "2", "s1", now)
+            fail("a closed item was coordinated")
+        except ana_items.ItemError:
+            pass
+
+        env = {k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_AGENT", "CLAUDE_CODE_SESSION_ID", "ANA_SESSION_ID",
+                                                             *(e["session_env"] for e in harnesses.engines().values()))}
+        ana = [sys.executable, str(BIN / "ana"), "issue"]
+        out = subprocess.run([*ana, "mine", "--session", "s2", "--json", "--dir", str(d)], env=env, capture_output=True, text=True)
+        rows = json.loads(out.stdout) if out.returncode == 0 else None
+        check(rows and [r["id"] for r in rows] == ["0001"] and rows[0]["state"] == "ready" and rows[0]["assignee"] == "worker"
+              and "adopted" in rows[0]["lastLog"] and set(rows[0]) == {"id", "title", "state", "assignee", "reviewVerdict", "inbox", "lastLog"},
+              f"mine --session s2: {out}")
+        out = subprocess.run([*ana, "mine", "--session", "s1", "--json", "--dir", str(d)], env=env, capture_output=True, text=True)
+        check(out.returncode == 0 and json.loads(out.stdout) == [], f"mine --session s1 not empty: {out}")
+        out = subprocess.run([*ana, "mine", "--dir", str(d)], env=env, capture_output=True, text=True)
+        check(out.returncode != 0 and "--session" in out.stderr, f"mine with no session not refused: {out}")
+        out = subprocess.run([*ana, "coordinate", "1", "--dir", str(d)], env=env, capture_output=True, text=True)
+        check(out.returncode != 0 and "--session" in out.stderr, f"coordinate with no session not refused: {out}")
+        out = subprocess.run([*ana, "coordinate", "1", "--dir", str(d)], env={**env, "CODEX_THREAD_ID": "codex-1"}, capture_output=True, text=True)
+        check(out.returncode == 0 and ana_items.read(d / "0001-x.md")["coordinatedBy"] == "codex-1", f"harness session var not used: {out}")
 
 
 def test_migrate_states() -> None:
@@ -1793,6 +1842,7 @@ def main() -> None:
     test_new_item_and_duplicates()
     test_take_and_hand_over()
     test_interactive_start()
+    test_coordinate_and_mine()
     test_log()
     test_review_and_ship_path()
     test_migrate_states()

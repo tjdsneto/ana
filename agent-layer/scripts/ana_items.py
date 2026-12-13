@@ -1101,6 +1101,33 @@ def freeze_eval(issues_dir: Path, item_id: str, by: str, now: datetime | None = 
     return update(issues_dir, item_id, lambda meta: None, body_change=body_change)
 
 
+def coordinate(issues_dir: Path, item_id: str, session: str, now: datetime | None = None) -> dict[str, str]:
+    """`session` coordinates the item: `coordinatedBy` names it, and the Log says so the first time, or says
+    which session it was adopted from. A session that already holds it changes nothing. It never refuses an
+    open item and touches nothing else (state, assignee and the hand-off stay as they are); a closed one is
+    refused."""
+    stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M")
+    old: list[str | None] = []
+
+    def change(meta: dict) -> None:
+        if meta.get("state") == "done":
+            raise ItemError(f"item {meta.get('id')} is closed; a closed item has no coordinator")
+        old.append(meta.get("coordinatedBy"))
+        meta["coordinatedBy"] = session
+
+    def body_change(body: str, meta: dict) -> str:
+        if old[0] == session:
+            return body
+        what = f"adopted from session {old[0]} by session {session}" if old[0] else f"coordinated by session {session}"
+        return with_log_line(body, f"- {stamp} — coordinator — {what}")
+    try:
+        return update(issues_dir, item_id, change, body_change=body_change)
+    except ItemError as err:
+        if "no open file" in err.message and list((issues_dir / CLOSED_DIR).glob(f"{item_id.zfill(4)}-*.md")):
+            raise ItemError(f"item {item_id.zfill(4)} is closed; a closed item has no coordinator")
+        raise
+
+
 def eval_status(meta: dict[str, str], body: str) -> tuple[str, str]:
     """(status, detail): none (no `## Eval`), unfrozen (no fingerprint recorded), unchanged or changed."""
     current = eval_fingerprint(body)
