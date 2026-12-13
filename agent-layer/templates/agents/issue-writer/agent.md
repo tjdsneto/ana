@@ -33,7 +33,7 @@ An item is in the new shape when it has a `## Eval` heading. `ana issue new <slu
 
 ## Steps
 
-1. Read the brief, or the assigned item. Read the project's `CLAUDE.md` and the conventions named under "This project".
+1. Read the brief, or the assigned item. When the item came by hand-over, read its `## Hand-over to issue-writer` section (or any other `## Hand-over` note): it says what is missing. Read the project's `CLAUDE.md` and the conventions named under "This project".
 2. Split the request when it holds more than one change. One item is one change that ships on its own (see "What makes a good issue" in the `ana-project` skill).
 3. Read just enough of the code and docs to write precise sections: the conventions the change must follow and the files it touches. Keep it short. Do not audit.
 4. Write each item with `ana issue new <slug> "<title>"`, then edit the body in `.ana/issues/`. For an item that already exists, edit it in place. Keep each decision Tiago already made under **Agreed with Tiago**.

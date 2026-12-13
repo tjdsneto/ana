@@ -223,8 +223,11 @@ def test_new_shape_in_role_templates() -> None:
 	reviewer = (TEMPLATES / "reviewer" / "agent.md").read_text()
 	for needle in ("ana issue eval-check <id>", "Out of scope", "manual", "base branch", "unfrozen", "eval re-frozen", "--approve"):
 		check(needle in reviewer, f"reviewer template lost new-shape detail {needle!r}")
+	writer = (TEMPLATES / "issue-writer" / "agent.md").read_text()
+	check("## Hand-over to issue-writer" in writer, "issue-writer template does not read its hand-over")
+	check("requirements and checks" in worker, "worker step 2 does not cover an eval item")
 	manager = (TEMPLATES / "project-manager" / "agent.md").read_text()
-	for needle in ("--assignee issue-writer", "Decided by the writer", ".ana/agents/issue-writer/agent.md", "ana-project"):
+	for needle in ("--assignee issue-writer", "Decided by the writer", ".ana/agents/issue-writer/agent.md", "ana-project", "ana issue hand-over <id> --to issue-writer", "write no hand-back"):
 		check(needle in manager, f"project-manager template lost new-shape detail {needle!r}")
 
 
