@@ -4270,11 +4270,15 @@ def test_run_env_dotenv() -> None:
         saved = core.DOTENV
         core.DOTENV = dotenv
         os.environ["ANA_TEST_SET"] = "daemon"
+        # A run launched by the daemon already carries the real key, and the daemon's environment wins.
+        inherited_key = os.environ.pop("DEEPSEEK_API_KEY", None)
         try:
             env = core.guard_env(worker)
         finally:
             core.DOTENV = saved
             os.environ.pop("ANA_TEST_SET", None)
+            if inherited_key is not None:
+                os.environ["DEEPSEEK_API_KEY"] = inherited_key
         check(env.get("DEEPSEEK_API_KEY") == "sk-from-file", "the run did not get the .env key")
         check(env.get("ANA_TEST_SET") == "daemon", "the .env overrode the daemon's own environment")
 

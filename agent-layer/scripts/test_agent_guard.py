@@ -251,7 +251,10 @@ def test_linked_worktrees(root: Path) -> None:
 
 def test_hook_output(root: Path) -> None:
     """The script end to end: PreToolUse answers with a permissionDecision, PermissionRequest with a decision."""
-    env = {**os.environ, "ANA_AGENT": "worker", "ANA_EDIT_CLAUDE_FOLDERS": "1", "CLAUDE_PROJECT_DIR": str(root)}
+    # Drop the ana keys a caller may carry (an autopilot run sets ANA_ROOT, which the guard reads before
+    # CLAUDE_PROJECT_DIR), so the hook judges this test's root, not the caller's project.
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith("ANA_")}
+    env = {**inherited, "ANA_AGENT": "worker", "ANA_EDIT_CLAUDE_FOLDERS": "1", "CLAUDE_PROJECT_DIR": str(root)}
 
     def run(event: dict) -> dict | None:
         out = subprocess.run([sys.executable, str(GUARD_PATH)], input=json.dumps(event), capture_output=True, text=True, env=env)
