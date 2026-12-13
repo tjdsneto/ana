@@ -281,16 +281,9 @@ def cmd_coordinate(args) -> int:
 
 
 def _last_log_line(body: str) -> str:
-    lines = body.split("\n")
-    start = next((i for i, text in enumerate(lines) if text.rstrip() == ana_items.LOG_HEADING), None)
-    if start is None:
-        return ""
-    for text in reversed(lines[start + 1:]):
-        if text.startswith("## "):
-            continue
-        if text.strip():
-            return text.strip()
-    return ""
+    """The last non-blank line of `## Log`, which ends at the next `## ` heading; "" without one."""
+    log = ana_items.section(body, ana_items.LOG_HEADING[3:]) or ""
+    return next((text.strip() for text in reversed(log.split("\n")) if text.strip()), "")
 
 
 def cmd_mine(args) -> int:

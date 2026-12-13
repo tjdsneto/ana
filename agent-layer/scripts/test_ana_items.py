@@ -483,6 +483,14 @@ def test_coordinate_and_mine() -> None:
               f"mine --session s2: {out}")
         out = subprocess.run([*ana, "mine", "--session", "s1", "--json", "--dir", str(d)], env=env, capture_output=True, text=True)
         check(out.returncode == 0 and json.loads(out.stdout) == [], f"mine --session s1 not empty: {out}")
+        # The last log line comes from ## Log, not from a section after it.
+        (d / "0003-z.md").write_text(ana_items.dump(
+            {"id": "0003", "title": "Z", "state": "ready", "assignee": "worker", "coordinatedBy": "s3"},
+            "\n## Log\n\n- 2026-12-01 10:00 — a — made\n\n## Review (2026-12-02)\n\n- E-2 did not pass: exit 1\n",
+        ))
+        out = subprocess.run([*ana, "mine", "--session", "s3", "--json", "--dir", str(d)], env=env, capture_output=True, text=True)
+        rows = json.loads(out.stdout) if out.returncode == 0 else None
+        check(rows and rows[0]["lastLog"] == "- 2026-12-01 10:00 — a — made", f"mine lastLog read past ## Log: {out}")
         out = subprocess.run([*ana, "mine", "--dir", str(d)], env=env, capture_output=True, text=True)
         check(out.returncode != 0 and "--session" in out.stderr, f"mine with no session not refused: {out}")
         out = subprocess.run([*ana, "coordinate", "1", "--dir", str(d)], env=env, capture_output=True, text=True)
