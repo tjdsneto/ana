@@ -215,6 +215,19 @@ def test_coordinator_template() -> None:
 		  f"the background watch does not watch the inbox for questions: {watch!r}")
 
 
+def test_new_shape_in_role_templates() -> None:
+	"""Worker runs the eval, reviewer grades against it, the manager hands thin items to the writer."""
+	worker = (TEMPLATES / "worker" / "agent.md").read_text()
+	for needle in ("## Eval", "by check id", "never edit the ## Eval section", "E-3-", "**Done criteria**"):
+		check(needle in worker, f"worker template lost new-shape detail {needle!r}")
+	reviewer = (TEMPLATES / "reviewer" / "agent.md").read_text()
+	for needle in ("ana issue eval-check <id>", "Out of scope", "manual", "base branch", "unfrozen", "eval re-frozen", "--approve"):
+		check(needle in reviewer, f"reviewer template lost new-shape detail {needle!r}")
+	manager = (TEMPLATES / "project-manager" / "agent.md").read_text()
+	for needle in ("--assignee issue-writer", "Decided by the writer", ".ana/agents/issue-writer/agent.md", "ana-project"):
+		check(needle in manager, f"project-manager template lost new-shape detail {needle!r}")
+
+
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
 	test_shipper_baselines_before_merge_and_does_not_false_revert()
@@ -226,6 +239,7 @@ def main() -> int:
 	test_changelog_flow_across_templates()
 	test_issue_writer_template()
 	test_coordinator_template()
+	test_new_shape_in_role_templates()
 	if FAILURES:
 		for f in FAILURES:
 			print(f"FAIL: {f}", file=sys.stderr)
