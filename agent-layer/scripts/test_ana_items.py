@@ -394,6 +394,8 @@ def test_new_shape_skeleton() -> None:
         check(new("c") == plain.replace("0001", "0003"), "a disabled issue writer still got the skeleton")
         agent.write_bytes(b"\xff\xfe not text")
         check(new("d") == plain.replace("0001", "0004"), "an unreadable agent file broke issue new")
+        agent.write_text("---\nname: x\n")
+        check(new("e") == plain.replace("0001", "0005"), "an unclosed agent file broke issue new")
 
 
 def test_interactive_start() -> None:

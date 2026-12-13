@@ -1004,7 +1004,7 @@ def issue_writer_enabled(ana_dir: Path) -> bool:
     """True when `.ana/agents/issue-writer/agent.md` exists and does not say `enabled: false`."""
     try:
         meta, _ = parse((ana_dir / "agents" / "issue-writer" / "agent.md").read_text())
-    except (OSError, ValueError):
+    except (OSError, ValueError, ItemError):
         return False
     return str(meta.get("enabled", "")).strip().lower() != "false"
 
