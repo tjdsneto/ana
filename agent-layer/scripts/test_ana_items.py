@@ -1888,6 +1888,94 @@ def test_eval_freeze() -> None:
         check(res.returncode != 0 and "may not re-freeze" in res.stderr, f"worker freeze via cli: {res.returncode} {res.stderr}")
 
 
+def test_new_shape_validation() -> None:
+    ana_cli = BIN / "ana"
+    uncovered = "R-2 is covered by no check"
+    pending = "ready with writer decisions to confirm"
+    no_eval = "ready with ## Requirements but no ## Eval"
+    shaped = (
+        "\n# 0001 — Shaped\n\n## Requirements\n\n- R-1: one\n- R-2: two\n\n## Decisions\n\n"
+        f"**Agreed with Tiago**\n\n{ana_items.WRITER_DECISIONS_LINE}\n\n- picked a name\n\n"
+        "## Eval\n\n**Checks**\n\n- E-1 (covers R-1) · run it\n"
+    )
+
+    def messages(root: Path, registry: Path) -> tuple[subprocess.CompletedProcess, list[str], dict]:
+        proc = subprocess.run(
+            [sys.executable, str(ana_cli), "validate", "--json", "--dir", str(root), "--registry", str(registry)],
+            capture_output=True, text=True,
+        )
+        data = json.loads(proc.stdout)
+        return proc, [w["message"] for w in data["warnings"] if w["area"] == "issues"], data
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        root = tmp / "proj"
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        (root / ".ana" / "agents").mkdir(parents=True)
+        (root / ".ana" / "settings.json").write_text(json.dumps({"version": 1}))
+        ana_rules.ensure_boundaries(root)
+        ana_rules.ensure(root)
+        registry = tmp / "registry.json"
+        registry.write_text(json.dumps({
+            "protocolVersion": 1,
+            "projects": [{"path": str(root), "name": "proj", "layout": "local", "appliedVersion": 1, "appliedAt": "2026-12-10"}],
+        }))
+        base = {"id": "0001", "title": "Shaped", "severity": "low"}
+        path = issues / "0001-shaped.md"
+        path.write_text(ana_items.dump({**base, "state": "ready", "assignee": ana_items.HUMAN}, shaped))
+        # an old ready item: a done-criteria list, no ## Eval
+        (issues / "0002-old.md").write_text(ana_items.dump(
+            {"id": "0002", "title": "Old", "state": "ready", "assignee": ana_items.HUMAN, "severity": "low"},
+            "\n# 0002 — Old\n\n**Done criteria:**\n- it works\n",
+        ))
+        proc, got, data = messages(root, registry)
+        check(proc.returncode == 0 and data["ok"] is True, f"new-shape warnings blocked: {proc.stdout}")
+        check(sorted(got) == sorted([uncovered, pending]), f"ready new-shape warnings: {got}")
+        refs = {w["ref"] for w in data["warnings"] if w["area"] == "issues"}
+        check(refs == {"0001-shaped.md"}, f"old item or wrong ref warned: {refs}")
+
+        # a backlog item: eval problems warn, the ready-only ones do not
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, shaped))
+        _, got, _ = messages(root, registry)
+        check(got == [uncovered], f"backlog new-shape warnings: {got}")
+
+        # a done item gives no warning
+        path.write_text(ana_items.dump({**base, "state": "done"}, shaped))
+        _, got, _ = messages(root, registry)
+        check(got == [], f"done item warned: {got}")
+
+        # Requirements without an Eval: only the one warning, no per-requirement noise
+        reqs_only = "\n# 0001 — Shaped\n\n## Requirements\n\n- R-1: one\n- R-2: two\n"
+        path.write_text(ana_items.dump({**base, "state": "ready", "assignee": ana_items.HUMAN}, reqs_only))
+        _, got, _ = messages(root, registry)
+        check(got == [no_eval], f"requirements without eval: {got}")
+
+        # ana issue ready: warns on stderr, still moves it, exits 0
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, shaped))
+        proc = subprocess.run(
+            [sys.executable, str(ana_cli), "issue", "ready", "0001", "--dir", str(root)],
+            env={k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_DISPATCH_LOG")},
+            capture_output=True, text=True,
+        )
+        check(proc.returncode == 0, f"ready with warnings failed: {proc.returncode} {proc.stderr}")
+        for message in (uncovered, pending):
+            check(f"ana: warning: {message}" in proc.stderr, f"ready stderr missed {message!r}: {proc.stderr}")
+        check(ana_items.read(path)["state"] == "ready", "ready did not move the item")
+
+        # an old item moves with no warning
+        (issues / "0002-old.md").write_text(ana_items.dump(
+            {"id": "0002", "title": "Old", "state": "backlog", "severity": "low"},
+            "\n# 0002 — Old\n\n**Done criteria:**\n- it works\n",
+        ))
+        proc = subprocess.run(
+            [sys.executable, str(ana_cli), "issue", "ready", "0002", "--dir", str(root)],
+            env={k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_DISPATCH_LOG")},
+            capture_output=True, text=True,
+        )
+        check(proc.returncode == 0 and "warning" not in proc.stderr, f"old item ready warned: {proc.stderr}")
+
+
 def main() -> None:
     test_ship_mode()
     test_review_mode()
@@ -1925,6 +2013,7 @@ def main() -> None:
     test_cli_dispatch_log_isolation()
     test_eval_sections()
     test_eval_freeze()
+    test_new_shape_validation()
     print("ok: ana items")
 
 

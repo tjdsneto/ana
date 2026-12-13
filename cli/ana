@@ -445,9 +445,27 @@ def cmd_verdict(args) -> int:
     return 0
 
 
+def new_shape_warnings(meta: dict, body: str) -> list[str]:
+    """Why a new-shape item is not really ready; warnings only, never problems. Done items and old-shape items give none."""
+    if meta.get("state") == "done":
+        return []
+    messages: list[str] = []
+    if ana_items.is_new_shape(body):
+        messages.extend(ana_items.eval_problems(body))
+        if meta.get("state") == "ready" and ana_items.writer_decisions_pending(body):
+            messages.append("ready with writer decisions to confirm")
+    elif meta.get("state") == "ready" and ana_items.section(body, "Requirements") is not None:
+        messages.append("ready with ## Requirements but no ## Eval")
+    return messages
+
+
 def cmd_ready(args) -> int:
-    meta = ana_items.ready(issues_dir(args.dir), args.id, assignee=args.assignee)
+    folder = issues_dir(args.dir)
+    meta = ana_items.ready(folder, args.id, assignee=args.assignee)
     print(f"{meta['id']} ready, waiting for {meta['assignee']}")
+    moved, body = ana_items.parse(ana_items.find(folder, meta["id"]).read_text())
+    for message in new_shape_warnings(moved, body):
+        print(f"ana: warning: {message}", file=sys.stderr)
     return 0
 
 
@@ -1407,16 +1425,16 @@ def _validate_issues(
     issues = root / ".ana" / "issues"
     if not issues.is_dir():
         return
-    entries: list[tuple[Path, dict | None, str | None]] = []
+    entries: list[tuple[Path, dict | None, str | None, str]] = []
     for path in ana_items.item_paths(issues):
         try:
-            meta, _ = ana_items.parse(path.read_text())
+            meta, body = ana_items.parse(path.read_text())
         except (OSError, ana_items.ItemError) as err:
-            entries.append((path, None, str(err)))
+            entries.append((path, None, str(err), ""))
         else:
-            entries.append((path, meta, None))
+            entries.append((path, meta, None, body))
     ids: set[str] = set()
-    for path, meta, err in entries:
+    for path, meta, err, body in entries:
         if err is not None:
             problems.append({"area": "issues", "ref": path.name, "message": err})
             continue
@@ -1425,12 +1443,15 @@ def _validate_issues(
             problems.append({"area": "issues", "ref": path.name, "message": reason})
         if warnings is not None:
             warnings.extend(ana_items.unknown_tag_warnings(meta, catalog, ref=path.name))
+            warnings.extend(
+                {"area": "issues", "ref": path.name, "message": message} for message in new_shape_warnings(meta, body)
+            )
         ids.add(meta["id"])
     for item_id, names in ana_items.duplicate_ids(issues).items():
         problems.append({"area": "issues", "ref": item_id, "message": f"duplicate id used by {', '.join(names)}"})
-    by_id = {meta["id"]: meta for _, meta, err in entries if err is None and meta is not None}
+    by_id = {meta["id"]: meta for _, meta, err, _body in entries if err is None and meta is not None}
     parts: dict[str, list[dict]] = {}
-    for path, meta, err in entries:
+    for path, meta, err, _body in entries:
         if err is not None or meta is None:
             continue
         parent = meta.get("parent")
@@ -1454,7 +1475,7 @@ def _validate_issues(
             except ValueError:
                 problems.append({"area": "issues", "ref": meta["id"],
                                  "message": f"dispatchAfter is not an ISO timestamp: {meta['dispatchAfter']!r}"})
-    for path, meta, err in entries:
+    for path, meta, err, _body in entries:
         if err is not None or meta is None or meta["state"] != "split":
             continue
         children = parts.get(meta["id"], [])
