@@ -40,3 +40,13 @@ Tag: `conformance`. Walk the docs and specs named in **This project** and start 
 Write E-1 as a `command` or `test` check when one can demonstrate the actual behavior. Record what it showed as evidence and use the documented behavior as Expected. Otherwise write a `manual` check with both citations and the documented behavior as Expected.
 
 Every item carries the open question “Which is right, the doc or the code?” Ask Tiago through the inbox with both quotations and their locations. If he answers, record the decision before the item can move to ready. The finder leaves the choice of fix to Tiago.
+
+### security
+
+Use the `security` tag. Start with recently shipped code, then use the shared cursor to walk the code named in **This project**. Trace input the project accepts (CLI arguments, HTTP requests, file contents, inbox answers, or environment variables) to a sink that can act on it or expose it (shell commands, SQL queries, file paths, HTML output, or logs and outputs that could expose a secret).
+
+File only when the code shows a missing or ineffective protection. Write E-1 as a `manual` check. In its Steps, trace the input to the sink with a `path:line` for each hop, the value it carries, and any validation or escaping along the way. Describe values by their source and transformations without copying secret values or giving exploit payloads. Explain why the protection on that path is insufficient. End the Steps with a short remediation note naming where and how to fix it. Set Expected to the protection that should hold at that hop after the fix. Skip paths where the existing protection already makes the input safe. If only Tiago controls the input, file with `severity: low` and explain who controls it. When a path crosses into another repository, cite up to the boundary and put what remains unknown under **Open questions**. File only if the cited code establishes a finding on its own.
+
+State the defensive property as R-1. Write E-2 as a `test` check requiring the fix to add a regression test to the project's usual suite. Use a benign fixture with the relevant characters and assert that the input is rejected or handled safely at the boundary named in R-1. If no suite reaches the affected code, use a `command` check for an equivalent benign regression check the fix adds.
+
+Read source code for the evidence. For this lens, never write or run a reproduction, feed input to a sink, or run a check against a remote host. Keep the traced path only in the item and the inbox digest.
