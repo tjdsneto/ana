@@ -727,7 +727,7 @@ def test_review_and_ship_path() -> None:
         settings = root / ".ana" / "settings.json"
 
         def item(number: str, **meta) -> None:
-            (d / f"{number}-x.md").write_text(ana_items.dump({"id": number, "title": "X", "state": "ready", **meta}, "\nbody\n"))
+            (d / f"{number}-x.md").write_text(ana_items.dump({"id": number, "title": "X", "state": "ready", **meta}, "\n## Changelog\n\nAdds a clearer review handover.\n"))
 
         def refused(fn, *args, **kwargs) -> str:
             try:
@@ -1805,6 +1805,84 @@ def test_label_catalog_validation_and_cli() -> None:
               f"legacy --group tag failed: {leg_group.stdout}{leg_group.stderr}")
 
 
+def test_changelog_review_gate() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        path = issues / "0001-changelog.md"
+        meta = {"id": "0001", "title": "Check changelog", "state": "in-progress", "assignee": "worker"}
+
+        def run(action: str, *args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, str(BIN / "ana"), "issue", action, "0001", "--dir", str(root), *args],
+                capture_output=True, text=True,
+            )
+
+        def write(entry: str | None, **fields: str) -> bytes:
+            body = f"\n## Changelog\n\n{entry}\n\n## Log\n\nTaken by the worker.\n" if entry is not None else "\n"
+            path.write_text(ana_items.dump({**meta, **fields}, body))
+            return path.read_bytes()
+
+        bad = [
+            ("E-1", "Adds a linker. It links skills. It keeps a ledger.",
+             ["more than two sentences", "Adds a linker. It links skills. It keeps a ledger."]),
+            ("E-2", "Validation now runs in `scripts/manifest`.", ["path", "`scripts/manifest`"]),
+            ("E-3", "install.sh now calls the linker.", ["path", "`install.sh`"]),
+            ("E-4", "Shipped as a6cb9d7.", ["commit id", "`a6cb9d7`"]),
+            ("E-5", "Run pytest to see it.", ["test command", "`pytest`"]),
+            ("E-6", None, ["missing or empty"]),
+            ("E-6", "", ["missing or empty"]),
+            ("E-6", "<!-- add a changelog -->", ["missing or empty"]),
+            ("combined", "Run npm test. Try go test. Use reach.py at a6cb9d7.",
+             ["more than two sentences", "path `reach.py`", "commit id `a6cb9d7`",
+              "test command `npm test`", "test command `go test`"]),
+            ("script commands", "Run python3 tests/check.py or bash tests/check.sh.",
+             ["test command `python3 tests/check.py`", "test command `bash tests/check.sh`"]),
+        ]
+        for check_id, entry, expected in bad:
+            before = write(entry)
+            review = run("review", "--as", "worker")
+            check(review.returncode == 1 and all(part in review.stderr for part in expected),
+                  f"{check_id} bad entry accepted or diagnostic missing: {review}")
+            standalone = run("changelog-check")
+            check(standalone.returncode == 1 and standalone.stderr == review.stderr,
+                  f"{check_id} different standalone findings: {standalone}")
+            check(path.read_bytes() == before, f"{check_id} invalid review or standalone check changed the item")
+            print(f"{check_id}: refused {entry!r} with matching findings; item bytes preserved: {review.stderr.strip()!r}")
+
+        good = [
+            "The harness list and skill roots can now come from a per-user config. "
+            "Manifest commands report malformed harness lists and skill-root overrides as config errors, "
+            "and extra skill folders resolve beside the config's real file.",
+            "There is now one linker that puts agent-tools' skills and the skill folders you declare into "
+            "each harness you enabled, one folder link per skill. It only ever moves or removes links it made "
+            "itself, and nothing runs it yet.",
+            "The models list, the agent registry and the inbox now take the harness list from your per-user "
+            "config, the same list the manifest commands already use, so all of them agree on one machine. "
+            "On this Mac nothing changes yet: there is no user config, so the detected list is the same six "
+            "harnesses `[enabled]` lists today.",
+            "This accepts, e.g. version 1.2 and/or a label, i.e. a name. See https://example.com/a6cb9d7/reach.py.",
+        ]
+        for entry in good:
+            before = write(entry)
+            standalone = run("changelog-check")
+            check((standalone.returncode, standalone.stdout, standalone.stderr) == (0, "", ""),
+                  f"E-8 standalone rejected a clean entry or wrote output: {standalone}")
+            check(path.read_bytes() == before, "E-8 standalone check changed the item")
+            review = run("review", "--as", "worker")
+            after = ana_items.read(path)
+            check(review.returncode == 0 and (after["state"], after["assignee"]) == ("ready", "reviewer"),
+                  f"E-7 clean entry did not go to the reviewer: {review}")
+            print(f"E-7/E-8: accepted {entry!r}; standalone was silent and review reassigned the item.")
+
+        before = write("Run pytest to see it.", assignee="interactive-session")
+        interactive = run("review", "--as", "interactive-session")
+        check(interactive.returncode == 1 and "test command `pytest`" in interactive.stderr
+              and path.read_bytes() == before, f"interactive review bypassed the changelog gate: {interactive}")
+        print("Interactive review: same gate and unchanged item bytes.")
+
+
 def test_changelog_lists_item_matches_server_whitespace() -> None:
     # The server trims and matches with JavaScript's whitespace set; Python's is wider (U+001C, U+0085)
     # and narrower (no BOM). Each case must agree with the server's reading of the same line.
@@ -2327,6 +2405,7 @@ def main() -> None:
     test_priority_sorting_and_cli_help()
     test_migrate_priorities()
     test_label_catalog_validation_and_cli()
+    test_changelog_review_gate()
     test_changelog_lists_item_matches_server_whitespace()
     test_close_changelog_reminder()
     test_cli_dispatch_log_isolation()

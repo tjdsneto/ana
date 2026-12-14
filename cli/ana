@@ -22,7 +22,8 @@
   ana issue backlog <id>                                      move a ready (or stale in-progress) item to backlog
   ana issue working <id>                                      record the issue this run is on, without taking it
   ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…]   hand it on; human needs the question's id
-  ana issue review <id>                                       send an item you hold to review (assignee reviewer)
+  ana issue review <id>                                       check the Changelog and send an item you hold to review
+  ana issue changelog-check <id>                              check the Changelog format without changing the item
   ana issue verdict <id> pass|fail [--approve]                fail: to the worker; pass: waits on Tiago, or approved, to the shipper
   ana issue approve <id>                                      Tiago approves a passed item: ready for the shipper
   ana issue log <id> "<what happened>" [--as <who>]          append a timed line at the end of the item's ## Log
@@ -507,6 +508,13 @@ def cmd_hand_over(args) -> int:
 def cmd_review(args) -> int:
     meta = ana_items.to_review(issues_dir(args.dir), args.id, _as(args))
     print(f"{meta['id']} in review, waiting for {meta['assignee']}")
+    return 0
+
+
+def cmd_changelog_check(args) -> int:
+    path = ana_items.find(issues_dir(args.dir), args.id)
+    _, body = ana_items.parse(path.read_text())
+    ana_items.check_changelog(body)
     return 0
 
 
@@ -1924,11 +1932,15 @@ def main() -> int:
     p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_hand_over)
-    p = issue.add_parser("review", help="send an item you hold to review: waiting for the reviewer, no verdict")
+    p = issue.add_parser("review", help="check the Changelog and send an item you hold to the reviewer")
     p.add_argument("id")
     p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_review)
+    p = issue.add_parser("changelog-check", help="check the Changelog format without changing the item")
+    p.add_argument("id")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_changelog_check)
     p = issue.add_parser("verdict", help="record a review verdict: fail goes to the worker, pass waits on Tiago or, approved, goes to the shipper")
     p.add_argument("id")
     p.add_argument("value", choices=("pass", "fail"))

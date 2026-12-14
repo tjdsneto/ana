@@ -585,6 +585,56 @@ def changelog_entry(body: str) -> str | None:
     return " ".join(lines) if lines else None
 
 
+_CHANGELOG_URL = re.compile(r"""\b(?:[a-z][a-z0-9+.-]*://|www\.)[^\s<>`"'()\[\]]+""", re.I)
+_CHANGELOG_ABBREVIATION = re.compile(r"\b(?:e\.g\.|i\.e\.)(?!\w)", re.I)
+_CHANGELOG_SENTENCE_END = re.compile(r"""[.!?]+[)"'`”’\]]*(?:\s+|$)""")
+_CHANGELOG_PATH = re.compile(
+    r"(?<![\w./\\-])"
+    r"(?:(?:(?:[a-z]:|~)?[/\\]|[\w.-]+[/\\])(?:[\w.-]+[/\\])*[\w.-]*[\w-]"
+    r"|[\w-]+(?:\.[a-z][\w-]*)+)"
+    r"(?![\w/\\-])",
+    re.I,
+)
+_CHANGELOG_COMMIT = re.compile(r"\b(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b", re.I)
+_CHANGELOG_TEST_COMMAND = re.compile(
+    r"(?<![\w/.-])(?:pytest|npm\s+test|go\s+test"
+    r"|(?:python3|bash)\s+(?:\./)?tests/[\w./-]*[\w-])(?![\w/-])"
+)
+
+
+def check_changelog(body: str) -> None:
+    """Refuse a malformed entry with every format finding. Factual accuracy is reviewed separately."""
+    entry = changelog_entry(body)
+    if entry is None:
+        raise ItemError("## Changelog is missing or empty; add one or two sentences")
+
+    # Keep the punctuation after a URL so it can still end a sentence.
+    def hide_url(match: re.Match) -> str:
+        token = match[0]
+        url = token.rstrip(".,;:!?")
+        return "_" * len(url) + token[len(url):]
+
+    text = _CHANGELOG_URL.sub(hide_url, entry)
+    text = _CHANGELOG_ABBREVIATION.sub(lambda match: "_" * len(match[0]), text)
+    findings = []
+    if sum(bool(sentence.strip()) for sentence in _CHANGELOG_SENTENCE_END.split(text)) > 2:
+        findings.append(f"more than two sentences: {entry!r}")
+
+    for label, pattern in (
+        ("path", _CHANGELOG_PATH),
+        ("commit id", _CHANGELOG_COMMIT),
+        ("test command", _CHANGELOG_TEST_COMMAND),
+    ):
+        for match in pattern.finditer(text):
+            token = entry[match.start():match.end()]
+            if label == "path" and token.casefold() == "and/or":
+                continue
+            findings.append(f"{label} `{token}`")
+
+    if findings:
+        raise ItemError("## Changelog has format problems:\n- " + "\n- ".join(dict.fromkeys(findings)))
+
+
 # The server reads the changelog with JavaScript's `trim()` and `\s`, whose whitespace set differs from
 # Python's (Python adds U+001C–U+001F and U+0085; JavaScript adds the byte-order mark). Use the server's set
 # so the close reminder and the page agree on every line.
@@ -1335,7 +1385,7 @@ def project_ship_mode(issues_dir: Path) -> str | None:
 
 def to_review(issues_dir: Path, item_id: str, by: str) -> dict[str, str]:
     """`by` finished an item it holds: it goes to review, `ready` for the reviewer, with no verdict and no
-    approval left from an earlier round."""
+    approval left from an earlier round if the changelog format is valid."""
     def change(meta: dict) -> None:
         if meta.get("state") != "in-progress":
             raise ItemError(f"item {meta.get('id')} is {meta.get('state')}, not in-progress; take it first")
@@ -1343,7 +1393,12 @@ def to_review(issues_dir: Path, item_id: str, by: str) -> dict[str, str]:
             raise ItemError(f"item {meta['id']} is held by {meta['assignee']}, not {by}")
         meta.update(state="ready", assignee=REVIEWER, handedBy=by, takenBy=None, reviewVerdict=None,
                     **{key: None for key in APPROVAL_KEYS})
-    return update(issues_dir, item_id, change)
+
+    def validate_changelog(body: str, _meta: dict) -> str:
+        check_changelog(body)
+        return body
+
+    return update(issues_dir, item_id, change, body_change=validate_changelog)
 
 
 def in_review(meta: dict) -> bool:
