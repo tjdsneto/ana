@@ -207,7 +207,7 @@ When Tiago asks a session to keep working on something overnight or while he is 
 |---|---|---|---|
 | **wrapper** | cwd is not a git repo | `.claude/settings.json` | unversioned |
 | **local** | cwd is a git repo | `.claude/settings.local.json` | `.ana/` and `tmp/` added to the repo `.gitignore` |
-| **wrapper-git** | personal wrapper under your own git | `.claude/settings.json` | tracked. Pass `--layout wrapper-git`. Child repo dirs, `tmp/` and the issues lock (`.ana/issues/.lock`) are ignored. |
+| **wrapper-git** | personal wrapper under your own git | `.claude/settings.json` | tracked. Pass `--layout wrapper-git`. Child repo dirs, `tmp/`, the issues lock (`.ana/issues/.lock`) and the run records (`.ana/runs/`) are ignored. |
 
 `auto` picks wrapper or local. `wrapper-git` does not add a remote. Pushing company-derived notes to a personal GitHub account needs an AM SOP decision first.
 

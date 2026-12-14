@@ -157,8 +157,9 @@ def main() -> None:
             if banned in out:
                 fail(f"dry-run would create {banned}:\n{out}")
 
-    # A wrapper-git project versions its .ana, so the issues lock must be ignored there:
-    # `ana issue new` leaves it behind, and it showed up in git status (tjdsneto-setup, 2026-12-14).
+    # A wrapper-git project versions its .ana, so its runtime files must be ignored there: the issues
+    # lock `ana issue new` leaves behind, and the autopilot's run records. Both showed up in git status
+    # (tjdsneto-setup, 2026-12-14).
     with tempfile.TemporaryDirectory(prefix="ana-protocol-git-") as tmp:
         root = Path(tmp) / "project"
         root.mkdir()
@@ -173,11 +174,15 @@ def main() -> None:
         lock = root / ".ana" / "issues" / ".lock"
         lock.parent.mkdir(parents=True, exist_ok=True)
         lock.touch()
-        ignored = subprocess.run(
-            ["git", "-C", str(root), "check-ignore", "-q", ".ana/issues/.lock"], timeout=20,
-        )
-        if ignored.returncode != 0:
-            fail("wrapper-git layout does not ignore .ana/issues/.lock")
+        run_meta = root / ".ana" / "runs" / "20261214-120000-worker" / "meta.json"
+        run_meta.parent.mkdir(parents=True, exist_ok=True)
+        run_meta.write_text("{}\n")
+        for runtime in (".ana/issues/.lock", ".ana/runs/20261214-120000-worker/meta.json"):
+            ignored = subprocess.run(
+                ["git", "-C", str(root), "check-ignore", "-q", runtime], timeout=20,
+            )
+            if ignored.returncode != 0:
+                fail(f"wrapper-git layout does not ignore {runtime}")
         kept = subprocess.run(
             ["git", "-C", str(root), "check-ignore", "-q", ".ana/settings.json"], timeout=20,
         )
