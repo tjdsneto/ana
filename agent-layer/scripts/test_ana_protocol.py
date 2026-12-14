@@ -157,6 +157,33 @@ def main() -> None:
             if banned in out:
                 fail(f"dry-run would create {banned}:\n{out}")
 
+    # A wrapper-git project versions its .ana, so the issues lock must be ignored there:
+    # `ana issue new` leaves it behind, and it showed up in git status (tjdsneto-setup, 2026-12-14).
+    with tempfile.TemporaryDirectory(prefix="ana-protocol-git-") as tmp:
+        root = Path(tmp) / "project"
+        root.mkdir()
+        subprocess.run(["git", "init", "-q", str(root)], check=True, timeout=20)
+        proc = subprocess.run(
+            [sys.executable, str(APPLY), "--layout", "wrapper-git", "--root", str(root),
+             "--registry", str(Path(tmp) / "registry.json")],
+            capture_output=True, text=True, timeout=20,
+        )
+        if proc.returncode != 0:
+            fail(f"wrapper-git apply exited {proc.returncode}: {proc.stderr}")
+        lock = root / ".ana" / "issues" / ".lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.touch()
+        ignored = subprocess.run(
+            ["git", "-C", str(root), "check-ignore", "-q", ".ana/issues/.lock"], timeout=20,
+        )
+        if ignored.returncode != 0:
+            fail("wrapper-git layout does not ignore .ana/issues/.lock")
+        kept = subprocess.run(
+            ["git", "-C", str(root), "check-ignore", "-q", ".ana/settings.json"], timeout=20,
+        )
+        if kept.returncode == 0:
+            fail("wrapper-git layout ignores .ana/settings.json, which it should version")
+
     print("ok")
 
 

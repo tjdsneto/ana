@@ -316,9 +316,10 @@ def main() -> int:
     elif layout == "wrapper-git":
         # Personal wrapper IS a git repo (yours). Version memory/mistakes here;
         # ignore scratch and each child repo so nested company repos stay decoupled.
+        # The issues folder's lock file (ana_items._locked) is a runtime file, never history.
         git_init(root, actions, args.dry_run)
         children = detect_child_repos(root)
-        ensure_gitignore(root, children + ["tmp/"], actions, args.dry_run)
+        ensure_gitignore(root, children + ["tmp/", ".ana/issues/.lock"], actions, args.dry_run)
 
     if not args.dry_run:
         registry_path = Path(args.registry).resolve() if args.registry else default_registry_path()
