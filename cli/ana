@@ -332,9 +332,12 @@ def _opa(folder: Path, args, verb: str) -> dict:
     refuses an issue off the plan, unless the same command links it (`--milestone`) or Tiago said yes to
     leaving the plan for it (`--deviate`). Writes nothing: returns what to record once the state has
     changed, {"milestone": id} and/or {"deviation": (milestones left, reason)}."""
+    if args.inbox and args.deviate is None:
+        raise ana_items.ItemError("--inbox goes with --deviate: it names the entry where Tiago said yes to the deviation")
     if args.deviate is not None:
-        if os.environ.get("ANA_RUN_DIR"):
-            raise ana_items.ItemError("--deviate needs Tiago's explicit yes in a session he is chatting in; an autopilot run never deviates on its own")
+        if os.environ.get("ANA_RUN_DIR") and not args.inbox:
+            raise ana_items.ItemError("--deviate needs Tiago's explicit yes: inside a run, pass --inbox <entry id> of the "
+                                      "question he answered `deviate`; an autopilot run never deviates on its own")
         if not args.deviate.strip():
             raise ana_items.ItemError("--deviate needs the reason Tiago gave")
     root = folder.parent.parent
@@ -363,7 +366,14 @@ def _opa(folder: Path, args, verb: str) -> dict:
             f"  1. It serves one of them and was never linked: ana issue {verb} {meta['id']} --milestone <id>\n"
             f"  2. It serves none, and Tiago said yes to leaving the plan for it: ana issue {verb} {meta['id']} --deviate \"<reason>\""
         )
-    plan["deviation"] = ([m["id"] for m in ana_roadmap.outermost_active(roadmap, today)], args.deviate.strip())
+    if args.inbox:  # his yes in the inbox, as `ana error approve --inbox` checks his approval
+        entry = autopilot_core.inbox_entry({"inbox": _inbox_command(args.inbox_command)}, args.inbox)
+        answer = entry.get("answer") if isinstance(entry, dict) else None
+        value = answer.get("value") if isinstance(answer, dict) else None
+        if value != "deviate":
+            raise ana_items.ItemError(f"inbox entry {args.inbox} is not answered `deviate` (its answer is {value!r}); "
+                                      "no deviation recorded")
+    plan["deviation"] = ([m["id"] for m in ana_roadmap.outermost_active(roadmap, today)], args.deviate.strip(), args.inbox)
     return plan
 
 
@@ -377,13 +387,15 @@ def _record_opa(folder: Path, item_id: str, plan: dict, session: str | None) -> 
         ana_items.update(folder, item_id, lambda meta: meta.update(milestone=plan["milestone"]),
                          body_change=lambda body, _meta: ana_items.append_log(body, who, f"linked to milestone {plan['milestone']}"))
     if "deviation" in plan:
-        left, reason = plan["deviation"]
-        ana_items.update(folder, item_id,
-                         lambda meta: meta.update({ana_roadmap.DEVIATED_AT: today.isoformat(), ana_roadmap.DEVIATED_FROM: ", ".join(left)}),
+        left, reason, via = plan["deviation"]
+        where = f"inbox {via}" if via else f"session {session or 'unknown'}"
+        keys = {ana_roadmap.DEVIATED_AT: today.isoformat(), ana_roadmap.DEVIATED_FROM: ", ".join(left),
+                ana_roadmap.DEVIATION_INBOX: via}
+        ana_items.update(folder, item_id, lambda meta: meta.update(keys),
                          body_change=lambda body, _meta: ana_items.append_log(
-                             body, ana_items.HUMAN, f"deviated from the plan (left {', '.join(left)}): {reason}; session {session or 'unknown'}"))
+                             body, ana_items.HUMAN, f"deviated from the plan (left {', '.join(left)}): {reason}; {where}"))
         meta = ana_items.read(ana_items.find(folder, item_id))
-        ana_roadmap.record_deviation(folder.parent.parent, meta["id"], meta["title"], left, reason, session or "unknown", today)
+        ana_roadmap.record_deviation(folder.parent.parent, meta["id"], meta["title"], left, reason, where, today)
         print(f"ana: deviation recorded in {ana_roadmap.ROADMAP_DIR}/{ana_roadmap.DEVIATIONS}", file=sys.stderr)
     ana_items.write_index(folder)
 
@@ -391,9 +403,11 @@ def _record_opa(folder: Path, item_id: str, plan: dict, session: str | None) -> 
 def cmd_start(args) -> int:
     """An interactive session starts on an item Tiago named, whatever its open state."""
     if os.environ.get("ANA_RUN_DIR"):
-        if args.deviate is not None:
-            raise ana_items.ItemError("--deviate needs Tiago's explicit yes in a session he is chatting in; an autopilot run never deviates on its own")
-        raise ana_items.ItemError("ana issue start is for an interactive session; an autopilot run uses ana issue take")
+        if args.deviate is not None and not args.inbox:
+            raise ana_items.ItemError("--deviate needs Tiago's explicit yes: inside a run, pass --inbox <entry id> of the "
+                                      "question he answered `deviate`; an autopilot run never deviates on its own")
+        raise ana_items.ItemError("ana issue start is for an interactive session; an autopilot run uses ana issue take "
+                                  "(and records an inbox yes with ana issue ready <id> --deviate \"<reason>\" --inbox <entry id>)")
     folder = issues_dir(args.dir)
     plan = _opa(folder, args, "start")
     session = _session(args)
@@ -547,10 +561,14 @@ def cmd_ready(args) -> int:
     folder = issues_dir(args.dir)
     plan = _opa(folder, args, "ready") if args.assignee == ana_items.WORKER else (
         {"milestone": args.milestone} if args.milestone else {})
-    meta = ana_items.ready(folder, args.id, assignee=args.assignee)
+    current = ana_items.read(ana_items.find(folder, args.id))
+    already = (current.get("state") == "ready" and current.get("assignee") in (None, "", args.assignee)
+               and (args.milestone or args.deviate is not None))
+    # An item the daemon holds is already ready: linking it or recording the deviation is all that is left.
+    meta = current if already else ana_items.ready(folder, args.id, assignee=args.assignee)
     found = ana_origin.session(os.environ, harnesses.engines(), None)
     _record_opa(folder, meta["id"], plan, found[1] if found else None)
-    print(f"{meta['id']} ready, waiting for {meta['assignee']}")
+    print(f"{meta['id']} {'already ' if already else ''}ready, waiting for {meta.get('assignee') or args.assignee}")
     moved, body = ana_items.parse(ana_items.find(folder, meta["id"]).read_text())
     for message in new_shape_warnings(moved, body):
         print(f"ana: warning: {message}", file=sys.stderr)
@@ -1878,6 +1896,8 @@ def main() -> int:
     p.add_argument("--session", help="the session taking it (default: $CLAUDE_CODE_SESSION_ID, else $ANA_SESSION_ID)")
     p.add_argument("--milestone", help="link it to the milestone it serves (with the roadmap gate on, this lets an unlinked issue through)")
     p.add_argument("--deviate", metavar="REASON", help="Tiago said yes to leaving the plan for it: record the deviation and go ahead")
+    p.add_argument("--inbox", help="with --deviate: the inbox entry Tiago answered `deviate` (required inside a run)")
+    p.add_argument("--inbox-command", nargs="+", help=argparse.SUPPRESS)
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_start)
     p = issue.add_parser("coordinate", help="this session coordinates an item: stamps coordinatedBy, changes nothing else (adopts it from another session)")
@@ -1927,6 +1947,8 @@ def main() -> int:
     p.add_argument("--assignee", default=ana_items.WORKER, help="who it waits for (default: worker)")
     p.add_argument("--milestone", help="link it to the milestone it serves (with the roadmap gate on, this lets an unlinked issue through)")
     p.add_argument("--deviate", metavar="REASON", help="Tiago said yes to leaving the plan for it: record the deviation and go ahead")
+    p.add_argument("--inbox", help="with --deviate: the inbox entry Tiago answered `deviate` (required inside a run)")
+    p.add_argument("--inbox-command", nargs="+", help=argparse.SUPPRESS)
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_ready)
     p = issue.add_parser("backlog", help="move a ready (or stale in-progress) item back to backlog")

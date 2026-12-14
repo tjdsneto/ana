@@ -377,6 +377,54 @@ def test_gate_in_the_cli() -> None:
     check("--deviate" in skill and "explicit yes" in skill and "never deviates" in skill, "the skill states the deviation rule")
 
 
+def test_deviation_through_the_inbox() -> None:
+    """A run records a deviation only from Tiago's inbox yes: --deviate with --inbox checks the entry is answered
+    `deviate`, records the entry, and works on an item the daemon holds while ready (ana 0126)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        gate_scratch(root)
+        issues = root / ".ana" / "issues"
+        fake = root / "fake-inbox"
+        fake.write_text("#!/bin/sh\n"
+                        "if [ \"$2\" = ib-yes ]; then echo '{\"id\": \"ib-yes\", \"answer\": {\"value\": \"deviate\"}}'; "
+                        "else echo '{\"id\": \"ib-no\", \"answer\": {\"value\": \"backlog\"}}'; fi\n")
+        fake.chmod(0o755)
+        path = ana_items.find(issues, "0002")
+        meta, body = ana_items.parse(path.read_text())
+        meta.update(state="ready", assignee="worker")
+        path.write_text(ana_items.dump(meta, body))  # made ready by hand: the daemon holds it
+        run_env = {**os.environ, "ANA_RUN_DIR": str(root / "run-1"), "ANA_AGENT": "project-manager"}
+
+        def ready(*extra: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, str(BIN / "ana"), "issue", "ready", "0002", *extra,
+                                   "--inbox-command", str(fake), "--dir", str(root)], capture_output=True, text=True, env=run_env)
+
+        out = ready("--deviate", "a customer asked")
+        check(out.returncode != 0 and "--inbox" in out.stderr, f"a run's --deviate without --inbox is refused: {out.stderr}")
+        out = ready("--deviate", "a customer asked", "--inbox", "ib-no")
+        check(out.returncode != 0 and "ib-no" in out.stderr, f"an entry not answered deviate is refused: {out.stderr}")
+        check("deviatedAt" not in ana_items.read(ana_items.find(issues, "0002")), "a refused deviation writes nothing")
+        out = ready("--deviate", "a customer asked", "--inbox", "ib-yes")
+        meta = ana_items.read(ana_items.find(issues, "0002"))
+        check(out.returncode == 0, f"the inbox yes goes ahead: {out.stderr}")
+        check(meta["state"] == "ready" and meta.get("assignee") == "worker", f"the held item stays ready for the worker: {meta}")
+        check(meta.get("deviatedAt") and meta.get("deviatedFrom") == "q-now" and meta.get("deviationInbox") == "ib-yes",
+              f"the deviation names the entry: {meta}")
+        line = (root / ".ana" / "roadmap" / "deviations.md").read_text().splitlines()[-1]
+        check("ib-yes" in line and "0002" in line, f"deviations.md names the entry: {line}")
+        check("ib-yes" in ana_items.find(issues, "0002").read_text().split("## Log", 1)[-1], "the Log names the entry")
+        check(ana_roadmap.on_plan(meta, ana_roadmap.load(root), date.today()), "once deviated, it is on the plan")
+        # A run links a held ready item the same way, with no inbox needed: linking is not a deviation.
+        path = ana_items.find(issues, "0004")
+        meta, body = ana_items.parse(path.read_text())
+        meta.update(state="ready", assignee="worker", type="bug")
+        path.write_text(ana_items.dump(meta, body))
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "ready", "0004", "--milestone", "q-now", "--dir", str(root)],
+                             capture_output=True, text=True, env=run_env)
+        meta = ana_items.read(ana_items.find(issues, "0004"))
+        check(out.returncode == 0 and meta.get("milestone") == "q-now" and meta["state"] == "ready", f"a held ready item is linked: {out.stderr} {meta}")
+
+
 def main() -> None:
     test_reading_and_active_set()
     test_is_active_edges()
@@ -385,6 +433,7 @@ def main() -> None:
     test_issue_milestone_key()
     test_on_plan_function()
     test_gate_in_the_cli()
+    test_deviation_through_the_inbox()
     print("ok: ana roadmap")
 
 

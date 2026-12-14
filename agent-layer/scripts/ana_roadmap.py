@@ -23,6 +23,7 @@ DATE_KEYS = ("starts", "ends", "reviewBy")
 GATE_KEY = "roadmapGate"  # in .ana/settings.json: true turns the "opa" on (ana 0125)
 DEVIATED_AT = "deviatedAt"  # on an issue, written only by `ana issue ready|start --deviate`
 DEVIATED_FROM = "deviatedFrom"
+DEVIATION_INBOX = "deviationInbox"  # the inbox entry where Tiago said yes, when it came through the inbox (0126)
 DEVIATIONS_HEADER = ("# Deviations\n\nWork that left the plan, newest last: one line per deviation Tiago said yes to. "
                      "`ana issue ready|start --deviate` writes it; never edit it by hand.\n\n")
 
@@ -241,10 +242,11 @@ def on_plan(meta: dict[str, str], roadmap: Roadmap, today: date) -> bool:
     return off_plan_reason(meta, roadmap, today) is None
 
 
-def record_deviation(root: Path, item_id: str, title: str, left: list[str], reason: str, session: str, today: date) -> str:
-    """Append the deviation's line to `.ana/roadmap/deviations.md` and return it."""
+def record_deviation(root: Path, item_id: str, title: str, left: list[str], reason: str, where: str, today: date) -> str:
+    """Append the deviation's line to `.ana/roadmap/deviations.md` and return it. `where` says where Tiago said
+    yes: `session <id>` or `inbox <entry id>`."""
     path = folder(root) / DEVIATIONS
-    line = f"- {today.isoformat()} — {item_id} {title} — left {', '.join(left)}: {reason} — session {session}\n"
+    line = f"- {today.isoformat()} — {item_id} {title} — left {', '.join(left)}: {reason} — {where}\n"
     text = path.read_text() if path.is_file() else DEVIATIONS_HEADER
     if not text.endswith("\n"):
         text += "\n"
