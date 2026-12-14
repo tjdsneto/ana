@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { INBOX_URL, post, type IssueRow, type NeedLookGroup, type NeedLookRow, type Now as NowData, type Outcome, type RunRow, type RunningRun, type Usage } from "../api"
+import { INBOX_URL, post, type IssueRow, type NeedLookGroup, type NeedLookRow, type Now as NowData, type Outcome, type RunRow, type RunningRun, type Usage, type WatchdogFlag } from "../api"
 import { ago, clock, duration, href, hrefQuery, OutcomeBadge, Problem, RunCost, Skeleton, TotalCost, useData } from "../lib"
 import { severityClass, sortIssues } from "./Issues"
 import { shortTrigger } from "./Runs"
@@ -415,6 +415,14 @@ export interface RunListItem {
 	engine: string | null
 	model: string | null
 	usage: Usage | null
+	// Only a running run carries watchdog flags; every other row has none.
+	watchdog: WatchdogFlag[]
+}
+
+const WATCHDOG_LABELS: Record<string, string> = { quiet: "quiet", long: "long", repeat: "repeating" }
+
+export function watchdogLabel(signal: string): string {
+	return WATCHDOG_LABELS[signal] ?? signal
 }
 
 function pad2(n: number): string {
@@ -497,6 +505,7 @@ export function toRunListItem(r: RunRow | RunningRun): RunListItem {
 			engine: r.engine ?? null,
 			model: r.model ?? null,
 			usage: r.usage ?? null,
+			watchdog: [],
 		}
 	}
 	return {
@@ -513,6 +522,7 @@ export function toRunListItem(r: RunRow | RunningRun): RunListItem {
 		engine: r.engine ?? null,
 		model: r.model ?? null,
 		usage: null,
+		watchdog: r.watchdog ?? [],
 	}
 }
 
@@ -527,6 +537,16 @@ export function RunListRow({ run, now }: { run: RunListItem; now?: number }) {
 				<span className="row-main">
 					<span className="row-title">{run.agent}</span>
 					<span className="row-sub">{sub}</span>
+					{run.watchdog.length > 0 && (
+						<span className="watchdog-flags">
+							{run.watchdog.map((flag, i) => (
+								<span key={`${flag.signal}-${i}`} className="watchdog-flag" title={flag.at ? `Flagged ${clock(flag.at)}` : undefined}>
+									<span className="badge badge-warn">{watchdogLabel(flag.signal)}</span>
+									{flag.detail && <span className="watchdog-detail">{flag.detail}</span>}
+								</span>
+							))}
+						</span>
+					)}
 				</span>
 				<span className="row-side">
 					<OutcomeBadge outcome={run.outcome} />

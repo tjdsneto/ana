@@ -866,6 +866,52 @@ describe.skipIf(!url)("api", () => {
 			rmSync(root, { recursive: true, force: true })
 		}
 	})
+
+	it("returns each running run's watchdog flags in order, and an empty list without them (0128)", async () => {
+		const root = join(home, "watchdog-project")
+		const flaggedName = "20261213-120000-worker"
+		const plainName = "20261213-120500-reviewer"
+		const brokenName = "20261213-121000-shipper"
+		const flaggedDir = join(root, ".ana", "runs", flaggedName)
+		const plainDir = join(root, ".ana", "runs", plainName)
+		const brokenDir = join(root, ".ana", "runs", brokenName)
+		for (const dir of [flaggedDir, plainDir, brokenDir]) mkdirSync(dir, { recursive: true })
+		const quiet = { signal: "quiet", at: "2026-12-13T12:40:00", detail: "No activity for 40 minutes.", inboxPost: "e-1" }
+		const repeat = { signal: "repeat", at: "2026-12-13T12:45:00", detail: "The same tool call 6 times among its last 10: Bash ls" }
+		writeFileSync(join(flaggedDir, "meta.json"), JSON.stringify({
+			project: "proj", agent: "worker", started: "2026-12-13T12:00:00", watchdog: [quiet, repeat],
+		}))
+		writeFileSync(join(plainDir, "meta.json"), JSON.stringify({ project: "proj", agent: "reviewer", started: "2026-12-13T12:05:00" }))
+		writeFileSync(join(brokenDir, "meta.json"), "{ not json")
+		writeFileSync(config.registry, JSON.stringify({ projects: [{ name: "proj", path: root }] }))
+		writeAutopilotFiles(
+			{ presets: { high: { maxAgents: 3 } }, defaultIntensity: "high" },
+			{
+				override: null,
+				running: [
+					{ project: "proj", agent: "worker", runDir: flaggedDir, started: "2026-12-13T12:00:00" },
+					{ project: "proj", agent: "reviewer", runDir: plainDir, started: "2026-12-13T12:05:00" },
+					{ project: "proj", agent: "shipper", runDir: brokenDir, started: "2026-12-13T12:10:00" },
+				],
+			},
+		)
+		try {
+			const nowPayload = (await now(config, db, at)) as {
+				running: { name: string; watchdog: { signal: string; at: string | null; detail: string }[] }[]
+			}
+			const byName = Object.fromEntries(nowPayload.running.map((r) => [r.name, r.watchdog]))
+			expect(byName[flaggedName]).toEqual([
+				{ signal: "quiet", at: quiet.at, detail: quiet.detail },
+				{ signal: "repeat", at: repeat.at, detail: repeat.detail },
+			])
+			expect(byName[plainName]).toEqual([])
+			expect(byName[brokenName]).toEqual([])
+		} finally {
+			writeFileSync(config.registry, JSON.stringify({ projects: [] }))
+			writeFileSync(config.state, JSON.stringify({}))
+			rmSync(root, { recursive: true, force: true })
+		}
+	})
 })
 
 describe("GET /api/projects/:name/changelog", () => {

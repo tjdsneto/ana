@@ -3,7 +3,7 @@ import { join } from "node:path"
 import type { Config } from "./config.js"
 import type { Db } from "./db.js"
 import { notify } from "./db.js"
-import { AGENT_NAME_RE, CHECKOUT_DIRT_CAUSE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, type IssueLiveRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, type ProjectValidation, readAgentDetail, readAgents, readChangelog, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE, type RunMeta, type ValidationProblem } from "./files.js"
+import { AGENT_NAME_RE, CHECKOUT_DIRT_CAUSE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, type IssueLiveRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, type ProjectValidation, readAgentDetail, readAgents, readChangelog, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE, type RunMeta, type ValidationProblem, watchdogFlags } from "./files.js"
 
 import { ingestOnce } from "./ingest.js"
 import { callLever, isLeverAction, leverOriginAllowed, leverPayload } from "./levers.js"
@@ -163,7 +163,8 @@ export async function now(config: Config, db: Db, at: Date = new Date()): Promis
 		slotsUsed: running.filter((r) => !r.essential).length,
 		last24h: { runs: stats.runs_24h, costUsd: stats.cost_24h, costEstimated: stats.has_estimated_24h },
 		running: running.map((r) => {
-			const meta = r.runDir ? readJson<RunMeta>(join(r.runDir, "meta.json"), {}) : {}
+			const read = r.runDir ? readJson<RunMeta | null>(join(r.runDir, "meta.json"), {}) : {}
+			const meta: RunMeta = read && typeof read === "object" ? read : {}
 			return {
 				...r,
 				name: r.runDir.split("/").at(-1),
@@ -171,6 +172,7 @@ export async function now(config: Config, db: Db, at: Date = new Date()): Promis
 				model: r.model ?? meta.model ?? null,
 				items: r.items ?? meta.items ?? null,
 				goal: r.goal ?? meta.goal ?? null,
+				watchdog: watchdogFlags(meta),
 			}
 		}),
 		needsLook: await needsLook(db, at, state.failures ?? {}),

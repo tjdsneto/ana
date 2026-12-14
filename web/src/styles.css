@@ -615,6 +615,29 @@ code,
 	gap: 12px;
 	flex-shrink: 0;
 }
+/* The watchdog's flags on a running run (ana 0128): a hint in the warning colour, never the failure one. */
+.watchdog-flags {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	margin-top: 6px;
+	min-width: 0;
+}
+.watchdog-flag {
+	display: flex;
+	align-items: baseline;
+	gap: 8px;
+	min-width: 0;
+	font-size: 0.8125rem;
+}
+.watchdog-flag .badge {
+	flex: none;
+}
+.watchdog-detail {
+	min-width: 0;
+	color: var(--text-2);
+	overflow-wrap: anywhere;
+}
 .run-cost {
 	min-width: 5.25rem;
 	text-align: right;
@@ -728,6 +751,10 @@ code,
 	background: var(--bad-soft);
 }
 .badge-lost {
+	color: var(--warn);
+	background: var(--warn-soft);
+}
+.badge-warn {
 	color: var(--warn);
 	background: var(--warn-soft);
 }
