@@ -40,3 +40,11 @@ Tag: `conformance`. Walk the docs and specs named in **This project** and start 
 Write E-1 as a `command` or `test` check when one can demonstrate the actual behavior. Record what it showed as evidence and use the documented behavior as Expected. Otherwise write a `manual` check with both citations and the documented behavior as Expected.
 
 Every item carries the open question “Which is right, the doc or the code?” Ask Tiago through the inbox with both quotations and their locations. If he answers, record the decision before the item can move to ready. The finder leaves the choice of fix to Tiago.
+
+### performance
+
+Tag: `performance`. Start with recently shipped work, then use the shared cursor to walk the code named in **This project**. Look for unnecessary work that grows with the input, such as scanning a whole folder or log per item, rereading the same file, or querying inside a loop.
+
+Measure an elapsed time or work count where higher is worse. Use the median of 3 runs with the same input and conditions. Compare against the same measurement on the commit before the ship that changed the code, or a documented limit for that measurement. For code found by the cursor walk outside the 7-day window, use only a documented limit. File only when the median is at least 20% above the baseline. If the highest and lowest of the 3 runs differ by more than 20% of the baseline in either measured set, or if no baseline is available, mention the candidate and reason in the run report and skip filing.
+
+Write E-1 as a `command` check that takes the measurement, including the inputs, the baseline and its source, and the measured value in Steps. Set Expected to a value at or under the baseline. Keep measurement scripts and data in scratch.
