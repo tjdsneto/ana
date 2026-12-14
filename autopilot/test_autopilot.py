@@ -2432,7 +2432,7 @@ else:
         meta = core.ana_items.read(issues / "0003-bouncing.md")
         check((meta["state"], meta["assignee"], meta["handoffs"], meta.get("answered"), meta.get("inbox"), meta.get("handedBy"))
               == ("ready", "project-manager", "0", "ib-7", None, None), f"the answer did not send it back: {meta}")
-        check("| ready | project-manager |" in (issues / "index.md").read_text(), "the index was not refreshed with the assignee")
+        check("| ready | alongside | project-manager |" in (issues / "index.md").read_text(), "the index was not refreshed with the assignee")
 
         # A split whose parts are all done is closed, and a closed split can finish its own parent.
         item("epic", id="0020", state="split")
@@ -4072,6 +4072,31 @@ def test_dependency_gate() -> None:
         check(any("0091 depends on 0090 (closed as discarded), which will not ship" in m for m in problems),
               f"ana validate does not report the discarded dependency: {problems}")
         check(any("dependsOn 0099 has no file" in m for m in problems), f"ana validate does not report the missing dependency: {problems}")
+
+
+def test_dependency_reasons_do_not_change_dispatch() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {"triggerAssigned": "true"}})
+        budget = tmp / "budget"
+        budget.write_text("#!/bin/sh\necho available\n")
+        budget.chmod(0o755)
+        config["budget"] = [str(budget)]
+        issues = root / ".ana" / "issues"
+        dependency = issues / "0001-base.md"
+        dependent = issues / "0002-dependent.md"
+        for verdict, expected in (("fail", "skip"), ("pass", "fire")):
+            dependency.write_text(core.ana_items.dump(
+                {"id": "0001", "title": "Base", "state": "ready", "assignee": "human", "reviewVerdict": verdict},
+                "\n",
+            ))
+            fields = {"id": "0002", "title": "Dependent", "state": "ready", "assignee": "worker", "dependsOn": "0001"}
+            for reasons in ({}, {"dependsWhy": "0001: needs the base"}):
+                dependent.write_text(core.ana_items.dump({**fields, **reasons}, "\n"))
+                decision = next(d for d in core.tick(
+                    config, core.empty_state(), registry, at(-1, "21:05"), dry_run=True,
+                ) if d.agent == "proj/worker")
+                check(decision.action == expected, f"dependency verdict {verdict} with {reasons}: {decision}")
 
 
 def test_daemon_stops_cleanly() -> None:
@@ -5747,6 +5772,7 @@ def main() -> None:
     test_validate_on_tick()
     test_unreadable_item_is_skipped_and_reported()
     test_dependency_gate()
+    test_dependency_reasons_do_not_change_dispatch()
     test_plan_gate()
     test_daemon_stops_cleanly()
     test_run_saved_at_launch_and_orphans_adopted()

@@ -288,9 +288,9 @@ def test_tags_column() -> None:
             {"id": "0001", "title": "One", "state": "done", "tags": "bug, bug"}, "\n"))
         ana_items.write_index(d)
         text = (d / "index.md").read_text()
-        check("| # | Title | State | Assignee | Severity | Tags |" in text, f"header missing: {text}")
+        check("| # | Title | State | Runs | Assignee | Severity | Tags |" in text, f"header missing: {text}")
         check("bug, a\\|b" in text, f"tag cell not escaped: {text}")
-        check("| backlog |  |  |  |" in text, f"empty tags cell missing: {text}")
+        check("| backlog | alongside |  |  |  |" in text, f"empty tags cell missing: {text}")
         open_part, closed_part = text.split("## Closed")
         check(open_part.index("[0009]") < open_part.index("[0002]"), f"open rows not by id: {open_part}")
         check("| done |  |  | bug |" in closed_part, f"duplicate tag kept: {closed_part}")
@@ -323,6 +323,50 @@ def test_index_keeps_hand_text() -> None:
         check((d / "index.md").read_text() == first, "index is not stable across rewrites")
         cli = subprocess.run([sys.executable, str(SCRIPTS / "ana_items.py"), "index", str(d)], capture_output=True, text=True)
         check(cli.returncode == 0 and (d / "index.md").read_text() == first, f"index command failed: {cli.stderr}")
+
+
+def test_index_dependency_reasons() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        issues = Path(tmp)
+        closed = issues / "closed"
+        closed.mkdir()
+
+        def item(item_id: str, state: str, **fields) -> None:
+            folder = closed if state == "done" else issues
+            meta = {"id": item_id, "title": "Item", "state": state, **fields}
+            (folder / f"{item_id}-item.md").write_text(ana_items.dump(meta, "\n"))
+
+        def rows() -> tuple[list[str], str]:
+            opened, closed_table = ana_items.write_index(issues).read_text().split("## Closed")
+            return opened.splitlines(), closed_table
+
+        def runs(opened: list[str], item_id: str) -> str:
+            row = next(line for line in opened if line.startswith(f"| [{item_id}]"))
+            return row.split(" | ")[3]
+
+        item("0001", "ready")
+        item("0002", "done", closedAs="completed")
+        item("0003", "ready", dependsOn="0001, 0002", dependsWhy="0001: needs the parser")
+        item("0004", "ready", dependsOn="0002")
+        opened, closed_table = rows()
+        check("| # | Title | State | Runs | Assignee | Severity | Tags |" in opened, "missing Runs header")
+        check("| # | Title | State | Assignee | Severity | Tags |" in closed_table, "Closed changed")
+        check(runs(opened, "0003") == "waits for 0001: needs the parser", opened)
+        check(runs(opened, "0004") == "alongside", opened)
+
+        item("0001", "ready", reviewVerdict="pass")
+        opened, _ = rows()
+        check(runs(opened, "0003") == "alongside", opened)
+
+        item("0005", "done", closedAs="discarded", reviewVerdict="pass")
+        item("0006", "split")
+        item("0003", "ready", dependsOn='["0001", "0002", "0005", "0006", "0099"]',
+             dependsWhy="0001: needs the parser; 0006: needs a, b | c")
+        item("0007", "ready", dependsOn='["0006"]')
+        opened, _ = rows()
+        check(runs(opened, "0003") ==
+              r"0005 will not ship (closed as discarded); waits for 0006: needs a, b \| c; 0099 has no file", opened)
+        check(runs(opened, "0007") == "waits for 0006", opened)
 
 
 def test_new_item_and_duplicates() -> None:
@@ -1083,7 +1127,7 @@ def test_ready_and_backlog() -> None:
             check(key not in meta, f"ready kept stale {key}: {meta}")
         text = (d / "0001-item.md").read_text()
         check("- 2026-12-10 — human — marked ready (assignee: worker)" in text, f"ready Log missing: {text}")
-        check("| [0001](0001-item.md) | Item 0001 | ready | worker |" in (d / "index.md").read_text(),
+        check("| [0001](0001-item.md) | Item 0001 | ready | alongside | worker |" in (d / "index.md").read_text(),
               "ready did not update index.md")
 
         # ready refusals: ready, in-progress, split, done (open or in closed/), empty assignee.
@@ -1112,7 +1156,7 @@ def test_ready_and_backlog() -> None:
                     "dispatchDeferReason", "resumeState"):
             check(key not in meta, f"backlog kept {key}: {meta}")
         check("- 2026-12-10 — human — moved to backlog" in (d / "0007-item.md").read_text(), "backlog Log missing")
-        check("| [0007](0007-item.md) | Item 0007 | backlog |  |" in (d / "index.md").read_text(),
+        check("| [0007](0007-item.md) | Item 0007 | backlog | alongside |  |" in (d / "index.md").read_text(),
               "backlog did not update index.md")
 
         # backlog refusals: split, done, backlog, interactive session, live run.
@@ -1308,6 +1352,21 @@ def test_metadata_cli_and_validation() -> None:
         )
         check(valid.returncode == 0 and json.loads(valid.stdout)["ok"] is True,
               f"validate failed on valid/legacy issues: {valid.stdout}{valid.stderr}")
+
+        dependent = ana_items.new_item(issues, "dependent", "Dependent")
+        meta, body = ana_items.parse(dependent.read_text())
+        meta.update(dependsOn="0001", dependsWhy="0009: x; oops")
+        dependent.write_text(ana_items.dump(meta, body))
+        validated = subprocess.run(
+            [sys.executable, str(ana_cli), "validate", "--json", "--dir", str(root), "--registry", str(registry)],
+            capture_output=True, text=True,
+        )
+        result = json.loads(validated.stdout)
+        check(validated.returncode == 0 and result["ok"] is True and result["problems"] == [],
+              f"optional dependency metadata blocked validation: {validated.stdout}{validated.stderr}")
+        messages = [warning["message"] for warning in result["warnings"] if warning["ref"] == dependent.name]
+        check(len(messages) == 2 and any("0009" in message and "dependsOn" in message for message in messages)
+              and any("oops" in message and "NNNN: <reason>" in message for message in messages), messages)
 
         # Invalid, blank explicit, and out-of-range values are rejected on creation without writing files.
         before_count = len(list(issues.glob("*.md")))
@@ -2245,6 +2304,7 @@ def main() -> None:
     test_tags_column()
     test_invalid()
     test_index_keeps_hand_text()
+    test_index_dependency_reasons()
     test_new_item_and_duplicates()
     test_take_and_hand_over()
     test_interactive_start()
