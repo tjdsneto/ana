@@ -558,6 +558,19 @@ def test_interactive_start() -> None:
         check(out.returncode == 0 and ana_items.read(d / "0006-y.md")["takenBy"] == "sess-c", f"cli start: {out}")
 
 
+def test_validate_accepts_interactive_session() -> None:
+    """An item `ana issue start` holds is assigned to interactive-session, which validate must accept."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        (issues / "0001-x.md").write_text(ana_items.dump({"id": "0001", "title": "X", "state": "backlog"}, "\n"))
+        ana_items.start(issues, "1", "sess-a")
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "validate", "--json", "--dir", str(root)], capture_output=True, text=True)
+        problems = json.loads(out.stdout)["problems"]
+        check(not [p for p in problems if "assignee" in p["message"]], f"validate refused the interactive-session assignee: {problems}")
+
+
 def test_coordinate_and_mine() -> None:
     """A session owns an item with coordinate; mine lists the open items it owns."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -2235,6 +2248,7 @@ def main() -> None:
     test_new_item_and_duplicates()
     test_take_and_hand_over()
     test_interactive_start()
+    test_validate_accepts_interactive_session()
     test_new_shape_skeleton()
     test_coordinate_and_mine()
     test_log()

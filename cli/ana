@@ -1603,7 +1603,7 @@ def _validate_issues(
             never = [(dep, why) for dep, why in ana_items.unshipped_dependencies(meta, by_id) if why not in ("open", "missing")]
             if never:
                 problems.append({"area": "issues", "ref": meta["id"], "message": ana_items.dependency_reason(meta["id"], never)})
-        if meta.get("assignee") and meta["assignee"] not in agent_names and meta["assignee"] != ana_items.HUMAN:
+        if meta.get("assignee") and meta["assignee"] not in agent_names and meta["assignee"] not in (ana_items.HUMAN, ana_items.INTERACTIVE):
             problems.append({"area": "issues", "ref": meta["id"],
                              "message": f"assignee {meta['assignee']!r} is not an agent here"})
         if meta.get("dispatchAfter"):
