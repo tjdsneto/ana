@@ -5122,6 +5122,298 @@ def test_validate_on_tick() -> None:
               f"failed validate not recorded as error: {failed}")
 
 
+# --- The watchdog (ana 0127) -------------------------------------------------------------------------------
+
+WATCH_NOW = datetime(2026, 12, 13, 12, 0, 0)
+
+
+def _watch_run(root: Path, name: str, engine: str, started: datetime, proc: subprocess.Popen,
+               items: list[str] | None = None) -> dict:
+    """A live run folder: meta.json without `ended`, its pid a child process the test owns."""
+    run_dir = root / ".ana" / "runs" / name
+    run_dir.mkdir(parents=True)
+    run = {"project": "proj", "agent": name.split("-", 2)[2], "runDir": str(run_dir), "sessionId": f"sess-{name}",
+           "started": started.isoformat(timespec="seconds"), "trigger": "x", "essential": False, "pid": proc.pid}
+    if items:
+        run["items"] = items
+    (run_dir / "meta.json").write_text(json.dumps({**run, "engine": engine, "model": None}))
+    return run
+
+
+def _touch(path: Path, when: datetime, text: str | None = None) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if text is not None or not path.exists():
+        path.write_text(text or "")
+    os.utime(path, (when.timestamp(), when.timestamp()))
+    return path
+
+
+def _transcript(run: dict) -> Path:
+    return core.claude_transcript(Path(run["runDir"]).parents[2], run["sessionId"])
+
+
+def _tool_use(name: str, given: dict) -> str:
+    return json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "text", "text": "working"}, {"type": "tool_use", "id": f"tu-{time.monotonic_ns()}", "name": name, "input": given}]}})
+
+
+def _codex_command(item: int, command: str) -> str:
+    started = {"type": "item.started", "item": {"id": f"item_{item}", "type": "command_execution", "command": command,
+                                                 "aggregated_output": "", "exit_code": None, "status": "in_progress"}}
+    done = {"type": "item.completed", "item": {"id": f"item_{item}", "type": "command_execution", "command": command,
+                                               "aggregated_output": "ok", "exit_code": 0, "status": "completed"}}
+    return json.dumps(started) + "\n" + json.dumps(done)
+
+
+def _finished(root: Path, agent: str, minutes: list[float]) -> None:
+    for n, length in enumerate(minutes):
+        run_dir = root / ".ana" / "runs" / f"20261201-1{n:02d}000-{agent}"
+        run_dir.mkdir(parents=True)
+        start = datetime(2026, 12, 1, 10, n)
+        (run_dir / "meta.json").write_text(json.dumps({
+            "project": "proj", "agent": agent, "runDir": str(run_dir), "started": start.isoformat(timespec="seconds"),
+            "ended": (start + timedelta(minutes=length)).isoformat(timespec="seconds"), "exitCode": "0"}))
+        (run_dir / "report.md").write_text("done\n")
+
+
+def _signals(run: dict, now: datetime, config: dict | None = None) -> set[str]:
+    meta = json.loads((Path(run["runDir"]) / "meta.json").read_text())
+    return {name for name, _ in core.watchdog_signals(run, meta, now, core.watchdog_config(config))}
+
+
+def _sleeper() -> subprocess.Popen:
+    return subprocess.Popen(["sleep", "600"])
+
+
+def test_watchdog_quiet() -> None:
+    """E-1: quiet is the activity source's age, the transcript for Claude and the stream for Codex; with no
+    source yet it counts from the run's start."""
+    with tempfile.TemporaryDirectory() as t, patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(Path(t) / "claude")}):
+        tmp = Path(t)
+        root, _, _ = make_world(tmp, {})
+        proc = _sleeper()
+        try:
+            start = WATCH_NOW - timedelta(minutes=25)
+            claude = _watch_run(root, "20261213-113500-worker", "claude", start, proc)
+            codex = _watch_run(root, "20261213-113501-reviewer", "codex", start, proc)
+            transcript = _transcript(claude)
+            check(str(transcript).startswith(str(tmp / "claude" / "projects")) and transcript.name == "sess-20261213-113500-worker.jsonl",
+                  f"transcript path wrong: {transcript}")
+            # Claude Code turns every character but letters and digits into "-": "/" and "." in ana's paths, and also
+            # "_" and " " (checked against ~/.claude/projects, whose temp-folder and "Application Support" names show it).
+            check(transcript.parent.name == "".join(c if c.isascii() and c.isalnum() else "-" for c in str(root)),
+                  f"project folder not the cwd with every other character as -: {transcript}")
+            check(core.claude_transcript("/Users/me/.x/a_b c", "s").parent.name == "-Users-me--x-a-b-c", "_ or space kept in the folder name")
+            stream = Path(codex["runDir"]) / "output.json"
+            for source, run in ((transcript, claude), (stream, codex)):
+                _touch(source, WATCH_NOW - timedelta(minutes=21), json.dumps({"type": "noop"}) + "\n")
+                check("quiet" in _signals(run, WATCH_NOW), f"{source.name}: not quiet at 21 minutes")
+                _touch(source, WATCH_NOW - timedelta(minutes=19))
+                check("quiet" not in _signals(run, WATCH_NOW), f"{source.name}: quiet at 19 minutes")
+            fresh = _watch_run(root, "20261213-115000-worker", "claude", WATCH_NOW - timedelta(minutes=10), proc)
+            check(not _transcript(fresh).exists(), "the fresh run has a transcript")
+            check("quiet" not in _signals(fresh, WATCH_NOW + timedelta(minutes=9)), "no transcript, 19 minutes since start: flagged")
+            check("quiet" in _signals(fresh, WATCH_NOW + timedelta(minutes=11)), "no transcript, 21 minutes since start: not flagged")
+            check(not _signals(fresh, WATCH_NOW), "a run 10 minutes old tripped a signal")
+        finally:
+            proc.kill()
+            proc.wait()
+
+
+def test_watchdog_long() -> None:
+    """E-2: long is 3 times the median of the agent's last 10 finished runs, at least 30 minutes, with 5 or more
+    of them, else 120 minutes. A Cursor run has no activity source: only long can fire."""
+    with tempfile.TemporaryDirectory() as t, patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(Path(t) / "claude")}):
+        tmp = Path(t)
+        root, _, _ = make_world(tmp, {})
+        proc = _sleeper()
+        try:
+            # Ten finished worker runs, median 10 minutes; older ones, a failed one and a longer-named agent don't count.
+            _finished(root, "worker", [5, 6, 7, 8, 10, 10, 12, 14, 15, 20])
+            old = root / ".ana" / "runs" / "20261101-100000-worker"
+            old.mkdir()
+            (old / "meta.json").write_text(json.dumps({"agent": "worker", "started": "2026-11-01T10:00:00",
+                                                       "ended": "2026-11-01T18:00:00", "exitCode": "0"}))
+            (old / "report.md").write_text("old\n")
+            failed = root / ".ana" / "runs" / "20261202-100000-worker"
+            failed.mkdir()
+            (failed / "meta.json").write_text(json.dumps({"agent": "worker", "started": "2026-12-02T10:00:00",
+                                                          "ended": "2026-12-02T18:00:00", "exitCode": "1"}))
+            _finished(root, "other-worker", [600] * 10)
+            run = _watch_run(root, "20261213-113000-worker", "cursor", WATCH_NOW - timedelta(minutes=31), proc)
+            check(core.activity_source(Path(run["runDir"]), {"engine": "cursor"}) is None, "cursor has an activity source")
+            check(_signals(run, WATCH_NOW) == {"long"}, f"not long at 31 minutes (median 10): {_signals(run, WATCH_NOW)}")
+            check(not _signals(run, WATCH_NOW - timedelta(minutes=2)), "long at 29 minutes")
+            # Never quiet or repeat for Cursor, however long it is silent.
+            check(_signals(run, WATCH_NOW + timedelta(hours=5)) == {"long"}, "cursor run flagged quiet or repeat")
+
+            # Only four finished runs: the 120-minute fallback.
+            few = tmp / "few"
+            few_root, _, _ = make_world(few, {})
+            _finished(few_root, "worker", [10, 10, 10, 10])
+            lone = _watch_run(few_root, "20261213-100000-worker", "cursor", WATCH_NOW - timedelta(minutes=119), proc)
+            check(not _signals(lone, WATCH_NOW), "long at 119 minutes with four finished runs")
+            check(_signals(lone, WATCH_NOW + timedelta(minutes=2)) == {"long"}, "not long at 121 minutes with four finished runs")
+        finally:
+            proc.kill()
+            proc.wait()
+
+
+def test_watchdog_repeat() -> None:
+    """E-3: repeat is one exact tool call 5 times among the last 20: Claude tool_use blocks, Codex commands."""
+    with tempfile.TemporaryDirectory() as t, patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(Path(t) / "claude")}):
+        tmp = Path(t)
+        root, _, _ = make_world(tmp, {})
+        proc = _sleeper()
+        try:
+            start = WATCH_NOW - timedelta(minutes=5)
+            run = _watch_run(root, "20261213-115500-worker", "claude", start, proc)
+
+            def transcript(calls: list[tuple[str, dict]], extra: str = "") -> set[str]:
+                _touch(_transcript(run), WATCH_NOW, extra + "\n".join(_tool_use(n, i) for n, i in calls) + "\n")
+                return _signals(run, WATCH_NOW)
+
+            same = ("Bash", {"command": "pytest -x", "description": "Run tests"})
+            others = [("Read", {"file_path": f"/f{n}"}) for n in range(15)]
+            check(transcript([same] * 5 + others) == {"repeat"}, "5 identical calls in the last 20: not repeat")
+            check(not transcript([same] * 4 + others + others[:1]), "4 identical calls flagged repeat")
+            # Older calls fall out of the window: 5 identical, then 20 distinct ones.
+            check(not transcript([same] * 5 + [("Read", {"file_path": f"/g{n}"}) for n in range(20)]), "calls outside the last 20 counted")
+            # Same name, a different input, is a different call: five inputs, four times each.
+            check(not transcript([("Bash", {"command": f"ls {n % 5}"}) for n in range(20)]), "different inputs counted as one call")
+            a, b = ("Bash", {"command": "git status"}), ("Bash", {"command": "git diff"})
+            check(transcript([a, b] * 5) == {"repeat"}, "alternating A, B with A 5 times: not repeat")
+            check(transcript([same] * 5, extra="{not json\n") == {"repeat"}, "a malformed line stopped the reader")
+            # Only the last 256 KB is read: repeats before a long tail of other calls are not seen.
+            filler = "\n".join(_tool_use("Read", {"file_path": "/x" * 200 + str(n)}) for n in range(700))
+            check(len(filler) > core.WATCHDOG_TAIL_BYTES, "filler too short")
+            _touch(_transcript(run), WATCH_NOW, "\n".join(_tool_use(*same) for _ in range(30)) + "\n" + filler + "\n")
+            check(not _signals(run, WATCH_NOW), "read past the last 256 KB")
+
+            codex = _watch_run(root, "20261213-115501-reviewer", "codex", start, proc)
+            stream = Path(codex["runDir"]) / "output.json"
+            lines = [json.dumps({"type": "thread.started", "thread_id": "th-1"})]
+            lines += [_codex_command(n, "/bin/zsh -lc 'npm test'") for n in range(5)]
+            _touch(stream, WATCH_NOW, "\n".join(lines) + "\n")
+            check(_signals(codex, WATCH_NOW) == {"repeat"}, "5 identical codex commands: not repeat")
+            # Logged at start and at completion, a command counts once: 3 commands are not 6.
+            _touch(stream, WATCH_NOW, "\n".join(_codex_command(n, "npm test") for n in range(3)) + "\n")
+            check(not _signals(codex, WATCH_NOW), "a codex command counted twice")
+            # DSH streams but its calls are not read: quiet and long only.
+            dsh = _watch_run(root, "20261213-115502-pm", "dsh", start, proc)
+            _touch(Path(dsh["runDir"]) / "output.json", WATCH_NOW, "\n".join(_tool_use(*same) for _ in range(10)) + "\n")
+            check(not _signals(dsh, WATCH_NOW), "a dsh run flagged repeat")
+        finally:
+            proc.kill()
+            proc.wait()
+
+
+def _watch_inbox(tmp: Path) -> tuple[Path, Path]:
+    log = tmp / "watch-posts.jsonl"
+    inbox = tmp / "watch-inbox"
+    inbox.write_text(
+        f"#!{sys.executable}\nimport json, sys\n"
+        f"open({str(log)!r}, 'a').write(json.dumps({{'args': sys.argv[1:], 'request': json.loads(sys.stdin.read())}}) + '\\n')\n"
+        "print(json.dumps({'entry': 'ib-watch', 'state': 'open'}))\n")
+    inbox.chmod(0o755)
+    return inbox, log
+
+
+def test_watchdog_records_once_and_stops_nothing() -> None:
+    """E-4, E-5: a run tripping all three signals is flagged once per signal across ticks and a daemon restart,
+    stays alive and tracked with its item untouched, and is reaped like any other once it exits."""
+    with tempfile.TemporaryDirectory() as t, patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(Path(t) / "claude")}):
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {"enabled": "false"}})
+        inbox, posts_log = _watch_inbox(tmp)
+        config = {**config, "presets": {"off": {"maxAgents": 0}}, "schedule": [], "defaultIntensity": "off",
+                  "inbox": [str(inbox)], "dispatchLog": str(tmp / "dispatch.jsonl")}
+        issues = root / ".ana" / "issues"
+        flagged_proc, plain_proc = _sleeper(), _sleeper()
+        try:
+            started = WATCH_NOW - timedelta(hours=3)
+            flagged = _watch_run(root, "20261213-090000-worker", "claude", started, flagged_proc, items=["0001"])
+            plain = _watch_run(root, "20261213-090001-worker", "cursor", WATCH_NOW - timedelta(minutes=1), plain_proc, items=["0002"])
+            for n, run in (("0001", flagged), ("0002", plain)):
+                (issues / f"{n}-item.md").write_text(core.ana_items.dump(
+                    {"id": n, "title": "item", "state": "in-progress", "assignee": "worker", "takenBy": Path(run["runDir"]).name}, "\nbody\n"))
+            item_before = (issues / "0001-item.md").read_bytes()
+            same = ("Bash", {"command": "sleep 1"})
+            _touch(_transcript(flagged), WATCH_NOW - timedelta(minutes=30), "\n".join(_tool_use(*same) for _ in range(6)) + "\n")
+
+            state = {**core.empty_state(), "running": [flagged, plain]}
+            for minute in range(3):
+                core.tick(config, state, registry, WATCH_NOW + timedelta(minutes=minute))
+            state_path = tmp / "state.json"
+            core.save_json(state_path, state)
+            state = core.load_json(state_path, {})
+            core.tick(config, state, registry, WATCH_NOW + timedelta(minutes=5))
+
+            meta = json.loads((Path(flagged["runDir"]) / "meta.json").read_text())
+            signals = [entry["signal"] for entry in meta.get("watchdog", [])]
+            check(sorted(signals) == ["long", "quiet", "repeat"], f"not one watchdog entry per signal: {meta.get('watchdog')}")
+            check(all(set(e) >= {"signal", "at", "detail"} and e.get("inboxPost") == "ib-watch" for e in meta["watchdog"]),
+                  f"watchdog entries lack their keys: {meta['watchdog']}")
+            check(not json.loads((Path(plain["runDir"]) / "meta.json").read_text()).get("watchdog"), "the quiet, short run was flagged")
+            events = [json.loads(line) for line in (tmp / "dispatch.jsonl").read_text().splitlines()]
+            logged = [e for e in events if e["event"] == "run.watchdog"]
+            check(sorted(e["signal"] for e in logged) == ["long", "quiet", "repeat"], f"not one run.watchdog per signal: {logged}")
+            check(all(e["project"] == "proj" and e["agent"] == "worker" and e["runDir"] == flagged["runDir"] and e["detail"] for e in logged),
+                  f"run.watchdog lacks a field: {logged}")
+            posts = [json.loads(line) for line in posts_log.read_text().splitlines()]
+            check(len(posts) == 3, f"not one inbox post per signal: {posts}")
+            for post in posts:
+                request = post["request"]
+                check(post["args"][:3] == ["post", "--script", "autopilot"], f"not an info post: {post['args']}")
+                text = request["detail"]
+                check(flagged["runDir"] in text and "not stopped" in text and "0001" in text and str(flagged_proc.pid) in text
+                      and "proj" in text and "worker" in text and "Elapsed: 3h0" in text,
+                      f"the post does not name the run, its items, pid, elapsed time or that it was not stopped: {request}")
+            check(any("same tool call 6 times" in p["request"]["detail"] and "sleep 1" in p["request"]["detail"] for p in posts),
+                  f"the repeat post lacks its detail: {posts}")
+
+            # E-5: nothing was stopped or changed.
+            check(flagged_proc.poll() is None, "the flagged run's process was stopped")
+            check([r["runDir"] for r in state["running"]] == [flagged["runDir"], plain["runDir"]], f"a run left state: {state['running']}")
+            check((issues / "0001-item.md").read_bytes() == item_before, "the flagged run's item changed")
+
+            # Once both exit the same way, they are reaped alike.
+            for run, proc in ((flagged, flagged_proc), (plain, plain_proc)):
+                (Path(run["runDir"]) / "exit_code").write_text("0\n")
+                (Path(run["runDir"]) / "report.md").write_text("Done.\n\nNothing for you.\n")
+                proc.kill()
+                proc.wait()
+            done = core.reap(state, config)
+            check(len(done) == 2 and not state["running"], f"not both reaped: {done}")
+            metas = [json.loads((Path(r["runDir"]) / "meta.json").read_text()) for r in (flagged, plain)]
+            check(all(m["exitCode"] == "0" and m["ended"] for m in metas), f"flagged run reaped differently: {metas}")
+            outcomes = {core.run_outcome(m, m["exitCode"], True) for m in metas}
+            check(len(outcomes) == 1, f"outcomes differ: {outcomes}")
+            items = [core.ana_items.read(issues / f"{n}-item.md") for n in ("0001", "0002")]
+            check(items[0]["state"] == items[1]["state"] and items[0].get("assignee") == items[1].get("assignee"),
+                  f"the flagged run's item settled differently: {items}")
+            ends = [e for e in (json.loads(line) for line in (tmp / "dispatch.jsonl").read_text().splitlines()) if e["event"] == "run.end"]
+            check(len({e["outcome"] for e in ends}) == 1 and len(ends) == 2, f"run.end differs: {ends}")
+        finally:
+            for proc in (flagged_proc, plain_proc):
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+        # A `watchdog` object in config.json overrides one threshold at a time.
+        check(core.watchdog_config({})["quietMinutes"] == 20 and core.watchdog_config({"watchdog": {"quietMinutes": 5}}) ==
+              {**core.WATCHDOG_DEFAULTS, "quietMinutes": 5}, "watchdog config not merged over the defaults")
+        proc = _sleeper()
+        try:
+            run = _watch_run(root, "20261213-115000-reviewer", "claude", WATCH_NOW - timedelta(minutes=10), proc)
+            _touch(_transcript(run), WATCH_NOW - timedelta(minutes=6), json.dumps({"type": "noop"}) + "\n")
+            check("quiet" in _signals(run, WATCH_NOW, {"watchdog": {"quietMinutes": 5}}), "quietMinutes: 5 not flagged at 6 minutes")
+            check("quiet" not in _signals(run, WATCH_NOW), "flagged at 6 minutes with the default")
+        finally:
+            proc.kill()
+            proc.wait()
+
+
 def test_handoff_limit_question_reasons() -> None:
     """Handoff-limit asks list each counted move from dispatch.jsonl + run report, call out a shared
     cause in sentence 1, include title/summary/latest hand-over note, and follow 0100 title rules."""
@@ -5368,6 +5660,10 @@ def main() -> None:
     test_scheduled_digest_and_cli()
     test_drift_on_tick()
     test_handoff_limit_question_reasons()
+    test_watchdog_quiet()
+    test_watchdog_long()
+    test_watchdog_repeat()
+    test_watchdog_records_once_and_stops_nothing()
     print("ok: autopilot")
 
 
