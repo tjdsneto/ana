@@ -203,6 +203,24 @@ def test_issue_writer_template() -> None:
 		check(needle in text, f"issue-writer template lost {needle!r}")
 	# The writer re-freezes after every eval edit that eval-check reports changed, started or not.
 	check("has not started" not in text, "issue-writer still skips the re-freeze on an item that has not started")
+	# A bug's E-1 is a reproduction the writer saw fail on the base branch (ana 0136).
+	for needle in ("type: bug", "E-1 is the reproduction", "base branch", "Fails on <branch> at <short sha>: <what you saw>",
+				   "a `command` or `test` check whose Steps show the bug", "git rev-parse --short HEAD", "Change no tracked file",
+				   "scratch folder"):
+		check(needle in text, f"issue-writer template lost bug-reproduction detail {needle!r}")
+	shape = next((line for line in text.splitlines() if line.startswith("- **A bug** (`type: bug`)")), "")
+	check("or a `page` check, only for a bug that only a page shows" in shape,
+		  f"issue-writer template does not limit a page reproduction to a bug only a page shows: {shape!r}")
+	unreproduced = next((line for line in text.splitlines() if "**A bug you could not reproduce**" in line), "")
+	for needle in ("passed on the base branch or you could not run it", "**Open questions**", "what you ran and what you saw",
+				   "do not mark the item ready", "Unattended, the item goes to `backlog`"):
+		check(needle in unreproduced, f"issue-writer step for a bug it cannot reproduce lost {needle!r}: {unreproduced!r}")
+	# The skill states it as a readiness rule for every new-shape bug item, with Tiago's go-ahead as the way past it.
+	skill = (TEMPLATES.parents[1] / "skills" / "ana-project" / "SKILL.md").read_text()
+	new_shape = next((para for para in skill.split("\n\n") if para.startswith("**New-shape items.**")), "")
+	check("A `type: bug` item is not `ready` until its E-1 is a `command` or `test` check, or a `page` check for a bug only a page shows, recorded as failing on the base branch" in new_shape
+		  and "or Tiago has said it may go ahead without one" in new_shape,
+		  "ana-project skill's New-shape items paragraph lost the bug reproduction rule")
 
 
 def test_coordinator_template() -> None:
