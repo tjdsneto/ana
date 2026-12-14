@@ -190,6 +190,11 @@ def test_changelog_flow_across_templates() -> None:
 	"""Worker drafts ## Changelog, reviewer checks it, shipper publishes it to .ana/changelog.md."""
 	worker = (TEMPLATES / "worker" / "agent.md").read_text()
 	worker_done = worker[worker.index("8. When done:"):]
+	for needle in ("diff against its base branch", "make every claim something the diff actually does",
+				   "ana issue changelog-check <id>"):
+		check(needle in worker_done, f"E-9: worker template step 8 lost {needle!r}")
+	check(0 <= worker_done.find("ana issue changelog-check <id>") < worker_done.find("ana issue review <id>"),
+		  "E-9: the changelog check must come before review")
 	for needle in ("## Changelog", "plain sentences", "no commit ids, paths, or test commands"):
 		check(needle in worker_done, f"worker template step 8 lost changelog detail {needle!r}")
 
