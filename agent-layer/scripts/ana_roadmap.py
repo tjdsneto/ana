@@ -7,6 +7,7 @@ The planner writes these files by hand; this module only reads them. `deviations
 the log of work that left the plan and is never read as a milestone."""
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -19,6 +20,11 @@ KINDS = ("date", "goal")
 STATUSES = ("open", "done", "dropped")
 MAINTENANCE = "maintenance"
 DATE_KEYS = ("starts", "ends", "reviewBy")
+GATE_KEY = "roadmapGate"  # in .ana/settings.json: true turns the "opa" on (ana 0125)
+DEVIATED_AT = "deviatedAt"  # on an issue, written only by `ana issue ready|start --deviate`
+DEVIATED_FROM = "deviatedFrom"
+DEVIATIONS_HEADER = ("# Deviations\n\nWork that left the plan, newest last: one line per deviation Tiago said yes to. "
+                     "`ana issue ready|start --deviate` writes it; never edit it by hand.\n\n")
 
 
 @dataclass
@@ -169,3 +175,78 @@ def issue_warnings(meta: dict[str, str], roadmap: Roadmap) -> list[str]:
     if f"{target}.md" in roadmap.broken:
         return [f"issue {item_id} names milestone {target}, whose file does not parse"]
     return [f"issue {item_id} names milestone {target}, which has no file in {ROADMAP_DIR}/"]
+
+
+def gate_on(root: Path) -> bool:
+    """The "opa" is on only when `.ana/settings.json` sets `roadmapGate` to true. Off by default, so a project
+    whose first milestone was just locked does not see every ready item held at once."""
+    try:
+        settings = json.loads((root / ".ana" / "settings.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(settings, dict) and settings.get(GATE_KEY) is True
+
+
+def outermost_active(roadmap: Roadmap, today: date) -> list[dict[str, str]]:
+    """The active milestones not inside another active one: what a deviation leaves, and what it lasts for."""
+    live = {meta["id"] for meta in active(roadmap, today)}
+    return [meta for meta in active(roadmap, today) if meta.get("parent") not in live]
+
+
+def under_way(meta: dict[str, str]) -> bool:
+    """Work under way keeps going when its milestone ends: in progress, with the reviewer or the shipper, or
+    sent back to the worker by a failed review."""
+    if meta.get("state") == "in-progress":
+        return True
+    if meta.get("state") == "ready" and meta.get("assignee") in ("reviewer", "shipper"):
+        return True
+    return meta.get("state") == "ready" and meta.get("reviewVerdict") == "fail"
+
+
+def deviation_live(meta: dict[str, str], roadmap: Roadmap, today: date) -> bool:
+    """A deviation lasts as long as the plan it left: until every milestone it names has ended."""
+    if not meta.get(DEVIATED_AT):
+        return False
+    named = ana_items.id_list(meta.get(DEVIATED_FROM))
+    return any(mid in roadmap.milestones and is_active(roadmap.milestones[mid], today) for mid in named)
+
+
+def off_plan_reason(meta: dict[str, str], roadmap: Roadmap, today: date) -> str | None:
+    """Why an issue is off the plan, or None when it is on it: a bug in the maintenance lane, an issue whose
+    milestone is active, or one with a live deviation. When no milestone is active at all, the plan lapsed and
+    every issue is on it, so the gate steps aside."""
+    if not active(roadmap, today):
+        return None
+    target = meta.get("milestone")
+    if target == MAINTENANCE and meta.get("type") == "bug":
+        return None
+    if target and target in roadmap.milestones and is_active(roadmap.milestones[target], today):
+        return None
+    if deviation_live(meta, roadmap, today):
+        return None
+    if meta.get(DEVIATED_AT):
+        return f"its deviation lapsed: {meta.get(DEVIATED_FROM) or 'the plan it left'} ended"
+    if not target:
+        return "it names no milestone"
+    if target == MAINTENANCE:
+        return f"it is in the maintenance lane, which is for bugs, and its type is {meta.get('type') or 'not set'}"
+    if f"{target}.md" in roadmap.broken:
+        return f"its milestone {target} does not parse ({ROADMAP_DIR}/{target}.md: {roadmap.broken[target + '.md']})"
+    if target not in roadmap.milestones:
+        return f"its milestone {target} has no file in {ROADMAP_DIR}/"
+    return f"its milestone {target} is {where_it_stands(roadmap.milestones[target], today)}"
+
+
+def on_plan(meta: dict[str, str], roadmap: Roadmap, today: date) -> bool:
+    return off_plan_reason(meta, roadmap, today) is None
+
+
+def record_deviation(root: Path, item_id: str, title: str, left: list[str], reason: str, session: str, today: date) -> str:
+    """Append the deviation's line to `.ana/roadmap/deviations.md` and return it."""
+    path = folder(root) / DEVIATIONS
+    line = f"- {today.isoformat()} — {item_id} {title} — left {', '.join(left)}: {reason} — session {session}\n"
+    text = path.read_text() if path.is_file() else DEVIATIONS_HEADER
+    if not text.endswith("\n"):
+        text += "\n"
+    path.write_text(text + line)
+    return line.strip()
