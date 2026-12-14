@@ -451,6 +451,8 @@ def new_item(
     priority: str | int | None = None,
     size: str | int | None = None,
     eval_shape: bool = False,
+    stamp: dict[str, str] | None = None,
+    found_via: str | None = None,
 ) -> Path:
     """Create the next item file and return its path. Two sessions filing at once took the same number when
     each picked max + 1 and wrote the file later; here the number is picked and the file created under one
@@ -460,7 +462,10 @@ def new_item(
     it keeps the why and waits for its parts, and nobody holds it any more.
 
     With `eval_shape`, the body is the empty requirement and eval skeleton (`NEW_SHAPE_BODY`) instead of a
-    bare summary line."""
+    bare summary line.
+
+    `stamp` adds frontmatter keys naming where the item was born, and `found_via` a `**Found via:**` line
+    under the Summary (ana 0119; `ana_origin` composes both)."""
     if not SLUG_RE.match(slug):
         raise ItemError(f"slug {slug!r} must be lowercase letters, digits and dashes")
     if state not in STATES or state == "done":
@@ -480,6 +485,7 @@ def new_item(
         meta["size"] = str(size)
     if assignee:
         meta["assignee"] = assignee
+    meta.update(stamp or {})
     reason = invalid_reason(meta)
     if reason:
         raise ItemError(reason)
@@ -493,7 +499,10 @@ def new_item(
         taken = [int(FILE_RE.match(p.name).group(2)) for p in item_paths(issues_dir)]
         meta["id"] = f"{max(taken, default=0) + 1:04d}"
         path = issues_dir / f"{meta['id']}-{slug}.md"
-        path.write_text(dump(meta, f"\n# {meta['id']} — {title}\n\n" + (NEW_SHAPE_BODY if eval_shape else "**Summary:** \n")))
+        body = NEW_SHAPE_BODY if eval_shape else "**Summary:** \n"
+        if found_via:
+            body = body.replace("**Summary:** \n", f"**Summary:** \n\n**Found via:** {found_via}\n", 1)
+        path.write_text(dump(meta, f"\n# {meta['id']} — {title}\n\n" + body))
         if parent and parent_meta["state"] != "split":
             parent_meta.update(state="split")
             for key in ("assignee", "takenBy"):

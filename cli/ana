@@ -71,6 +71,7 @@ sys.path.insert(0, str(ROOT / "agent-layer" / "scripts"))
 sys.path.insert(0, str(ROOT / "autopilot"))
 import ana_items  # noqa: E402
 import ana_errors  # noqa: E402
+import ana_origin  # noqa: E402
 import ana_registry  # noqa: E402
 import ana_report  # noqa: E402
 import ana_rules  # noqa: E402
@@ -210,7 +211,8 @@ def cmd_issues(args) -> int:
 
 def cmd_new(args) -> int:
     folder = issues_dir(args.dir)
-    print(ana_items.new_item(
+    born = ana_origin.origin(os.environ, harnesses.engines(), args.session)  # where it was born (0119)
+    path = ana_items.new_item(
         folder,
         args.slug,
         args.title,
@@ -222,7 +224,13 @@ def cmd_new(args) -> int:
         priority=args.priority,
         size=args.size,
         eval_shape=ana_items.issue_writer_enabled(folder.parent),
-    ))
+        stamp=born["meta"] if born else None,
+        found_via=born["found_via"] if born else None,
+    )
+    print(path)
+    if born and born["session"]:
+        meta = ana_items.read(path)
+        ana_origin.tell_session(born["session"], folder.parent.parent.name, meta["id"], meta["title"])
     return 0
 
 
@@ -270,11 +278,10 @@ def cmd_take(args) -> int:
 def _session(args) -> str:
     """The session acting: --session, else $CLAUDE_CODE_SESSION_ID, else $ANA_SESSION_ID, else the first
     session variable set among the harnesses' engines (Cursor, Codex, Antigravity, DeepSeek)."""
-    names = ["CLAUDE_CODE_SESSION_ID", "ANA_SESSION_ID", *(e["session_env"] for e in harnesses.engines().values() if e.get("session_env"))]
-    session = args.session or next((os.environ[n] for n in names if os.environ.get(n)), None)
-    if not session:
+    found = ana_origin.session(os.environ, harnesses.engines(), args.session)
+    if not found:
         raise ana_items.ItemError("name the session with --session <id> (no session variable here)")
-    return session
+    return found[1]
 
 
 def cmd_coordinate(args) -> int:
@@ -1674,6 +1681,7 @@ def main() -> int:
     p.add_argument("--size", help=f"effort in story points: {', '.join(ana_items.SIZES)} (13 signals a split)")
     p.add_argument("--parent", help="file it as a part of this open item, which becomes `split`")
     p.add_argument("--assignee", help="who it waits for when ready (normally worker)")
+    p.add_argument("--session", help="the session filing it, when no session variable says (stamped as its origin)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_new)
     p = issue.add_parser("close", help="close an item (done, moved into closed/); a split whose parts are all done closes too")

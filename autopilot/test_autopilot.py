@@ -21,6 +21,18 @@ import autopilot_core as core
 from cron import Cron, CronError, expand_schedule
 import subagents
 import agents
+import harnesses
+
+# `ana issue new` stamps the session it runs in and leaves a note on it in the agent registry (ana 0119).
+# These tests run inside real sessions: no test inherits one, and an `agt` that always fails comes first on
+# PATH, so no test reads or writes Tiago's registry.
+for _name in ("CLAUDE_CODE_SESSION_ID", "ANA_SESSION_ID",
+              *(e["session_env"] for e in harnesses.engines().values() if e.get("session_env"))):
+    os.environ.pop(_name, None)
+_NO_AGT = Path(tempfile.mkdtemp(prefix="ana-test-no-agt-"))
+(_NO_AGT / "agt").write_text("#!/bin/sh\nexit 1\n")
+(_NO_AGT / "agt").chmod(0o755)
+os.environ["PATH"] = f"{_NO_AGT}{os.pathsep}{os.environ.get('PATH', '')}"
 
 CLI = HERE / "autopilot"
 MONDAY = datetime(2026, 11, 23)  # a Monday
