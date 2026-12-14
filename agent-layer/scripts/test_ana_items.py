@@ -1837,6 +1837,9 @@ def test_changelog_review_gate() -> None:
             ("combined", "Run npm test. Try go test. Use reach.py at a6cb9d7.",
              ["more than two sentences", "path `reach.py`", "commit id `a6cb9d7`",
               "test command `npm test`", "test command `go test`"]),
+            ("review archive path", "Downloads now include bundle.7z.", ["path `bundle.7z`"]),
+            ("review directory path", "The output marks docs/config/ as stale.", ["path `docs/config/`"]),
+            ("directory path", "Use docs/ for guides.", ["path `docs/`"]),
             ("script commands", "Run python3 tests/check.py or bash tests/check.sh.",
              ["test command `python3 tests/check.py`", "test command `bash tests/check.sh`"]),
         ]
