@@ -74,6 +74,28 @@ def test_shipper_baselines_before_merge_and_does_not_false_revert() -> None:
 		  "baseline hard stop no longer leaves the item branch untouched")
 
 
+def test_shipper_checks_eval_before_finishing_the_ship() -> None:
+	text = (TEMPLATES / "shipper" / "agent.md").read_text()
+	project = text[text.index("## This project"):text.index("## Steps")]
+	retest = text[text.index("5. **Re-test**"):text.index("6. **Reload")]
+	record = text[text.index("8. **Record it:**"):text.index("## Temporary blockers")]
+	hard_stop = next(line for line in text.splitlines() if line.startswith("- **Hard stop:**"))
+
+	check(any("`page` checks" in line and "main checkout" in line for line in project.splitlines()),
+		  "This project does not say how page checks use the main checkout")
+	for phrase in (
+		"Once the re-test commands pass", "`command`", "`test`", "`page`", "in check-id order",
+		"merged main checkout", "**Setup:**", "**Steps**", "**Expected**", "Skip `manual` checks",
+		"With no `## Eval` or no check lines, continue as today",
+		"cannot run counts as failing", "shipBlocked: eval check E-<n> failed on the merged tree",
+		"restore anything the page check setup changed", "## Ship blocked (YYYY-MM-DD)",
+	):
+		check(phrase in retest, f"shipper re-test lost eval detail {phrase!r}")
+	check("failing eval check" in hard_stop, "a failing eval check is not listed as a hard stop")
+	check("list each eval check you ran with its result and each `manual` check you skipped" in record,
+		  "the Shipped record omits eval results or skipped manual checks")
+
+
 def test_templates_omit_allowed_tools() -> None:
 	"""Claude-family dispatch ignores allowedTools; templates must not keep Bash path lists."""
 	for name in ("worker", "reviewer", "shipper", "project-manager"):
@@ -373,6 +395,7 @@ def test_project_manager_asks_the_opa() -> None:
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
 	test_shipper_baselines_before_merge_and_does_not_false_revert()
+	test_shipper_checks_eval_before_finishing_the_ship()
 	test_templates_omit_allowed_tools()
 	test_worker_finishes_a_shipper_conflict_back_in_review()
 	test_temporary_blocker_rule_shared()
