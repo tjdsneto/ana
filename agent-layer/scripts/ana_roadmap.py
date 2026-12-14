@@ -4,10 +4,10 @@ wrong with them, and what is wrong with an issue's `milestone` link (ana 0122).
 
 The design is docs/superpowers/specs/2026-12-13-compass-roadmap-milestones-design.md, sections 5.2 to 5.4.
 The planner writes these files by hand; this module only reads them. `deviations.md` in the same folder is
-the log of work that left the plan and is never read as a milestone."""
+the log of one-time work that left the plan and is never read as a milestone. The plan is a reminder, never
+a gate (ana 0142): nothing here refuses or holds work."""
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -20,11 +20,9 @@ KINDS = ("date", "goal")
 STATUSES = ("open", "done", "dropped")
 MAINTENANCE = "maintenance"
 DATE_KEYS = ("starts", "ends", "reviewBy")
-GATE_KEY = "roadmapGate"  # in .ana/settings.json: true turns the "opa" on (ana 0125)
 DEVIATED_AT = "deviatedAt"  # on an issue, written only by `ana issue ready|start --deviate`
 DEVIATED_FROM = "deviatedFrom"
-DEVIATION_INBOX = "deviationInbox"  # the inbox entry where Tiago said yes, when it came through the inbox (0126)
-DEVIATIONS_HEADER = ("# Deviations\n\nWork that left the plan, newest last: one line per deviation Tiago said yes to. "
+DEVIATIONS_HEADER = ("# Deviations\n\nWork that left the plan, newest last: one line per one-time thing Tiago named. "
                      "`ana issue ready|start --deviate` writes it; never edit it by hand.\n\n")
 
 
@@ -178,16 +176,6 @@ def issue_warnings(meta: dict[str, str], roadmap: Roadmap) -> list[str]:
     return [f"issue {item_id} names milestone {target}, which has no file in {ROADMAP_DIR}/"]
 
 
-def gate_on(root: Path) -> bool:
-    """The "opa" is on only when `.ana/settings.json` sets `roadmapGate` to true. Off by default, so a project
-    whose first milestone was just locked does not see every ready item held at once."""
-    try:
-        settings = json.loads((root / ".ana" / "settings.json").read_text())
-    except (OSError, ValueError):
-        return False
-    return isinstance(settings, dict) and settings.get(GATE_KEY) is True
-
-
 def outermost_active(roadmap: Roadmap, today: date) -> list[dict[str, str]]:
     """The active milestones not inside another active one: what a deviation leaves, and what it lasts for."""
     live = {meta["id"] for meta in active(roadmap, today)}
@@ -215,7 +203,7 @@ def deviation_live(meta: dict[str, str], roadmap: Roadmap, today: date) -> bool:
 def off_plan_reason(meta: dict[str, str], roadmap: Roadmap, today: date) -> str | None:
     """Why an issue is off the plan, or None when it is on it: a bug in the maintenance lane, an issue whose
     milestone is active, or one with a live deviation. When no milestone is active at all, the plan lapsed and
-    every issue is on it, so the gate steps aside."""
+    every issue is on it, so there is nothing to remind of."""
     if not active(roadmap, today):
         return None
     target = meta.get("milestone")
@@ -243,8 +231,8 @@ def on_plan(meta: dict[str, str], roadmap: Roadmap, today: date) -> bool:
 
 
 def record_deviation(root: Path, item_id: str, title: str, left: list[str], reason: str, where: str, today: date) -> str:
-    """Append the deviation's line to `.ana/roadmap/deviations.md` and return it. `where` says where Tiago said
-    yes: `session <id>` or `inbox <entry id>`."""
+    """Append the deviation's line to `.ana/roadmap/deviations.md` and return it. `where` names the session
+    Tiago named it in: `session <id>`."""
     path = folder(root) / DEVIATIONS
     line = f"- {today.isoformat()} — {item_id} {title} — left {', '.join(left)}: {reason} — {where}\n"
     text = path.read_text() if path.is_file() else DEVIATIONS_HEADER

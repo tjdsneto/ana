@@ -3884,16 +3884,14 @@ def test_unreadable_item_is_skipped_and_reported() -> None:
         check(live.get("unreadableItems", {}).get("proj", {}).get("0003-broken.md"), "a live tick did not report the unreadable file")
 
 
-def test_plan_gate() -> None:
-    """With the roadmap gate on, the daemon holds a ready item for the worker that is off the plan, the way it
-    holds one on an unshipped dependency (ana 0126). Only the worker is held, never work under way; a link to a
-    milestone file that does not parse holds with the file named; with the gate off or no milestone active,
-    nothing is held; a held item whose milestone becomes active is released."""
+def test_plan_no_hold() -> None:
+    """The roadmap never holds the daemon (ana 0142): with an active milestone, a ready item for the worker that
+    is off the plan is waited for like any other, a `roadmapGate` left in the settings changes nothing, and
+    `ana issue status` has no plan-held count."""
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {
             "worker": {"triggerAssigned": "true"},
-            "reviewer": {"triggerAssigned": "true"},
         }, settings={"enabled": True, "maxAgents": 3})
         budget = tmp / "budget"
         budget.write_text("#!/bin/sh\necho available\n")
@@ -3901,83 +3899,37 @@ def test_plan_gate() -> None:
         config["budget"] = [str(budget)]
         settings = root / ".ana" / "settings.json"
         data = json.loads(settings.read_text())
-        settings.write_text(json.dumps({**data, "roadmapGate": True}))
+        settings.write_text(json.dumps({**data, "roadmapGate": True}))  # left over from 0125: ignored
         roadmap = root / ".ana" / "roadmap"
         roadmap.mkdir()
         when = at(-1, "21:05")
         today = when.date()
-
-        def milestone(mid: str, starts: date, ends: date, status: str = "open") -> None:
-            (roadmap / f"{mid}.md").write_text(core.ana_items.dump(
-                {"id": mid, "title": f"Milestone {mid}", "kind": "date", "starts": starts.isoformat(), "ends": ends.isoformat(),
-                 "status": status, "lockedAt": (today - timedelta(days=30)).isoformat(), "lockedBy": "claude:s"}, "\n## Why\n"))
-
-        milestone("q-now", today - timedelta(days=5), today + timedelta(days=5))
-        milestone("q-next", today + timedelta(days=6), today + timedelta(days=30))
+        (roadmap / "q-now.md").write_text(core.ana_items.dump(
+            {"id": "q-now", "title": "Milestone q-now", "kind": "date", "starts": (today - timedelta(days=5)).isoformat(),
+             "ends": (today + timedelta(days=5)).isoformat(), "status": "open",
+             "lockedAt": (today - timedelta(days=30)).isoformat(), "lockedBy": "claude:s"}, "\n## Why\n"))
         (roadmap / "torn.md").write_text("---\nid: torn\n")
         issues = root / ".ana" / "issues"
-
-        def item(slug: str, **meta) -> Path:
-            path = issues / f"{meta['id']}-{slug}.md"
-            path.write_text(core.ana_items.dump({"title": slug, "type": "feature", **meta}, "\nnotes\n"))
-            return path
-
-        item("linked", id="0001", state="ready", assignee="worker", milestone="q-now")
-        item("unlinked", id="0002", state="ready", assignee="worker")
-        item("torn", id="0003", state="ready", assignee="worker", milestone="torn")
-        item("under-way", id="0004", state="in-progress", assignee="worker")
-        item("sent-back", id="0005", state="ready", assignee="worker", reviewVerdict="fail")
-        item("to-review", id="0006", state="ready", assignee="reviewer")
-        item("lane-bug", id="0007", state="ready", assignee="worker", type="bug", milestone="maintenance")
+        for slug, meta in (("unlinked", {"id": "0002"}), ("torn", {"id": "0003", "milestone": "torn"})):
+            (issues / f"{meta['id']}-{slug}.md").write_text(core.ana_items.dump(
+                {"title": slug, "type": "feature", "state": "ready", "assignee": "worker", **meta}, "\nnotes\n"))
         worker = core.find_agent(registry, "proj", "worker")
         held: dict = {}
         waiting = sorted(core.item_id(p) for p in core.agent_waiting(worker, when, held))
-        check(waiting == ["0001", "0005", "0007"], f"the worker waits only for on-plan items and work sent back: {waiting}")
-        reasons = {core.item_id(p): why for p, why in held.items()}
-        check(sorted(reasons) == ["0002", "0003"], f"the unlinked and the broken-milestone items are held: {reasons}")
-        check("off the plan" in reasons["0002"], f"the hold says why: {reasons['0002']}")
-        check("torn.md" in reasons["0003"], f"the broken milestone's hold names its file: {reasons['0003']}")
-        reviewer = core.find_agent(registry, "proj", "reviewer")
-        check([core.item_id(p) for p in core.agent_waiting(reviewer, when)] == ["0006"], "the reviewer is never held by the plan")
-
-        # The hold shows in the runs log (the tick's reason) and in ana issue status.
-        for item_id in ("0001", "0005", "0007"):
-            next(issues.glob(f"{item_id}-*.md")).unlink()
+        check(waiting == ["0002", "0003"] and not held, f"off-plan items are waited for, nothing held: {waiting} {held}")
+        check(not hasattr(core, "plan_held"), "the plan hold is gone")
         got = {d.agent: d for d in core.tick(config, core.empty_state(), registry, when, dry_run=True)}
-        check(got["proj/worker"].action == "skip" and "0002 is off the plan" in got["proj/worker"].reason,
-              f"the tick's reason names the plan hold: {got['proj/worker']}")
+        check(got["proj/worker"].action != "skip" or "off the plan" not in got["proj/worker"].reason,
+              f"the tick does not skip the worker over the plan: {got['proj/worker']}")
         out = subprocess.run([sys.executable, str(HERE.parent / "cli" / "ana"), "issue", "status", "--json", "--today", today.isoformat(), "--dir", str(root)],
                              capture_output=True, text=True, timeout=30)
         report = json.loads(out.stdout)
         statuses = {i["id"]: i["status"] for i in report["buckets"]["forWorker"]["items"]}
-        check(statuses.get("0002") == "planHeld" and statuses.get("0003") == "planHeld", f"ana issue status shows them as held: {statuses}")
-        check(report["buckets"]["forWorker"]["planHeld"] == 2, f"the held count: {report['buckets']['forWorker']}")
+        check("planHeld" not in statuses.values() and "planHeld" not in report["buckets"]["forWorker"],
+              f"ana issue status has no plan-held status or count: {report['buckets']['forWorker']}")
         out = subprocess.run([sys.executable, str(HERE.parent / "cli" / "ana"), "issue", "status", "--today", today.isoformat(), "--dir", str(root)],
                              capture_output=True, text=True, timeout=30)
-        check("2 plan-held" in out.stdout, f"the text status counts them: {out.stdout}")
-
-        # Gate off: nothing is held.
-        settings.write_text(json.dumps({**data, "roadmapGate": False}))
-        held = {}
-        check(sorted(core.item_id(p) for p in core.agent_waiting(worker, when, held)) == ["0002", "0003"] and not held,
-              f"with the gate off nothing is held: {held}")
-        settings.write_text(json.dumps({**data, "roadmapGate": True}))
-
-        # No milestone active: the gate steps aside.
-        milestone("q-now", today - timedelta(days=5), today + timedelta(days=5), status="done")
-        held = {}
-        check(sorted(core.item_id(p) for p in core.agent_waiting(worker, when, held)) == ["0002", "0003"] and not held,
-              f"with no milestone active nothing is held: {held}")
-
-        # A held item is released once its milestone is active.
-        milestone("q-now", today - timedelta(days=5), today + timedelta(days=5))
-        item("unlinked", id="0002", state="ready", assignee="worker", milestone="q-next")
-        held = {}
-        core.agent_waiting(worker, when, held)
-        check(any(core.item_id(p) == "0002" for p in held), "linked to an upcoming milestone, it is still held")
-        milestone("q-next", today - timedelta(days=1), today + timedelta(days=30))
-        held = {}
-        check("0002" in [core.item_id(p) for p in core.agent_waiting(worker, when, held)], f"released once its milestone is active: {held}")
+        check("plan-held" not in out.stdout and "off the plan" not in out.stdout, f"the text status says nothing of a plan hold: {out.stdout}")
 
 
 def test_dependency_gate() -> None:
@@ -5773,7 +5725,7 @@ def main() -> None:
     test_unreadable_item_is_skipped_and_reported()
     test_dependency_gate()
     test_dependency_reasons_do_not_change_dispatch()
-    test_plan_gate()
+    test_plan_no_hold()
     test_daemon_stops_cleanly()
     test_run_saved_at_launch_and_orphans_adopted()
     test_service_python()

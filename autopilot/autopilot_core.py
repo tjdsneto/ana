@@ -22,7 +22,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "agent-layer" / "scripts"))
 import ana_items  # noqa: E402
 import ana_registry  # noqa: E402
-import ana_roadmap  # noqa: E402  the roadmap and its "opa" (ana 0125, 0126)
 import harnesses  # noqa: E402
 from cron import Cron, CronError, expand_schedule  # noqa: E402
 
@@ -463,40 +462,16 @@ def dependency_held(root: Path, paths: list[Path], *, past_review: bool = False)
     return held
 
 
-def plan_held(root: Path, paths: list[Path], now: datetime | None = None) -> dict[Path, str]:
-    """With the roadmap gate on, the items among `paths` that are off the plan, each with the reason for the
-    log (ana 0126). Work under way is never held, and when no milestone is active the gate steps aside: both
-    are in `ana_roadmap.off_plan_reason`. An unreadable item is left to report_unreadable_items."""
-    if not paths or not ana_roadmap.gate_on(root):
-        return {}
-    roadmap = ana_roadmap.load(root)
-    today = (now or datetime.now()).date()
-    metas = dict(ana_items.readable_items(root / ".ana" / "issues")[0])
-    held = {}
-    for path in paths:
-        meta = metas.get(path)
-        if meta is None or ana_roadmap.under_way(meta):
-            continue
-        reason = ana_roadmap.off_plan_reason(meta, roadmap, today)
-        if reason:
-            held[path] = (f"{meta['id']} is off the plan ({reason}); held until it is linked to an active milestone "
-                          "or Tiago says yes to a deviation")
-    return held
-
-
 def agent_waiting(agent: "Agent", now: datetime | None = None, held: dict | None = None) -> list[Path]:
     """The items an item-triggered agent is started for: the ready ones assigned to it, and with
     `takesUnassigned` the unassigned ones too. No agent is started for an item assigned to `human` or
     `interactive-session`. An item whose `dependsOn` is not complete is left out until it is: for the
     shipper (`shipper` or `mayMerge`), every dependency must be closed as completed; for every other
     agent, every dependency must have passed review (`reviewVerdict: pass`) or closed as completed. The
-    daemon holds that wait with no agent key needed, and adds those left out to `held` with the reason. With the
-    roadmap gate on, the worker alone is also held on an item off the plan (`plan_held`)."""
+    daemon holds that wait with no agent key needed, and adds those left out to `held` with the reason."""
     waiting = waiting_items(agent.root, agent.name, assigned_only=not agent.flag("takesUnassigned"), now=now)
     past_review = agent.name != ana_items.SHIPPER and not agent.flag("mayMerge")
     blocked = dependency_held(agent.root, waiting, past_review=past_review)
-    if agent.name == ana_items.WORKER:
-        blocked.update({path: why for path, why in plan_held(agent.root, waiting, now).items() if path not in blocked})
     if held is not None:
         held.update(blocked)
     return [path for path in waiting if path not in blocked]

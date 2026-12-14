@@ -89,6 +89,31 @@ def test_rules_file() -> None:
         check(local.read_text() == "# Mine, no block\n", "a CLAUDE.local.md without ana's block was touched")
 
 
+def test_roadmap_section() -> None:
+    """A project with `.ana/roadmap/` gets a reminder to check new work against its milestones, in every
+    session Tiago drives; a project without one does not (ana 0142)."""
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t) / "proj"
+        (root / ".ana").mkdir(parents=True)
+        rules = root / ana_rules.RULES
+        ana_rules.ensure(root)
+        check("## Roadmap" not in rules.read_text(), "a roadmap section without .ana/roadmap/")
+        (root / ".ana" / "roadmap").mkdir()
+        check(not ana_rules.current(root), "a new roadmap folder left the rules counted as current")
+        check(ana_rules.ensure(root) == [f"update {rules}"], "the roadmap folder did not update the rules file")
+        text = rules.read_text()
+        section = text.split("## Roadmap", 1)[-1].split("\n## ", 1)[0]
+        check("## Roadmap" in text, f"no roadmap section: {text}")
+        for needle in ("`ana roadmap`", "In a session Tiago drives", "--milestone <id>", "planner", "--deviate",
+                       "`.ana/roadmap/deviations.md`", "a reminder, not a gate", "never refuse", "no milestone is active"):
+            check(needle in section, f"the roadmap section lacks {needle!r}: {section}")
+        check(text.index("## Issues") < text.index("## Roadmap"), "the roadmap section comes after the issues section")
+        (root / ".ana" / "boundaries.md").write_text("## Every session\n\n- Never push.\n\n## Unattended runs\n")
+        ana_rules.ensure(root)
+        text = rules.read_text()
+        check(text.index("## Roadmap") < text.index("## Boundaries"), "the roadmap section comes before the boundaries")
+
+
 def test_boundaries_starter() -> None:
     with tempfile.TemporaryDirectory() as t:
         root = Path(t) / "proj"
@@ -314,6 +339,7 @@ def test_apply_creates_it() -> None:
 
 def main() -> None:
     test_rules_file()
+    test_roadmap_section()
     test_boundaries_starter()
     test_two_sections()
     test_sort_boundaries()

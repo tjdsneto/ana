@@ -391,17 +391,14 @@ def test_project_manager_roadmap() -> None:
 	check("work under way" in pm and "keeps going and is not in the batch" in pm, "project-manager batches work under way")
 
 
-def test_project_manager_asks_the_opa() -> None:
-	"""With the gate on, the project-manager asks Tiago the "opa" for each held item through the inbox and carries
-	out his answer: link it, record the deviation from his inbox yes, or move it back to the backlog (ana 0126)."""
+def test_project_manager_no_plan_hold() -> None:
+	"""The roadmap is a reminder, not a gate (ana 0142): the project-manager asks nothing for held items, because
+	nothing is held. It still names the off-plan ready items in its plan, with a question for Tiago."""
 	pm = (TEMPLATES / "project-manager" / "agent.md").read_text()
-	held = next((line for line in pm.splitlines() if line.startswith("- **Held items")), "")
-	check(held, "project-manager template has no held-items step")
-	for needle in ("plan-held", "one inbox question per held item", "`link-<milestone id>`", "`deviate`", "`backlog`",
-				   "ana issue ready <id> --deviate", "--inbox <entry id>", "ana issue backlog <id>", "Ask once"):
-		check(needle in held, f"project-manager held-items step lost {needle!r}: {held!r}")
+	for gone in ("- **Held items", "roadmapGate", "plan-held", "--deviate", "the \"opa\""):
+		check(gone not in pm, f"project-manager template still has the plan gate: {gone!r}")
 	off_plan = next((line for line in pm.splitlines() if line.startswith("- `## Off-plan`")), "")
-	check("held" in off_plan, f"the plan's Off-plan part does not list held items: {off_plan!r}")
+	check(off_plan and "question for Tiago" in off_plan and "held" not in off_plan, f"the plan's Off-plan part: {off_plan!r}")
 
 
 def main() -> int:
@@ -420,7 +417,7 @@ def main() -> int:
 	test_planner_template()
 	test_planner_added_and_reachable()
 	test_project_manager_roadmap()
-	test_project_manager_asks_the_opa()
+	test_project_manager_no_plan_hold()
 	test_new_shape_in_role_templates()
 	if FAILURES:
 		for f in FAILURES:

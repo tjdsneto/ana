@@ -47,6 +47,19 @@ UNATTENDED_SIGNAL = (
     "`CLAUDE_CODE_SESSION_ATTENDED=1`). A session that cannot tell follows both sections."
 )
 
+# The roadmap reminder (ana 0142), in the rules file of a project with `.ana/roadmap/`: every session Tiago
+# drives checks new work against the milestones and asks how it fits; nothing refuses or holds it.
+ROADMAP_REMINDER = (
+    "This project plans in milestones (`.ana/roadmap/`; `ana roadmap` lists them). In a session Tiago drives, "
+    "before you start work with him, check it against the active milestones. When it serves none of them and is "
+    "not a bug in the maintenance lane, say so in one line and ask how it fits: it serves a milestone and was "
+    "never linked (`--milestone <id>` on `ana issue new` or `ana issue start`), it calls for a new milestone "
+    "(plan it with the planner, `/planner`), or it is a one-time thing (`ana issue start <id> --deviate "
+    "\"<his reason>\"`, which records it in `.ana/roadmap/deviations.md` for the planner). Then go on with his "
+    "answer. This is a reminder, not a gate: never refuse or hold work over it, and when no milestone is active, "
+    "say nothing. `ana issue start` and `ana issue ready` print a note when an item is off the plan."
+)
+
 # What a new project's .ana/boundaries.md starts as: no rules yet, just what the file is for.
 STARTER = f"""# Boundaries
 
@@ -314,6 +327,8 @@ def render(root: Path) -> str:
         "covers, suggest filing one (`ana issue new`), and on a yes start it the same way. An autopilot run "
         "uses `ana issue take` instead.",
     ]
+    if (root / ".ana" / "roadmap").is_dir():
+        lines += ["", "## Roadmap", "", ROADMAP_REMINDER]
     boundaries = boundaries_text(root)
     if boundaries:
         if has_sections(boundaries):
