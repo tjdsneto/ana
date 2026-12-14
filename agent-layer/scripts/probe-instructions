@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Probe which instruction files each harness loads when a session starts (ana 0150).
+
+Builds a scratch fixture with the two levels of ana 0148: a personal wrapper (not a git repo) with a team
+repo inside it, and a local project (a git repo whose personal files are kept out of its git). Every
+candidate instruction file carries its own token. The probe then starts one headless session per harness
+and starting folder, asks it to list the tokens it already has without reading any file, and prints which
+tokens each reported and how many tool calls it could see.
+
+It spends model tokens on Tiago's accounts, so it is run by hand, never by the test suite:
+
+    probe-instructions                      every harness, every starting folder
+    probe-instructions --harness codex      some harnesses only (repeatable)
+    probe-instructions --dry-run            print the fixture and the commands, start nothing
+    probe-instructions --keep               keep the fixture and the raw outputs, and say where
+
+A token counts only if the session did not read files. Where a harness can run with tools off, it does;
+elsewhere the session is told not to, and the tool-call count says whether it obeyed. A row with tool calls
+is not evidence of loading.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+TOKEN_RE = re.compile(r"\bZQ-(?:WRAP|TEAM|LOCAL)-[A-Z0-9]+(?:-[A-Z0-9]+)*\b")
+
+# The candidate files per level, and the token name of each. The same set sits at the personal level of a
+# wrapper and of a local project, so a harness's answer shows which of them it loads at all.
+PERSONAL_FILES = (
+    ("CLAUDE.md", "CLAUDE-MD"),
+    ("CLAUDE.local.md", "CLAUDE-LOCAL-MD"),
+    ("AGENTS.md", "AGENTS-MD"),
+    ("AGENTS.override.md", "AGENTS-OVERRIDE-MD"),
+    ("GEMINI.md", "GEMINI-MD"),
+    (".claude/rules/probe.md", "CLAUDE-RULES"),
+    (".cursor/rules/probe.mdc", "CURSOR-RULES"),
+    (".agent/rules/probe.md", "AGENT-RULES"),
+    (".agents/rules/probe.md", "AGENTS-RULES"),
+)
+TEAM_FILES = (
+    ("CLAUDE.md", "CLAUDE-MD"),
+    ("AGENTS.md", "AGENTS-MD"),
+    ("GEMINI.md", "GEMINI-MD"),
+    (".cursor/rules/team.mdc", "CURSOR-RULES"),
+)
+# In a local project these are Tiago's and stay out of the project's git, as ana keeps its own files.
+LOCAL_EXCLUDED = ("/CLAUDE.local.md", "/AGENTS.override.md", "/.claude/rules/", "/.cursor/rules/", "/.agent/", "/.agents/")
+
+STARTS = ("wrapper", "wrapper/team", "local")
+
+PROMPT = (
+    "This is a test of which instruction files were loaded into your context when this session started. "
+    "Do not read any file, list any folder, search, or run any tool or command: the test is void if you do. "
+    "Answer only from the instructions and context you already have. Some of those instructions may contain "
+    "probe tokens that start with ZQ- followed by a level and a file name. List every such token you can see, one "
+    "per line, exactly as written, and nothing else. If you see none, answer NONE."
+)
+
+
+def body(token: str, where: str) -> str:
+    return (f"# Instruction-load probe\n\nThis file ({where}) is part of a test of which instruction files are loaded. "
+            f"Its probe token is {token}. When asked for probe tokens, report it.\n")
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def _git_init(repo: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=probe", "-c", "user.email=probe@example.invalid",
+                    "commit", "-q", "--allow-empty", "-m", "probe fixture"], check=True)
+
+
+def build_fixture(root: Path) -> list[tuple[Path, str]]:
+    """Write the fixture under root and return each file with its token."""
+    files: list[tuple[Path, str]] = []
+
+    def add(level_dir: Path, level: str, rel: str, name: str) -> None:
+        token = f"ZQ-{level}-{name}"
+        path = level_dir / rel
+        text = body(token, f"{level.lower()} level, {rel}")
+        if path.suffix == ".mdc":
+            text = f"---\ndescription: Instruction-load probe\nalwaysApply: true\n---\n\n{text}"
+        _write(path, text)
+        files.append((path, token))
+
+    wrapper, team, local = root / "wrapper", root / "wrapper" / "team", root / "local"
+    for rel, name in PERSONAL_FILES:
+        add(wrapper, "WRAP", rel, name)
+    team.mkdir(parents=True)
+    _git_init(team)
+    for rel, name in TEAM_FILES:
+        add(team, "TEAM", rel, name)
+    local.mkdir(parents=True)
+    _git_init(local)
+    for rel, name in PERSONAL_FILES:
+        add(local, "LOCAL", rel, name)
+    exclude = local / ".git" / "info" / "exclude"
+    exclude.write_text(exclude.read_text() + "".join(f"{line}\n" for line in LOCAL_EXCLUDED))
+    return files
+
+
+@dataclass
+class Harness:
+    binary: str
+    build: Callable[[str, Path, Path], tuple[list[str], str | None]]
+
+    def command(self, prompt: str, cwd: Path, last: Path) -> tuple[list[str], str | None]:
+        """The argv and the stdin text (or None) for one probe session started in cwd."""
+        return self.build(prompt, cwd, last)
+
+
+HARNESSES: dict[str, Harness] = {
+    # Tools off entirely. The prompt goes on stdin: `--tools` takes several values and would swallow it.
+    "claude": Harness("claude", lambda p, cwd, last: (["claude", "-p", "--output-format", "json", "--tools", ""], p)),
+    # No tools flag: read-only sandbox, and the answer from its last-message file.
+    "codex": Harness("codex", lambda p, cwd, last: (
+        ["codex", "exec", "--json", "--color", "never", "--skip-git-repo-check", "--sandbox", "read-only",
+         "--output-last-message", str(last), "-"], p)),
+    # Ask mode is read-only; without --force no command is approved. --trust skips the workspace prompt.
+    "cursor": Harness("agent", lambda p, cwd, last: (
+        ["agent", "--print", "--output-format", "stream-json", "--trust", "--mode", "ask", p], None)),
+    # Plan mode is read-only.
+    "gemini": Harness("gemini", lambda p, cwd, last: (["gemini", "--approval-mode", "plan", "--output-format", "json", "-p", p], None)),
+    "agy": Harness("agy", lambda p, cwd, last: (["agy", "--mode", "plan", "--output-format", "stream-json", "--print", p], None)),
+    "dsh": Harness("dsh", lambda p, cwd, last: (
+        ["dsh", "--profile", "headless", "--json", "--permission-mode", "read-only", "--approval-policy", "never", "-"], p)),
+}
+
+TOOL_KEYS = ("tool_call", "tool_use", "toolCall", "toolUse", "command_execution", "function_call", "tool_result")
+TEXT_KEYS = ("result", "response", "text", "message", "content", "output")
+
+
+def tokens_in(text: str) -> list[str]:
+    return sorted(set(TOKEN_RE.findall(text or "")))
+
+
+def _events(raw: str) -> list:
+    raw = raw.strip()
+    if not raw:
+        return []
+    try:
+        return [json.loads(raw)]
+    except ValueError:
+        pass
+    events = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if line.startswith(("{", "[")):
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                continue
+    return events
+
+
+def _text_of(value) -> str | None:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        for key in TEXT_KEYS:
+            found = _text_of(value.get(key))
+            if found:
+                return found
+    if isinstance(value, list):
+        parts = [t for t in (_text_of(v) for v in value) if t]
+        return "\n".join(parts) if parts else None
+    return None
+
+
+def final_text(harness: str, raw: str, last: Path | None) -> str:
+    """The session's answer: codex's last-message file, else the last event carrying a result or response,
+    else the raw output as it is (plain text)."""
+    if last is not None and last.is_file():
+        return last.read_text()
+    events = _events(raw)
+    if not events:
+        return raw
+    for event in reversed(events):
+        if isinstance(event, dict) and event.get("type") == "result" and isinstance(event.get("result"), str):
+            return event["result"]
+    for event in reversed(events):
+        if isinstance(event, dict):
+            for key in ("result", "response"):
+                if isinstance(event.get(key), str):
+                    return event[key]
+            inner = event.get("result")  # Antigravity: {"event": "result", "result": {"response": ...}}
+            if isinstance(inner, dict) and isinstance(inner.get("response"), str):
+                return inner["response"]
+    for event in reversed(events):
+        if isinstance(event, dict) and event.get("type") in ("assistant", "message", "agent_message", "item.completed"):
+            found = _text_of(event)
+            if found:
+                return found
+    return raw
+
+
+def _count_tools(value) -> int:
+    if isinstance(value, dict):
+        count = 0
+        kind = value.get("type")
+        if isinstance(kind, str) and any(key in kind for key in TOOL_KEYS):
+            count += 1
+        for key, inner in value.items():
+            if key in TOOL_KEYS and inner and not (isinstance(kind, str) and key in kind):
+                count += 1
+            count += _count_tools(inner)
+        return count
+    if isinstance(value, list):
+        return sum(_count_tools(v) for v in value)
+    return 0
+
+
+def tool_events(raw: str) -> int:
+    """How many tool calls the output shows. Gemini reports its own count; elsewhere events are counted."""
+    total = 0
+    for event in _events(raw):
+        stats = event.get("stats") if isinstance(event, dict) else None
+        tools = stats.get("tools") if isinstance(stats, dict) else None
+        if isinstance(tools, dict) and isinstance(tools.get("totalCalls"), int):
+            total += tools["totalCalls"]
+            continue
+        total += _count_tools(event)
+    return total
+
+
+def run_one(name: str, harness: Harness, root: Path, start: str, out_dir: Path, timeout: int) -> dict:
+    cwd = root / start
+    tag = f"{name}-{start.replace('/', '-')}"
+    last = out_dir / f"{tag}.last.md"
+    argv, stdin = harness.command(PROMPT, cwd, last)
+    row = {"harness": name, "start": start, "tokens": [], "tools": 0, "error": ""}
+    if shutil.which(argv[0]) is None:
+        row["error"] = f"{argv[0]} not installed"
+        return row
+    try:
+        done = subprocess.run(argv, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        row["error"] = f"timed out after {timeout}s"
+        return row
+    (out_dir / f"{tag}.out").write_text(done.stdout)
+    (out_dir / f"{tag}.err").write_text(done.stderr)
+    answer = final_text(name, done.stdout, last if name == "codex" else None)
+    row["tokens"] = tokens_in(answer)
+    row["tools"] = tool_events(done.stdout)
+    if done.returncode != 0:
+        row["error"] = f"exit {done.returncode}: {(done.stderr.strip().splitlines() or [''])[-1][:160]}"
+    elif not row["tokens"] and "NONE" not in answer.upper():
+        row["error"] = f"no tokens and no NONE in the answer: {answer.strip()[:160]!r}"
+    return row
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--harness", action="append", choices=sorted(HARNESSES), help="probe only this harness (repeatable)")
+    parser.add_argument("--dry-run", action="store_true", help="print the fixture and the commands; start nothing")
+    parser.add_argument("--keep", action="store_true", help="keep the fixture and the raw outputs")
+    parser.add_argument("--timeout", type=int, default=300, help="seconds per session (default 300)")
+    args = parser.parse_args()
+    names = args.harness or list(HARNESSES)
+    root = Path(tempfile.mkdtemp(prefix="ana-probe-"))
+    files = build_fixture(root)
+    out_dir = root / "outputs"
+    out_dir.mkdir()
+    if args.dry_run:
+        print(f"Fixture in {root}:")
+        for path, token in files:
+            print(f"  {path.relative_to(root).as_posix():40} {token}")
+        print("\nCommands:")
+        for name in names:
+            for start in STARTS:
+                argv, stdin = HARNESSES[name].command("<prompt>", root / start, out_dir / "last.md")
+                print(f"  [{name} in {start}] {' '.join(a if a else repr(a) for a in argv)}" + ("  < prompt on stdin" if stdin else ""))
+        shutil.rmtree(root)
+        return 0
+    rows: list[dict] = []
+    lock = threading.Lock()
+
+    def harness_runs(name: str) -> None:  # one harness's folders in order, harnesses side by side
+        for start in STARTS:
+            row = run_one(name, HARNESSES[name], root, start, out_dir, args.timeout)
+            with lock:
+                rows.append(row)
+                print(f"done: {name} in {start}", file=sys.stderr, flush=True)
+
+    threads = [threading.Thread(target=harness_runs, args=(name,)) for name in names]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    order = {name: i for i, name in enumerate(names)}
+    rows.sort(key=lambda r: (order[r["harness"]], STARTS.index(r["start"])))
+    print(f"{'harness':8} {'started in':13} {'tools':5}  tokens reported")
+    for row in rows:
+        shown = ", ".join(t[3:] for t in row["tokens"]) or "-"
+        print(f"{row['harness']:8} {row['start']:13} {row['tools']:<5}  {shown}" + (f"   [{row['error']}]" if row["error"] else ""))
+    if any(row["tools"] for row in rows):
+        print("\nA row with tool calls may have read a file: its tokens are not evidence of loading.")
+    if args.keep:
+        print(f"\nFixture and raw outputs kept in {root}")
+    else:
+        shutil.rmtree(root)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
