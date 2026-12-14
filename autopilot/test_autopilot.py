@@ -1327,7 +1327,7 @@ def test_cursor_engine() -> None:
         agent = core.find_agent(registry, "proj", "worker")
         cmd = core.build_command(config, agent, "sid", tmp / "run", choice=("cursor", "auto"))
         check(cmd[0] == str(tmp / "fake-engine"), f"cursor binary wrong: {cmd}")
-        check("--print" in cmd and "--output-format" in cmd and cmd[cmd.index("--output-format") + 1] == "json",
+        check("--print" in cmd and "--output-format" in cmd and cmd[cmd.index("--output-format") + 1] == "stream-json",
               f"cursor is not a scripted run: {cmd}")
         check("--force" in cmd and "--trust" in cmd, f"cursor would stop for approval: {cmd}")
         check(cmd[cmd.index("--model") + 1] == "auto", f"cursor model wrong: {cmd}")
@@ -5293,9 +5293,143 @@ def test_watchdog_quiet() -> None:
             proc.wait()
 
 
+def test_cursor_and_agy_streams() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        run_dir = Path(t)
+        output = run_dir / "output.json"
+        for engine, sid, tokens, duration in (
+            ("cursor", "b04c1ccb-eb34-495a-a7f3-637d6852bf34", (19656, 125, 20480), 7395),
+            ("agy", "5a1a5054-91d3-49ae-8711-dfa28a370f85", (26797, 101, 22262), 8676),
+        ):
+            agent = core.Agent("proj", run_dir, "worker", run_dir / "agent.md", {"engine": engine}, "work")
+            config = {"engines": {engine: ["/usr/bin/true"]}}
+            for resume in (False, True):
+                cmd = core.launch_command(config, agent, sid, run_dir, resume=resume, context="")
+                check(cmd[cmd.index("--output-format") + 1] == "stream-json", f"{engine}: {cmd}")
+                check("--output-format" in cmd and "json" not in cmd, f"{engine}: old format in {cmd}")
+
+            fixture = (HERE / "fixtures" / f"{engine}-stream.jsonl").read_text()
+            output.write_text("stdout warning\n" + fixture + '{"cut off":')
+            usage = core.run_usage(run_dir) or {}
+            check(tuple(usage.get(k) for k in ("inputTokens", "outputTokens", "cacheReadTokens")) == tokens,
+                  f"{engine}: unexpected stream tokens {usage}")
+            check(usage.get("durationMs") == duration, f"{engine}: unexpected stream duration {usage}")
+            session = core.cursor_session_id(run_dir) if engine == "cursor" else core.engine_session_id(run_dir, engine)
+            check(session == sid, f"{engine}: unexpected session {session}")
+            final = ("AMBER-1. Running `ls` next.AMBER-1\n\nPermission denied: Command blocked by permissions configuration"
+                     if engine == "cursor" else "STREAM_PROBE_OK")
+            check(core.engine_result(run_dir) == final, f"{engine}: final result missing")
+            check(core.run_cause(run_dir) == " ".join(final.split()), f"{engine}: final result missing from cause")
+
+            output.write_text("\n".join(fixture.splitlines()[:-1]) + '\n{"cut off":')
+            check(core.run_usage(run_dir) is None and not core.engine_result(run_dir),
+                  f"{engine}: a partial stream had a final result or usage")
+
+        for error in (
+            {"type": "result", "subtype": "error", "error": "rate_limit"},
+            {"event": "result", "result": {"status": "ERROR", "errors": ["rate_limit"]}},
+        ):
+            output.write_text('{"event":"init"}\n' + json.dumps(error) + '\n{"cut off":')
+            check(core.run_cause(run_dir) == "rate_limit", f"stream error not reported: {error}")
+            check(core.window_failure(run_dir, WATCH_NOW)[0], f"stream quota error not detected: {error}")
+
+        # Prompts and tool text can mention quotas in an otherwise unrelated failed run.
+        for engine in ("cursor", "agy"):
+            (run_dir / "meta.json").write_text(json.dumps({"engine": engine, "command": ["--output-format", "stream-json"]}))
+            output.write_text('{"type":"user","message":"Investigate a rate limit"}\n{"cut off":')
+            check(not core.window_failure(run_dir, WATCH_NOW)[0], f"{engine}: prompt text triggered a quota hold")
+            (run_dir / "stderr.log").write_text("You hit your usage limit")
+            check(core.window_failure(run_dir, WATCH_NOW)[0], f"{engine}: stderr quota error was missed")
+            (run_dir / "stderr.log").unlink()
+
+
+def test_cursor_and_agy_ask_from_legacy_result() -> None:
+    with tempfile.TemporaryDirectory() as t, patch.object(core, "archive_cursor_session", return_value="skipped"):
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"cursor": {"engine": "cursor"}, "agy": {"engine": "agy"}})
+        for engine, resume_flag in (("cursor", "--resume"), ("agy", "--conversation")):
+            agent = core.find_agent(registry, "proj", engine)
+            previous_dir = root / ".ana" / "runs" / f"20261213-100000-{engine}"
+            previous_dir.mkdir(parents=True)
+            (previous_dir / "meta.json").write_text(json.dumps({
+                "agent": engine, "engine": engine, "sessionId": "launch-id", "engineSessionId": "old-session",
+            }))
+            (previous_dir / "output.json").write_text(json.dumps({"total_cost_usd": 1.25, "usage": {}}))
+            (previous_dir / "exit_code").write_text("0\n")
+            result = {"result": "asked", "session_id": "old-session",
+                      "total_cost_usd": 1.5, "usage": {"inputTokens": 5}}
+            finish = ({"type": "result", **result} if engine == "cursor"
+                      else {"event": "result", "result": {**result, "conversation_id": "old-session"}})
+            executable = tmp / f"fake-{engine}"
+            executable.write_text(
+                f"#!{sys.executable}\nimport json, sys\n"
+                f"assert sys.argv[sys.argv.index({resume_flag!r}) + 1] == 'old-session'\n"
+                "assert sys.argv[sys.argv.index('--output-format') + 1] == 'stream-json'\n"
+                f"prompt = {'sys.stdin.read()' if engine == 'cursor' else 'sys.argv[-1]'}\n"
+                "assert 'Follow up on the item' in prompt\n"
+                "print(json.dumps({'type': 'system'}))\n"
+                f"print(json.dumps({finish!r}))\n"
+            )
+            executable.chmod(0o755)
+            config["engines"][engine] = [str(executable)]
+            code, answer, run_dir = core.ask(config, agent, "Follow up on the item", WATCH_NOW)
+            check((code, answer) == (0, "asked"), f"{engine}: ask returned {code}, {answer}")
+            usage = json.loads((run_dir / "meta.json").read_text())["usage"]
+            check(usage["costUsd"] == 0.25 and usage["sessionCostUsd"] == 1.5,
+                  f"{engine}: mixed-format resume cost wrong: {usage}")
+
+
+def test_watchdog_cursor_and_agy() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        root, _, _ = make_world(Path(t), {})
+        proc = _sleeper()
+        try:
+            for engine in ("cursor", "agy"):
+                run = _watch_run(root, f"20261213-115500-{engine}", engine, WATCH_NOW - timedelta(minutes=22), proc)
+                source = Path(run["runDir"]) / "output.json"
+                fixture = (HERE / "fixtures" / f"{engine}-stream.jsonl").read_text()
+                _touch(source, WATCH_NOW - timedelta(minutes=21), fixture)
+                check(_signals(run, WATCH_NOW) == {"quiet"}, f"{engine}: not quiet at 21 minutes")
+                _touch(source, WATCH_NOW - timedelta(minutes=19))
+                check(not _signals(run, WATCH_NOW), f"{engine}: quiet at 19 minutes")
+
+                rows = [json.loads(line) for line in fixture.splitlines()]
+                started, completed = (rows[1], rows[2])
+
+                def tool_events(index: int, command: str) -> str:
+                    events = []
+                    for template in (started, completed):
+                        row = json.loads(json.dumps(template))
+                        if engine == "cursor":
+                            row["call_id"] = f"call-{index}"
+                            args = row["tool_call"]["shellToolCall"].get("args")
+                            if args is not None:
+                                args.update(command=command, toolCallId=f"call-{index}", requestId=f"request-{index}")
+                        else:
+                            row["step_update"]["step_index"] = index
+                            row["step_update"]["tool_info"]["parameters"]["CommandLine"] = command
+                        events.append(json.dumps(row))
+                    return "\n".join(events)
+
+                def repeats(count: int) -> set[str]:
+                    events = [tool_events(i, "ls" if i < count else f"ls {i}") for i in range(20)]
+                    _touch(source, WATCH_NOW, "\n".join(events) + '\n{"cut off":')
+                    return _signals(run, WATCH_NOW)
+
+                check(repeats(5) == {"repeat"}, f"{engine}: 5 calls did not flag repeat")
+                check(not repeats(4), f"{engine}: 4 calls flagged repeat (or updates were counted twice)")
+                unique_tail = "\n".join(tool_events(i, f"ls {i}") for i in range(20, 40))
+                head = "\n".join(tool_events(i, "ls") for i in range(5))
+                _touch(source, WATCH_NOW, head + "\n" + ("x" * core.WATCHDOG_TAIL_BYTES) + "\n" + unique_tail)
+                check(not _signals(run, WATCH_NOW), f"{engine}: calls outside the 256 KB tail counted")
+        finally:
+            proc.kill()
+            proc.wait()
+
+
 def test_watchdog_long() -> None:
     """E-2: long is 3 times the median of the agent's last 10 finished runs, at least 30 minutes, with 5 or more
-    of them, else 120 minutes. A Cursor run has no activity source: only long can fire."""
+    of them, else 120 minutes."""
     with tempfile.TemporaryDirectory() as t, patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(Path(t) / "claude")}):
         tmp = Path(t)
         root, _, _ = make_world(tmp, {})
@@ -5314,19 +5448,17 @@ def test_watchdog_long() -> None:
                                                           "ended": "2026-12-02T18:00:00", "exitCode": "1"}))
             _finished(root, "other-worker", [600] * 10)
             run = _watch_run(root, "20261213-113000-worker", "cursor", WATCH_NOW - timedelta(minutes=31), proc)
-            check(core.activity_source(Path(run["runDir"]), {"engine": "cursor"}) is None, "cursor has an activity source")
+            _touch(Path(run["runDir"]) / "output.json", WATCH_NOW - timedelta(minutes=3), "")
             check(_signals(run, WATCH_NOW) == {"long"}, f"not long at 31 minutes (median 10): {_signals(run, WATCH_NOW)}")
             check(not _signals(run, WATCH_NOW - timedelta(minutes=2)), "long at 29 minutes")
-            # Never quiet or repeat for Cursor, however long it is silent.
-            check(_signals(run, WATCH_NOW + timedelta(hours=5)) == {"long"}, "cursor run flagged quiet or repeat")
 
             # Only four finished runs: the 120-minute fallback.
             few = tmp / "few"
             few_root, _, _ = make_world(few, {})
             _finished(few_root, "worker", [10, 10, 10, 10])
             lone = _watch_run(few_root, "20261213-100000-worker", "cursor", WATCH_NOW - timedelta(minutes=119), proc)
-            check(not _signals(lone, WATCH_NOW), "long at 119 minutes with four finished runs")
-            check(_signals(lone, WATCH_NOW + timedelta(minutes=2)) == {"long"}, "not long at 121 minutes with four finished runs")
+            check("long" not in _signals(lone, WATCH_NOW), "long at 119 minutes with four finished runs")
+            check("long" in _signals(lone, WATCH_NOW + timedelta(minutes=2)), "not long at 121 minutes with four finished runs")
         finally:
             proc.kill()
             proc.wait()
@@ -5736,6 +5868,9 @@ def main() -> None:
     test_drift_on_tick()
     test_handoff_limit_question_reasons()
     test_watchdog_quiet()
+    test_cursor_and_agy_streams()
+    test_cursor_and_agy_ask_from_legacy_result()
+    test_watchdog_cursor_and_agy()
     test_watchdog_long()
     test_watchdog_repeat()
     test_watchdog_records_once_and_stops_nothing()
