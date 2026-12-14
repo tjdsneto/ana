@@ -438,10 +438,14 @@ def test_finder_security_lens() -> None:
 		"`path:line` for each hop", "value it carries", "validation or escaping",
 		"E-1 as a `manual` check", "remediation note", "Expected", "only in the item and the inbox digest",
 		"defensive property as R-1", "E-2 as a `test` check", "benign fixture", "`command` check",
-		"never write or run a reproduction", "against a remote host",
 		"`severity: low`", "Open questions",
 	):
 		check(phrase in security, f"security lens lacks {phrase!r}")
+	check(
+		"For this lens, never write or run a reproduction, feed input to a sink, "
+		"or run a check against a remote host." in security,
+		"security lens must prohibit reproductions, feeding input to a sink, and remote checks",
+	)
 	check("scratch copy" not in security, "security lens calls for a scratch copy")
 
 
