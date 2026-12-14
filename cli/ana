@@ -331,7 +331,8 @@ def _opa(folder: Path, args, verb: str) -> dict:
     """The "opa" (ana 0125): with the roadmap gate on, taking work on (`start`) or readying it for the worker
     refuses an issue off the plan, unless the same command links it (`--milestone`) or Tiago said yes to
     leaving the plan for it (`--deviate`). Writes nothing: returns what to record once the state has
-    changed, {"milestone": id} and/or {"deviation": (milestones left, reason)}."""
+    changed, {"milestone": id} and/or {"deviation": (milestones left, reason, inbox entry or None)}. Inside a
+    run, a deviation needs `--inbox`, the entry Tiago answered `deviate` (ana 0126)."""
     if args.inbox and args.deviate is None:
         raise ana_items.ItemError("--inbox goes with --deviate: it names the entry where Tiago said yes to the deviation")
     if args.deviate is not None:
