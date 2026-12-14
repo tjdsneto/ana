@@ -427,8 +427,8 @@ def test_finder_template() -> None:
 
 def test_finder_security_lens() -> None:
 	text = (TEMPLATES / "finder" / "agent.md").read_text()
-	section = text.split("\n## Lens\n", 1)[1]
-	lens = re.search(r"^### security\n(.*?)(?=^#{1,3} |\Z)", section, re.MULTILINE | re.DOTALL)
+	section = re.search(r"^## Lens\n(.*?)(?=^#{1,2} |\Z)", text, re.MULTILINE | re.DOTALL)
+	lens = section and re.search(r"^### security\n(.*?)(?=^### |\Z)", section[1], re.MULTILINE | re.DOTALL)
 	check(lens is not None, "finder must have a security subsection under Lens")
 	if not lens:
 		return
