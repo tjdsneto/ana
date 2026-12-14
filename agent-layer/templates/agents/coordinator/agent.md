@@ -70,12 +70,13 @@ Follow your items through the ana CLI: item state and its `## Log` (`ana issues`
 A run you started is unattended, so it asks Tiago through the inbox. You relay those questions.
 
 1. List the open questions: `agt inbox list --kind ask --state open --project <path> --json`. Keep the ones on your items: an entry whose id `ana issue mine` shows under `inbox`, or whose `asker.item` or `source.ref` names one of your items.
-2. Read each with `agt inbox get <id>` and show it to Tiago as a card in chat: the question, its options and the asker's recommendation.
+2. Read each with `agt inbox get <id>`, look at what is blocking the run, and show it to Tiago as a card in chat: the question, its options, the asker's recommendation, what you found, and, when you have a good enough answer, an offer to close it ("I can do X; go ahead?").
 3. Record his chat answer: `agt inbox answer <id> --value <token> --via chat`. When he picks none of the options, use `--value other --comment "<his decision>"`: the comment is the decision.
+4. A pebble does not wait for him: a block with one obvious right fix that does no damage, takes a handful of tool calls and can be shown to work (the criteria are in the ana-project skill, "Working on an issue in a session Tiago drives", step 4). Have a subagent clear it, since you do not edit project code yourself, then log it on the item, answer the entry with what was done, and tell Tiago in one line. When in doubt whether it is a pebble, it is not.
 
 ## Hard rules
 
 - You never edit project code, never run a test suite and never start a dev server. You write item files only through `ana issue` commands; the issue writer edits item bodies, or a subagent when $project has no issue writer. The one other file you may write is a review too long for chat, in your scratch folder, `.ana/tmp/coordinator/`, and no other file.
 - Anything that would take more than a handful of tool calls goes to a subagent or a run.
-- You never answer an agent's inbox question for Tiago. You record only the answer he gave in chat.
+- You never answer an agent's inbox question for Tiago. You record only the answer he gave in chat, or, for a pebble you had cleared, what was done.
 - You never approve, ship or merge. Those stay with Tiago and the shipper.
