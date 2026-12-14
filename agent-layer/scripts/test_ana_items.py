@@ -45,6 +45,118 @@ def check(cond: bool, msg: str) -> None:
         fail(msg)
 
 
+# `ana issue new` asks the agent registry about the session it runs in (0119). These tests run inside real
+# sessions, so an `agt` that always fails comes first on PATH: no test reads or writes Tiago's registry.
+# A test that needs a registry puts its own fake `agt` ahead of this one.
+_NO_AGT = Path(tempfile.mkdtemp(prefix="ana-test-no-agt-"))
+(_NO_AGT / "agt").write_text("#!/bin/sh\nexit 1\n")
+(_NO_AGT / "agt").chmod(0o755)
+os.environ["PATH"] = f"{_NO_AGT}{os.pathsep}{os.environ.get('PATH', '')}"
+# For the same reason no test inherits the session it runs in: an item filed here would be stamped with it.
+# A test that needs a session sets one in its own environment.
+for _name in ("CLAUDE_CODE_SESSION_ID", "ANA_SESSION_ID",
+              *(e["session_env"] for e in harnesses.engines().values() if e.get("session_env"))):
+    os.environ.pop(_name, None)
+
+
+def _fake_agt(folder: Path, topics: dict | None, log: Path) -> Path:
+    """An `agt` that logs every call to `log` and answers `registry topics` with `topics` (None: it fails)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    script = folder / "agt"
+    answer = "None" if topics is None else repr(json.dumps(topics))
+    script.write_text(f"""#!{sys.executable}
+import json, sys
+with open({str(log)!r}, "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+answer = {answer}
+if sys.argv[1:3] == ["registry", "topics"]:
+    if answer is None:
+        sys.exit(1)
+    print(answer)
+""")
+    script.chmod(0o755)
+    return folder
+
+
+def test_origin_stamp() -> None:
+    """`ana issue new` records the session and intent an item was born in, and tells the session (0119)."""
+    session_vars = ["CLAUDE_CODE_SESSION_ID", "ANA_SESSION_ID",
+                    *(e["session_env"] for e in harnesses.engines().values() if e.get("session_env"))]
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        root = tmp / "proj"
+        (root / ".ana" / "issues").mkdir(parents=True)
+        log = tmp / "agt.log"
+        topics = {"session_id": "s-123", "intent": {"id": "tp-abcd", "title": "Plan the direction layer"},
+                  "topic": None,
+                  "topics": [{"id": "tp-abcd", "title": "Plan the direction layer", "parent": None, "status": "open",
+                              "notes": [{"kind": "discussed", "text": "Talked about names"},
+                                        {"kind": "decided", "text": "Milestones are files"},
+                                        {"kind": "decided", "text": "No maintenance share"}]}]}
+        fake = _fake_agt(tmp / "fake", topics, log)
+        base = {k: v for k, v in os.environ.items() if k not in (*session_vars, "ANA_RUN_DIR", "ANA_AGENT")}
+        base["PATH"] = f"{fake}{os.pathsep}{base['PATH']}"
+
+        def new(slug: str, env: dict):
+            out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "new", slug, f"Title {slug}", "--dir", str(root)],
+                                 capture_output=True, text=True, env=env)
+            check(out.returncode == 0, f"issue new {slug} failed: {out}")
+            path = Path(out.stdout.strip())
+            return ana_items.read(path), path.read_text()
+
+        # In a Claude Code session: the session and its intent, a Found via line, and a note on the session.
+        meta, text = new("in-session", {**base, "CLAUDE_CODE_SESSION_ID": "s-123"})
+        check(meta.get("filedBy") == "claude:s-123", f"session not stamped: {meta}")
+        check(meta.get("filedIntent") == "tp-abcd", f"intent not stamped: {meta}")
+        found = next((line for line in text.splitlines() if line.startswith("**Found via:**")), "")
+        check("Plan the direction layer" in found and "Milestones are files" in found and "No maintenance share" in found
+              and "Talked about names" not in found, f"Found via line wrong: {found!r}")
+        check(ana_items.invalid_reason(meta) is None, f"stamped item invalid: {ana_items.invalid_reason(meta)}")
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        notes = [c for c in calls if c[:2] == ["registry", "note"]]
+        check(len(notes) == 1 and notes[0][2] == "done" and meta["id"] in notes[0][3] and "Title in-session" in notes[0][3]
+              and "proj" in notes[0][3] and "s-123" in notes[0], f"session not told: {notes}")
+
+        # Inside an autopilot run: the run, not the engine's session; the session is not told.
+        log.write_text("")
+        meta, text = new("in-run", {**base, "CLAUDE_CODE_SESSION_ID": "s-run",
+                                    "ANA_RUN_DIR": str(tmp / "runs" / "20261213-0101-worker")})
+        check(meta.get("filedBy") == "run:20261213-0101-worker" and "filedIntent" not in meta, f"run not stamped: {meta}")
+        check("20261213-0101-worker" in text and "**Found via:**" in text, f"run Found via missing: {text}")
+        check(not log.read_text(), f"a run asked or told the registry: {log.read_text()}")
+
+        # No session at all: no stamp, no registry call.
+        meta, text = new("no-session", base)
+        check("filedBy" not in meta and "filedIntent" not in meta and "**Found via:**" not in text, f"stamped with no session: {meta}")
+        check(not log.read_text(), f"no session still called the registry: {log.read_text()}")
+
+        # The registry fails (or `agt` is missing): the session is still known, the intent is not, no error.
+        failing = _fake_agt(tmp / "failing", None, log)
+        meta, text = new("registry-down", {**base, "PATH": f"{failing}{os.pathsep}{base['PATH']}", "CODEX_THREAD_ID": "t-9"})
+        check(meta.get("filedBy") == "codex:t-9" and "filedIntent" not in meta, f"registry failure stamp wrong: {meta}")
+
+        # An eval-shaped skeleton keeps its sections, with Found via under the Summary.
+        (root / ".ana" / "agents" / "issue-writer").mkdir(parents=True)
+        (root / ".ana" / "agents" / "issue-writer" / "agent.md").write_text("---\nname: issue-writer\nenabled: true\n---\n")
+        meta, text = new("new-shape", {**base, "CLAUDE_CODE_SESSION_ID": "s-123"})
+        check(re.search(r"\*\*Summary:\*\* \n\n\*\*Found via:\*\*.+\n\n## Why", text), f"Found via not under the Summary: {text}")
+
+        listed = subprocess.run([sys.executable, str(BIN / "ana"), "issues", "--dir", str(root)], capture_output=True, text=True, env=base)
+        check(listed.returncode == 0 and listed.stdout.count("Title ") == 5, f"ana issues broke on stamped items: {listed}")
+
+    # With a topic open, its decisions and the intent's are both kept, latest three, oldest first.
+    import ana_origin
+    nested = {"intent": {"id": "tp-i", "title": "Intent"}, "topic": {"id": "tp-t", "title": "Build"},
+              "topics": [{"id": "tp-i", "notes": [{"kind": "decided", "text": "first.", "at": "2026-12-13T10:00:00+00:00"},
+                                                  {"kind": "decided", "text": "second", "at": "2026-12-13T11:00:00+00:00"}]},
+                         {"id": "tp-t", "notes": [{"kind": "decided", "text": "third", "at": "2026-12-13T12:00:00+00:00"},
+                                                  {"kind": "decided", "text": "fourth", "at": "2026-12-13T13:00:00+00:00"}]},
+                         {"id": "tp-other", "notes": [{"kind": "decided", "text": "elsewhere", "at": "2026-12-13T14:00:00+00:00"}]}]}
+    fake_run = lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(nested), "")  # noqa: E731
+    context = ana_origin.registry_context("claude", "s", fake_run)
+    check(context and context["decided"] == ["second", "third", "fourth"], f"topic and intent decisions not merged: {context}")
+
+
 def test_ship_mode() -> None:
     check(ana_items.effective_ship_mode(None, None) == "human", "a missing mode was not human")
     check(ana_items.effective_ship_mode("", "ship") == "human", "an item saying ship skipped a human project")
@@ -2148,6 +2260,7 @@ def main() -> None:
     test_eval_freeze()
     test_eval_freeze_seam()
     test_new_shape_validation()
+    test_origin_stamp()
     print("ok: ana items")
 
 
