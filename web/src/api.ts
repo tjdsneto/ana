@@ -45,6 +45,15 @@ export interface RunningRun {
 	model?: string | null
 	items?: string[] | null
 	goal?: string | null
+	// The daemon watchdog's flags on this live run (ana 0127), in the order they were raised.
+	watchdog?: WatchdogFlag[]
+}
+
+// One watchdog flag: `quiet`, `long` or `repeat`, when it was raised, and what tripped it.
+export interface WatchdogFlag {
+	signal: string
+	at: string | null
+	detail: string
 }
 
 export interface Now {

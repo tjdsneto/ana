@@ -133,6 +133,35 @@ export interface RunMeta {
 	// The item ids this run was started for (the daemon's `items`), so a run links to the issue it worked on.
 	items?: string[]
 	goal?: string | null
+	// The daemon watchdog's flags on a live run (ana 0127), in the order they were raised.
+	watchdog?: unknown
+}
+
+// One flag the daemon's watchdog recorded in a live run's meta.json (ana 0127).
+export interface WatchdogFlag {
+	signal: string
+	at: string | null
+	detail: string
+}
+
+// The watchdog flags in a run's meta.json, in the order they were raised. A missing or malformed
+// `watchdog` key, or an entry without a signal, gives nothing rather than an error.
+export function watchdogFlags(meta: unknown): WatchdogFlag[] {
+	if (!meta || typeof meta !== "object") return []
+	const list = (meta as RunMeta).watchdog
+	if (!Array.isArray(list)) return []
+	const flags: WatchdogFlag[] = []
+	for (const entry of list) {
+		if (!entry || typeof entry !== "object") continue
+		const { signal, at, detail } = entry as Record<string, unknown>
+		if (typeof signal !== "string" || !signal) continue
+		flags.push({
+			signal,
+			at: typeof at === "string" ? at : null,
+			detail: typeof detail === "string" ? detail : "",
+		})
+	}
+	return flags
 }
 
 export type Outcome = "running" | "finished" | "failed" | "lost"

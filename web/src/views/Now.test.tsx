@@ -330,6 +330,83 @@ describe("Now run rows", () => {
 		expect(finishedTime).toBeLessThan(finishedCost)
 	})
 
+	it("shows each watchdog flag on its running row, in order, in the warning colour, and nothing on an unflagged row (0128)", () => {
+		const clockNow = new Date(2026, 11, 13, 13, 0, 0).getTime()
+		const quietDetail = "No activity for 40 minutes: its activity source was last written at 2026-12-13 12:20 (threshold 30 minutes)."
+		const repeatDetail = "The same tool call 6 times among its last 10: Bash ls -la"
+		const longDetail = "Running for 3 h 10 min; the threshold is 3 h 00 min, three times its usual time."
+		const nowData = makeNow({
+			running: [
+				{
+					project: "ana",
+					agent: "worker",
+					name: "20261213-120000-worker",
+					runDir: "/ana/.ana/runs/20261213-120000-worker",
+					started: "2026-12-13T12:00:00",
+					items: ["0128"],
+					watchdog: [
+						{ signal: "quiet", at: "2026-12-13T12:50:00", detail: quietDetail },
+						{ signal: "repeat", at: "2026-12-13T12:55:00", detail: repeatDetail },
+					],
+				},
+				{
+					project: "ana",
+					agent: "reviewer",
+					name: "20261213-123000-reviewer",
+					runDir: "/ana/.ana/runs/20261213-123000-reviewer",
+					started: "2026-12-13T12:30:00",
+					items: ["0127"],
+					watchdog: [],
+				},
+				{
+					project: "ana",
+					agent: "shipper",
+					name: "20261213-124000-shipper",
+					runDir: "/ana/.ana/runs/20261213-124000-shipper",
+					started: "2026-12-13T12:40:00",
+					items: ["0126"],
+				},
+			],
+		})
+
+		const html = renderToStaticMarkup(<NowView now={nowData} runs={[]} issues={[]} clockNow={clockNow} />)
+
+		const flagged = html.slice(html.indexOf("20261213-120000-worker"), html.indexOf("20261213-123000-reviewer"))
+		const quiet = flagged.indexOf(">quiet</span>")
+		const repeating = flagged.indexOf(">repeating</span>")
+		expect(quiet).toBeGreaterThan(-1)
+		expect(repeating).toBeGreaterThan(quiet)
+		expect(flagged.indexOf(quietDetail)).toBeGreaterThan(quiet)
+		expect(flagged.indexOf(quietDetail)).toBeLessThan(repeating)
+		expect(flagged.indexOf(repeatDetail)).toBeGreaterThan(repeating)
+		expect(flagged.match(/class="badge badge-warn"/g)?.length).toBe(2)
+		expect(flagged).not.toContain("badge-failed")
+		expect(flagged).not.toContain(">repeat</span>")
+
+		// The unflagged rows, with an empty list and with no key at all, render no flag label.
+		const unflagged = html.slice(html.indexOf("20261213-123000-reviewer"))
+		expect(unflagged).not.toContain("watchdog-flag")
+		expect(unflagged).not.toContain("badge-warn")
+		expect(html.match(/class="watchdog-flags"/g)?.length).toBe(1)
+
+		// All three signals show three labels in the order they were raised.
+		const all = renderToStaticMarkup(<NowView now={makeNow({
+			running: [{
+				project: "ana",
+				agent: "worker",
+				name: "20261213-090000-worker",
+				started: "2026-12-13T09:00:00",
+				watchdog: [
+					{ signal: "long", at: "2026-12-13T12:10:00", detail: longDetail },
+					{ signal: "quiet", at: "2026-12-13T12:20:00", detail: quietDetail },
+					{ signal: "repeat", at: "2026-12-13T12:30:00", detail: repeatDetail },
+				],
+			}],
+		})} runs={[]} issues={[]} clockNow={clockNow} />)
+		const labels = [...all.matchAll(/class="badge badge-warn">([a-z]+)<\/span>/g)].map((m) => m[1])
+		expect(labels).toEqual(["long", "quiet", "repeating"])
+	})
+
 	it("keeps the full trigger with fallback notes on the Run detail page", () => {
 		const fullTrigger =
 			"3 ready items assigned to it; codex/gpt-6.2-sol (cursor/auto unavailable, deepseek/deepseek-v4-pro unavailable)"
