@@ -256,6 +256,18 @@ def test_coordinator_template() -> None:
 	# A run that asks with --wait leaves the run list unchanged, so only an inbox watch sees its question.
 	check("agt inbox poll --kind ask --state open --project <path> --follow" in watch,
 		  f"the background watch does not watch the inbox for questions: {watch!r}")
+	# A review too long for chat goes to the coordinator's scratch folder; item files still only through ana issue.
+	check("The only files you write are item files" not in text, "coordinator template still says item files are its only writes")
+	rules = text.split("## Hard rules", 1)[-1]
+	first_rule = next((line for line in rules.splitlines() if line.startswith("- ")), "")
+	for needle in (".ana/tmp/coordinator/", "too long for chat", "only through `ana issue` commands"):
+		check(needle in first_rule, f"coordinator's first hard rule lacks {needle!r}: {first_rule!r}")
+	talking = text.split("## Talking and deciding", 1)[-1].split("\n## ", 1)[0]
+	for needle in (".ana/tmp/coordinator/", "link", "gist"):
+		check(needle in talking, f"coordinator's Talking and deciding section lacks {needle!r}")
+	turning = text.split("## Turning decisions into items", 1)[-1].split("\n## ", 1)[0]
+	check("you write item files only through `ana issue` commands" in turning and ".ana/tmp/" not in turning,
+		  "coordinator's Turning decisions into items section changed its write rule")
 
 
 def test_new_shape_in_role_templates() -> None:
