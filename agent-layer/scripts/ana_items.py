@@ -306,6 +306,21 @@ def id_list(value: str | None) -> list[str]:
     return [part.strip().strip("\"'") for part in raw.split(",") if part.strip().strip("\"'")]
 
 
+def parse_dependency_reasons(value: str | None) -> tuple[dict[str, str], list[str]]:
+    """Read optional dependency reasons and return any malformed pieces for validation."""
+    reasons: dict[str, str] = {}
+    malformed: list[str] = []
+    if value:
+        for piece in value.split("; "):
+            match = re.fullmatch(r"([0-9]{4}): (.+)", piece.strip())
+            if match:
+                dep, reason = match.groups()
+                reasons[dep] = reason.strip()
+            else:
+                malformed.append(piece)
+    return reasons, malformed
+
+
 def unshipped_dependencies(meta: dict[str, str], by_id: dict[str, dict[str, str]], *,
                            past_review: bool = False) -> list[tuple[str, str]]:
     """The items named in `dependsOn` that are not complete yet, each with why: `open` (not shipped yet;
@@ -376,23 +391,37 @@ def _state_cell(meta: dict[str, str]) -> str:
     return meta["state"]
 
 
+def _runs_cell(meta: dict[str, str], by_id: dict[str, dict[str, str]]) -> str:
+    reasons, _ = parse_dependency_reasons(meta.get("dependsWhy"))
+    waits = []
+    for dep, status in unshipped_dependencies(meta, by_id, past_review=True):
+        if status == "unreviewed":
+            suffix = f": {reasons[dep]}" if dep in reasons else ""
+            waits.append(f"waits for {dep}{suffix}")
+        elif status == "missing":
+            waits.append(f"{dep} has no file")
+        else:
+            waits.append(f"{dep} will not ship (closed as {status})")
+    return _cell("; ".join(waits)) if waits else "alongside"
+
+
 def index_tables(entries: list[tuple[Path, dict[str, str]]]) -> str:
-    groups = (
-        ("Open", lambda s: s != "done"),
-        ("Closed", lambda s: s == "done"),
-    )
+    by_id = {meta["id"]: meta for _, meta in entries}
+    groups = (("Open", False), ("Closed", True))
     out = []
-    for heading, belongs in groups:
-        rows = [(p, m) for p, m in entries if belongs(m["state"])]
+    for heading, closed in groups:
+        rows = [(p, m) for p, m in entries if (m["state"] == "done") == closed]
         rows.sort(key=lambda pm: pm[1]["id"], reverse=True)
         out.append(f"## {heading}\n")
-        out.append("| # | Title | State | Assignee | Severity | Tags |")
-        out.append("|---|---|---|---|---|---|")
+        runs_heading = "" if closed else " Runs |"
+        out.append(f"| # | Title | State |{runs_heading} Assignee | Severity | Tags |")
+        out.append("|" + "---|" * (6 if closed else 7))
         for path, meta in rows:
             tags = ", ".join(tag_list(meta.get("tags")))
+            runs = "" if closed else f" {_runs_cell(meta, by_id)} |"
             out.append(
                 f"| [{meta['id']}]({_link(path)}) | {_cell(meta['title'])} "
-                f"| {_state_cell(meta)} | {_cell(meta.get('assignee', ''))} | {_cell(meta.get('severity', ''))} "
+                f"| {_state_cell(meta)} |{runs} {_cell(meta.get('assignee', ''))} | {_cell(meta.get('severity', ''))} "
                 f"| {_cell(tags)} |"
             )
         out.append("")

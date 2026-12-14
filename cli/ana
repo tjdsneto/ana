@@ -1665,6 +1665,16 @@ def _validate_issues(
         if reason:
             problems.append({"area": "issues", "ref": path.name, "message": reason})
         if warnings is not None:
+            reasons, malformed = ana_items.parse_dependency_reasons(meta.get("dependsWhy"))
+            dependencies = set(ana_items.id_list(meta.get("dependsOn")))
+            warnings.extend(
+                {"area": "issues", "ref": path.name, "message": f"dependsWhy {dep} is not in dependsOn"}
+                for dep in reasons if dep not in dependencies
+            )
+            warnings.extend(
+                {"area": "issues", "ref": path.name, "message": f"dependsWhy {piece!r} must be NNNN: <reason>"}
+                for piece in malformed
+            )
             warnings.extend(ana_items.unknown_tag_warnings(meta, catalog, ref=path.name))
             warnings.extend(
                 {"area": "issues", "ref": path.name, "message": message} for message in new_shape_warnings(meta, body)
