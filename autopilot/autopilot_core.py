@@ -2759,6 +2759,263 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
     return done
 
 
+# The watchdog (ana 0127): every tick, after `reap`, each live run is checked for three fixed signals. A flag
+# is recorded in the run's meta.json, logged and posted once; the run is never stopped or changed.
+WATCHDOG_DEFAULTS = {"quietMinutes": 20, "longFactor": 3, "longFallbackMinutes": 120, "repeatWindow": 20, "repeatCount": 5}
+WATCHDOG_LONG_FLOOR_MINUTES = 30
+WATCHDOG_HISTORY = 10
+WATCHDOG_MIN_HISTORY = 5
+WATCHDOG_TAIL_BYTES = 256 * 1024
+# Engines that stream their activity while they run; Cursor and Antigravity write output.json only at exit.
+STREAMED_ENGINES = frozenset({"codex", "dsh"})
+
+
+def watchdog_config(config: dict | None) -> dict:
+    """The thresholds: `watchdog` in config.json over the defaults, one key at a time."""
+    given = (config or {}).get("watchdog")
+    merged = dict(WATCHDOG_DEFAULTS)
+    if isinstance(given, dict):
+        for key in WATCHDOG_DEFAULTS:
+            value = given.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                merged[key] = value
+    return merged
+
+
+def claude_projects_dir() -> Path:
+    """Where Claude Code keeps its session transcripts."""
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    return (Path(base).expanduser() if base else Path.home() / ".claude") / "projects"
+
+
+def claude_transcript(cwd: Path | str, session_id: str) -> Path:
+    """The transcript Claude Code writes while a session runs: its project folder is the cwd with every
+    character that is not a letter or a digit ("/" and "." in practice) turned into "-"."""
+    return claude_projects_dir() / re.sub(r"[^A-Za-z0-9]", "-", str(cwd)) / f"{session_id}.jsonl"
+
+
+def activity_source(run_dir: Path, meta: dict) -> Path | None:
+    """The file a live run writes as it works, by engine, or None when its engine writes nothing until exit.
+    Every engine starts in the project root, the folder that holds the run's `.ana`."""
+    engine = normalize_engine(meta.get("engine") or "claude")
+    if engine in CLAUDE_FAMILY:
+        session_id = meta.get("sessionId")
+        return claude_transcript(run_dir.parents[2], session_id) if session_id else None
+    if engine in STREAMED_ENGINES:
+        return run_dir / "output.json"
+    return None
+
+
+def _tail_lines(path: Path, limit: int = WATCHDOG_TAIL_BYTES) -> list[str]:
+    """The last `limit` bytes of a file as lines; the first, cut-off line is dropped."""
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - limit)
+            fh.seek(start)
+            data = fh.read()
+    except OSError:
+        return []
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    return lines[1:] if start > 0 else lines
+
+
+def tool_calls(source: Path, engine: str) -> list[str]:
+    """The run's tool calls in order, each as its tool name and exact input, from the source's last 256 KB:
+    Claude `tool_use` blocks, or Codex `command_execution` items (each counted once, though Codex logs it
+    when it starts and again when it completes). Malformed lines are skipped."""
+    engine = normalize_engine(engine)
+    calls: list[str] = []
+    seen_items: set[str] = set()
+    for line in _tail_lines(source):
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if engine in CLAUDE_FAMILY:
+            message = row.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if row.get("type") != "assistant" or not isinstance(content, list):
+                continue
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    calls.append(json.dumps([block.get("name"), block.get("input")], sort_keys=True))
+        elif engine == "codex":
+            item = row.get("item")
+            if not isinstance(item, dict) or item.get("type") != "command_execution":
+                continue
+            item_key = str(item.get("id") or "")
+            if item_key and item_key in seen_items:
+                continue
+            if item_key:
+                seen_items.add(item_key)
+            calls.append(json.dumps(["command_execution", item.get("command")], sort_keys=True))
+    return calls
+
+
+def _finished_minutes(root: Path, agent: str) -> list[float]:
+    """Durations in minutes of the project's and agent's last 10 finished runs: exit code 0 and a report."""
+    durations: list[float] = []
+    runs = root / ".ana" / "runs"
+    for meta_path in sorted(runs.glob("*/meta.json"), reverse=True):
+        run_dir = meta_path.parent
+        parts = run_dir.name.split("-", 2)
+        meta = _meta_or_none(meta_path)
+        if meta is None or (meta.get("agent") or (parts[2] if len(parts) == 3 else "")) != agent:
+            continue
+        if meta.get("exitCode") != "0" or not (run_dir / "report.md").is_file():
+            continue
+        try:
+            started = datetime.fromisoformat(str(meta["started"]))
+            ended = datetime.fromisoformat(str(meta["ended"]))
+        except (KeyError, ValueError):
+            continue
+        durations.append((ended - started).total_seconds() / 60)
+        if len(durations) == WATCHDOG_HISTORY:
+            break
+    return durations
+
+
+def long_threshold_minutes(root: Path, agent: str, settings: dict) -> tuple[float, str]:
+    """How long the agent's run may go before it is flagged `long`, and how that was worked out."""
+    durations = sorted(_finished_minutes(root, agent))
+    if len(durations) < WATCHDOG_MIN_HISTORY:
+        minutes = float(settings["longFallbackMinutes"])
+        return minutes, f"fewer than {WATCHDOG_MIN_HISTORY} finished runs to compare with, so the fallback of {minutes:g} minutes"
+    mid = len(durations) // 2
+    median = durations[mid] if len(durations) % 2 else (durations[mid - 1] + durations[mid]) / 2
+    minutes = max(settings["longFactor"] * median, WATCHDOG_LONG_FLOOR_MINUTES)
+    return minutes, (f"{settings['longFactor']:g} times the median of its last {len(durations)} finished runs "
+                     f"({median:.0f} minutes), at least {WATCHDOG_LONG_FLOOR_MINUTES}")
+
+
+def _minutes_text(minutes: float) -> str:
+    whole = int(minutes)
+    return f"{whole // 60}h{whole % 60:02d}m" if whole >= 60 else f"{whole} min"
+
+
+def watchdog_signals(run: dict, meta: dict, now: datetime, settings: dict) -> list[tuple[str, str]]:
+    """The signals a live run trips now, each with its detail. Reads the run's files; changes nothing."""
+    run_dir = Path(run["runDir"])
+    try:
+        started = datetime.fromisoformat(str(meta.get("started") or run.get("started")))
+    except ValueError:
+        return []
+    elapsed = (now - started).total_seconds() / 60
+    engine = normalize_engine(meta.get("engine") or "claude")
+    source = activity_source(run_dir, meta)
+    tripped: list[tuple[str, str]] = []
+
+    if source is not None:
+        try:
+            last = datetime.fromtimestamp(source.stat().st_mtime)
+            since = f"its activity source `{source}` was last written"
+        except OSError:
+            last = started
+            since = f"its activity source `{source}` does not exist yet; it started"
+        quiet = (now - last).total_seconds() / 60
+        if quiet >= settings["quietMinutes"]:
+            tripped.append(("quiet", f"No activity for {_minutes_text(quiet)}: {since} at {last:%Y-%m-%d %H:%M} "
+                                     f"(threshold {settings['quietMinutes']:g} minutes)."))
+
+    limit, how = long_threshold_minutes(run_dir.parents[2], run.get("agent") or meta.get("agent") or "", settings)
+    if elapsed >= limit:
+        tripped.append(("long", f"Running for {_minutes_text(elapsed)}; the threshold is {_minutes_text(limit)}, {how}."))
+
+    if source is not None and (engine in CLAUDE_FAMILY or engine == "codex"):
+        window = tool_calls(source, engine)[-int(settings["repeatWindow"]):]
+        counts: dict[str, int] = {}
+        for call in window:
+            counts[call] = counts.get(call, 0) + 1
+        if counts:
+            call, count = max(counts.items(), key=lambda pair: pair[1])
+            if count >= settings["repeatCount"]:
+                name, given = json.loads(call)
+                shown = given if isinstance(given, str) else json.dumps(given, sort_keys=True)
+                tripped.append(("repeat", f"The same tool call {count} times among its last {len(window)}: "
+                                          f"{name} {_truncate(str(shown), 300)}"))
+    return tripped
+
+
+def watchdog_entry(run: dict, meta: dict, signal: str, detail: str, now: datetime) -> dict:
+    """The inbox info post for one watchdog flag."""
+    run_dir = Path(run["runDir"])
+    project = run.get("project") or meta.get("project")
+    agent = run.get("agent") or meta.get("agent")
+    items = _items(meta.get("taken")) or _items(run.get("items") or meta.get("items"))
+    try:
+        elapsed = _minutes_text((now - datetime.fromisoformat(str(meta.get("started") or run.get("started")))).total_seconds() / 60)
+    except ValueError:
+        elapsed = "unknown"
+    words = {"quiet": "has gone quiet", "long": "is running far past its usual time", "repeat": "keeps making the same tool call"}
+    return {
+        "title": f"{project}/{agent} run {words[signal]}",
+        "summary": _one_line(f"Watchdog flag `{signal}` on {project}/{run_dir.name}; the run was not stopped."),
+        "detail": (
+            f"The autopilot's watchdog flagged a live run: `{signal}`.\n\n"
+            f"{detail}\n\n"
+            f"- Project: {project}\n- Agent: {agent}\n- Run folder: `{run_dir}`\n"
+            f"- Items: {', '.join(items) or 'none'}\n- Pid: {run.get('pid') or meta.get('pid')}\n- Elapsed: {elapsed}\n\n"
+            "The run was not stopped: the watchdog only flags. It keeps its slot and its items until it exits, "
+            "and is reaped like any other run. Stop it yourself if it is stuck."
+        ),
+        "priority": "normal",
+    }
+
+
+def _meta_or_none(meta_path: Path) -> dict | None:
+    try:
+        meta = load_json(meta_path, {})
+    except AutopilotError:
+        return None
+    return meta if isinstance(meta, dict) and meta else None
+
+
+def watchdog(state: dict, config: dict | None, now: datetime) -> list[dict]:
+    """Check every live run for the three signals and record each new one once: a `watchdog` entry in its
+    meta.json, a `run.watchdog` log line and one inbox info post. Stops nothing, changes no run or item.
+    Returns the new flags."""
+    settings = watchdog_config(config)
+    flagged: list[dict] = []
+    for run in list(state.get("running", [])):
+        run_dir = Path(run.get("runDir", ""))
+        meta_path = run_dir / "meta.json"
+        meta = _meta_or_none(meta_path)
+        if meta is None or "ended" in meta:
+            continue
+        try:
+            tripped = watchdog_signals(run, meta, now, settings)
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AutopilotError):
+            continue
+        recorded = {entry.get("signal") for entry in meta.get("watchdog") or [] if isinstance(entry, dict)}
+        for signal, detail in tripped:
+            if signal in recorded:
+                continue
+            entry = {"signal": signal, "at": now.isoformat(timespec="seconds"), "detail": detail}
+            # Recorded before it is posted: a daemon stopped in between loses the post, never repeats it.
+            # Re-read just before each write, since the run itself adds to meta.json (`taken`).
+            fresh = _meta_or_none(meta_path) or meta
+            fresh.setdefault("watchdog", []).append(entry)
+            save_json(meta_path, fresh)
+            meta = fresh
+            recorded.add(signal)
+            log_event(config, {"event": "run.watchdog", "project": run.get("project"), "agent": run.get("agent"),
+                               "runDir": str(run_dir), "signal": signal, "detail": detail})
+            if config and config.get("inbox"):
+                post = post_entry(config, run_dir.parents[2], watchdog_entry(run, meta, signal, detail, now))
+                fresh = _meta_or_none(meta_path) or meta
+                for saved in fresh.get("watchdog") or []:
+                    if isinstance(saved, dict) and saved.get("signal") == signal:
+                        saved["inboxPost"] = post
+                save_json(meta_path, fresh)
+                meta = fresh
+            flagged.append({"runDir": str(run_dir), **entry})
+    return flagged
+
+
 PREAMBLE = HERE / "preamble.md"
 # On every Claude-family run PATH, so `ana` resolves without an allow-list entry.
 ANA_BIN = HERE.parent / "cli"
@@ -3669,7 +3926,8 @@ def project_last_fired(state: dict, project: str) -> str:
 
 def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool = False,
          drift_out: Path | None = None, validate_out: Path | None = None) -> list[Decision]:
-    """One pass: adopt lost runs, reap, collect every agent that is due, then share the free slots. Mutates state.
+    """One pass: adopt lost runs, reap, flag live runs that look stuck (the watchdog, which stops nothing),
+    collect every agent that is due, then share the free slots. Mutates state.
 
     Slots are shared, not first-come in registry order: each round gives the next slot to the waiting project
     that holds the fewest slots, the one that last fired longest ago first, then registry order. A project
@@ -3679,6 +3937,7 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
     if not dry_run:
         adopt_orphans(state, registry, config)
         reap(state, config)
+        watchdog(state, config, now)
     scheduled_digest(config, state, registry, now, dry_run=dry_run)
     intensity, _ = current_intensity(config, state, now)
     running = [r for r in state.get("running", []) if not r.get("essential")]

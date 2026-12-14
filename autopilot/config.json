@@ -63,6 +63,13 @@
     "agt",
     "inbox"
   ],
+  "watchdog": {
+    "quietMinutes": 20,
+    "longFactor": 3,
+    "longFallbackMinutes": 120,
+    "repeatWindow": 20,
+    "repeatCount": 5
+  },
   "digest": {
     "schedule": "0 8,20 * * *",
     "projects": [
