@@ -392,11 +392,45 @@ def test_project_manager_asks_the_opa() -> None:
 	check("held" in off_plan, f"the plan's Off-plan part does not list held items: {off_plan!r}")
 
 
+def test_finder_template() -> None:
+	path = TEMPLATES / "finder" / "agent.md"
+	check(path.is_file(), "finder template is missing")
+	if not path.is_file():
+		return
+	text = path.read_text()
+	meta = frontmatter(text)
+	visual = frontmatter((TEMPLATES / "visual-bug-finder" / "agent.md").read_text())
+	for key, expected in {
+		"name": "finder", "enabled": "false", "triggerSchedule": "weekly",
+		"engine": visual["engine"], "model": visual["model"],
+	}.items():
+		check(meta.get(key) == expected, f"finder {key} must be {expected!r}")
+	check(bool(meta.get("description")), "finder must have a description")
+	check("allowedTools" not in meta, "finder must omit allowedTools")
+	for phrase in (
+		"## This project", "## Lens", "never edits product code", "never takes items", "never merges or pushes",
+		"10", "ana issues --tag", "--state backlog", "--type bug", "finders.promotion",
+		"inbox-all", "inbox-critical", "auto-ready", "shippedAs", "## Affected areas",
+		"git show --stat", "cursor.json", "git ls-files -s", "7 days", "E-1",
+		"agt inbox post --script autopilot --agent <its name>",
+	):
+		check(phrase in text, f"finder instructions lack {phrase!r}")
+	lens = re.search(r"^### conformance\n(.*?)(?=^#{1,3} |\Z)", text, re.MULTILINE | re.DOTALL)
+	check(lens is not None, "finder must have a conformance lens")
+	if lens:
+		for phrase in (
+			"Tag: `conformance`", "doc's `path:line`", "code's `path:line`",
+			"`command`", "`test`", "`manual`", "Which is right, the doc or the code?",
+		):
+			check(phrase in lens[1], f"conformance lens lacks {phrase!r}")
+
+
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
 	test_shipper_baselines_before_merge_and_does_not_false_revert()
 	test_shipper_checks_eval_before_finishing_the_ship()
 	test_templates_omit_allowed_tools()
+	test_finder_template()
 	test_worker_finishes_a_shipper_conflict_back_in_review()
 	test_temporary_blocker_rule_shared()
 	test_project_manager_error_backstop()
