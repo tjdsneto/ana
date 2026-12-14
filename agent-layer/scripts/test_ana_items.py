@@ -1840,6 +1840,10 @@ def test_changelog_review_gate() -> None:
             ("review archive path", "Downloads now include bundle.7z.", ["path `bundle.7z`"]),
             ("review directory path", "The output marks docs/config/ as stale.", ["path `docs/config/`"]),
             ("directory path", "Use docs/ for guides.", ["path `docs/`"]),
+            ("path after URL", "See (https://example.com/releases/(stable)/notes) and scripts/manifest.",
+             ["format problems:\n- path `scripts/manifest`\n"]),
+            ("sentences around URL", "See (https://example.com/releases/(stable)/notes). Read it. Try it.",
+             ["format problems:\n- more than two sentences"]),
             ("script commands", "Run python3 tests/check.py or bash tests/check.sh.",
              ["test command `python3 tests/check.py`", "test command `bash tests/check.sh`"]),
         ]
@@ -1865,6 +1869,9 @@ def test_changelog_review_gate() -> None:
             "config, the same list the manifest commands already use, so all of them agree on one machine. "
             "On this Mac nothing changes yet: there is no user config, so the detected list is the same six "
             "harnesses `[enabled]` lists today.",
+            "See https://example.com/releases/(stable)/notes for the new guide.",
+            "See the [new guide](https://example.com/releases/(stable)/notes).",
+            "See https://example.com/releases/(stable(v2))/notes for the new guide.",
             "Read/write access is now shown in the item report.",
             "The CI/CD summary now shows who ran the build.",
             "This accepts, e.g. version 1.2 and/or a label, i.e. a name. See https://example.com/a6cb9d7/reach.py.",

@@ -585,7 +585,7 @@ def changelog_entry(body: str) -> str | None:
     return " ".join(lines) if lines else None
 
 
-_CHANGELOG_URL = re.compile(r"""\b(?:[a-z][a-z0-9+.-]*://|www\.)[^\s<>`"'()\[\]]+""", re.I)
+_CHANGELOG_URL = re.compile(r"""\b(?:[a-z][a-z0-9+.-]*://|www\.)[^\s<>`"']+""", re.I)
 _CHANGELOG_ABBREVIATION = re.compile(r"\b(?:e\.g\.|i\.e\.)(?!\w)", re.I)
 _CHANGELOG_SENTENCE_END = re.compile(r"""[.!?]+[)"'`”’\]]*(?:\s+|$)""")
 _CHANGELOG_PATH = re.compile(
@@ -611,10 +611,21 @@ def check_changelog(body: str) -> None:
     if entry is None:
         raise ItemError("## Changelog is missing or empty; add one or two sentences")
 
-    # Keep the punctuation after a URL so it can still end a sentence.
     def hide_url(match: re.Match) -> str:
         token = match[0]
-        url = token.rstrip(".,;:!?")
+        end = len(token)
+        closing = []
+        for index, char in enumerate(token):
+            if char in "([":
+                closing.append(")" if char == "(" else "]")
+            elif char in ")]":
+                # An unmatched closer belongs to the text around the URL.
+                if not closing or char != closing[-1]:
+                    end = index
+                    break
+                closing.pop()
+        # Keep trailing punctuation so it can still end a sentence.
+        url = token[:end].rstrip(".,;:!?")
         return "_" * len(url) + token[len(url):]
 
     text = _CHANGELOG_URL.sub(hide_url, entry)
