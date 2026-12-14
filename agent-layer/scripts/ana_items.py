@@ -585,8 +585,8 @@ def changelog_entry(body: str) -> str | None:
     return " ".join(lines) if lines else None
 
 
-_CHANGELOG_URL = re.compile(r"""\b(?:[a-z][a-z0-9+.-]*://|www\.)[^\s<>`"']+""", re.I)
-_CHANGELOG_ABBREVIATION = re.compile(r"\b(?:e\.g\.|i\.e\.)(?!\w)", re.I)
+_CHANGELOG_URL = re.compile(r"""\b(?:[a-z][a-z0-9+.-]*://|www\.)[^\s<>`"]+""", re.I)
+_CHANGELOG_ABBREVIATION = re.compile(r"\b(?:(?i:e\.g\.|i\.e\.)(?!\w)|U\.S\.(?=\s+[a-z]))")
 _CHANGELOG_SENTENCE_END = re.compile(r"""[.!?]+[)"'`”’\]]*(?:\s+|$)""")
 _CHANGELOG_PATH = re.compile(
     r"(?<![\w./\\-])"
@@ -596,8 +596,8 @@ _CHANGELOG_PATH = re.compile(
     r"(?![\w/\\-])",
     re.I,
 )
-# These prose terms have the same shape as a two-segment relative path.
-_CHANGELOG_SLASH_WORDS = frozenset({"and/or", "read/write", "ci/cd"})
+# These prose terms have the same shape as filenames or relative paths.
+_CHANGELOG_PROSE_TERMS = frozenset({"and/or", "read/write", "input/output", "ci/cd", "24/7", "node.js"})
 _CHANGELOG_COMMIT = re.compile(r"\b(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b", re.I)
 _CHANGELOG_TEST_COMMAND = re.compile(
     r"(?<![\w/.-])(?:pytest|npm\s+test|go\s+test"
@@ -625,7 +625,7 @@ def check_changelog(body: str) -> None:
                     break
                 closing.pop()
         # Keep trailing punctuation so it can still end a sentence.
-        url = token[:end].rstrip(".,;:!?")
+        url = token[:end].rstrip(".,;:!?'")
         return "_" * len(url) + token[len(url):]
 
     text = _CHANGELOG_URL.sub(hide_url, entry)
@@ -641,7 +641,7 @@ def check_changelog(body: str) -> None:
     ):
         for match in pattern.finditer(text):
             token = entry[match.start():match.end()]
-            if label == "path" and token.casefold() in _CHANGELOG_SLASH_WORDS:
+            if label == "path" and (token.casefold() in _CHANGELOG_PROSE_TERMS or token == "U.S"):
                 continue
             findings.append(f"{label} `{token}`")
 

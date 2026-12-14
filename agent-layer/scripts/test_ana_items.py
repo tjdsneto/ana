@@ -1874,6 +1874,12 @@ def test_changelog_review_gate() -> None:
             "See https://example.com/releases/(stable(v2))/notes for the new guide.",
             "Read/write access is now shown in the item report.",
             "The CI/CD summary now shows who ran the build.",
+            "The report now groups input/output settings.",
+            "Support can now monitor the queue 24/7.",
+            "The server uses Node.js for reporting.",
+            "The report shows team names. U.S. readers can also see the owner.",
+            "The guide is now hosted at https://example.com/O'Reilly/guide.",
+            "See the [guide](https://example.com/O'Reilly/(stable)/notes).",
             "This accepts, e.g. version 1.2 and/or a label, i.e. a name. See https://example.com/a6cb9d7/reach.py.",
         ]
         for entry in good:
