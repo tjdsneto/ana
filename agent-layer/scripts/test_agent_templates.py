@@ -336,6 +336,27 @@ def test_planner_added_and_reachable() -> None:
 		check(slash.is_file() and "/planner" in slash.read_text(), f"no /planner slash entry after sync: {sorted(p.as_posix() for p in root.rglob('*.md'))}")
 
 
+def test_project_manager_roadmap() -> None:
+	"""The weekly visit links the roadmap to the backlog: it reads the compass and the milestones, links and
+	files items, audits the maintenance lane, batches an ended milestone's items, and carries out the answers
+	(ana 0124)."""
+	pm = (TEMPLATES / "project-manager" / "agent.md").read_text()
+	for needle in ("`.ana/compass.md`", "`ana roadmap`", "first, which active milestone it serves",
+				   "and `milestone` as \"Roadmap\" says", "## Roadmap", "the visit says nothing about milestones",
+				   "--milestone <id>", "Audit the maintenance lane", "goes back to unplanned",
+				   "in one inbox question: `agt inbox ask --script autopilot --agent project-manager`",
+				   "`as-proposed`", "its comment is the decision", "do for each item exactly what his answer says",
+				   "`ana issue close <id> --as discarded`", "`ana issue backlog <id>`", "per <entry id>",
+				   "Ask for a planner session", "passed its `reviewBy`", "`## Milestones`", "`## Off-plan`", "`## Ended`",
+				   "You never edit `.ana/compass.md` or anything in `.ana/roadmap/`."):
+		check(needle in pm, f"project-manager template lost roadmap detail {needle!r}")
+	state_rule = next((para for para in pm.split("\n\n") if para.startswith("Approving the plan is Tiago's call.")), "")
+	check("as Tiago's answer to an ended-milestone batch says" in state_rule,
+		  f"project-manager's state rule does not allow carrying out the batch answer: {state_rule!r}")
+	# Work under way is never in the batch: the design keeps it going when its milestone ends.
+	check("work under way" in pm and "keeps going and is not in the batch" in pm, "project-manager batches work under way")
+
+
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
 	test_shipper_baselines_before_merge_and_does_not_false_revert()
@@ -350,6 +371,7 @@ def main() -> int:
 	test_coordinator_template()
 	test_planner_template()
 	test_planner_added_and_reachable()
+	test_project_manager_roadmap()
 	test_new_shape_in_role_templates()
 	if FAILURES:
 		for f in FAILURES:
