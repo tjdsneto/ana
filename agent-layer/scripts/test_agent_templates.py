@@ -271,6 +271,71 @@ def test_new_shape_in_role_templates() -> None:
 		  "project-manager split step still writes done criteria into a part with the eval skeleton")
 
 
+def test_planner_template() -> None:
+	"""The planner is a role a session takes, like the coordinator: it writes the compass and the roadmap with
+	Tiago and never touches issues (ana 0123)."""
+	path = TEMPLATES / "planner" / "agent.md"
+	check(path.exists(), "planner template is missing")
+	if not path.exists():
+		return
+	text = path.read_text()
+	meta = frontmatter(text)
+	check(meta.get("name") == "planner", f"planner name is {meta.get('name')!r}")
+	check(meta.get("description"), "planner has no description")
+	check(meta.get("enabled") == "false", f"planner enabled is {meta.get('enabled')!r}, want false")
+	for key in ("triggerSchedule", "triggerAssigned", "engine", "allowedTools"):
+		check(key not in meta, f"planner lists {key}")
+	for needle in ("The daemon never starts you: you exist only while a session plays you.",
+				   "If another session started you as a subagent, you are not the planner: write nothing, say that the role is taken with `/planner`, and stop.",
+				   "When Tiago's session took the role (`/planner`), you are the planner.",
+				   "that does not apply: you are that session, so ask Tiago in chat."):
+		check(needle in text, f"planner template lost role sentence {needle!r}")
+	# R-2: it edits only the compass and the roadmap, and .ana/issues/ appears only where it is forbidden.
+	check("You edit only `.ana/compass.md` and the milestone files under `.ana/roadmap/`." in text,
+		  "planner template does not limit its edits to the compass and the roadmap")
+	issue_lines = [line for line in text.splitlines() if ".ana/issues" in line]
+	check(issue_lines and all("never" in line for line in issue_lines),
+		  f"planner template names .ana/issues outside the prohibition: {issue_lines}")
+	check("ana issue new" not in text and "ana issue ready" not in text, "planner template tells it to run an issue command")
+	# R-3: the compass, both kinds of milestone, locking, changes after a lock, its inputs, and the check.
+	for needle in ("`## Mission`", "`## Vision`", "`## Values`", "`## Beliefs`", "`## Now`", "about forty lines at most",
+				   "active top-level milestones", "kind: date", "goal milestone", "reviewBy", "Lock only what he agrees to",
+				   "`lockedAt` to today's date and `lockedBy` to this session", "Changes since the lock",
+				   "`.ana/roadmap/deviations.md`", "The `Milestones` part of the project-manager's latest weekly plan",
+				   ".ana/agents/project-manager/plans/", "Run `ana roadmap check`"):
+		check(needle in text, f"planner template lost {needle!r}")
+	readme = (TEMPLATES / "README.md").read_text()
+	check("`planner`" in readme, "templates README does not list the planner")
+	skill = (TEMPLATES.parents[1] / "skills" / "ana-project" / "SKILL.md").read_text()
+	check("`planner`" in skill, "ana-project skill does not list the planner")
+
+
+def test_planner_added_and_reachable() -> None:
+	"""`ana agent templates` lists the planner, `ana agent add planner` copies it off, and the sync gives it a
+	`/planner` slash entry like any other agent."""
+	import subprocess
+	import tempfile
+	sys.path.insert(0, str(TEMPLATES.parents[2] / "autopilot"))
+	import subagents
+	ana = [sys.executable, str(TEMPLATES.parents[1] / "bin" / "ana")]
+	out = subprocess.run([*ana, "agent", "templates"], capture_output=True, text=True)
+	check(any(line.startswith("planner:") for line in out.stdout.splitlines()), f"ana agent templates does not list the planner: {out.stdout}")
+	with tempfile.TemporaryDirectory() as tmp:
+		root = Path(tmp)
+		(root / ".ana").mkdir()
+		out = subprocess.run([*ana, "agent", "add", "planner", "--dir", str(root)], capture_output=True, text=True)
+		copy = root / ".ana" / "agents" / "planner" / "agent.md"
+		check(out.returncode == 0 and copy.is_file(), f"ana agent add planner failed: {out.stdout}{out.stderr}")
+		if not copy.is_file():
+			return
+		meta = frontmatter(copy.read_text())
+		check(meta.get("enabled") == "false" and "triggerSchedule" not in meta, f"the copy is not off and unscheduled: {meta}")
+		check("$project" not in copy.read_text() and root.name in copy.read_text(), "the copy does not carry the project's name")
+		subagents.sync(root.name, root)
+		slash = root / ".claude" / "skills" / "planner" / "SKILL.md"
+		check(slash.is_file() and "/planner" in slash.read_text(), f"no /planner slash entry after sync: {sorted(p.as_posix() for p in root.rglob('*.md'))}")
+
+
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
 	test_shipper_baselines_before_merge_and_does_not_false_revert()
@@ -283,6 +348,8 @@ def main() -> int:
 	test_changelog_flow_across_templates()
 	test_issue_writer_template()
 	test_coordinator_template()
+	test_planner_template()
+	test_planner_added_and_reachable()
 	test_new_shape_in_role_templates()
 	if FAILURES:
 		for f in FAILURES:
