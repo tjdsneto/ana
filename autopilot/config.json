@@ -63,7 +63,6 @@
     "agt",
     "inbox"
   ],
-  "handoffLimit": 6,
   "watchdog": {
     "quietMinutes": 20,
     "longFactor": 3,
