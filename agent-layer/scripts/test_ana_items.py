@@ -1838,6 +1838,8 @@ def test_changelog_review_gate() -> None:
              ["more than two sentences", "path `reach.py`", "commit id `a6cb9d7`",
               "test command `npm test`", "test command `go test`"]),
             ("review archive path", "Downloads now include bundle.7z.", ["path `bundle.7z`"]),
+            ("hidden filename", "The launcher now checks `.config.json`.", ["path `.config.json`"]),
+            ("numeric extension", "The output now includes report.123.", ["path `report.123`"]),
             ("review directory path", "The output marks docs/config/ as stale.", ["path `docs/config/`"]),
             ("directory path", "Use docs/ for guides.", ["path `docs/`"]),
             ("path after URL", "See (https://example.com/releases/(stable)/notes) and scripts/manifest.",
@@ -1880,6 +1882,7 @@ def test_changelog_review_gate() -> None:
             "The report shows team names. U.S. readers can also see the owner.",
             "The guide is now hosted at https://example.com/O'Reilly/guide.",
             "See the [guide](https://example.com/O'Reilly/(stable)/notes).",
+            "The report lists versions 1.2, 1.2.3 and v1.2.3-rc1.",
             "This accepts, e.g. version 1.2 and/or a label, i.e. a name. See https://example.com/a6cb9d7/reach.py.",
         ]
         for entry in good:

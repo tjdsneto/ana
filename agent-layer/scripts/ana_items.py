@@ -592,12 +592,13 @@ _CHANGELOG_PATH = re.compile(
     r"(?<![\w./\\-])"
     r"(?:(?:(?:[a-z]:|~)?[/\\]|[\w.-]+[/\\])(?:[\w.-]+[/\\])*[\w.-]*[\w-][/\\]?"
     r"|[\w.-]+[/\\]"
-    r"|[\w-]+(?:\.[0-9]*[a-z][\w-]*)+)"
+    r"|\.?[\w-]+(?:\.[\w-]+)+)"
     r"(?![\w/\\-])",
     re.I,
 )
 # These prose terms have the same shape as filenames or relative paths.
 _CHANGELOG_PROSE_TERMS = frozenset({"and/or", "read/write", "input/output", "ci/cd", "24/7", "node.js"})
+_CHANGELOG_VERSION = re.compile(r"v?[0-9]+(?:\.[0-9]+)+(?:-[\w.-]+)?", re.I)
 _CHANGELOG_COMMIT = re.compile(r"\b(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b", re.I)
 _CHANGELOG_TEST_COMMAND = re.compile(
     r"(?<![\w/.-])(?:pytest|npm\s+test|go\s+test"
@@ -641,7 +642,11 @@ def check_changelog(body: str) -> None:
     ):
         for match in pattern.finditer(text):
             token = entry[match.start():match.end()]
-            if label == "path" and (token.casefold() in _CHANGELOG_PROSE_TERMS or token == "U.S"):
+            if label == "path" and (
+                token.casefold() in _CHANGELOG_PROSE_TERMS
+                or token == "U.S"
+                or _CHANGELOG_VERSION.fullmatch(token)
+            ):
                 continue
             findings.append(f"{label} `{token}`")
 
