@@ -7,6 +7,8 @@
   ana issue index                                             regenerate .ana/issues/index.md
   ana issue status [--since 7] [--json]                       same read-only issue status counts and recent ships
   ana issue new … --parent <id> [--assignee worker]           file a part; the parent becomes `split`
+  ana issue new … --milestone <id|maintenance>                 link it to the milestone it serves (parts inherit it)
+  ana roadmap [check]                                         the milestones, active first; check reports what is wrong
   ana issue close <id>                                        close it; a split whose parts are all done closes too
   ana agent templates | ana agent add <name>                  list templates; copy one into this project, off
   ana agent drift [<name> | --all] [--project P] [--json]    read-only: template changes since the copy, and local edits
@@ -74,6 +76,7 @@ import ana_errors  # noqa: E402
 import ana_origin  # noqa: E402
 import ana_registry  # noqa: E402
 import ana_report  # noqa: E402
+import ana_roadmap  # noqa: E402
 import ana_rules  # noqa: E402
 import ana_status  # noqa: E402
 import autopilot_core  # noqa: E402
@@ -226,8 +229,11 @@ def cmd_new(args) -> int:
         eval_shape=ana_items.issue_writer_enabled(folder.parent),
         stamp=born["meta"] if born else None,
         found_via=born["found_via"] if born else None,
+        milestone=args.milestone,
     )
     print(path)
+    for warning in ana_roadmap.issue_warnings(ana_items.read(path), ana_roadmap.load(folder.parent.parent)):
+        print(f"ana: warning: {warning}", file=sys.stderr)
     if born and born["session"]:
         meta = ana_items.read(path)
         ana_origin.tell_session(born["session"], folder.parent.parent.name, meta["id"], meta["title"])
@@ -1560,6 +1566,7 @@ def _validate_issues(
         else:
             entries.append((path, meta, None, body))
     ids: set[str] = set()
+    roadmap = ana_roadmap.load(root) if warnings is not None else None
     for path, meta, err, body in entries:
         if err is not None:
             problems.append({"area": "issues", "ref": path.name, "message": err})
@@ -1571,6 +1578,10 @@ def _validate_issues(
             warnings.extend(ana_items.unknown_tag_warnings(meta, catalog, ref=path.name))
             warnings.extend(
                 {"area": "issues", "ref": path.name, "message": message} for message in new_shape_warnings(meta, body)
+            )
+            warnings.extend(
+                {"area": "issues", "ref": path.name, "message": message}
+                for message in ana_roadmap.issue_warnings(meta, roadmap)
             )
         ids.add(meta["id"])
     for item_id, names in ana_items.duplicate_ids(issues).items():
@@ -1609,6 +1620,59 @@ def _validate_issues(
             problems.append({"area": "issues", "ref": meta["id"], "message": "all its parts are done; close it"})
         elif not children:
             problems.append({"area": "issues", "ref": meta["id"], "message": "no item names it as `parent`"})
+
+
+def _roadmap_day(value: str | None):
+    if not value:
+        return datetime.now().date()
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError:
+        raise ana_items.ItemError(f"--today {value!r} is not YYYY-MM-DD") from None
+
+
+def _milestone_line(meta: dict, today, width: int = 0) -> str:
+    stands = ana_roadmap.where_it_stands(meta, today)
+    if meta["kind"] == "date":
+        span = f"{meta.get('starts') or '?'} to {meta.get('ends') or '?'}"
+    else:
+        review = meta.get("reviewBy")
+        late = " (passed)" if review and stands == "active" and review < today.isoformat() else ""
+        span = f"from {meta.get('starts') or '?'}, review by {review or '?'}{late}"
+    parent = f"  in {meta['parent']}" if meta.get("parent") else ""
+    return f"{meta['id']:<{width}}  {stands:<8}  {meta['kind']:<4}  {span}  {meta['title']}{parent}"
+
+
+def cmd_roadmap(args) -> int:
+    """List the milestones, active ones first; with `check`, report what is wrong and exit 1 if anything is."""
+    root = project_root(args.dir)
+    today = _roadmap_day(args.today)
+    roadmap = ana_roadmap.load(root)
+    if not roadmap.exists:
+        print(f"no roadmap ({ana_roadmap.ROADMAP_DIR}/ does not exist)")
+        return 0
+    if args.action == "check":
+        problems = ana_roadmap.check(roadmap)
+        if not problems:
+            print("roadmap: ok")
+            return 0
+        print(f"roadmap: {len(problems)} problem{'s' if len(problems) != 1 else ''}")
+        for problem in problems:
+            print(f"  {problem['ref']}: {problem['message']}")
+        return 1
+    order = ("active", "upcoming", "draft", "inactive", "ended", "done", "dropped")
+    rows = sorted(
+        roadmap.milestones.values(),
+        key=lambda meta: (order.index(ana_roadmap.where_it_stands(meta, today)), meta.get("starts") or "", meta["id"]),
+    )
+    if not rows and not roadmap.broken:
+        print("no milestones")
+    width = max((len(meta["id"]) for meta in rows), default=0)
+    for meta in rows:
+        print(_milestone_line(meta, today, width))
+    for name, why in roadmap.broken.items():
+        print(f"{name}  does not parse: {why}")
+    return 0
 
 
 def _validate_boundaries(root: Path, problems: list) -> None:
@@ -1713,6 +1777,7 @@ def main() -> int:
     p.add_argument("--parent", help="file it as a part of this open item, which becomes `split`")
     p.add_argument("--assignee", help="who it waits for when ready (normally worker)")
     p.add_argument("--session", help="the session filing it, when no session variable says (stamped as its origin)")
+    p.add_argument("--milestone", help="the milestone it serves (an id in .ana/roadmap/), or maintenance for a bug; parts inherit the parent's")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_new)
     p = issue.add_parser("close", help="close an item (done, moved into closed/); a split whose parts are all done closes too")
@@ -2047,6 +2112,11 @@ def main() -> int:
     r.add_argument("--config", type=Path, default=ROOT / "autopilot" / "config.json", help="autopilot config (engines map)")
     r.add_argument("--state", type=Path, default=DEFAULT_STATE, help="daemon state (running runs)")
     r.set_defaults(handler=cmd_dispatch_run)
+    p = sub.add_parser("roadmap", help="the project's milestones (.ana/roadmap), active first; `check` reports what is wrong")
+    p.add_argument("action", nargs="?", choices=["check"], help="check: report files that do not parse and broken links; exit 1 if any")
+    p.add_argument("--today", help="override today's date as YYYY-MM-DD")
+    p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
+    p.set_defaults(handler=cmd_roadmap)
     p = sub.add_parser("validate", help="check this project's .ana/ is sound (settings, agents, issues, boundaries, registry)")
     p.add_argument("--dir", type=Path, help="project root (default: nearest .ana from the current folder)")
     p.add_argument("--json", action="store_true")

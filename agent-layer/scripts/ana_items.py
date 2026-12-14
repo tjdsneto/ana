@@ -22,7 +22,7 @@ TYPES = ("bug", "enhancement", "feature", "task", "epic")
 PRIORITIES = ("0", "1", "2", "3", "4")
 SIZES = ("1", "2", "3", "5", "8", "13")
 # Frontmatter keys in the order they are written. Unknown keys are kept after these.
-KEY_ORDER = ("id", "title", "state", "type", "severity", "tags", "priority", "size", "permission")
+KEY_ORDER = ("id", "title", "state", "type", "severity", "tags", "priority", "size", "milestone", "permission")
 FILE_RE = re.compile(r"^(?:(closed|deferred)-)?(\d{4})-[a-z0-9][a-z0-9-]*\.md$")
 FILE_PREFIX_RE = re.compile(r"^(?:closed|deferred)-")
 # Closed items live in this subfolder of the issues folder, under their open name.
@@ -453,6 +453,7 @@ def new_item(
     eval_shape: bool = False,
     stamp: dict[str, str] | None = None,
     found_via: str | None = None,
+    milestone: str | None = None,
 ) -> Path:
     """Create the next item file and return its path. Two sessions filing at once took the same number when
     each picked max + 1 and wrote the file later; here the number is picked and the file created under one
@@ -465,7 +466,10 @@ def new_item(
     bare summary line.
 
     `stamp` adds frontmatter keys naming where the item was born, and `found_via` a `**Found via:**` line
-    under the Summary (ana 0119; `ana_origin` composes both)."""
+    under the Summary (ana 0119; `ana_origin` composes both).
+
+    `milestone` names the roadmap milestone the item serves, or `maintenance`; a part with none inherits its
+    parent's (ana 0122). Whether the milestone exists is a validation warning (`ana_roadmap`), never checked here."""
     if not SLUG_RE.match(slug):
         raise ItemError(f"slug {slug!r} must be lowercase letters, digits and dashes")
     if state not in STATES or state == "done":
@@ -485,6 +489,8 @@ def new_item(
         meta["size"] = str(size)
     if assignee:
         meta["assignee"] = assignee
+    if milestone:
+        meta["milestone"] = milestone
     meta.update(stamp or {})
     reason = invalid_reason(meta)
     if reason:
@@ -496,6 +502,8 @@ def new_item(
             if parent_meta.get("state") == "done":
                 raise ItemError(f"item {parent_meta.get('id')} is {parent_meta.get('state')}; a part needs an open parent")
             meta["parent"] = parent_meta["id"]
+            if not milestone and parent_meta.get("milestone"):
+                meta["milestone"] = parent_meta["milestone"]
         taken = [int(FILE_RE.match(p.name).group(2)) for p in item_paths(issues_dir)]
         meta["id"] = f"{max(taken, default=0) + 1:04d}"
         path = issues_dir / f"{meta['id']}-{slug}.md"
