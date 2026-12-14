@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import NoReturn
 
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent.parent
@@ -19,7 +20,7 @@ CLI = ROOT / "cli" / "ana"
 GLOBAL = SCRIPTS.parent / "errors.json"
 
 
-def fail(msg: str) -> None:
+def fail(msg: str) -> NoReturn:
     print(f"FAIL: {msg}")
     sys.exit(1)
 
@@ -339,6 +340,80 @@ def test_instructions() -> None:
         check(needle in design, f"the design doc lacks {needle!r}")
 
 
+def test_validate() -> None:
+    """ana validate reports a broken project or global error store, and nothing for a sound one (0141)."""
+    import ana_rules
+
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t).resolve()
+        root = tmp / "proj"
+        (root / ".ana" / "issues").mkdir(parents=True)
+        (root / ".ana" / "settings.json").write_text(json.dumps({"version": 1}))
+        ana_rules.ensure_boundaries(root)
+        ana_rules.ensure(root)
+        registry = tmp / "registry.json"
+        registry.write_text(json.dumps({"protocolVersion": 1, "projects": [
+            {"path": str(root), "name": "proj", "layout": "local", "appliedVersion": 1, "appliedAt": "2026-12-13"}]}))
+        world = tmp / "global-errors.json"
+        env = {"ANA_ERRORS_GLOBAL": str(world)}
+        store = root / ".ana" / "errors.json"
+
+        def validate() -> tuple[int, list[dict]]:
+            out = _cli(root, "validate", "--json", "--dir", str(root), "--registry", str(registry), env=env)
+            try:
+                data = json.loads(out.stdout)
+            except ValueError:
+                fail(f"validate printed no JSON: {out.stdout}{out.stderr}")
+            return out.returncode, [p for p in data["problems"] if p["area"] == "errors"]
+
+        def good(slug: str) -> dict:
+            return {"slug": slug, "class": "stop", "status": "active", "signature": "it breaks", "steps": "ask Tiago"}
+
+        # E-4: no project store, no global file, then a sound global store: no errors problem, exit 0.
+        code, found = validate()
+        check(code == 0 and not found, f"a project with no registry did not validate clean: {code} {found}")
+        world.write_text(json.dumps({"scope": "global", "errors": [good("secret-read")]}))
+        code, found = validate()
+        check(code == 0 and not found, f"a sound global store was reported: {code} {found}")
+
+        # E-1: a project store that is not JSON, then one with no errors list.
+        store.write_text("{not json")
+        code, found = validate()
+        check(code == 1 and len(found) == 1 and found[0]["ref"] == ".ana/errors.json"
+              and "JSON" in found[0]["message"], f"broken JSON not reported: {code} {found}")
+        store.write_text(json.dumps({"scope": "project", "project": "proj"}))
+        code, found = validate()
+        check(code == 1 and len(found) == 1 and found[0]["ref"] == ".ana/errors.json"
+              and "errors list" in found[0]["message"], f"a store with no errors list not reported: {code} {found}")
+
+        # E-2: an entry with no steps, an active resolve entry with no approval, a duplicate slug, a non-object.
+        no_steps = {**good("no-steps"), "steps": ""}
+        unapproved = {"slug": "flaky-port", "class": "resolve", "status": "active", "signature": "EADDRINUSE",
+                      "steps": "kill the stale server", "attempts": 1}
+        store.write_text(json.dumps({"scope": "project", "project": "proj",
+                                     "errors": [good("twice"), no_steps, unapproved, good("twice"), "junk"]}))
+        code, found = validate()
+        messages = [p["message"] for p in found]
+        check(code == 1 and all(p["ref"] == ".ana/errors.json" for p in found), f"bad entries not reported: {code} {found}")
+        check(any("no-steps" in m and "steps" in m for m in messages), f"an entry with no steps not reported: {messages}")
+        check(any("flaky-port" in m and "approvedBy" in m for m in messages),
+              f"an unapproved active resolve entry not reported: {messages}")
+        check(any("twice" in m and "more than once" in m for m in messages), f"a duplicate slug not reported: {messages}")
+        check(any("not an object" in m for m in messages), f"a non-object entry not reported: {messages}")
+        check(len(found) == 4, f"expected four problems, got {messages}")
+
+        # E-3: a sound project store and a broken global store: the global file is named.
+        store.write_text(json.dumps({"scope": "project", "project": "proj", "errors": [good("twice")]}))
+        world.write_text("[]")
+        code, found = validate()
+        check(code == 1 and len(found) == 1 and found[0]["ref"] == str(world),
+              f"a broken global store not reported by its path: {code} {found}")
+        world.write_text(json.dumps({"scope": "global", "errors": [{**good("bad-global"), "class": "maybe"}]}))
+        code, found = validate()
+        check(code == 1 and len(found) == 1 and found[0]["ref"] == str(world) and "bad-global" in found[0]["message"],
+              f"a bad global entry not reported: {code} {found}")
+
+
 def main() -> None:
     test_add_and_status()
     test_approve_and_loosening()
@@ -350,6 +425,7 @@ def main() -> None:
     test_cli()
     test_global_registry()
     test_instructions()
+    test_validate()
     print("ok: ana errors")
 
 

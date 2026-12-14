@@ -1052,9 +1052,13 @@ def _error_stores(args) -> tuple[Path, dict, Path, dict]:
     """The project's error registry and the global one (ANA_ERRORS_GLOBAL overrides its path, for tests)."""
     root = project_root(getattr(args, "dir", None))
     project_path = root / ".ana" / "errors.json"
-    global_path = Path(os.environ.get("ANA_ERRORS_GLOBAL") or ROOT / "agent-layer" / "errors.json")
+    global_path = _global_errors_path()
     return (project_path, ana_errors.load(project_path, "project", root.name),
             global_path, ana_errors.load(global_path, "global"))
+
+
+def _global_errors_path() -> Path:
+    return Path(os.environ.get("ANA_ERRORS_GLOBAL") or ROOT / "agent-layer" / "errors.json")
 
 
 def _no_global_in_run(args) -> None:
@@ -1608,6 +1612,32 @@ def _validate_boundaries(root: Path, problems: list) -> None:
                          "message": "rules file is missing or out of date with .ana/boundaries.md"})
 
 
+def _validate_errors(root: Path, problems: list) -> None:
+    """The project's error registry and the global one: each must load, and each entry must be sound and listed once."""
+    stores = ((root / ".ana" / "errors.json", ".ana/errors.json", "project"),
+              (_global_errors_path(), None, "global"))
+    for path, ref, scope in stores:
+        ref = ref or str(path)
+        try:
+            store = ana_errors.load(path, scope, root.name)
+        except ana_items.ItemError as err:
+            problems.append({"area": "errors", "ref": ref, "message": str(err)})
+            continue
+        seen: set[str] = set()
+        for entry in store["errors"]:
+            if not isinstance(entry, dict):
+                problems.append({"area": "errors", "ref": ref, "message": f"entry {entry!r} is not an object"})
+                continue
+            why = ana_errors.problem(entry)
+            if why:
+                problems.append({"area": "errors", "ref": ref, "message": why})
+            slug = entry.get("slug")
+            if isinstance(slug, str):
+                if slug in seen:
+                    problems.append({"area": "errors", "ref": ref, "message": f"{slug} is listed more than once"})
+                seen.add(slug)
+
+
 def _validate_registry(root: Path, registry: Path, problems: list) -> None:
     data = ana_registry.load(registry)
     protocol = data.get("protocolVersion")
@@ -1620,7 +1650,7 @@ def _validate_registry(root: Path, registry: Path, problems: list) -> None:
 
 
 def cmd_validate(args) -> int:
-    """Check this project's .ana/ is sound: settings, agents, issues, boundaries, registry."""
+    """Check this project's .ana/ is sound: settings, agents, issues, boundaries, error registry, registry."""
     root = args.dir or project_root()
     problems: list[dict] = []
     warnings: list[dict] = []
@@ -1628,6 +1658,7 @@ def cmd_validate(args) -> int:
     agent_names = _validate_agents(root, problems)
     _validate_issues(root, agent_names, problems, catalog=catalog, warnings=warnings)
     _validate_boundaries(root, problems)
+    _validate_errors(root, problems)
     _validate_registry(root, args.registry or DEFAULT_REGISTRY, problems)
     if args.json:
         print(json.dumps(
