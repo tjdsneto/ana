@@ -596,6 +596,8 @@ _CHANGELOG_PATH = re.compile(
     r"(?![\w/\\-])",
     re.I,
 )
+# These prose terms have the same shape as a two-segment relative path.
+_CHANGELOG_SLASH_WORDS = frozenset({"and/or", "read/write", "ci/cd"})
 _CHANGELOG_COMMIT = re.compile(r"\b(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b", re.I)
 _CHANGELOG_TEST_COMMAND = re.compile(
     r"(?<![\w/.-])(?:pytest|npm\s+test|go\s+test"
@@ -628,7 +630,7 @@ def check_changelog(body: str) -> None:
     ):
         for match in pattern.finditer(text):
             token = entry[match.start():match.end()]
-            if label == "path" and token.casefold() == "and/or":
+            if label == "path" and token.casefold() in _CHANGELOG_SLASH_WORDS:
                 continue
             findings.append(f"{label} `{token}`")
 

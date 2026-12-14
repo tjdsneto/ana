@@ -1865,6 +1865,8 @@ def test_changelog_review_gate() -> None:
             "config, the same list the manifest commands already use, so all of them agree on one machine. "
             "On this Mac nothing changes yet: there is no user config, so the detected list is the same six "
             "harnesses `[enabled]` lists today.",
+            "Read/write access is now shown in the item report.",
+            "The CI/CD summary now shows who ran the build.",
             "This accepts, e.g. version 1.2 and/or a label, i.e. a name. See https://example.com/a6cb9d7/reach.py.",
         ]
         for entry in good:
