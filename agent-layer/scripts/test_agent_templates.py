@@ -351,10 +351,23 @@ def test_project_manager_roadmap() -> None:
 				   "You never edit `.ana/compass.md` or anything in `.ana/roadmap/`."):
 		check(needle in pm, f"project-manager template lost roadmap detail {needle!r}")
 	state_rule = next((para for para in pm.split("\n\n") if para.startswith("Approving the plan is Tiago's call.")), "")
-	check("as Tiago's answer to an ended-milestone batch says" in state_rule,
+	check("as Tiago's answer to an ended-milestone batch" in state_rule,
 		  f"project-manager's state rule does not allow carrying out the batch answer: {state_rule!r}")
 	# Work under way is never in the batch: the design keeps it going when its milestone ends.
 	check("work under way" in pm and "keeps going and is not in the batch" in pm, "project-manager batches work under way")
+
+
+def test_project_manager_asks_the_opa() -> None:
+	"""With the gate on, the project-manager asks Tiago the "opa" for each held item through the inbox and carries
+	out his answer: link it, record the deviation from his inbox yes, or move it back to the backlog (ana 0126)."""
+	pm = (TEMPLATES / "project-manager" / "agent.md").read_text()
+	held = next((line for line in pm.splitlines() if line.startswith("- **Held items")), "")
+	check(held, "project-manager template has no held-items step")
+	for needle in ("plan-held", "one inbox question per held item", "`link-<milestone id>`", "`deviate`", "`backlog`",
+				   "ana issue ready <id> --deviate", "--inbox <entry id>", "ana issue backlog <id>", "Ask once"):
+		check(needle in held, f"project-manager held-items step lost {needle!r}: {held!r}")
+	off_plan = next((line for line in pm.splitlines() if line.startswith("- `## Off-plan`")), "")
+	check("held" in off_plan, f"the plan's Off-plan part does not list held items: {off_plan!r}")
 
 
 def main() -> int:
@@ -372,6 +385,7 @@ def main() -> int:
 	test_planner_template()
 	test_planner_added_and_reachable()
 	test_project_manager_roadmap()
+	test_project_manager_asks_the_opa()
 	test_new_shape_in_role_templates()
 	if FAILURES:
 		for f in FAILURES:
