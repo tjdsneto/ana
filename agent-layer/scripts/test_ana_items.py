@@ -1827,6 +1827,10 @@ def test_changelog_review_gate() -> None:
         bad = [
             ("E-1", "Adds a linker. It links skills. It keeps a ledger.",
              ["more than two sentences", "Adds a linker. It links skills. It keeps a ledger."]),
+            ("emphasized sentence", "It shows a clearer label. **It also shows the owner.** It closes after approval.",
+             ["more than two sentences"]),
+            ("emphasized URL sentence", "See the report. **Read https://example.com/guide.** Try it.",
+             ["more than two sentences"]),
             ("E-2", "Validation now runs in `scripts/manifest`.", ["path", "`scripts/manifest`"]),
             ("E-3", "install.sh now calls the linker.", ["path", "`install.sh`"]),
             ("E-4", "Shipped as a6cb9d7.", ["commit id", "`a6cb9d7`"]),
@@ -1877,6 +1881,7 @@ def test_changelog_review_gate() -> None:
             "Read/write access is now shown in the item report.",
             "The CI/CD summary now shows who ran the build.",
             "The report now groups input/output settings.",
+            "The report shows a clearer label. _It also shows the owner._",
             "Support can now monitor the queue 24/7.",
             "The server uses Node.js for reporting.",
             "The report shows team names. U.S. readers can also see the owner.",

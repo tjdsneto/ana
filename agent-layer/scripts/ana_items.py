@@ -587,12 +587,12 @@ def changelog_entry(body: str) -> str | None:
 
 _CHANGELOG_URL = re.compile(r"""\b(?:[a-z][a-z0-9+.-]*://|www\.)[^\s<>`"]+""", re.I)
 _CHANGELOG_ABBREVIATION = re.compile(r"\b(?:(?i:e\.g\.|i\.e\.)(?!\w)|U\.S\.(?=\s+[a-z]))")
-_CHANGELOG_SENTENCE_END = re.compile(r"""[.!?]+[)"'`”’\]]*(?:\s+|$)""")
+_CHANGELOG_SENTENCE_END = re.compile(r"""[.!?]+[)"'`”’\]*_~]*(?:\s+|$)""")
 _CHANGELOG_PATH = re.compile(
     r"(?<![\w./\\-])"
     r"(?:(?:(?:[a-z]:|~)?[/\\]|[\w.-]+[/\\])(?:[\w.-]+[/\\])*[\w.-]*[\w-][/\\]?"
     r"|[\w.-]+[/\\]"
-    r"|\.?[\w-]+(?:\.[\w-]+)+)"
+    r"|\.?[\w-]+(?:\.[\w-]*[^\W_][\w-]*)+)"
     r"(?![\w/\\-])",
     re.I,
 )
@@ -626,7 +626,7 @@ def check_changelog(body: str) -> None:
                     break
                 closing.pop()
         # Keep trailing punctuation so it can still end a sentence.
-        url = token[:end].rstrip(".,;:!?'")
+        url = token[:end].rstrip(".,;:!?'*_~")
         return "_" * len(url) + token[len(url):]
 
     text = _CHANGELOG_URL.sub(hide_url, entry)
