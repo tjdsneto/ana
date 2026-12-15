@@ -45,7 +45,7 @@ export function RunView({ r }: { r: RunDetail }) {
 
 			{r.cause && (
 				<p className="run-cause muted">
-					<strong>{r.outcome === "lost" ? "Lost" : "Failed"}</strong> — {r.cause}
+					<strong>{r.outcome === "lost" ? "Lost" : r.outcome === "finished" ? "Checkout changed" : "Failed"}</strong> — {r.cause}
 				</p>
 			)}
 			<dl className="facts facts-wide">
