@@ -1210,6 +1210,18 @@ def has_eval_checks(body: str) -> bool:
     return CHECK_RE.search(section(body, "Eval") or "") is not None
 
 
+def requirements_unparsed(body: str) -> bool:
+    """True when `## Requirements` names an `R-n` token but has no `- R-n:` line the parser reads."""
+    text = section(body, "Requirements") or ""
+    return re.search(r"\bR-\d+\b", text) is not None and re.search(r"^- (R-\d+):", text, re.MULTILINE) is None
+
+
+def checks_unparsed(body: str) -> bool:
+    """True when `## Eval` names an `E-n` token but has no check line the parser reads."""
+    text = section(body, "Eval") or ""
+    return re.search(r"\bE-\d+\b", text) is not None and CHECK_RE.search(text) is None
+
+
 def eval_problems(body: str) -> list[str]:
     """Requirements no check covers, checks that cover a missing requirement or none."""
     reqs_text = section(body, "Requirements")

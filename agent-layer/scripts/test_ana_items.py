@@ -2827,6 +2827,89 @@ def test_new_shape_validation() -> None:
         )
         check(proc.returncode == 0 and "warning" not in proc.stderr, f"old item ready warned: {proc.stderr}")
 
+        # Requirements or checks written in a form the parser does not read warn instead of passing silently
+        req_unparsed = '## Requirements names a requirement but has no "- R-n: …" line'
+        eval_unparsed = '## Eval names a check but has no "- E-n (covers R-…) · …" line'
+        bold = (
+            "\n# 0001 — Bold\n\n" + ana_items.NEW_SHAPE_BODY
+            .replace("## Requirements\n", "## Requirements\n\n- **R-1:** the thing works.\n", 1)
+            .replace("**Checks**\n", "**Checks**\n\n- **E-1:** run it; it prints ok.\n", 1)
+        )
+        # (a) bold form as backlog and as ready for the issue writer: both new messages
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, bold))
+        _, got, _ = messages(root, registry)
+        check(got == [req_unparsed, eval_unparsed], f"bold-form backlog warnings: {got}")
+        path.write_text(ana_items.dump({**base, "state": "ready", "assignee": "issue-writer"}, bold))
+        _, got, _ = messages(root, registry)
+        check(got == [req_unparsed, eval_unparsed], f"bold-form issue-writer warnings: {got}")
+        # (b) a done item gives none
+        path.write_text(ana_items.dump({**base, "state": "done"}, bold))
+        _, got, _ = messages(root, registry)
+        check(got == [], f"bold-form done warned: {got}")
+        # (c) only the requirement in bold form, with a parsed check
+        bold_req = bold.replace(
+            "**Checks**\n\n- **E-1:** run it; it prints ok.",
+            "**Checks**\n\n- E-1 (covers R-1) · run it",
+        )
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, bold_req))
+        _, got, _ = messages(root, registry)
+        check(got == ["E-1 covers R-1, which is not a requirement", req_unparsed], f"bold requirement warnings: {got}")
+        # only the check in bold form, with a parsed requirement
+        bold_check = bold.replace(
+            "## Requirements\n\n- **R-1:** the thing works.",
+            "## Requirements\n\n- R-1: the thing works.",
+        )
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, bold_check))
+        _, got, _ = messages(root, registry)
+        check(got == ["R-1 is covered by no check", eval_unparsed], f"bold check warnings: {got}")
+        # (d) parsed requirements and checks give neither new message
+        parsed = bold_req.replace(
+            "## Requirements\n\n- **R-1:** the thing works.",
+            "## Requirements\n\n- R-1: the thing works.",
+        )
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, parsed))
+        _, got, _ = messages(root, registry)
+        check(got == [], f"parsed item warned: {got}")
+        # (e) the empty skeleton gives none
+        skeleton = "\n# 0001 — Skeleton\n\n" + ana_items.NEW_SHAPE_BODY
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, skeleton))
+        _, got, _ = messages(root, registry)
+        check(got == [], f"empty skeleton warned: {got}")
+        # (f) an old-shape item naming R-1 in its done criteria gives none
+        old_named = "\n# 0001 — Old\n\n**Done criteria:**\n- R-1: it works\n"
+        path.write_text(ana_items.dump({**base, "state": "ready", "assignee": ana_items.HUMAN}, old_named))
+        _, got, _ = messages(root, registry)
+        check(got == [], f"old item naming R-1 warned: {got}")
+        # ana issue ready prints both new warnings on stderr and still moves the item
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, bold))
+        proc = subprocess.run(
+            [sys.executable, str(ana_cli), "issue", "ready", "0001", "--dir", str(root)],
+            env={k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_DISPATCH_LOG")},
+            capture_output=True, text=True,
+        )
+        check(proc.returncode == 0, f"ready with unparsed form failed: {proc.returncode} {proc.stderr}")
+        for message in (req_unparsed, eval_unparsed):
+            check(f"ana: warning: {message}" in proc.stderr, f"ready stderr missed {message!r}: {proc.stderr}")
+        check(ana_items.read(path)["state"] == "ready", "ready did not move the unparsed-form item")
+
+        # prose naming R-1 with no `- R-n:` line warns, and an E-n only inside a fenced script warns
+        prose_req = "\n# 0001 — Prose\n\n## Requirements\n\nThis covers R-1 above.\n\n## Eval\n\n**Checks**\n\n- E-1 (covers R-1) · run it\n"
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, prose_req))
+        _, got, _ = messages(root, registry)
+        check(got == ["E-1 covers R-1, which is not a requirement", req_unparsed], f"prose requirement warning: {got}")
+        fenced_eval = "\n# 0001 — Fenced\n\n## Requirements\n\n- R-1: one\n\n## Eval\n\n**Checks**\n\n```bash\necho E-2\n```\n"
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, fenced_eval))
+        _, got, _ = messages(root, registry)
+        check(got == ["R-1 is covered by no check", eval_unparsed], f"fenced eval warning: {got}")
+        # a check line with a fenced script under it still parses
+        fenced_check = (
+            "\n# 0001 — Fenced check\n\n## Requirements\n\n- R-1: one\n\n## Eval\n\n**Checks**\n\n"
+            "- E-1 (covers R-1) · run this:\n\n```bash\necho ok\n```\n"
+        )
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, fenced_check))
+        _, got, _ = messages(root, registry)
+        check(got == [], f"fenced check parsed: {got}")
+
 
 def main() -> None:
     test_ship_mode()
