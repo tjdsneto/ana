@@ -1265,18 +1265,30 @@ INTERACTIVE = "interactive-session"
 def start(issues_dir: Path, item_id: str, session: str, now: datetime | None = None) -> dict[str, str]:
     """An interactive session starts on an item now: in-progress, assigned to `interactive-session`, taken by
     `session`. Unlike `take`, the item need not be ready, since Tiago picked it. It refuses a closed or split
-    item, and one another run or session is working on. An open question to Tiago is dropped: he is now
-    working on it himself."""
+    item, and one another run or session is working on. An open question to Tiago is dropped and the hand-over
+    count resets to 0: he is now working on it himself."""
+    prev_handoffs: list[int] = []
+
     def change(meta: dict) -> None:
         state, taken_by = meta.get("state"), meta.get("takenBy")
         if state in ("done", "split"):
             raise ItemError(f"item {meta.get('id')} is {state}; reopen it (or work on its parts) first")
         if state == "in-progress" and taken_by not in (None, "", session):
             raise ItemError(f"item {meta.get('id')} is in progress, taken by {taken_by}")
-        meta.update(state="in-progress", assignee=INTERACTIVE, takenBy=session, inbox=None, answered=None,
-                    resumeState=None, dispatchAfter=None, dispatchAttempts=None, dispatchDeferReason=None,
-                    errorSlug=None, errorAttempts=None)
-    return update(issues_dir, item_id, change, body_change=_freeze_on_start(session, now))
+        prev_handoffs.append(handoffs(meta))
+        meta.update(state="in-progress", assignee=INTERACTIVE, takenBy=session, handoffs="0", inbox=None,
+                    answered=None, resumeState=None, dispatchAfter=None, dispatchAttempts=None,
+                    dispatchDeferReason=None, errorSlug=None, errorAttempts=None)
+
+    freeze = _freeze_on_start(session, now)
+
+    def body_change(body: str, meta: dict) -> str:
+        if prev_handoffs and prev_handoffs[0] > 0:
+            stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M")
+            body = with_log_line(body, f"- {stamp} — {session} — hand-over count reset ({prev_handoffs[0]} → 0)")
+        return freeze(body, meta)
+
+    return update(issues_dir, item_id, change, body_change=body_change)
 
 
 def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | None = None) -> dict[str, str]:

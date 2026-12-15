@@ -602,6 +602,103 @@ def test_interactive_start() -> None:
         check(out.returncode == 0 and ana_items.read(d / "0006-y.md")["takenBy"] == "sess-c", f"cli start: {out}")
 
 
+def test_interactive_start_resets_handoffs() -> None:
+    """Starting an item resets handoffs to 0, logs the reset, and keeps a route-only tick from re-asking."""
+    import autopilot_core
+
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        root = t / "proj"
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        (root / ".ana" / "settings.json").write_text(json.dumps({"version": 1, "autopilot": {"enabled": True}}))
+        registry = t / "registry.json"
+        registry.write_text(json.dumps({
+            "protocolVersion": 1,
+            "projects": [{"name": "proj", "path": str(root), "layout": "local", "appliedVersion": 1, "appliedAt": "2026-12-14"}],
+        }))
+        inbox_log = t / "inbox.log"
+        inbox = t / "fake-inbox"
+        inbox.write_text(f"""#!{sys.executable}
+import json, sys
+open({str(inbox_log)!r}, "a").write(json.dumps({{"verb": sys.argv[1], **json.loads(sys.stdin.read())}}) + "\\n")
+print(json.dumps({{"entry": "ib-limit"}}))
+""")
+        inbox.chmod(0o755)
+        config = {
+            "presets": {"off": {"maxAgents": 0}},
+            "schedule": [],
+            "defaultIntensity": "off",
+            "handoffLimit": 3,
+            "inbox": [str(inbox)],
+            "dispatchLog": str(t / "dispatch.jsonl"),
+        }
+
+        (issues / "0001-paused.md").write_text(ana_items.dump(
+            {"id": "0001", "title": "Paused", "state": "ready", "assignee": "human",
+             "handedBy": "worker", "inbox": "ib-9", "handoffs": "3"},
+            "\n# 0001 — Paused\n",
+        ))
+        (issues / "0002-below.md").write_text(ana_items.dump(
+            {"id": "0002", "title": "Below", "state": "ready", "assignee": "worker", "handoffs": "1"},
+            "\n# 0002 — Below\n",
+        ))
+        (issues / "0003-fresh.md").write_text(ana_items.dump(
+            {"id": "0003", "title": "Fresh", "state": "backlog"},
+            "\n# 0003 — Fresh\n",
+        ))
+        (issues / "0004-cli.md").write_text(ana_items.dump(
+            {"id": "0004", "title": "CLI", "state": "ready", "assignee": "human",
+             "handedBy": "worker", "inbox": "ib-10", "handoffs": "3"},
+            "\n# 0004 — CLI\n\n## Changelog\n\nResets the hand-over count when an interactive session starts.\n",
+        ))
+
+        now = datetime(2026, 12, 14, 22, 0)
+        m1 = ana_items.start(issues, "0001", "sess-a", now=now)
+        check(m1.get("handoffs") == "0" and "inbox" not in m1, f"start at limit did not reset handoffs: {m1}")
+        body1 = (issues / "0001-paused.md").read_text()
+        check("- 2026-12-14 22:00 — sess-a — hand-over count reset (3 → 0)" in body1,
+              f"reset not logged for 0001: {body1}")
+        # Starting again in the same session does not write a second reset line.
+        ana_items.start(issues, "0001", "sess-a", now=datetime(2026, 12, 14, 22, 5))
+        check((issues / "0001-paused.md").read_text().count("hand-over count reset") == 1,
+              "repeat start logged duplicate count reset")
+
+        m2 = ana_items.start(issues, "0002", "sess-a", now=now)
+        check(m2.get("handoffs") == "0", f"start below limit did not reset handoffs: {m2}")
+        check("- 2026-12-14 22:00 — sess-a — hand-over count reset (1 → 0)" in (issues / "0002-below.md").read_text(),
+              "reset not logged for 0002")
+
+        m3 = ana_items.start(issues, "0003", "sess-a", now=now)
+        check(m3.get("handoffs") == "0", f"start with no count did not set handoffs=0: {m3}")
+        check("hand-over count reset" not in (issues / "0003-fresh.md").read_text(),
+              "start with zero count logged spurious reset")
+
+        ana_items.to_review(issues, "0001", ana_items.INTERACTIVE)
+        ana_items.to_review(issues, "0002", ana_items.INTERACTIVE)
+
+        base = {k: v for k, v in os.environ.items() if k not in (
+            "ANA_RUN_DIR", "ANA_AGENT", "ANA_DISPATCH_LOG", "CLAUDE_CODE_SESSION_ID", "ANA_SESSION_ID",
+            *(e["session_env"] for e in harnesses.engines().values()),
+        )}
+        cli_env = {**base, "CLAUDE_CODE_SESSION_ID": "sess-cli"}
+        res = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "start", "0004", "--dir", str(root)],
+                             env=cli_env, capture_output=True, text=True)
+        check(res.returncode == 0, f"cli start failed: {res.stderr}")
+        res = subprocess.run(
+            [sys.executable, str(BIN / "ana"), "issue", "review", "0004", "--as", "interactive-session", "--dir", str(root)],
+            env=cli_env, capture_output=True, text=True,
+        )
+        check(res.returncode == 0, f"cli review failed: {res.stderr}")
+
+        autopilot_core.tick(config, {}, registry, datetime(2026, 12, 14, 22, 1), dry_run=False)
+        check(not inbox_log.exists(), f"tick posted a limit question after start: {inbox_log.read_text() if inbox_log.exists() else ''}")
+        for name in ("0001-paused.md", "0002-below.md", "0004-cli.md"):
+            after = ana_items.read(issues / name)
+            check((after["state"], after["assignee"], after.get("handoffs")) == ("ready", "reviewer", "0"),
+                  f"{name} did not stay ready for reviewer at handoffs=0: {after}")
+
+
 def test_validate_accepts_interactive_session() -> None:
     """An item `ana issue start` holds is assigned to interactive-session, which validate must accept."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -1924,6 +2021,7 @@ def test_cli_dispatch_log_isolation() -> None:
         (issues / "0002-b.md").write_text(ana_items.dump({"id": "0002", "title": "B", "state": "ready", "assignee": "worker"}, "\n"))
         (bare / "0003-c.md").write_text(ana_items.dump({"id": "0003", "title": "C", "state": "ready", "assignee": "reviewer"}, "\n"))
         (bare / "0004-d.md").write_text(ana_items.dump({"id": "0004", "title": "D", "state": "ready", "assignee": "worker"}, "\n"))
+        (issues / "0005-e.md").write_text(ana_items.dump({"id": "0005", "title": "E", "state": "ready", "assignee": "human", "handoffs": "3"}, "\n"))
 
         inherited_env = {
             **os.environ,
@@ -1943,6 +2041,13 @@ def test_cli_dispatch_log_isolation() -> None:
                 text=True,
             )
             check(res.returncode == 0, f"cli {args} failed: {res.stderr}")
+        res = subprocess.run(
+            [sys.executable, str(BIN / "ana"), "issue", "start", "0005", "--session", "sess-iso", "--dir", str(ana_proj)],
+            env={k: v for k, v in inherited_env.items() if k != "ANA_RUN_DIR"},
+            capture_output=True,
+            text=True,
+        )
+        check(res.returncode == 0, f"cli start failed: {res.stderr}")
         check(not log.exists() or log.read_text() == "", f"temp cli call leaked into inherited ANA_DISPATCH_LOG: {log.read_text() if log.exists() else ''}")
 
 
@@ -2308,6 +2413,7 @@ def main() -> None:
     test_new_item_and_duplicates()
     test_take_and_hand_over()
     test_interactive_start()
+    test_interactive_start_resets_handoffs()
     test_validate_accepts_interactive_session()
     test_new_shape_skeleton()
     test_coordinate_and_mine()
