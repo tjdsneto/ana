@@ -407,6 +407,10 @@ def test_guard_wiring(root: Path) -> None:
             f"cd {config_dir} && echo x > config.json",
             f"cd {config_dir / 'plugins'} && rm -rf agent-guard",
             f"echo x > {home}/.gemini//config/plugins/agent-guard/hooks.json",
+            f"cd {home}/.gemini && echo x > config/config.json",
+            f"cd {home}/.gemini && echo x > config/plugins/agent-guard/hooks.json",
+            f"cd {home}/.gemini; cd config; rm -rf plugins/agent-guard",
+            f"cd {home}/.gemini && cd config && echo x > config.json",
         ):
             check(decision(root, "Bash", {"command": command}, agent) == "deny",
                   f"wiring Bash write not denied: {command}")

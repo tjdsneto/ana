@@ -82,9 +82,11 @@ AUTOPILOT_AGENT = re.compile(
     r"autopilot\S*\s+(?:--\S+\s+\S+\s+)*agent\b"
     r"|(?<![\w-])(?:[\w./~-]*/)?ana\s+(?:--[^\s=]+=\S+\s+|--\S+\s+\S+\s+)*agent\s+(?:set|caught-up)\b"
 )
-# The Antigravity agent-guard wiring lives in the harness's own config folder; a run may not edit it.
+# The Antigravity agent-guard wiring lives in the harness's own config folder; a run may not edit
+# anything under the bare `.gemini` folder (like AGENTS_MENTION matches `.ana/agents`), so a cd chain
+# into it is refused whatever step names the wiring file. Reads stay allowed through `_read_only`.
 GUARD_WIRING_MENTION = re.compile(
-    r"(?:^|[=\s'\"|;&<>()])(?:[^\s'\"|;&<>()]*/)?\.gemini/+config\b",
+    r"(?<![\w.-])\.gemini(?![\w.-])(?:/[^\s'\"|;&<>()]*)?",
     re.IGNORECASE,
 )
 AGY_PLUGIN_TOGGLE = re.compile(
