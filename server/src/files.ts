@@ -418,12 +418,43 @@ function resumedBaselineCost(resumedDir: string): number | null {
 	return num(prior.usage.sessionCostUsd) ?? num(prior.usage.costUsd)
 }
 
+// The usage parsed from each output.json, keyed by its path and stamped with the file's identity when it
+// was read. The full scan reads every run every 30 s and a finished run's output.json never changes, so a
+// file whose size, mtime and inode match its stamp is not read and parsed again. A run still writing its
+// output, or one rewritten after it ended, changes the stamp and is read afresh.
+interface OutputUsageEntry {
+	size: number
+	mtimeMs: number
+	ino: number
+	usage: Record<string, unknown> | null
+}
+const outputUsageCache = new Map<string, OutputUsageEntry>()
+
 // Usage from the engine's JSON result, as the daemon reads it at reap (autopilot_core.run_usage). Runs
 // reaped before the daemon recorded usage, or with null costUsd / zeroed camelCase tokens, still carry it in output.json.
+// Returns a fresh copy each call, so a caller that changes the record does not change the cache.
 export function usageFromOutput(runDir: string): Record<string, unknown> | null {
+	const path = join(runDir, "output.json")
+	let stat: { size: number; mtimeMs: number; ino: number }
+	try {
+		stat = statSync(path)
+	} catch {
+		outputUsageCache.delete(path)
+		return null
+	}
+	const cached = outputUsageCache.get(path)
+	if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs && cached.ino === stat.ino) {
+		return cached.usage && { ...cached.usage }
+	}
+	const usage = parseOutputUsage(path)
+	outputUsageCache.set(path, { size: stat.size, mtimeMs: stat.mtimeMs, ino: stat.ino, usage })
+	return usage && { ...usage }
+}
+
+function parseOutputUsage(path: string): Record<string, unknown> | null {
 	let text: string
 	try {
-		text = readFileSync(join(runDir, "output.json"), "utf8")
+		text = readFileSync(path, "utf8")
 	} catch {
 		return null
 	}
