@@ -10,13 +10,14 @@ import re
 import subprocess
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(SCRIPTS.parent.parent / "autopilot"))
 import ana_items
+import ana_progress
 import ana_rules
 import ana_status
 import harnesses
@@ -814,7 +815,8 @@ def test_coordinate_and_mine() -> None:
         out = subprocess.run([*ana, "mine", "--session", "s2", "--json", "--dir", str(d)], env=env, capture_output=True, text=True)
         rows = json.loads(out.stdout) if out.returncode == 0 else None
         check(rows and [r["id"] for r in rows] == ["0001"] and rows[0]["state"] == "ready" and rows[0]["assignee"] == "worker"
-              and "adopted" in rows[0]["lastLog"] and set(rows[0]) == {"id", "title", "state", "assignee", "reviewVerdict", "inbox", "lastLog"},
+              and "adopted" in rows[0]["lastLog"]
+              and set(rows[0]) == {"id", "title", "state", "assignee", "reviewVerdict", "inbox", "lastLog", "progress"},
               f"mine --session s2: {out}")
         out = subprocess.run([*ana, "mine", "--session", "s1", "--json", "--dir", str(d)], env=env, capture_output=True, text=True)
         check(out.returncode == 0 and json.loads(out.stdout) == [], f"mine --session s1 not empty: {out}")
@@ -832,6 +834,146 @@ def test_coordinate_and_mine() -> None:
         check(out.returncode != 0 and "--session" in out.stderr, f"coordinate with no session not refused: {out}")
         out = subprocess.run([*ana, "coordinate", "1", "--dir", str(d)], env={**env, "CODEX_THREAD_ID": "codex-1"}, capture_output=True, text=True)
         check(out.returncode == 0 and ana_items.read(d / "0001-x.md")["coordinatedBy"] == "codex-1", f"harness session var not used: {out}")
+
+
+def _run_folder(runs: Path, agent: str, started: datetime, minutes: float | None, items: list[str], exit_code: str | None,
+                report: bool = True) -> Path:
+    """A run folder as the daemon leaves it: meta.json, and exit_code and report.md once it ended."""
+    run_dir = runs / f"{started:%Y%m%d-%H%M%S}-{agent}"
+    run_dir.mkdir(parents=True)
+    meta = {"agent": agent, "started": started.isoformat(timespec="seconds"), "items": items, "taken": items}
+    if minutes is not None:
+        meta["ended"] = (started + timedelta(minutes=minutes)).isoformat(timespec="seconds")
+    (run_dir / "meta.json").write_text(json.dumps(meta))
+    if exit_code is not None:
+        (run_dir / "exit_code").write_text(exit_code + "\n")
+    if report and exit_code == "0":
+        (run_dir / "report.md").write_text("done\n")
+    return run_dir
+
+
+def test_mine_progress() -> None:
+    """mine says where each item stands: its step, the run on it against its agent's usual time, what is
+    left, and whether it looks stuck (0174)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        d = root / ".ana" / "issues"
+        d.mkdir(parents=True)
+        (root / ".ana" / "settings.json").write_text(json.dumps({"version": 1, "shipMode": "human"}))
+        runs = root / ".ana" / "runs"
+        now = datetime.now().replace(microsecond=0)
+        day = now - timedelta(days=1)
+        # Usual times: worker 6, 8, 10 -> 8; reviewer 4; shipper 5, 6, 7 -> 6; fixer has only 2 runs -> unknown.
+        for i, (agent, minutes) in enumerate([("worker", 6), ("worker", 8), ("worker", 10), ("reviewer", 4), ("reviewer", 4),
+                                              ("reviewer", 4), ("shipper", 5), ("shipper", 6), ("shipper", 7),
+                                              ("fixer", 10), ("fixer", 10)]):
+            _run_folder(runs, agent, day + timedelta(minutes=20 * i), minutes, ["0100"], "0")
+        _run_folder(runs, "shipper", now - timedelta(hours=2), 1, ["0006"], "1")  # failed: not a usual time
+        _run_folder(runs, "worker", now - timedelta(hours=3), 1, ["0009"], "1")
+        broken = runs / f"{now - timedelta(hours=4):%Y%m%d-%H%M%S}-worker"
+        broken.mkdir()
+        (broken / "meta.json").write_text("{not json")
+        running = []
+        for agent, item, ago in (("worker", "0002", 5), ("reviewer", "0003", 40), ("fixer", "0007", 60)):
+            started = now - timedelta(minutes=ago)
+            run_dir = _run_folder(runs, agent, started, None, [item], None)
+            running.append({"project": "p", "agent": agent, "runDir": str(run_dir), "started": started.isoformat(timespec="seconds"),
+                            "items": [item]})
+        state = root / "state.json"
+        state.write_text(json.dumps({"running": running}))
+        logged = (now - timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M")
+        log = f"\n## Log\n\n- {logged} — worker — something\n"
+        later = (now + timedelta(days=2)).isoformat(timespec="seconds")
+        for meta, body in (
+            ({"id": "0001", "state": "ready", "assignee": "worker"}, log),
+            ({"id": "0002", "state": "in-progress", "assignee": "worker"}, log),
+            ({"id": "0003", "state": "ready", "assignee": "reviewer"}, log),
+            ({"id": "0004", "state": "ready", "assignee": "human", "reviewVerdict": "pass"}, log),
+            ({"id": "0005", "state": "ready", "assignee": "human", "inbox": "ib-1", "handedBy": "worker"}, log),
+            ({"id": "0006", "state": "ready", "assignee": "shipper", "reviewVerdict": "pass", "approved": "2026-12-01",
+              "approvedBy": "human"}, log),
+            ({"id": "0007", "state": "ready", "assignee": "fixer"}, log),
+            ({"id": "0008", "state": "backlog"}, "\n"),
+            ({"id": "0009", "state": "ready", "assignee": "worker", "dispatchAfter": later}, log),
+        ):
+            meta.update(title=f"Item {meta['id']}", coordinatedBy="s1")
+            (d / f"{meta['id']}-x.md").write_text(ana_items.dump(meta, body))
+        env = {k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_AGENT")}
+        ana = [sys.executable, str(BIN / "ana"), "issue", "mine", "--session", "s1", "--dir", str(root), "--state", str(state)]
+        out = subprocess.run([*ana, "--json"], env=env, capture_output=True, text=True)
+        check(out.returncode == 0, f"mine --json failed: {out}")
+        got = {r["id"]: r["progress"] for r in json.loads(out.stdout)}
+        p1 = got["0001"]
+        check(p1["step"] == "worker" and p1["run"] is None and p1["idleMinutes"] in (30, 31)
+              and p1["stepsLeft"] == ["reviewer", "approval", "shipper"] and p1["minutesLeft"] == 8 + 4 + 6
+              and not p1["waitsOnYou"] and p1["stuck"] is None, f"ready for the worker: {p1}")
+        p2 = got["0002"]
+        check(p2["run"] and p2["run"]["agent"] == "worker" and p2["run"]["minutes"] == 5 and p2["run"]["usualMinutes"] == 8
+              and p2["idleMinutes"] is None and p2["minutesLeft"] == 3 + 4 + 6 and p2["stuck"] is None, f"worker running: {p2}")
+        p3 = got["0003"]
+        check(p3["step"] == "reviewer" and p3["stepsLeft"] == ["approval", "shipper"]
+              and p3["stuck"] == "reviewer running 40m, usually 4m", f"overrunning review: {p3}")
+        p4 = got["0004"]
+        check(p4["step"] == "approval" and p4["waitsOnYou"] and p4["stepsLeft"] == ["shipper"] and p4["minutesLeft"] == 6,
+              f"waits for approval: {p4}")
+        p5 = got["0005"]
+        check(p5["step"] == "question" and p5["waitsOnYou"] and p5["stepsLeft"] == ["worker", "reviewer", "approval", "shipper"]
+              and p5["minutesLeft"] == 8 + 4 + 6, f"question from the worker: {p5}")
+        p6 = got["0006"]
+        check(p6["step"] == "shipper" and p6["stepsLeft"] == [] and p6["stuck"] and "failed" in p6["stuck"],
+              f"failed last shipper run: {p6}")
+        p7 = got["0007"]
+        check(p7["step"] == "fixer" and p7["run"]["minutes"] == 60 and p7["run"]["usualMinutes"] is None
+              and p7["stuck"] is None and p7["minutesLeft"] is None, f"an agent with no usual time: {p7}")
+        p8 = got["0008"]
+        check(p8["step"] == "backlog" and p8["idleMinutes"] is None and p8["stepsLeft"] == ["worker", "reviewer", "approval", "shipper"],
+              f"backlog: {p8}")
+        p9 = got["0009"]
+        check(p9["deferredUntil"] == later[:16] and p9["stuck"] is None, f"a deferred item is not stuck: {p9}")
+        out = subprocess.run(ana, env=env, capture_output=True, text=True)
+        check(out.returncode == 0 and "STUCK: reviewer running 40m, usually 4m" in out.stdout
+              and "waits on you: approval" in out.stdout and "worker running 5m, usually 8m" in out.stdout
+              and "deferred until" in out.stdout, f"mine text output: {out}")
+        lines = out.stdout.splitlines()
+        heads = [i for i, line in enumerate(lines) if re.match(r"^\d{4}  ", line)]
+        check(len(heads) == 9 and all(lines[i + 1].startswith("      ") and not lines[i + 1].lstrip().startswith("- ") for i in heads),
+              f"not every item has a progress line under it: {out.stdout}")
+        # A project with no runs folder has no usual times, so no agent time is estimated.
+        for path in sorted(runs.iterdir(), reverse=True):
+            for f in path.iterdir():
+                f.unlink()
+            path.rmdir()
+        runs.rmdir()
+        state.write_text(json.dumps({"running": []}))
+        out = subprocess.run([*ana, "--json"], env=env, capture_output=True, text=True)
+        check(out.returncode == 0 and all(r["progress"]["minutesLeft"] is None for r in json.loads(out.stdout)),
+              f"no runs folder: {out}")
+
+
+def test_mine_poll() -> None:
+    """The poll prints at once, on a change of step, on a heartbeat, never for minutes alone, and stops once
+    nothing is with an agent (0174)."""
+    def row(step: str, run: str | None, minutes: int) -> list[dict]:
+        return [{"id": "0001", "inbox": None, "progress": {"step": step, "stuck": None,
+                                                          "run": {"name": run, "minutes": minutes} if run else None}}]
+    frames = [row("worker", "r1", 1), row("worker", "r1", 2), row("reviewer", None, 0), row("reviewer", None, 0),
+              row("reviewer", None, 0), row("reviewer", None, 0), row("approval", None, 0)]
+    clock = [0.0]
+    seen: list[str] = []
+    calls = [0]
+
+    def snapshot() -> list[dict]:
+        calls[0] += 1
+        return frames[calls[0] - 1]
+
+    def sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    ana_progress.poll(snapshot, lambda reason, rows: seen.append(reason), sleep, lambda: clock[0], interval=10, beat=25)
+    check(seen == ["start", "change", "beat", "change"] and calls[0] == len(frames), f"poll emitted {seen} after {calls[0]} checks")
+    seen.clear()
+    ana_progress.poll(lambda: row("approval", None, 0), lambda reason, rows: seen.append(reason), sleep, lambda: clock[0], 10, 25)
+    check(seen == ["start"], f"a poll with nothing in flight did not print once and stop: {seen}")
 
 
 def test_migrate_states() -> None:
@@ -2660,6 +2802,8 @@ def main() -> None:
     test_eval_freeze_seam()
     test_new_shape_validation()
     test_origin_stamp()
+    test_mine_progress()
+    test_mine_poll()
     print("ok: ana items")
 
 
