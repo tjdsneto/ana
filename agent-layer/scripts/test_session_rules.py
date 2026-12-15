@@ -12,10 +12,16 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parent
 SCRIPT = SCRIPTS / "session-rules"
 WRAP_LINE = "Obra sem retrabalho, ação já."
+# A Codex hook process may start the hook with the system Python (3.9 on this machine), not the one running
+# these tests; a 3.10+ construct there would pass here and silently empty every Codex session (0173).
+SYSTEM_PYTHON = "/usr/bin/python3"
+PYTHONS = [sys.executable] + ([SYSTEM_PYTHON] if os.path.exists(SYSTEM_PYTHON) and
+                              os.path.realpath(SYSTEM_PYTHON) != os.path.realpath(sys.executable) else [])
+PYTHON = sys.executable
 
 
 def fail(msg: str) -> None:
-    print(f"FAIL: {msg}")
+    print(f"FAIL ({PYTHON}): {msg}")
     sys.exit(1)
 
 
@@ -29,7 +35,7 @@ def run(engine: str, payload: dict | str, registry: Path, env_extra: dict | None
     env["ANA_REGISTRY"] = str(registry)
     env.update(env_extra or {})
     stdin = payload if isinstance(payload, str) else json.dumps(payload)
-    proc = subprocess.run([sys.executable, str(SCRIPT), engine], input=stdin, capture_output=True, text=True,
+    proc = subprocess.run([PYTHON, str(SCRIPT), engine], input=stdin, capture_output=True, text=True,
                           env=env, timeout=30)
     return proc.returncode, proc.stdout
 
@@ -132,17 +138,19 @@ def test_bad_input(s: dict[str, Path]) -> None:
 
 
 def main() -> None:
-    with tempfile.TemporaryDirectory() as t:
-        s = scratch(t)
-        test_codex_from_team_repo(s)
-        test_cursor_workspace_roots(s)
-        test_stray_ana_folder_skipped(s)
-        test_nearest_registered_wins(s)
-        test_sibling_does_not_match(s)
-        test_symlinked_start(s)
-        test_run_skips(s)
-        test_bad_input(s)
-    print("ok: session-rules")
+    global PYTHON
+    for PYTHON in PYTHONS:
+        with tempfile.TemporaryDirectory() as t:
+            s = scratch(t)
+            test_codex_from_team_repo(s)
+            test_cursor_workspace_roots(s)
+            test_stray_ana_folder_skipped(s)
+            test_nearest_registered_wins(s)
+            test_sibling_does_not_match(s)
+            test_symlinked_start(s)
+            test_run_skips(s)
+            test_bad_input(s)
+    print(f"ok: session-rules ({', '.join(PYTHONS)})")
 
 
 if __name__ == "__main__":
