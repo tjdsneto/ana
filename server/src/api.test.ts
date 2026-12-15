@@ -267,22 +267,24 @@ describe.skipIf(!url)("api", () => {
 		expect(names).toEqual(["old-failed", "old-lost"])
 	})
 
-	it("shows a checkout alert beside a later failure for the same issue", async () => {
+	it("shows a checkout alert beside a later failure for the same issue, and hides a finished run with only a checkout note", async () => {
 		const root = join(home, "checkout-alert-project")
 		const alert = "20261209-150000-worker"
 		const retry = "20261209-160000-worker"
-		const cause = "Main checkout changed during worker run: server/src/api.ts"
-		for (const [name, started, paths] of [
-			[alert, hoursAgo(2), ["server/src/api.ts"]],
-			[retry, hoursAgo(1), undefined],
+		const note = "20261209-140000-worker"
+		const cause = "Worker run wrote to the main checkout: server/src/api.ts"
+		for (const [name, started, dirtied, writes] of [
+			[note, hoursAgo(3), ["server/src/api.ts"], undefined],
+			[alert, hoursAgo(2), ["server/src/api.ts"], ["server/src/api.ts"]],
+			[retry, hoursAgo(1), undefined, undefined],
 		] as const) {
 			const folder = join(root, ".ana", "runs", name)
 			mkdirSync(folder, { recursive: true })
 			writeFileSync(join(folder, "meta.json"), JSON.stringify({
-				agent: "worker", started, items: ["0042"], dirtiedMainCheckout: paths,
+				agent: "worker", started, items: ["0042"], dirtiedMainCheckout: dirtied, mainCheckoutWrites: writes,
 			}))
-			writeFileSync(join(folder, "exit_code"), paths ? "0\n" : "1\n")
-			if (paths) writeFileSync(join(folder, "report.md"), "Worker report.")
+			writeFileSync(join(folder, "exit_code"), dirtied ? "0\n" : "1\n")
+			if (dirtied) writeFileSync(join(folder, "report.md"), "Worker report.")
 		}
 		writeFileSync(config.registry, JSON.stringify({ projects: [{ name: "proj", path: root }] }))
 		try {
@@ -292,6 +294,11 @@ describe.skipIf(!url)("api", () => {
 				{ name: retry, attempts: 1 },
 				{ name: alert, reason: cause, outcome: "failed", attempts: 1 },
 			])
+			expect(groups.flatMap((g) => g.rows.map((r) => r.name))).not.toContain(note)
+			const noteRow = (await db.query<{ outcome: string; cause: string | null }>(
+				"SELECT outcome, cause FROM runs WHERE name = $1", [note],
+			)).rows[0]
+			expect(noteRow).toEqual({ outcome: "finished", cause: "Main checkout changed during worker run: server/src/api.ts" })
 		} finally {
 			writeFileSync(config.registry, JSON.stringify({ projects: [] }))
 			rmSync(root, { recursive: true })

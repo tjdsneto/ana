@@ -67,6 +67,8 @@ describe("runOutcome", () => {
 		expect(runOutcome({}, "0", false)).toBe("failed")
 		expect(runOutcome({}, "0", true)).toBe("finished")
 		expect(runOutcome({ trigger: "question from Tiago" }, "0", false)).toBe("finished")
+		expect(runOutcome({ dirtiedMainCheckout: ["a.txt"] }, "0", true)).toBe("finished")
+		expect(runOutcome({ dirtiedMainCheckout: ["a.txt"], mainCheckoutWrites: ["a.txt"] }, "0", true)).toBe("failed")
 	})
 })
 
@@ -256,7 +258,7 @@ describe("readRun", () => {
 		expect(readRun(p, "20261209-040000-worker")?.cause).toBeNull()
 	})
 
-	it("flags a worker run with main checkout edits even when it wrote a report and exited zero", () => {
+	it("leaves a run finished with a checkout note when only the main checkout changed (0170)", () => {
 		const p = project()
 		const name = "20261209-040001-worker"
 		runDir(p, name, {
@@ -265,8 +267,26 @@ describe("readRun", () => {
 			"report.md": "# Done\n",
 		})
 		expect(readRun(p, name)).toMatchObject({
-			outcome: "failed",
+			outcome: "finished",
 			cause: "Main checkout changed during worker run: server/src/api.ts",
+		})
+	})
+
+	it("flags a run failed when its engine record shows it wrote to the main checkout (0170)", () => {
+		const p = project()
+		const name = "20261209-040002-worker"
+		runDir(p, name, {
+			"meta.json": JSON.stringify({
+				agent: "worker",
+				dirtiedMainCheckout: ["server/src/api.ts"],
+				mainCheckoutWrites: ["server/src/api.ts"],
+			}),
+			exit_code: "0\n",
+			"report.md": "# Done\n",
+		})
+		expect(readRun(p, name)).toMatchObject({
+			outcome: "failed",
+			cause: "Worker run wrote to the main checkout: server/src/api.ts",
 		})
 	})
 
