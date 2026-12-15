@@ -1091,7 +1091,7 @@ def _move_report_line(run_dir_str: str, fallback: str = "") -> str:
 
 
 def _counted_moves(config: dict, project: str, item_id: str, count: int) -> list[dict]:
-    """Read counted hand-over moves for `(project, item_id)` since the last answer/limit reset."""
+    """Read counted hand-over moves for `(project, item_id)` since the last answer, start, or limit reset."""
     log_path = dispatch_log_path(config)
     if log_path is None or not log_path.is_file():
         return []
@@ -1110,7 +1110,7 @@ def _counted_moves(config: dict, project: str, item_id: str, count: int) -> list
         if not isinstance(entry, dict) or entry.get("project") != project or str(entry.get("item") or "") != item_id:
             continue
         ev = entry.get("event")
-        if ev in ("item.answered", "item.limit"):
+        if ev in ("item.answered", "item.limit", "item.start"):
             moves.clear()
             continue
         if ev == "item.reset":

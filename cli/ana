@@ -398,6 +398,12 @@ def cmd_start(args) -> int:
     plan = _plan_note(folder, args, "start")
     session = _session(args)
     meta = ana_items.start(folder, args.id, session)
+    _log_item_event(folder, {
+        "event": "item.start",
+        "agent": ana_items.INTERACTIVE,
+        "session": session,
+        "item": meta["id"],
+    })
     _record_plan(folder, meta["id"], plan, session)
     ana_items.write_index(folder)
     print(f"{meta['id']} in-progress, assigned to {meta['assignee']} (session {session})")
