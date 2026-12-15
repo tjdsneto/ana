@@ -1651,6 +1651,8 @@ def add_daemon_paths(parser) -> None:
 
 def cmd_daemon_verb(args) -> int:
     config = autopilot_core.load_json(args.config, {})
+    # Read without the lock, for the verbs that only read it. A verb that writes the state (tick, daemon, run,
+    # intensity, agent rename) ignores this copy and changes one it reads inside autopilot_core.update_state.
     state = autopilot_core.load_json(args.state, autopilot_core.empty_state())
     return getattr(daemon(), args.daemon_fn)(args, config, state)
 
@@ -1924,12 +1926,13 @@ def cmd_dispatch_run(args) -> int:
         raise ana_items.ItemError("dispatch run needs a prompt")
     root = args.dir or project_root()
     config = autopilot_core.load_json(args.config, {})
-    state = autopilot_core.load_json(args.state, autopilot_core.empty_state())
     agent = _resolve_run_agent(root, agent_name, engine, model)
-    run = autopilot_core.dispatch_manual(config, state, agent, engine, model, prompt, datetime.now(),
-                                         dry_run=args.dry_run)
-    if not args.dry_run:
-        autopilot_core.save_json(args.state, state)
+    if args.dry_run:  # saves nothing, so it reads the state without the lock
+        state = autopilot_core.load_json(args.state, autopilot_core.empty_state())
+        run = autopilot_core.dispatch_manual(config, state, agent, engine, model, prompt, datetime.now(), dry_run=True)
+    else:
+        with autopilot_core.update_state(args.state) as state:  # launch and save from a state read inside the lock
+            run = autopilot_core.dispatch_manual(config, state, agent, engine, model, prompt, datetime.now())
     if args.json:
         print(json.dumps(run, ensure_ascii=False, indent=2))
         return 0
