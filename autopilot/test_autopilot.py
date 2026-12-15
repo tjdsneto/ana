@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -400,6 +400,75 @@ def test_dispatch_after_waiting() -> None:
         waiting = core.waiting_items(root, "shipper")
         ids = sorted(core.item_id(p) for p in waiting)
         check(ids == ["0002"], f"future defer should be skipped: {ids}")
+
+
+def test_dispatch_after_with_offset() -> None:
+    """A dispatchAfter with a UTC offset holds the item until that instant and does not raise (0163)."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, _ = make_world(tmp, {"worker": {"triggerAssigned": "true"}})
+        issues = root / ".ana" / "issues"
+        for iid, when in (("0001", "2099-01-09T09:00:00-03:00"), ("0002", "2020-01-09T09:00:00-03:00"),
+                          ("0003", "2020-01-09T12:00:00Z")):
+            (issues / f"{iid}-x.md").write_text(core.ana_items.dump({
+                "id": iid, "title": "x", "state": "ready", "assignee": "worker", "dispatchAfter": when,
+            }, "\n"))
+        now = datetime.now()
+        try:
+            ids = sorted(core.item_id(p) for p in core.waiting_items(root, "worker", now=now))
+        except TypeError as err:
+            fail(f"waiting_items raised on an offset dispatchAfter: {err}")
+        check(ids == ["0002", "0003"], f"offset defers not honoured: {ids}")
+        worker = core.find_agent(registry, "proj", "worker")
+        try:
+            core.pinned_items(worker, "0001", now)
+            fail("pinned_items accepted an item deferred to 2099")
+        except core.AutopilotError as err:
+            check("still in the future" in str(err), f"pinned 0001 refused for the wrong reason: {err}")
+        check(core.pinned_items(worker, "0002", now) == ["0002"], "pinned_items refused a past offset defer")
+        # The instant is converted, not read as wall-clock: an hour ago at +14:00 is past, an hour ahead at
+        # -12:00 is future, whatever this machine's offset.
+        local = now.astimezone()
+        ago = (local - timedelta(hours=1)).astimezone(timezone(timedelta(hours=14))).isoformat()
+        ahead = (local + timedelta(hours=1)).astimezone(timezone(timedelta(hours=-12))).isoformat()
+        check(not core.dispatch_deferred({"dispatchAfter": ago}, now), f"{ago} read as future")
+        check(core.dispatch_deferred({"dispatchAfter": ahead}, now), f"{ahead} read as past")
+        check(core.dispatch_deferred({"dispatchAfter": ahead}, local), "an aware now broke the comparison")
+        # Naive values behave as before; an unreadable or out-of-range one is no defer, not an error.
+        check(core.dispatch_deferred({"dispatchAfter": (now + timedelta(minutes=5)).isoformat()}, now), "naive future")
+        check(not core.dispatch_deferred({"dispatchAfter": "soon"}, now), "garbage read as a defer")
+        try:
+            core.dispatch_deferred({"dispatchAfter": "9999-12-31T23:59:59-12:00"}, now)
+            core.dispatch_deferred({"dispatchAfter": "0001-01-01T00:00:00+14:00"}, now)
+        except (OverflowError, ValueError) as err:
+            fail(f"an out-of-range offset dispatchAfter raised: {err}")
+
+
+def test_tick_survives_one_bad_item() -> None:
+    """An item that makes its agent's check raise skips that agent; other projects still dispatch (0163)."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        registry, config = make_projects(tmp, {"a": ({"maxAgents": 1}, 1, False), "b": ({"maxAgents": 1}, 1, False)}, 2)
+        for name in ("a", "b"):
+            (tmp / name / "proj" / ".ana" / "issues" / "0001-x.md").write_text(core.ana_items.dump(
+                {"id": "0001", "title": name, "state": "ready", "assignee": "w0"}, "\n"))
+        real = core.dispatch_deferred
+
+        def flaky(meta, now=None):
+            if meta.get("title") == "a":
+                raise TypeError("can't compare offset-naive and offset-aware datetimes")
+            return real(meta, now)
+
+        state = core.empty_state()
+        with patch.object(core, "dispatch_deferred", flaky):
+            try:
+                got = core.tick(config, state, registry, at(-1, "21:00"))
+            except TypeError as err:
+                fail(f"one bad item aborted the tick: {err}")
+        decided = {d.agent: d for d in got}
+        check(decided["b/w0"].action == "fire", f"project B was not dispatched: {got}")
+        check(decided["a/w0"].action == "skip" and "TypeError" in decided["a/w0"].reason,
+              f"project A's failure was not reported: {got}")
 
 
 def test_ship_queue_is_ready_for_shipper() -> None:
@@ -5653,6 +5722,8 @@ def main() -> None:
     test_routes_by_assignee()
     test_item_trigger()
     test_dispatch_after_waiting()
+    test_dispatch_after_with_offset()
+    test_tick_survives_one_bad_item()
     test_ship_queue_is_ready_for_shipper()
     test_answer_restores_ship_queue()
     test_dispatch_after_clears_unchanged()

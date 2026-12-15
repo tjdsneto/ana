@@ -1997,7 +1997,7 @@ def main() -> int:
     p = issue.add_parser("defer", help="arm a later re-dispatch: dispatchAfter + attempt count (soft stop)")
     p.add_argument("id")
     p.add_argument("--minutes", type=int, help="defer this many minutes from now")
-    p.add_argument("--after", help="defer until this ISO timestamp")
+    p.add_argument("--after", help="defer until this ISO timestamp; an offset or Z is stored as local time")
     p.add_argument("--reason", required=True, help="why the next dispatch waits")
     p.add_argument("--attempts", type=int, help="set dispatchAttempts explicitly (tests)")
     p.add_argument("--dir", type=Path)

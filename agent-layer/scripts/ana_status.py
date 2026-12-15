@@ -68,16 +68,11 @@ def parse_since(spec: str | int | None, today: date) -> tuple[date, int]:
 
 def dispatch_deferred(meta: dict[str, str], now: datetime) -> bool:
     """True when `dispatchAfter` is an ISO datetime after `now`."""
-    raw = (meta.get("dispatchAfter") or "").strip()
-    if not raw:
+    when = ana_items.dispatch_after_local(meta.get("dispatchAfter"))
+    if when is None:
         return False
-    try:
-        when = datetime.fromisoformat(raw)
-    except ValueError:
-        return False
-    if (when.tzinfo is None) != (now.tzinfo is None):
-        when = when.replace(tzinfo=None)
-        now = now.replace(tzinfo=None)
+    if now.tzinfo is not None:
+        now = now.astimezone().replace(tzinfo=None)
     return when > now
 
 

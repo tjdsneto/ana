@@ -8,12 +8,16 @@ import re
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "agent-layer" / "scripts"))
 import ana_items  # noqa: E402
 import ana_status  # noqa: E402
+
+sys.path.insert(0, str(ROOT / "autopilot"))
+import autopilot_core  # noqa: E402
 
 BIN = ROOT / "cli" / "ana"
 FAILURES: list[str] = []
@@ -506,9 +510,48 @@ def test_recent_ships_window_and_dates() -> None:
         check(bad2.returncode == 1, "expected --since without --status to fail")
 
 
+def test_dispatch_after_offset_agrees_with_daemon() -> None:
+    """`defer --after` with an offset stores a time both this module and the daemon read the same way, and an
+    offset value is converted, not stripped (0163)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        issues = root / ".ana" / "issues"
+        write_issue(issues, "0001", "x", {"assignee": "worker"})
+        env = {k: v for k, v in os.environ.items() if k not in ("ANA_ROOT", "ANA_RUN_DIR")}
+        out = subprocess.run(
+            [sys.executable, str(BIN), "issue", "defer", "0001", "--after", "2099-01-09T09:00:00-03:00",
+             "--reason", "test", "--dir", str(root)],
+            capture_output=True, text=True, timeout=20, env=env,
+        )
+        check(out.returncode == 0, f"defer --after with an offset failed: {out.stderr}")
+        meta = ana_items.read(issues / "0001-x.md")
+        now = datetime.now()
+        check(ana_status.dispatch_deferred(meta, now), f"ana_status does not see the 2099 defer: {meta}")
+        check(autopilot_core.dispatch_deferred(meta, now), f"the daemon does not see the 2099 defer: {meta}")
+        stored = datetime.fromisoformat(meta["dispatchAfter"])
+        expected = datetime.fromisoformat("2099-01-09T09:00:00-03:00").astimezone().replace(tzinfo=None)
+        check(stored.tzinfo is None and stored == expected, f"defer did not store local time: {meta['dispatchAfter']}")
+
+        ago = (now.astimezone() - timedelta(hours=1)).astimezone(timezone(timedelta(hours=14))).isoformat()
+        past = {"dispatchAfter": ago}
+        check(not ana_status.dispatch_deferred(past, now), f"ana_status reads {ago} (an hour ago) as future")
+        check(not autopilot_core.dispatch_deferred(past, now), f"the daemon reads {ago} (an hour ago) as future")
+        ahead = (now.astimezone() + timedelta(hours=1)).astimezone(timezone(timedelta(hours=-12))).isoformat()
+        check(ana_status.dispatch_deferred({"dispatchAfter": ahead}, now), f"ana_status reads {ahead} as past")
+        check(ana_status.dispatch_deferred({"dispatchAfter": ahead}, now.astimezone()), "an aware now broke ana_status")
+
+        bad = subprocess.run(
+            [sys.executable, str(BIN), "issue", "defer", "0001", "--after", "next tuesday",
+             "--reason", "test", "--dir", str(root)],
+            capture_output=True, text=True, timeout=20, env=env,
+        )
+        check(bad.returncode != 0 and "invalid --after" in bad.stderr, f"defer accepted an unreadable --after: {bad}")
+
+
 def main() -> None:
     test_precedence_buckets_inbox_and_text_cap()
     test_recent_ships_window_and_dates()
+    test_dispatch_after_offset_agrees_with_daemon()
     if FAILURES:
         for msg in FAILURES:
             print(f"FAIL: {msg}", file=sys.stderr)
