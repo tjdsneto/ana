@@ -1198,6 +1198,106 @@ def test_compass_refreshed_before_a_claude_run() -> None:
         check("New focus, ação já." in rules and "Old focus." not in rules, f"the rules file kept the old compass: {rules}")
 
 
+def _auth_world(tmp: Path, output: str) -> tuple[dict, dict, Path, Path]:
+    """A worker on deepseek/deepseek-flash with a claude fallback, whose deepseek run prints `output` and exits 1."""
+    root, registry, config = make_world(tmp, {"worker": {
+        "triggerAssigned": "true", "takesUnassigned": "true", "engine": "deepseek", "model": "deepseek-flash",
+        "fallbacks": "claude/claude-opus-5-5",
+    }})
+    (root / ".ana" / "issues" / "0001-one.md").write_text(
+        "---\nid: \"0001\"\ntitle: One\nstate: ready\npriority: \"1\"\n---\n\n# 0001 \u2014 One\n")
+    script = tmp / "budget"
+    script.write_text("#!" + sys.executable + "\nprint('available')\n")
+    script.chmod(0o755)
+    config["budget"] = [str(script)]
+    deepseek = tmp / "fake-deepseek"
+    deepseek.write_text(
+        "#!" + sys.executable + "\n"
+        "import sys\n"
+        "sys.stdin.read()\n"
+        f"sys.stdout.write({output!r})\n"
+        "raise SystemExit(1)\n"
+    )
+    deepseek.chmod(0o755)
+    config["engines"]["deepseek"] = [str(deepseek), "-p", "--output-format", "json"]
+    state = core.empty_state()
+    core.tick(config, state, registry, at(0, "21:00"), dry_run=False)
+    check(len(state["running"]) == 1, f"the deepseek run did not launch: {state}")
+    run_dir = Path(state["running"][0]["runDir"])
+    check(json.loads((run_dir / "meta.json").read_text()).get("engine") == "deepseek", "first launch was not deepseek")
+    for _ in range(50):
+        if (run_dir / "exit_code").is_file():
+            break
+        time.sleep(0.1)
+    core.reap(state, config)
+    return config, state, registry, run_dir
+
+
+def test_auth_failure_holds_the_pair() -> None:
+    """A run whose engine refused its credentials holds that pair for the agent for an hour (ana 0178)."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        output = json.dumps({"type": "result", "is_error": True, "api_error_status": 401,
+                             "api_error_type": "authentication_error", "terminal_reason": "api_error",
+                             "result": "Failed to authenticate. API Error: 401"})
+        config, state, registry, run_dir = _auth_world(tmp, output)
+        meta = json.loads((run_dir / "meta.json").read_text())
+        check(meta.get("limit") == "auth", f"run record did not say auth: {meta}")
+        mark = state.get("exhausted", {}).get("proj/worker", {}).get("deepseek/deepseek-flash")
+        check(mark is not None, f"no hold on the pair: {state.get('exhausted')}")
+        ended = datetime.fromisoformat(meta["ended"])
+        check(datetime.fromisoformat(mark["until"]) == ended + timedelta(hours=1), f"hold not one hour: {mark} ended {ended}")
+        check(state.get("failures", {}).get("proj/worker") is None, f"an auth failure counted as a retry: {state.get('failures')}")
+        worker = core.find_agent(registry, "proj", "worker")
+        choice, reason = core.choose_launch(config, state, worker, {}, ended + timedelta(minutes=5))
+        check(choice == ("claude", "claude-opus-5-5"), f"the next fallback was not chosen: {choice} {reason}")
+        check("deepseek/deepseek-flash out until" in reason, f"reason does not name the hold: {reason}")
+
+        # The hold length comes from authHoldMinutes.
+        state["exhausted"] = {}
+        meta.pop("ended", None)
+        state["running"] = [{"project": "proj", "agent": "worker", "runDir": str(run_dir), "pid": 999999}]
+        (run_dir / "meta.json").write_text(json.dumps(meta))
+        core.reap(state, {**config, "authHoldMinutes": 15})
+        meta = json.loads((run_dir / "meta.json").read_text())
+        mark = state["exhausted"]["proj/worker"]["deepseek/deepseek-flash"]
+        check(datetime.fromisoformat(mark["until"]) == datetime.fromisoformat(meta["ended"]) + timedelta(minutes=15),
+              f"authHoldMinutes ignored: {mark}")
+
+    # api_error_type alone is enough, and stream-json's result line counts too.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        lines = "\n".join([json.dumps({"type": "system", "subtype": "init"}),
+                           json.dumps({"type": "result", "is_error": True, "api_error_type": "authentication_error"})])
+        _config, state, _registry, run_dir = _auth_world(tmp, lines + "\n")
+        check(json.loads((run_dir / "meta.json").read_text()).get("limit") == "auth", "stream-json auth error missed")
+        check("deepseek/deepseek-flash" in state.get("exhausted", {}).get("proj/worker", {}), "stream-json auth error not held")
+
+
+def test_non_auth_failure_is_an_ordinary_retry() -> None:
+    """A failed run without Claude Code's own auth error counts as one failure and sets no hold (ana 0178)."""
+    cases = {
+        "plain error": json.dumps({"type": "result", "is_error": True, "result": "something broke"}),
+        "not json": "Failed to authenticate. API Error: 401 Authentication Fails\n",
+        "no output": "",
+        # A 401 a tool got is nested in a message, not Claude Code's own result.
+        "tool 401": "\n".join([
+            json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "api_error_status": 401,
+                                                                 "content": "WebFetch: 401 Unauthorized"}]}}),
+            json.dumps({"type": "result", "is_error": True, "result": "gave up"}),
+        ]) + "\n",
+    }
+    for name, output in cases.items():
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            _config, state, _registry, run_dir = _auth_world(tmp, output)
+            meta = json.loads((run_dir / "meta.json").read_text())
+            check(state.get("failures", {}).get("proj/worker", {}).get("count") == 1,
+                  f"{name}: not one ordinary failure: {state.get('failures')}")
+            check(not state.get("exhausted", {}).get("proj/worker"), f"{name}: a hold was set: {state.get('exhausted')}")
+            check("limit" not in meta, f"{name}: meta has a limit: {meta}")
+
+
 def test_window_failure_tries_the_next_model() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -6574,6 +6674,8 @@ def main() -> None:
     test_compass_in_preambles()
     test_compass_refreshed_before_a_claude_run()
     test_window_failure_tries_the_next_model()
+    test_auth_failure_holds_the_pair()
+    test_non_auth_failure_is_an_ordinary_retry()
     test_exhausted_mark()
     test_try_again_reset()
     test_antigravity_and_dsh_engines()
