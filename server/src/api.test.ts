@@ -124,7 +124,7 @@ describe.skipIf(!url)("api", () => {
 			let raw = ""
 			for await (const chunk of req) raw += String(chunk)
 			const body = JSON.parse(raw)
-			calls.push([req.url, body, req.headers.origin])
+			calls.push([req.url, body, req.headers.origin, req.headers.authorization])
 			const success = body.id === "0001"
 			if (success) writeFileSync(config.dispatchLog, JSON.stringify({
 				ts: at.toISOString(), event: "lever", project: "proj", action: "issue.ready", id: body.id, exitCode: 0,
@@ -134,21 +134,38 @@ describe.skipIf(!url)("api", () => {
 				? { error: "unregistered project", exitCode: null }
 				: { stdout: success ? "ready" : "", stderr: success ? "" : "already closed", exitCode: success ? 0 : 1 }))
 		})
-		const cfg = { ...config, helperUrl: await listen(helper) }
+		writeFileSync(config.helperSecretFile, "lever-token\n", { mode: 0o600 })
+		const cfg = { ...config, helperUrl: await listen(helper), webOrigin: "https://ana.example.test:8446" }
 		const api = createServer((req, res) => void handle(cfg, db, req, res))
 		const base = await listen(api)
-		const post = (action: string, body: unknown, origin = base) => fetch(`${base}/api/levers/${action}`, {
-			method: "POST", headers: { "content-type": "application/json", origin }, body: JSON.stringify(body),
+		const post = (action: string, body: unknown, origin: string | null = base) => fetch(`${base}/api/levers/${action}`, {
+			method: "POST", headers: { "content-type": "application/json", ...(origin === null ? {} : { origin }) }, body: JSON.stringify(body),
+		})
+		const look = (origin: string | null) => fetch(`${base}/api/runs/look`, {
+			method: "POST", headers: { "content-type": "application/json", ...(origin === null ? {} : { origin }) },
+			body: JSON.stringify({ runDirs: [join(home, "proj", ".ana", "runs", "20261127-090000-worker")] }),
 		})
 		try {
 			expect((await post("toString", {})).status).toBe(404)
 			expect((await post("issue.ready", { project: "proj", id: "0001", extra: "x" })).status).toBe(400)
-			expect((await post("issue.ready", { project: "proj", id: "0001" }, "http://example.test")).status).toBe(403)
+			for (const origin of [null, "http://example.test", "null", "http://localhost.example.test"]) {
+				const refused = await post("issue.ready", { project: "proj", id: "0001" }, origin)
+				expect(refused.status).toBe(403)
+				expect(await refused.json()).toEqual({ error: "Origin is not allowed" })
+			}
+			expect((await look(null)).status).toBe(403)
+			expect((await look("http://example.test")).status).toBe(403)
 			expect(calls).toHaveLength(0)
 			const success = await post("issue.ready", { project: "proj", id: "0001" })
 			expect(success.status).toBe(200)
 			expect(await success.json()).toEqual({ stdout: "ready", stderr: "", exitCode: 0 })
-			expect(calls[0]).toEqual(["/levers/issue.ready", { project: "proj", id: "0001" }, undefined])
+			expect(calls[0]).toEqual(["/levers/issue.ready", { project: "proj", id: "0001" }, undefined, "Bearer lever-token"])
+			for (const origin of [cfg.webOrigin, "http://localhost:8796"]) {
+				calls.length = 0
+				expect((await post("issue.ready", { project: "proj", id: "0001" }, origin)).status).toBe(200)
+				expect(calls).toEqual([["/levers/issue.ready", { project: "proj", id: "0001" }, undefined, "Bearer lever-token"]])
+			}
+			calls.length = 0
 			expect(await log(db, new URL(`${base}/api/log?event=lever`))).toMatchObject([
 				{ event: "lever", data: { action: "issue.ready", id: "0001", exitCode: 0 } },
 			])
@@ -158,8 +175,16 @@ describe.skipIf(!url)("api", () => {
 			const refused = await post("issue.ready", { project: "unknown", id: "0003" })
 			expect(refused.status).toBe(400)
 			expect(await refused.json()).toEqual({ error: "unregistered project", exitCode: null })
-			expect(calls).toHaveLength(3)
+			expect(calls).toHaveLength(2)
+
+			calls.length = 0
+			rmSync(config.helperSecretFile)
+			const missing = await post("issue.ready", { project: "proj", id: "0001" }, cfg.webOrigin)
+			expect(missing.status).toBe(503)
+			expect(await missing.json()).toMatchObject({ exitCode: null, error: expect.stringContaining("secret is missing") })
+			expect(calls).toHaveLength(0)
 		} finally {
+			rmSync(config.helperSecretFile, { force: true })
 			await Promise.all([new Promise<void>((resolve) => api.close(() => resolve())),
 				new Promise<void>((resolve) => helper.close(() => resolve()))])
 		}
@@ -175,10 +200,11 @@ describe.skipIf(!url)("api", () => {
 		writeFileSync(join(runDir, "meta.json"), JSON.stringify({ agent: "worker", started: hoursAgo(3).toISOString() }))
 		writeFileSync(join(runDir, "exit_code"), "1")
 		const calls: unknown[] = []
+		writeFileSync(config.helperSecretFile, "look-token\n", { mode: 0o600 })
 		const helper = createServer(async (req, res) => {
 			let raw = ""
 			for await (const chunk of req) raw += String(chunk)
-			calls.push([req.url, JSON.parse(raw)])
+			calls.push([req.url, JSON.parse(raw), req.headers.authorization])
 			writeFileSync(join(runDir, "looked"), stamp + "\n")
 			res.writeHead(200, { "content-type": "application/json" }).end('{"exitCode":0}')
 		})
@@ -191,16 +217,26 @@ describe.skipIf(!url)("api", () => {
 			const notifications: (string | undefined)[] = []
 			listener.on("notification", (message) => notifications.push(message.payload))
 			await ingestOnce(db, config.dispatchLog, config.registry, true)
-			const response = await fetch(`${base}/api/runs/look`, {
-				method: "POST", headers: { "content-type": "application/json" },
+			const lookAt = (origin?: string) => fetch(`${base}/api/runs/look`, {
+				method: "POST", headers: { "content-type": "application/json", ...(origin ? { origin } : {}) },
 				body: JSON.stringify({ runDirs: [runDir, join(home, "missing")] }),
 			})
+			expect((await lookAt()).status).toBe(403)
+			expect(calls).toEqual([])
+			const response = await lookAt("http://127.0.0.1:8796")
 			expect(response.status).toBe(200)
 			expect(await response.json()).toMatchObject({ looked: [{ lookedAt: stamp }], missing: [join(home, "missing")] })
-			expect(calls).toEqual([["/levers/runs.look", { project: "proj", run: name }]])
+			expect(calls).toEqual([["/levers/runs.look", { project: "proj", run: name }, "Bearer look-token"]])
 			expect((await db.query("SELECT looked_at FROM runs WHERE project = 'proj' AND name = $1", [name])).rows)
 				.toEqual([{ looked_at: at }])
 			await expect.poll(() => notifications).toContain("looked")
+
+			calls.length = 0
+			rmSync(config.helperSecretFile)
+			const missing = await lookAt("http://127.0.0.1:8796")
+			expect(missing.status).toBe(503)
+			expect(await missing.json()).toMatchObject({ exitCode: null, error: expect.stringContaining("secret is missing") })
+			expect(calls).toEqual([])
 		} finally {
 			await listener.query("UNLISTEN *")
 			listener.removeAllListeners("notification")
@@ -208,6 +244,7 @@ describe.skipIf(!url)("api", () => {
 			await Promise.all([new Promise<void>((resolve) => api.close(() => resolve())),
 				new Promise<void>((resolve) => helper.close(() => resolve()))])
 			rmSync(root, { recursive: true })
+			rmSync(config.helperSecretFile, { force: true })
 			rmSync(config.dispatchLog, { force: true })
 			writeFileSync(config.registry, JSON.stringify({ projects: [] }))
 		}
