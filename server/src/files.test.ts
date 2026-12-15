@@ -1,9 +1,22 @@
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { compareIssues, enrichIssues, hasRules, issueMetadata, parseChangelog, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readChangelog, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, readValidateFile, renderTemplate, resolveRunDir, runOutcome } from "./files.js"
 import { readPricing } from "./pricing.js"
+
+// readFileSync stays the real one; the spy only lets a test count which files a read opened.
+vi.mock("node:fs", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs")>()
+	return { ...actual, readFileSync: vi.fn(actual.readFileSync) }
+})
+
+// The paths readFileSync opened since the spy was last cleared, as base names.
+function readsSince(): string[] {
+	const calls = vi.mocked(readFileSync).mock.calls.map(([path]) => String(path).split("/").pop() ?? "")
+	vi.mocked(readFileSync).mockClear()
+	return calls
+}
 
 function project(): { name: string; path: string } {
 	const path = mkdtempSync(join(tmpdir(), "ana-files-"))
@@ -240,6 +253,53 @@ describe("readRun", () => {
 			outcome: "failed",
 			cause: "Main checkout changed during worker run: server/src/api.ts",
 		})
+	})
+
+	it("does not re-read an unchanged output.json, and reads it again once it changes (0165)", () => {
+		const p = project()
+		const name = "20261215-100000-reviewer"
+		const dir = runDir(p, name, {
+			"meta.json": JSON.stringify({ agent: "reviewer", engine: "codex", model: "gpt-5.5" }),
+			exit_code: "0\n",
+			"report.md": "# Done\n",
+			"output.json": JSON.stringify({ type: "turn.completed", usage: { input_tokens: 300, cached_input_tokens: 100, output_tokens: 45 } }) + "\n",
+		})
+		readsSince()
+		const first = readRun(p, name)
+		expect(readsSince()).toContain("output.json")
+		expect(first?.meta.usage).toMatchObject({ inputTokens: 300, cacheReadTokens: 100, outputTokens: 45 })
+		const second = readRun(p, name)
+		expect(readsSince()).not.toContain("output.json")
+		expect(second).toEqual(first)
+		// A caller that changes the record it got does not change what the next read returns.
+		second!.meta.usage!.outputTokens = 999
+		expect(readRun(p, name)?.meta.usage?.outputTokens).toBe(45)
+		readsSince()
+		appendFileSync(join(dir, "output.json"), JSON.stringify({ type: "turn.completed", usage: { input_tokens: 500, cached_input_tokens: 200, output_tokens: 70 } }) + "\n")
+		const third = readRun(p, name)
+		expect(readsSince()).toContain("output.json")
+		expect(third?.meta.usage).toMatchObject({ inputTokens: 500, cacheReadTokens: 200, outputTokens: 70, turns: 2 })
+	})
+
+	it("does not re-read an unchanged failed run's cause files, and reads them again once one changes (0165)", () => {
+		const p = project()
+		const name = "20261215-110000-worker"
+		const dir = runDir(p, name, {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "1\n",
+			"stderr.log": "first line\nengine crashed\n",
+		})
+		readsSince()
+		expect(readRun(p, name)?.cause).toBe("engine crashed")
+		expect(readsSince()).toContain("stderr.log")
+		expect(readRun(p, name)?.cause).toBe("engine crashed")
+		expect(readsSince()).not.toContain("stderr.log")
+		appendFileSync(join(dir, "stderr.log"), "retried and gave up\n")
+		expect(readRun(p, name)?.cause).toBe("retried and gave up")
+		expect(readsSince()).toContain("stderr.log")
+		// A report written later is a new cause file, so the cause follows it.
+		writeFileSync(join(dir, "report.md"), "The engine kept crashing.\n")
+		expect(readRun(p, name)?.cause).toBe("The engine kept crashing.")
 	})
 
 	it("mirrors the daemon's engine-specific cause paths", () => {
