@@ -1,0 +1,5 @@
+# ana agent-guard Cordis plugin. The autopilot writes this per-run patch at launch,
+# replacing __ADAPTER__ with the absolute path of ana's dsh adapter (index.js beside this file).
+- insert:
+    - id: agent-guard
+      name: '__ADAPTER__'

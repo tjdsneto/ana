@@ -66,9 +66,26 @@ def test_codex_session_hook(mod) -> None:
             fail(f"a missing hooks.json was not created with only the new group: {data}")
 
 
+def test_agy_guard_plugin(mod) -> None:
+    """The Antigravity plugin is staged with its hook pointing at the adapter's absolute path."""
+    with tempfile.TemporaryDirectory() as t:
+        dest = Path(t) / "agent-guard"
+        src = mod.ROOT / "plugins" / "agy"
+        adapter = src / "agent-guard-agy"
+        mod.render_agy_guard(src, dest, adapter)
+        hooks = json.loads((dest / "hooks.json").read_text())
+        command = hooks["agent-guard"]["PreToolUse"][0]["hooks"][0]["command"]
+        if "__GUARD__" in command or str(adapter) not in command:
+            fail(f"staged agy hooks do not point at the adapter: {command}")
+        if not (dest / "plugin.json").is_file() or not (dest / "agent-guard-agy").is_file():
+            fail("staged agy plugin is missing its files")
+    mod.ensure_agy_guard(True)
+
+
 def main() -> None:
     mod = load()
     test_codex_session_hook(mod)
+    test_agy_guard_plugin(mod)
     canon = CANON.read_text()
     stale = "stale skill\n"
     copies = (

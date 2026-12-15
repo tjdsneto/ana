@@ -82,6 +82,16 @@ AUTOPILOT_AGENT = re.compile(
     r"autopilot\S*\s+(?:--\S+\s+\S+\s+)*agent\b"
     r"|(?<![\w-])(?:[\w./~-]*/)?ana\s+(?:--[^\s=]+=\S+\s+|--\S+\s+\S+\s+)*agent\s+(?:set|caught-up)\b"
 )
+# The Antigravity agent-guard wiring lives in the harness's own config folder; a run may not edit it.
+GUARD_WIRING_MENTION = re.compile(
+    r"(?:^|[=\s'\"|;&<>()])(?:[^\s'\"|;&<>()]*/)?\.gemini/config/"
+    r"(?:plugins/agent-guard(?:/[^\s'\"|;&<>()]*)?|config\.json)",
+    re.IGNORECASE,
+)
+AGY_PLUGIN_TOGGLE = re.compile(
+    r"\bagy\b[^\n;|&]*\bplugin\s+(?:disable|uninstall)\b[^\n;|&]*\bagent-guard\b",
+    re.IGNORECASE,
+)
 
 
 def generated_subagent(full: str) -> bool:
@@ -381,6 +391,34 @@ def _protected(path: str, cwd: str, root: str) -> bool:
             or ana_skill_source(path, cwd))
 
 
+def _env_home(env: dict) -> str:
+    return env.get("HOME") or os.path.expanduser("~")
+
+
+def _expand_home(path: str, env: dict) -> str:
+    if path == "~":
+        return _env_home(env)
+    if path.startswith("~/"):
+        return os.path.join(_env_home(env), path[2:])
+    return path
+
+
+def guard_wiring_path(path: str, cwd: str, env: dict) -> bool:
+    """True when the path is the Antigravity agent-guard wiring in the harness config folder."""
+    home = _env_home(env)
+    full = os.path.realpath(os.path.join(cwd, _expand_home(path, env)))
+    plugin = os.path.realpath(os.path.join(home, ".gemini", "config", "plugins", "agent-guard"))
+    config = os.path.realpath(os.path.join(home, ".gemini", "config", "config.json"))
+    return full == config or full == plugin or full.startswith(plugin + os.sep)
+
+
+def bash_touches_guard_wiring(command: str, env: dict) -> bool:
+    """True when a shell command writes the Antigravity agent-guard wiring, or turns the plugin off."""
+    if GUARD_WIRING_MENTION.search(command) or AGY_PLUGIN_TOGGLE.search(command):
+        return not _read_only(command)
+    return False
+
+
 def decide(event: dict, env: dict) -> tuple[str, str] | None:
     """(decision, reason) for this tool call, or None to leave it to the normal permission rules."""
     tool = event.get("tool_name", "")
@@ -391,9 +429,10 @@ def decide(event: dict, env: dict) -> tuple[str, str] | None:
         path = data.get("file_path") or data.get("notebook_path") or ""
         if not path:
             return None
-        touches = _protected(path, cwd, root)
+        touches = _protected(path, cwd, root) or guard_wiring_path(path, cwd, env)
     elif tool == "Bash":
-        touches = bash_touches_protected(data.get("command", ""), cwd, root)
+        command = data.get("command", "")
+        touches = bash_touches_protected(command, cwd, root) or bash_touches_guard_wiring(command, env)
     else:
         return None
     if touches:
