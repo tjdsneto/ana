@@ -1130,7 +1130,8 @@ def test_review_and_ship_path() -> None:
         out = cli("verdict", "6", "pass", "--approve", who="reviewer")
         check(out.returncode == 0 and "waiting for shipper" in out.stdout, f"cli verdict: {out}")
         item("0007", reviewVerdict="pass", assignee="human")
-        out = cli("approve", "7", who="")
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "approve", "7", "--dir", str(root)],
+                             env={k: v for k, v in env.items() if k not in ("ANA_RUN_DIR", "ANA_AGENT")}, capture_output=True, text=True)
         check(out.returncode == 0 and "by human" in out.stdout and "waiting for shipper" in out.stdout, f"cli approve: {out}")
         check("approved (ready for shipper)" in (d / "0007-x.md").read_text(), "cli approve wrote no Log line")
         check("[0007](0007-x.md)" in (d / "index.md").read_text(), "cli approve did not update index.md")
@@ -1160,6 +1161,47 @@ def test_defer_after_offset() -> None:
         check(ana_items.dispatch_after_local(None) is None and ana_items.dispatch_after_local("  ") is None, "empty read as a time")
         utc = datetime(2027, 1, 9, 12, tzinfo=timezone.utc)
         check(ana_items.dispatch_after_local("2027-01-09T12:00:00Z") == utc.astimezone().replace(tzinfo=None), "Z not read as UTC")
+
+
+def test_approve_refused_in_run() -> None:
+    """Approval is Tiago's: `ana issue approve` refuses inside a run, while the reviewer's verdict pass --approve still works."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        d = root / ".ana" / "issues"
+        d.mkdir(parents=True)
+        (root / ".ana" / "settings.json").write_text(json.dumps({"shipMode": "ship"}))
+        body = "\n## Changelog\n\nAdds a clearer review handover.\n"
+        (d / "0001-x.md").write_text(ana_items.dump({"id": "0001", "title": "X", "state": "ready", "assignee": "human",
+                                                     "reviewVerdict": "pass"}, body))
+        (d / "0002-y.md").write_text(ana_items.dump({"id": "0002", "title": "Y", "state": "ready", "assignee": "reviewer"}, body))
+        base = {k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_AGENT", "ANA_DISPATCH_LOG")}
+        in_run = {**base, "ANA_RUN_DIR": str(root / ".ana" / "runs" / "20261215-0900-worker")}
+
+        def ana(env: dict, *words: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, str(BIN / "ana"), "issue", *words, "--dir", str(d)],
+                                  env=env, capture_output=True, text=True)
+
+        # Inside a run: refused before any write, and no option names a way around it.
+        before = (d / "0001-x.md").read_bytes()
+        out = ana(in_run, "approve", "1")
+        check(out.returncode != 0 and "Tiago's approval" in out.stderr and "autopilot run" in out.stderr,
+              f"approve inside a run not refused: {out}")
+        check((d / "0001-x.md").read_bytes() == before, "a refused approve changed the item file")
+        out = ana(in_run, "approve", "1", "--inbox", "ib-1")
+        check(out.returncode != 0 and (d / "0001-x.md").read_bytes() == before, f"approve took --inbox: {out}")
+
+        # An empty ANA_RUN_DIR counts as outside a run, as for ana issue start.
+        out = ana({**base, "ANA_RUN_DIR": ""}, "approve", "1")
+        check(out.returncode == 0, f"approve with an empty ANA_RUN_DIR refused: {out}")
+        meta = ana_items.read(d / "0001-x.md")
+        check((meta["approvedBy"], meta["assignee"], meta["state"]) == ("human", "shipper", "ready"), f"approve outside a run: {meta}")
+
+        # Inside a run, the reviewer's verdict pass --approve still approves in ship mode.
+        out = ana({**in_run, "ANA_AGENT": "reviewer"}, "verdict", "2", "pass", "--approve", "--as", "reviewer")
+        check(out.returncode == 0, f"verdict pass --approve inside a run: {out}")
+        meta = ana_items.read(d / "0002-y.md")
+        check((meta["reviewVerdict"], meta["approved"], meta["approvedBy"], meta["state"], meta["assignee"])
+              == ("pass", datetime.now().date().isoformat(), "agent", "ready", "shipper"), f"verdict approve in a run: {meta}")
 
 
 def test_defer() -> None:
@@ -2787,6 +2829,7 @@ def main() -> None:
     test_coordinate_and_mine()
     test_log()
     test_review_and_ship_path()
+    test_approve_refused_in_run()
     test_migrate_states()
     test_defer()
     test_defer_after_offset()

@@ -687,6 +687,10 @@ def cmd_backlog(args) -> int:
 
 
 def cmd_approve(args) -> int:
+    """Tiago approves a passed item. A run never can: it has no way to record his approval here."""
+    if os.environ.get("ANA_RUN_DIR"):
+        raise ana_items.ItemError("ana issue approve is Tiago's approval, for his own session or the web app; "
+                                  "an autopilot run cannot record it (a reviewer approves with ana issue verdict <id> pass --approve)")
     meta = ana_items.approve(issues_dir(args.dir), args.id)
     print(f"{meta['id']} approved {meta['approved']} by {meta['approvedBy']}; state {meta['state']}, waiting for {meta['assignee']}")
     return 0

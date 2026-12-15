@@ -4313,6 +4313,11 @@ def test_lever_helper() -> None:
                 return subprocess.run([sys.executable, str(helper.CLI), *args], cwd=root, capture_output=True,
                                       text=True, timeout=10)
 
+            # The helper is Tiago's lever, not a run: a suite run from inside an autopilot run
+            # must not carry ANA_RUN_DIR into it, or `ana issue approve` refuses (0159).
+            outside_run = patch.dict(os.environ)
+            outside_run.start()
+            os.environ.pop("ANA_RUN_DIR", None)
             try:
                 for action, meta in (
                     ("ready", {"state": "backlog"}),
@@ -4401,6 +4406,7 @@ def test_lever_helper() -> None:
                 status, actual = post("project.set", key="shipMode", value="true")
                 check(status == 400 and actual["exitCode"] is None, f"project helper accepted unrelated key: {actual}")
             finally:
+                outside_run.stop()
                 server.shutdown()
                 thread.join()
 
