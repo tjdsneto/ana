@@ -78,7 +78,10 @@ PROTECTED_TOP = {
     (".cursor", "agents"), (".cursor", "skills"),
     (".agents", "skills"),
 }
-AUTOPILOT_AGENT = re.compile(r"autopilot\S*\s+(?:--\S+\s+\S+\s+)*agent\b")
+AUTOPILOT_AGENT = re.compile(
+    r"autopilot\S*\s+(?:--\S+\s+\S+\s+)*agent\b"
+    r"|(?<![\w-])(?:[\w./~-]*/)?ana\s+(?:--[^\s=]+=\S+\s+|--\S+\s+\S+\s+)*agent\s+(?:set|caught-up)\b"
+)
 
 
 def generated_subagent(full: str) -> bool:
@@ -334,9 +337,12 @@ def runs_autopilot_agent(command: str) -> bool:
                 rest = rest[1:] if "=" in rest[0] else rest[2:]  # the CLI's global options take a value
             if rest[:1] != ["agent"]:
                 continue
-            # `autopilot agent` writes a definition. `ana agent` does too for install and rename;
-            # templates and add are the project's own commands and are not this rule.
-            if head == "autopilot" or rest[1:2] in (["install"], ["rename"]):
+            # `autopilot agent` writes a definition. `ana agent` does too for install, rename, set
+            # and caught-up: `set` rewrites agent.md, and `caught-up` rewrites template.json, so a
+            # run could use it to hide template drift from review. `add` creates a copy that is
+            # turned off, and turning it on needs `set`, which is refused, so `add` alone changes
+            # nothing the daemon runs. `templates`, `drift` and `export` only read.
+            if head == "autopilot" or rest[1:2] in (["install"], ["rename"], ["set"], ["caught-up"]):
                 return True
     return False
 
