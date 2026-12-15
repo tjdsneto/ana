@@ -284,8 +284,11 @@ def test_reviewer_runs_manual_checks() -> None:
 	check("## Exercising an agent without installing it" in readme, "templates README has no section on exercising an agent")
 	section = readme.split("## Exercising an agent without installing it", 1)[-1].split("\n## ", 1)[0]
 	for needle in ("`.ana/agents/`", "`.ana/issues/`", "the inbox", "`autopilot/state/`", "scratch git repo", "post nothing to the inbox",
-				   "`ana agent try`", "separate ana item", "reviewer grades"):
+				   "`ana agent try`", "reviewer re-runs a trial itself", "reviewer grades"):
 		check(needle in section, f"templates README stand-in run section lost {needle!r}")
+	check("A later `ana agent try` command" not in section, "templates README still says `ana agent try` does not exist yet")
+	check("Where your tools allow `ana agent try`, re-run a new agent's trial with it" in step,
+		  "reviewer step 9 does not say to re-run a trial with `ana agent try` where its tools allow (ana 0152)")
 
 
 def test_coordinator_template() -> None:
