@@ -169,6 +169,28 @@ def test_bash(root: Path) -> None:
     for command in reads:
         check(decision(root, "Bash", {"command": command}, agent) is None, f"harmless Bash refused: {command}")
         check(decision(root, "Bash", {"command": command}, mode="bypassPermissions") is None, f"harmless Bash refused in bypass: {command}")
+    # date and git check-ignore are read-only, so lines that name a protected path pass with them.
+    (root / ".ana" / "settings.json").write_text("{}\n")
+    (root / ".ana" / "agents" / "peer" / "cursor.json").write_text("{}\n")
+    lines = [
+        'cat .ana/agents/peer/cursor.json; echo; date +%Y-%m-%d; ls .ana/agents/peer/; '
+        'grep -o \'"finders"[^}]*}\' .ana/settings.json',
+        f"cd {root}; git check-ignore -v .claude/rules/ana.md .claude/agents/worker.md "
+        ".claude/skills/worker/SKILL.md; git ls-files .claude | head",
+        "date +%Y-%m-%d; cat .ana/agents/peer/cursor.json 2>/dev/null | head -c 3000; echo; "
+        "ls .ana/agents/peer/; cat .ana/settings.json",
+    ]
+    for command in lines:
+        check(decision(root, "Bash", {"command": command}, agent) is None, f"read-only line refused: {command}")
+        for word in ("date +%Y-%m-%d", "git check-ignore"):
+            if word in command:
+                written = command.replace(word, "touch")
+                check(decision(root, "Bash", {"command": written}, agent) == "deny",
+                      f"line with touch not denied: {written}")
+    for command in ("date > .ana/agents/peer/agent.md",
+                    "git check-ignore -v x; rm -r .ana/agents/peer"):
+        check(decision(root, "Bash", {"command": command}, agent) == "deny",
+              f"write beside date/check-ignore not denied: {command}")
 
 
 def test_subagents(root: Path) -> None:
