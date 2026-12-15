@@ -150,7 +150,7 @@ Read the open issues (`ana issues`, or `issues/index.md`) when choosing work, or
 
 ### Personal-project routing policy
 
-For **tjdsneto-setup, ana, agent-tools, goflow, tray, obra-manager and cockpit**, Tiago's required order for every existing agent is **Cursor Auto → DeepSeek → Codex → Claude Code Opus**, i.e. `engine: cursor, model: auto` with `fallbacks: deepseek/deepseek-v4-pro, codex/gpt-6.2-sol, claude/claude-opus-5-5`. Include disabled agents when updating routing, but preserve their `enabled` value. This policy belongs to each agent in each named project, not to a central Agent Tools configuration; do not extend it to company projects or change interactive-session models.
+For **tjdsneto-setup, ana, agent-tools, goflow, tray, obra-manager and cockpit**, Tiago's required order for every existing agent is **Cursor Auto → DeepSeek Flash → Codex → Antigravity → Claude Code Opus**, i.e. `engine: cursor, model: auto` with `fallbacks: deepseek/deepseek-flash, codex/gpt-6.2-sol, agy/gemini-4-hydrogen-high, claude/claude-opus-5-5`. DeepSeek is Flash, not Pro, since 2026-12-15 (Tiago's choice, for cost). Include disabled agents when updating routing, but preserve their `enabled` value. This policy belongs to each agent in each named project, not to a central Agent Tools configuration; do not extend it to company projects or change interactive-session models.
 
 ### Changing a chain
 
