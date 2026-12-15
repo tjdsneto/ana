@@ -1,8 +1,11 @@
 """Host-side HTTP adapter for a fixed set of ana CLI commands."""
 from __future__ import annotations
 
+import hmac
 import json
+import os
 import re
+import secrets
 import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -17,6 +20,10 @@ DEFAULT_PORT = 8802
 LOCAL_PEERS = {BIND, "::1"}
 HOSTS = LOCAL_PEERS | {"localhost", "host.docker.internal"}
 MAX_BODY = 8192
+# Every lever request carries this per-install token as `Authorization: Bearer <token>`. It lives only in
+# this 0600 file, never in an environment variable, so a run (which inherits the daemon's environment
+# and .env) cannot pick it up by accident. The Compose server reads the file through its projects mount.
+SECRET_FILE = Path(__file__).resolve().parent / "state" / "helper-secret"
 
 # The fields are also the positional CLI arguments, in their command's order.
 ACTIONS = {
@@ -31,6 +38,26 @@ ACTIONS = {
 
 class Refused(ValueError):
     pass
+
+
+class Unauthorized(Refused):
+    pass
+
+
+def load_secret(path: Path) -> str:
+    """The helper's token, written 0600 with a fresh random value when the file is missing."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(secrets.token_hex(32) + "\n")
+    token = path.read_text().strip()
+    if not token:
+        raise OSError(f"{path} is empty: delete it and restart the helper to create a new secret")
+    return token
 
 
 def command(action: str, body: dict, registry: Path, event: dict) -> tuple[list[str], Path]:
@@ -89,6 +116,11 @@ class LeverHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         if not 0 < length <= MAX_BODY:
             raise Refused("invalid body length")
+        scheme, _, token = self.headers.get("Authorization", "").partition(" ")
+        if scheme != "Bearer" or not token:
+            raise Unauthorized("missing helper secret (Authorization: Bearer)")
+        if not hmac.compare_digest(token.strip().encode("utf-8", "surrogateescape"), self.server.secret.encode()):
+            raise Unauthorized("wrong helper secret")
         payload = json.loads(self.rfile.read(length))
         if not isinstance(payload, dict):
             raise Refused("expected a JSON object")
@@ -114,6 +146,9 @@ class LeverHandler(BaseHTTPRequestHandler):
                 if result.returncode:
                     status = 422
                 response = {"stdout": result.stdout, "stderr": result.stderr, "exitCode": result.returncode}
+        except Unauthorized as error:
+            status = 401
+            response = {"error": str(error), "exitCode": None}
         except (ValueError, TimeoutError) as error:
             status = 400
             response = {"error": str(error), "exitCode": None}
@@ -137,7 +172,8 @@ class LeverHandler(BaseHTTPRequestHandler):
 
 
 class LeverServer(HTTPServer):
-    def __init__(self, port: int, registry: Path, config: dict):
+    def __init__(self, port: int, registry: Path, config: dict, secret_file: Path = SECRET_FILE):
+        self.secret = load_secret(secret_file)
         self.registry = registry.resolve()
         self.config = {**config, "dispatchLog": config.get("dispatchLog") or "state/dispatch.jsonl"}
         super().__init__((BIND, port), LeverHandler)
