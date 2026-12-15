@@ -637,11 +637,11 @@ print(json.dumps({{"entry": "ib-limit"}}))
         (issues / "0001-paused.md").write_text(ana_items.dump(
             {"id": "0001", "title": "Paused", "state": "ready", "assignee": "human",
              "handedBy": "worker", "inbox": "ib-9", "handoffs": "3"},
-            "\n# 0001 — Paused\n",
+            "\n# 0001 — Paused\n\n## Changelog\n\nResets the hand-over count when an interactive session starts.\n",
         ))
         (issues / "0002-below.md").write_text(ana_items.dump(
             {"id": "0002", "title": "Below", "state": "ready", "assignee": "worker", "handoffs": "1"},
-            "\n# 0002 — Below\n",
+            "\n# 0002 — Below\n\n## Changelog\n\nResets the hand-over count when an interactive session starts.\n",
         ))
         (issues / "0003-fresh.md").write_text(ana_items.dump(
             {"id": "0003", "title": "Fresh", "state": "backlog"},
