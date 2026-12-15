@@ -1784,7 +1784,7 @@ def _validate_boundaries(root: Path, problems: list) -> None:
         problems.append({"area": "boundaries", "ref": ".ana/boundaries.md", "message": "missing"})
     elif not ana_rules.current(root):
         problems.append({"area": "boundaries", "ref": ana_rules.RULES,
-                         "message": "rules file is missing or out of date with .ana/boundaries.md"})
+                         "message": "rules file is missing or out of date with .ana/boundaries.md or .ana/compass.md"})
 
 
 def _validate_errors(root: Path, problems: list) -> None:
