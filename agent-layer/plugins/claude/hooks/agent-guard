@@ -48,9 +48,9 @@ READ_ONLY = {
     "cat", "head", "tail", "less", "more", "ls", "grep", "rg", "egrep", "fgrep", "wc", "diff", "cmp",
     "stat", "file", "readlink", "realpath", "basename", "dirname", "test", "[", "true", "md5", "shasum",
     "sha256sum", "jq", "yq", "sort", "uniq", "cut", "tr", "column", "tree", "du", "echo", "printf", "pwd",
-    "cd", "pushd", "popd", "sed",
+    "cd", "pushd", "popd", "sed", "date",
 }
-READ_ONLY_GIT = {"log", "show", "diff", "status", "blame", "ls-files", "grep", "rev-parse", "cat-file"}
+READ_ONLY_GIT = {"log", "show", "diff", "status", "blame", "ls-files", "grep", "rev-parse", "cat-file", "check-ignore"}
 FIND_WRITES = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"}
 # The shell's operators, longest first so `>>` is not read as two `>`.
 OPERATORS = sorted({";;", "&&", "||", "|&", ">>", "&>>", "&>", ">&", ">|", "<<<", "<<", "<&", "<>",
