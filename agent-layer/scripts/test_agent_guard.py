@@ -345,6 +345,7 @@ def test_agy_adapter(root: Path) -> None:
         ("replace_file_content", {"TargetFile": ".ana/agents/worker/agent.md", "ReplacementContent": "b"}),
         ("multi_replace_file_content", {"TargetFile": ".ana/agents/worker/agent.md", "ReplacementChunks": []}),
         ("notebook_edit", {"FilePath": ".ana/agents/worker/agent.md"}),
+        ("notebook_edit", {"NotebookPath": ".ana/agents/worker/agent.md"}),
         ("edit_file", {"Path": ".claude/skills/x/SKILL.md", "Target": "a", "Replacement": "b"}),
         ("edit_file", {"Path": "agent-layer/skills/x/SKILL.md", "Target": "a", "Replacement": "b"}),
     ]

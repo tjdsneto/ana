@@ -27,6 +27,7 @@ EDIT_TOOLS = {
 PATH_KEYS = (
     "Path", "path", "file_path", "FilePath", "filepath", "TargetFile", "target_file",
     "AbsolutePath", "absolute_path", "absolutepath", "File", "file", "Filename", "filename",
+    "NotebookPath", "notebook_path",
 )
 
 
@@ -45,7 +46,7 @@ def _path_of(args: dict):
         if isinstance(value, str) and value:
             return value
     for key, value in args.items():
-        if key.lower() in {"path", "file_path", "filepath", "targetfile", "target_file", "absolute_path", "absolutepath", "filename"} and isinstance(value, str) and value:
+        if key.lower() in {"path", "file_path", "filepath", "targetfile", "target_file", "absolute_path", "absolutepath", "filename", "notebookpath", "notebook_path"} and isinstance(value, str) and value:
             return value
     return ""
 
