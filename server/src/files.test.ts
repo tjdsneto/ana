@@ -26,6 +26,21 @@ describe("parseFrontmatter", () => {
 		expect(body).toBe("\nbody\n")
 	})
 
+	it("reads backslashes the way ana_items.parse does", () => {
+		// Each title line is what ana_items.dump writes for the value beside it.
+		const cases: [string, string][] = [
+			[String.raw`title: "C:\\Users\\x"`, String.raw`C:\Users\x`],
+			[String.raw`title: "regex: \\d+"`, String.raw`regex: \d+`],
+			[String.raw`title: "say \"hi\" \\ there"`, String.raw`say "hi" \ there`],
+			[String.raw`title: "ends with a backslash: \\"`, "ends with a backslash: \\"],
+			[String.raw`title: "both: \\\\ and \\\""`, String.raw`both: \\ and \"`],
+		]
+		for (const [line, value] of cases) {
+			const { meta } = parseFrontmatter(`---\nid: "0001"\n${line}\nstate: backlog\n---\n\nbody\n`)
+			expect(meta.title).toBe(value)
+		}
+	})
+
 	it("passes text without frontmatter through", () => {
 		expect(parseFrontmatter("plain\n")).toEqual({ meta: {}, body: "plain\n" })
 	})

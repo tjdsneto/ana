@@ -40,7 +40,8 @@ class ItemError(Exception):
 def _unquote(value: str) -> str:
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
         inner = value[1:-1]
-        return inner.replace('\\"', '"') if value[0] == '"' else inner.replace("''", "'")
+        # One pass undoes both escapes `_quote` writes (`\\` and `\"`); server/src/files.ts unquotes the same way.
+        return re.sub(r'\\(["\\])', r"\1", inner) if value[0] == '"' else inner.replace("''", "'")
     return value
 
 
