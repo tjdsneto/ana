@@ -255,8 +255,8 @@ A run the daemon started already has `ANA_AGENT` and `ANA_RUN_DIR`. `take`, `han
 | `ana issue working <id>` | Records the id on this run and leaves the item as it is. A review or a ship calls it once the item is chosen. |
 | `ana issue log <id> "<what happened>"` | Appends `- YYYY-MM-DD HH:MM — <who> — <what happened>` at the end of the item's `## Log`, creating the section when missing. `--as <who>` names the actor; inside an autopilot run it defaults to `$ANA_AGENT`. Refuses an unknown item. |
 | `ana issue hand-over <id> --to <agent\|back\|human>` | Hands the item on. `back` returns it to `handedBy`. `--to human` needs `--inbox <entry>`, the question that asks Tiago. |
-| `ana issue review <id>` | Hands an item the caller holds to the reviewer. It first checks the item's `## Changelog` entry, and leaves the item as it was when the entry is missing or empty, runs past two sentences, or names a path, a commit id or a test command. |
-| `ana issue changelog-check <id>` | Runs the same Changelog check on its own: prints each finding and exits 1 when the entry breaks a rule, and exits 0 with no output when it passes. Run it before `ana issue review`. |
+| `ana issue review <id>` | Hands an item the caller holds to the reviewer. It first checks the item's `## Changelog` entry and leaves the item as it was when the entry is missing or empty, names a commit id or a test command, has a path in backticks or a folder path ending in a file name, or runs to three or more sentences. Other words that look like a file name or a folder are printed as warnings, and the hand-over goes ahead. |
+| `ana issue changelog-check <id>` | Runs the same Changelog check on its own: prints every refusal and warning, exits 1 when there is a refusal, exits 0 with only warnings, and prints nothing and exits 0 when the entry is clean. Run it before `ana issue review`. |
 
 ### Runs
 
