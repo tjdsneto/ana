@@ -28,6 +28,7 @@
     }
   ],
   "defaultIntensity": "high",
+  "handoffLimit": 6,
   "engines": {
     "claude": [
       "claude",
