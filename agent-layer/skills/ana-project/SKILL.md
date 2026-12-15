@@ -283,5 +283,5 @@ Inside a run whose agent has `devEnv`, `ana claim <dir> --task "<what>"` claims 
 | `agent-layer/scripts/update-ana-projects` | preview protocol updates on registered projects; `--apply` performs the additions |
 | `agent-layer/scripts/inject-mistakes` | print the top mistakes at session start |
 | `agent-layer/scripts/extract-learnings` | Stop hook. Project entries go to `.ana/`. Cross-project entries stay in `~/.claude/`. |
-| `agent-layer/scripts/session-rules` | SessionStart hook for Codex (and Cursor, once its probe settles it): prints the registered project's rules and compass; prints nothing in an autopilot run, outside a project, or on an error |
+| `agent-layer/scripts/session-rules` | SessionStart hook for Codex (and Cursor, once its probe settles it): prints the registered project's rules and compass; prints the engine's empty output (nothing for Codex, `{}` for Cursor) in an autopilot run, outside a project, or on an error |
 | `agent-layer/plugins/` | Claude, Codex, and Cursor plugins. `install` enables them. Each Stop hook runs `extract-learnings` |

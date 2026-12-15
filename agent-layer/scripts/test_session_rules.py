@@ -137,6 +137,19 @@ def test_bad_input(s: dict[str, Path]) -> None:
     check(run("gemini", payload, s["registry"]) == (0, ""), "an unknown engine")
 
 
+def test_unreadable_compass(s: dict[str, Path]) -> None:
+    """A compass the hook cannot read drops only the Compass section; the rest of the rules still arrive."""
+    compass = s["n"] / ".ana" / "compass.md"
+    compass.chmod(0)
+    try:
+        code, out = run("codex", {"cwd": str(s["n"])}, s["registry"])
+    finally:
+        compass.chmod(0o644)
+    text = context("codex", out)
+    check(code == 0 and "# ana project" in text and "ZN-OUTER" not in text and "## Compass" not in text,
+          f"an unreadable compass: {text[:200]}")
+
+
 def main() -> None:
     global PYTHON
     for PYTHON in PYTHONS:
@@ -150,6 +163,7 @@ def main() -> None:
             test_symlinked_start(s)
             test_run_skips(s)
             test_bad_input(s)
+            test_unreadable_compass(s)
     print(f"ok: session-rules ({', '.join(PYTHONS)})")
 
 
