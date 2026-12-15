@@ -434,12 +434,37 @@ def test_finder_template() -> None:
 			check(phrase in lens[1], f"conformance lens lacks {phrase!r}")
 
 
+def test_finder_security_lens() -> None:
+	text = (TEMPLATES / "finder" / "agent.md").read_text()
+	section = re.search(r"^## Lens\n(.*?)(?=^#{1,2} |\Z)", text, re.MULTILINE | re.DOTALL)
+	lens = section and re.search(r"^### security\n(.*?)(?=^### |\Z)", section[1], re.MULTILINE | re.DOTALL)
+	check(lens is not None, "finder must have a security subsection under Lens")
+	if not lens:
+		return
+	security = lens[1]
+	for phrase in (
+		"`security` tag", "recently shipped", "This project", "cursor", "input", "sink",
+		"`path:line` for each hop", "value it carries", "validation or escaping",
+		"E-1 as a `manual` check", "remediation note", "Expected", "only in the item and the inbox digest",
+		"defensive property as R-1", "E-2 as a `test` check", "benign fixture", "`command` check",
+		"`severity: low`", "Open questions",
+	):
+		check(phrase in security, f"security lens lacks {phrase!r}")
+	check(
+		"For this lens, never write or run a reproduction, feed input to a sink, "
+		"or run a check against a remote host." in security,
+		"security lens must prohibit reproductions, feeding input to a sink, and remote checks",
+	)
+	check("scratch copy" not in security, "security lens calls for a scratch copy")
+
+
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
 	test_shipper_baselines_before_merge_and_does_not_false_revert()
 	test_shipper_checks_eval_before_finishing_the_ship()
 	test_templates_omit_allowed_tools()
 	test_finder_template()
+	test_finder_security_lens()
 	test_worker_finishes_a_shipper_conflict_back_in_review()
 	test_temporary_blocker_rule_shared()
 	test_project_manager_error_backstop()
