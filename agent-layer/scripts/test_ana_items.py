@@ -262,6 +262,28 @@ def test_round_trip() -> None:
     check('id: "0007"' in text, "digit-only id not quoted")
 
 
+BACKSLASH_VALUES = [
+    "C:\\Users\\x",
+    "regex: \\d+",
+    'say "hi" \\ there',
+    "ends with a backslash: \\",
+    'both: \\\\ and \\"',
+]
+
+
+def test_backslash_round_trip() -> None:
+    for value in BACKSLASH_VALUES:
+        check(ana_items._unquote(ana_items._quote(value)) == value, f"_unquote(_quote(v)) changed {value!r}")
+        text = ana_items.dump({"id": "0001", "title": value, "state": "backlog"}, "\nbody\n")
+        for _ in range(4):
+            back, body = ana_items.parse(text)
+            text = ana_items.dump(back, body)
+        got = ana_items.parse(text)[0]["title"]
+        check(got == value, f"four rewrites changed {value!r} to {got!r}")
+    # An old file whose value already holds doubled backslashes is read once, not repaired.
+    check(ana_items.parse('---\ntitle: "a\\\\\\\\b: c"\n---\n')[0]["title"] == "a\\\\b: c", "an old doubled value was not read as written")
+
+
 def test_tag_list() -> None:
     check(ana_items.tag_list(None) == [], "a missing key was not empty")
     check(ana_items.tag_list("") == [], "an empty value was not empty")
@@ -2813,6 +2835,7 @@ def main() -> None:
     test_rewrite_approval_text_boundaries()
     test_migrate_ship_mode_rule_files_opt_in()
     test_round_trip()
+    test_backslash_round_trip()
     test_tag_list()
     test_tags_column()
     test_invalid()

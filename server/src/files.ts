@@ -92,10 +92,11 @@ export function readValidateFile(path: string): ValidateEntry[] | null {
 	return entries
 }
 
+// One pass undoes the two escapes ana_items._quote writes (`\\` and `\"`), the same as ana_items._unquote.
 const unquote = (v: string): string => {
 	if (v.length >= 2 && v[0] === v.at(-1) && (v[0] === '"' || v[0] === "'")) {
 		const inner = v.slice(1, -1)
-		return v[0] === '"' ? inner.replace(/\\"/g, '"').replace(/\\\\/g, "\\") : inner.replace(/''/g, "'")
+		return v[0] === '"' ? inner.replace(/\\(["\\])/g, "$1") : inner.replace(/''/g, "'")
 	}
 	return v
 }
