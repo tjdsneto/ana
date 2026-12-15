@@ -372,6 +372,7 @@ def _mine_rows(args, session: str) -> list[dict]:
     folder = issues_dir(args.dir)
     running, finished = _project_runs(folder.parent.parent, args.state or DEFAULT_STATE)
     usual = ana_progress.usual_by_agent(finished)
+    longest = ana_progress.longest_by_agent(finished)
     ship_mode = ana_items.project_ship_mode(folder)
     now = datetime.now()
     rows = []
@@ -383,7 +384,8 @@ def _mine_rows(args, session: str) -> list[dict]:
         rows.append({"id": meta.get("id"), "title": meta.get("title"), "state": meta.get("state"),
                      "assignee": meta.get("assignee"), "reviewVerdict": meta.get("reviewVerdict"),
                      "inbox": meta.get("inbox"), "lastLog": last_log,
-                     "progress": ana_progress.progress(meta, last_log, running, finished, usual, ship_mode, now)})
+                     "progress": ana_progress.progress(meta, last_log, running, finished, usual, ship_mode, now,
+                                                         longest=longest)})
     return rows
 
 

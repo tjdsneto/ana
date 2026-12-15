@@ -24,8 +24,12 @@ NOT_AN_AGENT = (*WAITS_ON_TIAGO, SESSION, BACKLOG, SPLIT)
 
 USUAL_RUNS = 10  # the usual time is the median of an agent's newest finished runs, this many at most
 USUAL_FROM = 3  # fewer finished runs than this and the usual time is unknown
-OVERRUN_FACTOR = 2  # a run is stuck past this many times its agent's usual time ...
-OVERRUN_MARGIN = 10  # ... and at least this many minutes past it
+# A run is stuck once it runs this many minutes longer than its agent's longest recent finished run, and
+# never later than OVERRUN_CAP minutes. Measured on 2026-12-15 over ~1,400 finished runs in three projects:
+# 0-7% of normal runs would have been flagged, and a hung run is flagged within about an hour at most.
+# Twice the median flagged 11-12% of normal worker runs, whose times vary widely.
+OVERRUN_MARGIN = 10
+OVERRUN_CAP = 60
 
 LOG_TIME_RE = re.compile(r"^- (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) ")
 
@@ -104,8 +108,14 @@ def run_duration(run: dict) -> float | None:
     return max((ended - began).total_seconds() / 60, 0.0)
 
 
-def usual_by_agent(finished: list[dict]) -> dict[str, int | None]:
-    """Each agent's usual minutes from its finished runs (newest first, outcome `finished` only)."""
+def longest_minutes(durations: list[float]) -> int | None:
+    """The longest of the newest finished runs (newest first), or None with too few of them."""
+    newest = durations[:USUAL_RUNS]
+    return round(max(newest)) if len(newest) >= USUAL_FROM else None
+
+
+def durations_by_agent(finished: list[dict]) -> dict[str, list[float]]:
+    """Each agent's finished-run minutes, newest first (outcome `finished` only)."""
     durations: dict[str, list[float]] = {}
     for run in finished:
         if run.get("outcome") != "finished":
@@ -113,7 +123,22 @@ def usual_by_agent(finished: list[dict]) -> dict[str, int | None]:
         minutes = run_duration(run)
         if minutes is not None:
             durations.setdefault(run.get("agent") or "", []).append(minutes)
-    return {agent: usual_minutes(values) for agent, values in durations.items()}
+    return durations
+
+
+def usual_by_agent(finished: list[dict]) -> dict[str, int | None]:
+    """Each agent's usual minutes: the median of its newest finished runs."""
+    return {agent: usual_minutes(values) for agent, values in durations_by_agent(finished).items()}
+
+
+def longest_by_agent(finished: list[dict]) -> dict[str, int | None]:
+    """Each agent's longest newest finished run, in minutes."""
+    return {agent: longest_minutes(values) for agent, values in durations_by_agent(finished).items()}
+
+
+def stuck_after(longest: int | None) -> int:
+    """The minutes after which a run is stuck: its agent's longest recent run plus the margin, capped."""
+    return OVERRUN_CAP if longest is None else min(longest + OVERRUN_MARGIN, OVERRUN_CAP)
 
 
 def on_item(run: dict, item_id: str, agent: str | None = None) -> bool:
@@ -135,11 +160,12 @@ def last_log_time(last_log: str) -> datetime | None:
 
 
 def progress(meta: dict, last_log: str, running: list[dict], finished: list[dict], usual: dict[str, int | None],
-             project_ship_mode: str | None, now: datetime) -> dict:
+             project_ship_mode: str | None, now: datetime, longest: dict[str, int | None] | None = None) -> dict:
     """Where the item stands: its step, the run on it, what is left, and whether it looks stuck.
 
     `running` and `finished` are this project's runs (`finished` newest first), each with `agent`, `name`,
-    `started`, `ended`, `outcome`, `items` and `taken`."""
+    `started`, `ended`, `outcome`, `items` and `taken`. `usual` and `longest` are each agent's median and
+    longest recent finished run, in minutes; an agent missing from `longest` is held to the cap alone."""
     item_id = str(meta.get("id") or "")
     step = step_of(meta)
     agent = None if step in NOT_AN_AGENT else step
@@ -149,7 +175,9 @@ def progress(meta: dict, last_log: str, running: list[dict], finished: list[dict
     if run is not None:
         run_agent = run.get("agent") or ""
         run_info = {"name": run.get("name"), "agent": run_agent, "started": run.get("started"),
-                    "minutes": minutes_between(run.get("started"), now), "usualMinutes": usual.get(run_agent)}
+                    "minutes": minutes_between(run.get("started"), now), "usualMinutes": usual.get(run_agent),
+                    "longestMinutes": (longest or {}).get(run_agent),
+                    "stuckAfterMinutes": stuck_after((longest or {}).get(run_agent))}
     deferred = ana_items.dispatch_after_local(meta.get("dispatchAfter"))
     deferred_until = deferred.isoformat(timespec="minutes") if deferred is not None and deferred > now else None
     idle = None
@@ -181,9 +209,12 @@ def progress(meta: dict, last_log: str, running: list[dict], finished: list[dict
 
     stuck = None
     if run_info is not None:
-        took, typical = run_info["minutes"], run_info["usualMinutes"]
-        if took is not None and typical is not None and took > OVERRUN_FACTOR * typical and took >= typical + OVERRUN_MARGIN:
-            stuck = f"{run_info['agent']} running {took}m, usually {typical}m"
+        took, limit, longest_run = run_info["minutes"], run_info["stuckAfterMinutes"], run_info["longestMinutes"]
+        if took is not None and took > limit:
+            if limit < OVERRUN_CAP and longest_run is not None:
+                stuck = f"{run_info['agent']} running {took}m; its longest recent run took {longest_run}m"
+            else:
+                stuck = f"{run_info['agent']} running {took}m, past the {OVERRUN_CAP}m limit"
     elif agent is not None and deferred_until is None:
         last = next((r for r in finished if r.get("agent") == agent and on_item(r, item_id, agent)), None)
         if last is not None and last.get("outcome") in ("failed", "lost"):

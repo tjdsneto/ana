@@ -863,10 +863,11 @@ def test_mine_progress() -> None:
         runs = root / ".ana" / "runs"
         now = datetime.now().replace(microsecond=0)
         day = now - timedelta(days=1)
-        # Usual times: worker 6, 8, 10 -> 8; reviewer 4; shipper 5, 6, 7 -> 6; fixer has only 2 runs -> unknown.
+        # Usual (median) and longest: worker 8 and 10; reviewer 4 and 4; shipper 6 and 7; builder 100 and 100;
+        # fixer has only 2 runs, so neither is known.
         for i, (agent, minutes) in enumerate([("worker", 6), ("worker", 8), ("worker", 10), ("reviewer", 4), ("reviewer", 4),
                                               ("reviewer", 4), ("shipper", 5), ("shipper", 6), ("shipper", 7),
-                                              ("fixer", 10), ("fixer", 10)]):
+                                              ("fixer", 10), ("fixer", 10), ("builder", 100), ("builder", 100), ("builder", 100)]):
             _run_folder(runs, agent, day + timedelta(minutes=20 * i), minutes, ["0100"], "0")
         _run_folder(runs, "shipper", now - timedelta(hours=2), 1, ["0006"], "1")  # failed: not a usual time
         _run_folder(runs, "worker", now - timedelta(hours=3), 1, ["0009"], "1")
@@ -874,7 +875,7 @@ def test_mine_progress() -> None:
         broken.mkdir()
         (broken / "meta.json").write_text("{not json")
         running = []
-        for agent, item, ago in (("worker", "0002", 5), ("reviewer", "0003", 40), ("fixer", "0007", 60)):
+        for agent, item, ago in (("worker", "0002", 5), ("reviewer", "0003", 40), ("fixer", "0007", 60), ("builder", "0010", 61)):
             started = now - timedelta(minutes=ago)
             run_dir = _run_folder(runs, agent, started, None, [item], None)
             running.append({"project": "p", "agent": agent, "runDir": str(run_dir), "started": started.isoformat(timespec="seconds"),
@@ -895,6 +896,7 @@ def test_mine_progress() -> None:
             ({"id": "0007", "state": "ready", "assignee": "fixer"}, log),
             ({"id": "0008", "state": "backlog"}, "\n"),
             ({"id": "0009", "state": "ready", "assignee": "worker", "dispatchAfter": later}, log),
+            ({"id": "0010", "state": "ready", "assignee": "builder"}, log),
         ):
             meta.update(title=f"Item {meta['id']}", coordinatedBy="s1")
             (d / f"{meta['id']}-x.md").write_text(ana_items.dump(meta, body))
@@ -909,10 +911,11 @@ def test_mine_progress() -> None:
               and not p1["waitsOnYou"] and p1["stuck"] is None, f"ready for the worker: {p1}")
         p2 = got["0002"]
         check(p2["run"] and p2["run"]["agent"] == "worker" and p2["run"]["minutes"] == 5 and p2["run"]["usualMinutes"] == 8
+              and p2["run"]["longestMinutes"] == 10 and p2["run"]["stuckAfterMinutes"] == 20
               and p2["idleMinutes"] is None and p2["minutesLeft"] == 3 + 4 + 6 and p2["stuck"] is None, f"worker running: {p2}")
         p3 = got["0003"]
-        check(p3["step"] == "reviewer" and p3["stepsLeft"] == ["approval", "shipper"]
-              and p3["stuck"] == "reviewer running 40m, usually 4m", f"overrunning review: {p3}")
+        check(p3["step"] == "reviewer" and p3["stepsLeft"] == ["approval", "shipper"] and p3["run"]["stuckAfterMinutes"] == 14
+              and p3["stuck"] == "reviewer running 40m; its longest recent run took 4m", f"overrunning review: {p3}")
         p4 = got["0004"]
         check(p4["step"] == "approval" and p4["waitsOnYou"] and p4["stepsLeft"] == ["shipper"] and p4["minutesLeft"] == 6,
               f"waits for approval: {p4}")
@@ -923,20 +926,26 @@ def test_mine_progress() -> None:
         check(p6["step"] == "shipper" and p6["stepsLeft"] == [] and p6["stuck"] and "failed" in p6["stuck"],
               f"failed last shipper run: {p6}")
         p7 = got["0007"]
+        # With no history only the 60-minute cap holds, and a run at exactly 60 minutes is not past it.
         check(p7["step"] == "fixer" and p7["run"]["minutes"] == 60 and p7["run"]["usualMinutes"] is None
-              and p7["stuck"] is None and p7["minutesLeft"] is None, f"an agent with no usual time: {p7}")
+              and p7["run"]["stuckAfterMinutes"] == 60 and p7["stuck"] is None and p7["minutesLeft"] is None,
+              f"an agent with no usual time: {p7}")
+        # An agent whose recent runs were long is still stuck past the cap.
+        p10 = got["0010"]
+        check(p10["run"]["longestMinutes"] == 100 and p10["run"]["stuckAfterMinutes"] == 60
+              and p10["stuck"] == "builder running 61m, past the 60m limit", f"the cap: {p10}")
         p8 = got["0008"]
         check(p8["step"] == "backlog" and p8["idleMinutes"] is None and p8["stepsLeft"] == ["worker", "reviewer", "approval", "shipper"],
               f"backlog: {p8}")
         p9 = got["0009"]
         check(p9["deferredUntil"] == later[:16] and p9["stuck"] is None, f"a deferred item is not stuck: {p9}")
         out = subprocess.run(ana, env=env, capture_output=True, text=True)
-        check(out.returncode == 0 and "STUCK: reviewer running 40m, usually 4m" in out.stdout
+        check(out.returncode == 0 and "STUCK: reviewer running 40m; its longest recent run took 4m" in out.stdout
               and "waits on you: approval" in out.stdout and "worker running 5m, usually 8m" in out.stdout
               and "deferred until" in out.stdout, f"mine text output: {out}")
         lines = out.stdout.splitlines()
         heads = [i for i, line in enumerate(lines) if re.match(r"^\d{4}  ", line)]
-        check(len(heads) == 9 and all(lines[i + 1].startswith("      ") and not lines[i + 1].lstrip().startswith("- ") for i in heads),
+        check(len(heads) == 10 and all(lines[i + 1].startswith("      ") and not lines[i + 1].lstrip().startswith("- ") for i in heads),
               f"not every item has a progress line under it: {out.stdout}")
         # A project with no runs folder has no usual times, so no agent time is estimated.
         for path in sorted(runs.iterdir(), reverse=True):
