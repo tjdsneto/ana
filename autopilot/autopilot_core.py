@@ -2738,6 +2738,43 @@ def window_failure(run_dir: Path, now: datetime) -> tuple[bool, datetime | None]
     return True, reset_from(text, now)
 
 
+AUTH_HOLD_MINUTES = 60
+
+
+def _result_objects(text: str) -> list[dict]:
+    """The top-level result objects of a Claude Code output.json: the one `--output-format json` object, or
+    the `type: result` entries of a JSON array or stream-json lines. Nested tool results are never returned."""
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        lines = []
+        for line in text.splitlines():
+            try:
+                lines.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        return [obj for obj in lines if isinstance(obj, dict) and obj.get("type") == "result"]
+    if isinstance(parsed, dict):
+        return [parsed]
+    if isinstance(parsed, list):
+        return [obj for obj in parsed if isinstance(obj, dict) and obj.get("type") == "result"]
+    return []
+
+
+def auth_failure(run_dir: Path) -> bool:
+    """True when Claude Code's own result in output.json says the API refused its credentials
+    (`api_error_status` 401 or `api_error_type` `authentication_error`). No text match: a 401 a tool got,
+    a wrapper's refusal on stderr, or output that is not JSON are all ordinary failures."""
+    path = run_dir / "output.json"
+    if not path.is_file():
+        return False
+    for obj in _result_objects(path.read_text(errors="replace")):
+        status = obj.get("api_error_status")
+        if status == 401 or str(status) == "401" or obj.get("api_error_type") == "authentication_error":
+            return True
+    return False
+
+
 # What a run record in state["running"] carries; meta.json holds the same keys, so a lost run can be rebuilt.
 RUN_KEYS = ("project", "agent", "runDir", "sessionId", "started", "trigger", "essential", "items", "goal", "pid")
 
@@ -2820,10 +2857,24 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
             failures = state.setdefault("failures", {})
             limited = False
             reset_at = None
+            denied = False
             if outcome == "failed":
-                limited, reset_at = window_failure(run_dir, datetime.fromisoformat(meta["ended"]))
+                denied = auth_failure(run_dir)
+                if not denied:
+                    limited, reset_at = window_failure(run_dir, datetime.fromisoformat(meta["ended"]))
             if outcome == "finished":
                 failures.pop(key, None)
+            elif denied:
+                # The engine refused its credentials: hold that pair for this agent so the next dispatch
+                # takes the next fallback, instead of retrying the same broken engine (ana 0178).
+                meta["limit"] = "auth"
+                model_key = f"{meta.get('engine', 'claude')}/{meta.get('model') or ''}"
+                hold = int((config or {}).get("authHoldMinutes", AUTH_HOLD_MINUTES))
+                until = datetime.fromisoformat(meta["ended"]) + timedelta(minutes=hold)
+                state.setdefault("exhausted", {}).setdefault(key, {})[model_key] = {
+                    "at": meta["ended"], "until": until.isoformat(timespec="seconds"), "sawUnavailable": False,
+                }
+                state.get("lastItems", {}).pop(key, None)
             elif limited:
                 meta["limit"] = "window"
                 model_key = f"{meta.get('engine', 'claude')}/{meta.get('model') or ''}"

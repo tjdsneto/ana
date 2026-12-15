@@ -76,6 +76,7 @@
       "ana"
     ]
   },
+  "authHoldMinutes": 60,
   "helperPort": 8802,
   "dispatchLog": "state/dispatch.jsonl",
   "driftFile": "state/drift.json",
