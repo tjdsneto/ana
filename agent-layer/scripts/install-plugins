@@ -11,6 +11,11 @@ each skill in skills/ in every copy those three already have.
 The extract-learnings command is removed from each engine's global hook file
 so the plugin is the only copy that runs.
 
+Codex runs only the hooks in ~/.codex/hooks.json, so the session-start hook that
+gives a Codex session its project's rules and compass (scripts/session-rules,
+ana 0148) is appended there, last under SessionStart: Codex keys the trust it
+asks for on each group's index, so no existing group is moved.
+
   install-plugins [--dry-run]
 """
 from __future__ import annotations
@@ -26,6 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "extract-learnings"
 SKILLS = ROOT / "skills"
 SCRIPT_NAME = "extract-learnings"
+SESSION_RULES = ROOT / "scripts" / "session-rules"
 MARKETPLACE = "ana"
 CLAUDE_PLUGIN = "ana-learnings@ana"
 CODEX_PLUGIN = "ana-learnings@ana"
@@ -238,6 +244,25 @@ def ensure_codex_hooks(dry: bool) -> None:
         log(f"present codex hooks in {path}", dry)
 
 
+def ensure_codex_session_hook(home: Path, dry: bool) -> None:
+    """Append the session-rules group to SessionStart in ~/.codex/hooks.json, unless one is there."""
+    path = home / ".codex" / "hooks.json"
+    data = load_json(path)
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict) or not isinstance(hooks.setdefault("SessionStart", []), list):
+        raise SystemExit(f"{path}: hooks.SessionStart is not a list")
+    groups = hooks["SessionStart"]
+    for group in groups:
+        for item in (group.get("hooks") if isinstance(group, dict) else None) or []:
+            head = str(item.get("command") or "").split() if isinstance(item, dict) else []
+            if head and Path(head[0]).name == SESSION_RULES.name:
+                log(f"present session-rules SessionStart hook in {path}", dry)
+                return
+    groups.append({"matcher": "*", "hooks": [{"type": "command", "command": f"{SESSION_RULES} codex"}]})
+    log(f"append session-rules to SessionStart in {path}", dry)
+    write_json(path, data, dry)
+
+
 def ensure_cursor(dry: bool) -> None:
     dest = Path.home() / ".cursor" / "plugins" / "local" / "ana-learnings"
     src = ROOT / "plugins" / "cursor"
@@ -267,6 +292,7 @@ def main() -> int:
     ensure_codex_toml(args.dry_run)
     ensure_codex_cache(args.dry_run)
     ensure_codex_hooks(args.dry_run)
+    ensure_codex_session_hook(Path.home(), args.dry_run)
     ensure_cursor(args.dry_run)
     refresh_installed_skills(Path.home(), args.dry_run)
     return 0

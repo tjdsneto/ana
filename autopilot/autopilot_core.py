@@ -3058,13 +3058,26 @@ def boundaries_section(root: Path, paste: bool, unattended: bool = True) -> str:
     return f"{head} They are already in your instructions, from the project's `{RULES}`; obey them before anything here."
 
 
+def compass_section(root: Path, paste: bool) -> str:
+    """The Compass section of a preamble, with its leading blank line, or "" when the project has no compass.
+    Claude gets it from the rules file, so the preamble only says so; another engine gets it pasted in."""
+    text = ana_rules.compass_text(root)
+    if not text:
+        return ""
+    if paste:
+        return f"\n\n## Compass\n\n{ana_rules.COMPASS_INTRO}\n\n<compass>\n{text}\n</compass>"
+    return (f"\n\n## Compass\n\nThe project's compass (`{ana_rules.COMPASS}`), what it is for and what it focuses on "
+            f"now, is already in your instructions, from the project's `{RULES}`.")
+
+
 def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, engine: str | None = None,
                 goal: str | None = None) -> str:
     """The preamble every ana agent runs under (`preamble.md`), filled in for this run.
 
     The daemon owns what holds for all agents (boundaries, where the report goes, how to ask Tiago), so an
-    agent's own file says only what its role is in its project. The boundaries themselves reach a Claude
-    run through .claude/rules/ana.md; mistakes and learnings are read when they bear on a step, not loaded.
+    agent's own file says only what its role is in its project. The boundaries and the compass themselves
+    reach a Claude run through .claude/rules/ana.md and are pasted in for other engines; mistakes and
+    learnings are read when they bear on a step, not loaded.
     """
     from string import Template
 
@@ -3116,7 +3129,8 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, eng
         agent=agent.name, project=agent.project, root=agent.root, agent_file=agent.path, run_dir=run_dir,
         report=run_dir / "report.md", documents=agent.root / ".ana" / "agents" / agent.name,
         scratch=agent.root / ".ana" / "tmp" / agent.name,
-        boundaries=boundaries_section(agent.root, paste), handoff=handoff_section(agent.root), extra=extra,
+        boundaries=boundaries_section(agent.root, paste), compass=compass_section(agent.root, paste),
+        handoff=handoff_section(agent.root), extra=extra,
     ).strip()
 
 

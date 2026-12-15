@@ -1081,6 +1081,37 @@ def test_boundaries_sections_in_preambles() -> None:
         check("unattended" not in old and "- Never push." in old, f"pre-split file got section text: {old}")
 
 
+def test_compass_in_preambles() -> None:
+    """Non-Claude runs and subagents get the compass pasted; Claude ones are told it is in the rules file."""
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t)
+        (root / ".ana").mkdir()
+        check(core.compass_section(root, paste=True) == "", "a compass section with no compass")
+        (root / ".ana" / "compass.md").write_text("# Compass\n\n## Mission\n\nObra sem retrabalho, ação já.\n")
+        pasted = core.compass_section(root, paste=True)
+        check(pasted.startswith("\n\n## Compass\n\n") and "<compass>" in pasted and "ação já." in pasted, f"pasted compass: {pasted}")
+        referred = core.compass_section(root, paste=False)
+        check(".claude/rules/ana.md" in referred and "<compass>" not in referred, f"referred compass: {referred}")
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {}, "other": {"engine": "codex"}})
+        compass = root / ".ana" / "compass.md"
+        compass.write_text("# Compass\n\n## Mission\n\nObra sem retrabalho, ação já.\n")
+        claude_agent = core.find_agent(registry, "proj", "worker")
+        codex_agent = core.find_agent(registry, "proj", "other")
+        codex_run = core.run_context(codex_agent, tmp / "run", engine="codex")
+        check("<compass>" in codex_run and "ação já." in codex_run, f"a Codex run lacks the pasted compass: {codex_run}")
+        claude_run = core.run_context(claude_agent, tmp / "run")
+        section = claude_run[claude_run.index("## Compass"):]
+        section = section[:section.index("\n## ", 1)]
+        check(".claude/rules/ana.md" in section and "<compass>" not in claude_run, f"a Claude run's compass section: {section}")
+        check("<compass>" in subagents.instructions(claude_agent, paste_boundaries=True), "a pasted chat preamble lacks the compass")
+        check("<compass>" not in subagents.instructions(claude_agent, paste_boundaries=False), "a Claude chat preamble pasted the compass")
+        compass.unlink()
+        for text in (core.run_context(codex_agent, tmp / "run", engine="codex"), subagents.instructions(claude_agent, paste_boundaries=True)):
+            check("## Compass" not in text and "\n\n\n" not in text, f"a preamble without a compass kept a gap or section: {text}")
+
+
 def test_window_failure_tries_the_next_model() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -5670,6 +5701,7 @@ def main() -> None:
     test_dispatch_uses_fallback()
     test_codex_fallback_pastes_boundaries()
     test_boundaries_sections_in_preambles()
+    test_compass_in_preambles()
     test_window_failure_tries_the_next_model()
     test_exhausted_mark()
     test_try_again_reset()

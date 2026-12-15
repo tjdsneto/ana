@@ -114,6 +114,29 @@ def test_roadmap_section() -> None:
         check(text.index("## Roadmap") < text.index("## Boundaries"), "the roadmap section comes before the boundaries")
 
 
+def test_compass_section() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t) / "proj"
+        (root / ".ana").mkdir(parents=True)
+        compass = root / ana_rules.COMPASS
+        check("## Compass" not in ana_rules.render(root), "a compass section with no compass file")
+        compass.write_text("# Compass\n\n<!-- write it with the planner -->\n\n## Mission\n\n## Now\n")
+        check(ana_rules.compass_text(root) == "" and "## Compass" not in ana_rules.render(root), "an empty compass was delivered")
+        compass.write_text("# Compass\n\n## Mission\n\nOrganizar a obra sem retrabalho; ação já.\n")
+        text = ana_rules.render(root)
+        check(text.index("## Compass") < text.index("## Issues"), f"compass not before Issues: {text}")
+        check(ana_rules.COMPASS_INTRO in text and "<compass>\n# Compass" in text and "ação já." in text, f"compass section wrong: {text}")
+        long = "# Compass\n\n" + "".join(f"- line {i}\n" for i in range(60))
+        compass.write_text(long)
+        check("- line 59" in ana_rules.render(root), "a long compass was cut")
+        body = ana_rules.session_text(root)
+        check(not body.startswith(ana_rules.MARKER) and body.startswith("# ana project"), f"session text kept the marker: {body[:120]}")
+        check(ana_rules.MARKER + "\n\n" + body == ana_rules.render(root), "session text is not the rules file minus its marker")
+        # A compass saved in another encoding is no compass: render() runs on every daemon tick for every project.
+        compass.write_bytes("# Compass\n\nOrganizar a obra; ação já.\n".encode("latin-1"))
+        check(ana_rules.compass_text(root) == "" and "## Compass" not in ana_rules.render(root), "a compass that is not UTF-8 was not dropped")
+
+
 def test_boundaries_starter() -> None:
     with tempfile.TemporaryDirectory() as t:
         root = Path(t) / "proj"
@@ -340,6 +363,7 @@ def test_apply_creates_it() -> None:
 def main() -> None:
     test_rules_file()
     test_roadmap_section()
+    test_compass_section()
     test_boundaries_starter()
     test_two_sections()
     test_sort_boundaries()

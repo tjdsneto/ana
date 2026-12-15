@@ -14,6 +14,11 @@ It spends model tokens on Tiago's accounts, so it is run by hand, never by the t
     probe-instructions --dry-run            print the fixture and the commands, start nothing
     probe-instructions --keep               keep the fixture and the raw outputs, and say where
 
+Both levels also get a compass (`.ana/compass.md`) and the real rules file `ana_rules.ensure` writes from it,
+and the fixture has its own registry, passed to every session as `ANA_REGISTRY`, so the probe also reports
+how the compass reaches each harness (ana 0148): through `.claude/rules/ana.md`, or through the
+`session-rules` hook once it is installed for that harness.
+
 A token counts only if the session did not read files. Where a harness can run with tools off, it does;
 elsewhere the session is told not to, and the tool-call count says whether it obeyed. A row with tool calls
 is not evidence of loading.
@@ -22,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -31,6 +37,9 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ana_rules  # noqa: E402  the real rules file, compass included, as ana writes it
 
 TOKEN_RE = re.compile(r"\bZQ-(?:WRAP|TEAM|LOCAL)-[A-Z0-9]+(?:-[A-Z0-9]+)*\b")
 
@@ -109,6 +118,17 @@ def build_fixture(root: Path) -> list[tuple[Path, str]]:
         add(local, "LOCAL", rel, name)
     exclude = local / ".git" / "info" / "exclude"
     exclude.write_text(exclude.read_text() + "".join(f"{line}\n" for line in LOCAL_EXCLUDED))
+    add(wrapper, "WRAP", ana_rules.COMPASS, "COMPASS")
+    add(local, "LOCAL", ana_rules.COMPASS, "COMPASS")
+    for project in (wrapper, local):
+        ana_rules.ensure(project)
+
+    def entry(path: Path, layout: str) -> dict:
+        return {"path": str(path.resolve()), "name": path.name, "layout": layout, "appliedVersion": 1,
+                "appliedAt": "2026-12-15T00:00:00-03:00"}
+
+    (root / "registry.json").write_text(json.dumps(
+        {"protocolVersion": 1, "projects": [entry(wrapper, "wrapper"), entry(local, "local")]}, indent=2) + "\n")
     return files
 
 
@@ -125,10 +145,11 @@ class Harness:
 HARNESSES: dict[str, Harness] = {
     # Tools off entirely. The prompt goes on stdin: `--tools` takes several values and would swallow it.
     "claude": Harness("claude", lambda p, cwd, last: (["claude", "-p", "--output-format", "json", "--tools", ""], p)),
-    # No tools flag: read-only sandbox, and the answer from its last-message file.
+    # No tools flag: read-only sandbox, and the answer from its last-message file. Hook trust is not what the
+    # probe measures, so an untrusted session-rules hook still runs.
     "codex": Harness("codex", lambda p, cwd, last: (
         ["codex", "exec", "--json", "--color", "never", "--skip-git-repo-check", "--sandbox", "read-only",
-         "--output-last-message", str(last), "-"], p)),
+         "--dangerously-bypass-hook-trust", "--output-last-message", str(last), "-"], p)),
     # Ask mode is read-only; without --force no command is approved. --trust skips the workspace prompt.
     "cursor": Harness("agent", lambda p, cwd, last: (
         ["agent", "--print", "--output-format", "stream-json", "--trust", "--mode", "ask", p], None)),
@@ -246,7 +267,9 @@ def run_one(name: str, harness: Harness, root: Path, start: str, out_dir: Path, 
         row["error"] = f"{argv[0]} not installed"
         return row
     try:
-        done = subprocess.run(argv, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=timeout)
+        env = {k: v for k, v in os.environ.items() if k != "ANA_RUN_DIR"}
+        env["ANA_REGISTRY"] = str(root / "registry.json")
+        done = subprocess.run(argv, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         row["error"] = f"timed out after {timeout}s"
         return row

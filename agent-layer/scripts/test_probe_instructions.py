@@ -50,6 +50,19 @@ def test_fixture() -> None:
         check("/.claude/rules/" in exclude and "/.cursor/rules/" in exclude, f"the local project keeps its personal files out of git: {exclude}")
         mdc = (root / "wrapper" / ".cursor" / "rules" / "probe.mdc").read_text()
         check(mdc.startswith("---\n") and "alwaysApply: true" in mdc, f"the Cursor rule is always applied: {mdc}")
+        check("ZQ-WRAP-COMPASS" in tokens and "ZQ-LOCAL-COMPASS" in tokens, f"the fixture lacks the compass tokens: {tokens}")
+        for level, token in (("wrapper", "ZQ-WRAP-COMPASS"), ("local", "ZQ-LOCAL-COMPASS")):
+            rules = root / level / ".claude" / "rules" / "ana.md"
+            check(rules.is_file() and token in rules.read_text(), f"{level} has no rules file carrying {token}")
+        sys.path.insert(0, str(SCRIPTS))
+        import ana_registry
+        registry = ana_registry.load(root / "registry.json")
+        paths = sorted(entry["path"] for entry in registry["projects"])
+        check(paths == sorted(str((root / level).resolve()) for level in ("wrapper", "local")), f"registry paths: {paths}")
+        check("/.claude/rules/ana.md" in (root / "local" / ".git" / "info" / "exclude").read_text(), "the local rules file is not excluded")
+        team = root / "wrapper" / "team"
+        team_files = {path.relative_to(team).as_posix() for path in team.rglob("*") if path.is_file() and ".git" not in path.relative_to(team).parts}
+        check(team_files == {rel for rel, _name in probe.TEAM_FILES}, f"the fixture wrote into the team repo: {sorted(team_files)}")
 
 
 def test_commands() -> None:
@@ -66,6 +79,7 @@ def test_commands() -> None:
         check(stdin == "PROMPT" and "PROMPT" not in claude, "claude reads the prompt on stdin, so the variadic --tools cannot swallow it")
         codex, stdin = harnesses["codex"].command("PROMPT", cwd, cwd / "last.md")
         check("read-only" in codex and "--skip-git-repo-check" in codex and stdin == "PROMPT", f"codex is read-only and reads stdin: {codex}")
+        check("--dangerously-bypass-hook-trust" in codex, f"codex would stop on hook trust, which the probe does not measure: {codex}")
         cursor, _ = harnesses["cursor"].command("PROMPT", cwd, cwd / "last.md")
         check("--force" not in cursor and "--yolo" not in cursor, f"cursor never auto-approves tools: {cursor}")
 

@@ -202,7 +202,8 @@ When Tiago asks a session to keep working on something overnight or while he is 
 - `.ana/memory/` — Claude's auto-memory, via `autoMemoryDirectory` in `.claude/settings.json` or `.claude/settings.local.json`. Claude does not discover `.ana/` by itself.
 - A SessionStart hook that runs `inject-mistakes`.
 - `tmp/` where the project is a git repo, gitignored.
-- `.claude/rules/ana.md` (`ana_rules.py`), which Claude Code loads in every session started in the project or any folder below it (child repos included), in headless runs and in subagents. It says the folder is an ana project and where its mistakes and learnings are, and carries a copy of `.ana/boundaries.md` when there is one, saying whom each section binds and how a session tells it is unattended. Ana and the autopilot keep it in step; edit `.ana/boundaries.md`, never the copy. Kept out of git through `.git/info/exclude`. A `CLAUDE.md` is never written to.
+- `.claude/rules/ana.md` (`ana_rules.py`), which Claude Code loads in every session started in the project or any folder below it (child repos included), in headless runs and in subagents. It says the folder is an ana project and where its mistakes and learnings are, carries the project's compass (`.ana/compass.md`, whole) when there is one, and carries a copy of `.ana/boundaries.md` when there is one, saying whom each section binds and how a session tells it is unattended. Ana and the autopilot keep it in step; edit `.ana/compass.md` and `.ana/boundaries.md`, never the copy. Kept out of git through `.git/info/exclude`. A `CLAUDE.md` is never written to.
+- Nothing per project for Codex: it reads instruction files only from the git root down, so it would miss that file. `install-plugins` appends a SessionStart hook to `~/.codex/hooks.json` that runs `agent-layer/scripts/session-rules codex`, which finds the registered project above the session's start folder and gives the session the same text. Codex asks once to trust the new hook. Autopilot runs on every engine get the compass in their preamble, pasted for engines other than Claude, as the boundaries are.
 - On a personal wrapper with no `CLAUDE.md` yet, a personal stub. An existing `CLAUDE.md` is never overwritten.
 
 ## Layouts
@@ -282,4 +283,5 @@ Inside a run whose agent has `devEnv`, `ana claim <dir> --task "<what>"` claims 
 | `agent-layer/scripts/update-ana-projects` | preview protocol updates on registered projects; `--apply` performs the additions |
 | `agent-layer/scripts/inject-mistakes` | print the top mistakes at session start |
 | `agent-layer/scripts/extract-learnings` | Stop hook. Project entries go to `.ana/`. Cross-project entries stay in `~/.claude/`. |
+| `agent-layer/scripts/session-rules` | SessionStart hook for Codex (and Cursor, once its probe settles it): prints the registered project's rules and compass; prints nothing in an autopilot run, outside a project, or on an error |
 | `agent-layer/plugins/` | Claude, Codex, and Cursor plugins. `install` enables them. Each Stop hook runs `extract-learnings` |

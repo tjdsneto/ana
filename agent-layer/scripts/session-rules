@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Print an ana project's rules, compass included, as session-start context (ana 0148).
+
+Claude Code loads `.claude/rules/ana.md` on its own. Codex reads instruction files only from the git root
+down and one per folder, so a Codex session misses that file, and one opened in a wrapper's team repo misses
+the ana level above it. This script is the path for those harnesses: a SessionStart hook calls it as
+
+    session-rules codex     (registered in ~/.codex/hooks.json by install-plugins)
+    session-rules cursor    (sessionStart in ~/.cursor/hooks.json, once the Cursor probe settles it)
+
+It reads the hook payload from stdin, takes the session's start folder (`cwd`, or Cursor's
+`workspace_roots[0]`), walks up from it to the nearest folder the ana registry lists (`$ANA_REGISTRY`, else
+the default registry), and prints that project's `ana_rules.session_text` in the engine's hook format. The
+registry, not the nearest `.ana/` folder, decides, so a stray `.ana/` inside a repo does not stop the walk.
+
+It must never break a session: it reads local files only, prints the engine's empty output (nothing for
+Codex, `{}` for Cursor) when there is no project, inside an autopilot run (`ANA_RUN_DIR`, whose preamble
+already carries the rules), and on any error, and it always exits 0.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+EMPTY = {"codex": "", "cursor": "{}"}
+
+
+def start_folder(payload: object) -> Path | None:
+    """The session's start folder from the hook payload, or None when it names none."""
+    if not isinstance(payload, dict):
+        return None
+    folder = payload.get("cwd")
+    if not folder:
+        roots = payload.get("workspace_roots")
+        folder = roots[0] if isinstance(roots, list) and roots else None
+    if not isinstance(folder, str) or not os.path.isabs(folder):
+        return None
+    return Path(folder).resolve()
+
+
+def find_project(start: Path, registry: dict) -> Path | None:
+    """The nearest registered project at or above `start`, compared as whole resolved paths."""
+    registered = {Path(entry["path"]).resolve() for entry in registry["projects"]}
+    for folder in (start, *start.parents):
+        if folder in registered:
+            return folder
+    return None
+
+
+def output(engine: str, stdin: str) -> str:
+    if engine not in EMPTY or os.environ.get("ANA_RUN_DIR"):
+        return EMPTY.get(engine, "")
+    sys.path.insert(0, str(HERE))
+    import ana_registry
+    import ana_rules
+
+    start = start_folder(json.loads(stdin)) if stdin.strip() else None
+    if start is None:
+        return EMPTY[engine]
+    registry_path = Path(os.environ.get("ANA_REGISTRY") or ana_registry.default_registry_path())
+    root = find_project(start, ana_registry.load(registry_path))
+    if root is None:
+        return EMPTY[engine]
+    text = ana_rules.session_text(root)
+    if engine == "codex":
+        return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
+    return json.dumps({"additional_context": text})
+
+
+def main(argv: list[str]) -> int:
+    engine = argv[1] if len(argv) > 1 else ""
+    try:
+        out = output(engine, sys.stdin.read())
+    except Exception:  # never break a session: any failure is the engine's empty output
+        out = EMPTY.get(engine, "")
+    if out:
+        print(out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

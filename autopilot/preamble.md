@@ -6,7 +6,7 @@ The ana autopilot launched you, unattended, as the agent `$agent` of the project
 - Your definition: `$agent_file`
 - This run's folder: `$run_dir`
 
-$boundaries
+$boundaries$compass
 
 ## Mistakes and learnings
 
