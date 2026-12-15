@@ -252,6 +252,35 @@ def test_issue_writer_template() -> None:
 	check("A `type: bug` item is not `ready` until its E-1 is a `command` or `test` check, or a `page` check for a bug only a page shows, recorded as failing on the base branch" in new_shape
 		  and "or Tiago has said it may go ahead without one" in new_shape,
 		  "ana-project skill's New-shape items paragraph lost the bug reproduction rule")
+	# Checks the reviewer can run; only real judgment is left for Tiago, marked with its reason (ana 0151).
+	for needle in ("manual, for Tiago", "Why Tiago", "unattended", "taste", "product call", "split"):
+		check(needle in text, f"issue-writer template lost reviewer-runnable check detail {needle!r}")
+	split = next((line for line in text.splitlines() if line.startswith("- **Split a check")), "")
+	for needle in ("a count", "a tag", "a file that exists", "`path:line`", "a second run that files nothing new", "nothing is split"):
+		check(needle in split, f"issue-writer split rule lost {needle!r}: {split!r}")
+	agent_rule = next((line for line in text.splitlines() if line.startswith("- **A check that exercises a new agent")), "")
+	for needle in ("`ana agent add`", "`ana agent rename`", "`ana agent set`", "on the project's own folder", "never installs",
+				   "stand-in run", "~/projects/ana/agent-layer/templates/agents/README.md", "Exercising an agent without installing it"):
+		check(needle in agent_rule, f"issue-writer rule for checks on an agent lost {needle!r}: {agent_rule!r}")
+	check("A check that needs a person's taste is `manual`" not in text,
+		  "issue-writer template still makes every taste check a plain `manual` check")
+
+
+def test_reviewer_runs_manual_checks() -> None:
+	"""The reviewer runs every manual check not marked for Tiago; only those and unrunnable ones hold back --approve (ana 0151)."""
+	reviewer = (TEMPLATES / "reviewer" / "agent.md").read_text()
+	step = reviewer[reviewer.index("9. Record the verdict"):reviewer.index("## Temporary blockers")]
+	for needle in ("manual, for Tiago", "You run every `manual` check yourself unless it is marked", "do not use `--approve`",
+				   "a check you could not run is not passed", "Why Tiago", "## Review", "stand-in run"):
+		check(needle in step, f"reviewer step 9 lost manual-check detail {needle!r}")
+	check("A check of type `manual` that you could not run is not passed. While one remains" not in step,
+		  "reviewer step 9 still holds back --approve on every manual check it did not run, marked or not")
+	readme = (TEMPLATES / "README.md").read_text()
+	check("## Exercising an agent without installing it" in readme, "templates README has no section on exercising an agent")
+	section = readme.split("## Exercising an agent without installing it", 1)[-1].split("\n## ", 1)[0]
+	for needle in ("`.ana/agents/`", "`.ana/issues/`", "the inbox", "`autopilot/state/`", "scratch git repo", "post nothing to the inbox",
+				   "`ana agent try`", "separate ana item", "reviewer grades"):
+		check(needle in section, f"templates README stand-in run section lost {needle!r}")
 
 
 def test_coordinator_template() -> None:
@@ -528,6 +557,7 @@ def main() -> int:
 	test_project_manager_status_section()
 	test_changelog_flow_across_templates()
 	test_issue_writer_template()
+	test_reviewer_runs_manual_checks()
 	test_coordinator_template()
 	test_planner_template()
 	test_planner_added_and_reachable()

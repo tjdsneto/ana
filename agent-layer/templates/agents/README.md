@@ -11,3 +11,14 @@ The other direction: `ana agent export <name> --baseline <file>` lists, numbered
 The templates hold what is the same in every project: the item lifecycle, taking and handing over items, the review and ship gates. What differs (paths, test commands, how shipping works, testing levels) is left to each project's "This project" section and its `CLAUDE.md` and `.ana/boundaries.md`, which the agents read.
 
 When a completed-work report missed intent, file a linked corrective issue — do not rewrite the original report. The citation shape and v1 path (`ana issue new` / chat; inbox UI action deferred) are in `../corrective-issue.md`. A read-only example pair lives in `../../fixtures/corrective-linked-report/`.
+
+## Exercising an agent without installing it
+
+A check on a new template or an agent copy never installs it in a project to try it: no `ana agent add`, `ana agent rename` or `ana agent set` on the project's own folder, and no `ana run` of it there. The agent guard refuses an autopilot agent any change to ana agents, and that stays; an installed, enabled copy would also be dispatched by the daemon for real. Exercise it with a stand-in run instead, which an autopilot worker can do with the guard as it is:
+
+1. Render the template into the worker's scratch folder (`.ana/tmp/worker/<id>/`): replace `$project` with the project's name and fill its "This project" section with how the project does it. For an agent copy, copy its `agent.md` there as it is.
+2. Make a scratch git repo in that folder with its own `.ana/` (a `settings.json` and an `issues/` folder, plus whatever files the check's brief needs). It is not registered as an ana project, so the daemon never dispatches anything in it.
+3. Run the rendered agent as a fresh agent (the Agent tool, or `claude -p`) working in the scratch repo, with the rendered text as its instructions and the check's brief as its task, and every `ANA_*` variable unset so its `ana` commands act on the scratch repo as that agent, not as the worker. Tell it to post nothing to the inbox: what it would post (a digest, a question, a report) it writes to a file in the scratch folder instead.
+4. Save what the run produced in the scratch folder: the items it wrote, the digest or post text, and its final message or report. Name the files in the item's `## Work`. The reviewer grades the check's Expected from those files.
+
+The run must not touch the project's `.ana/agents/`, its `.ana/issues/`, the inbox, or the daemon's `autopilot/state/`. A later `ana agent try` command, a separate ana item, will let the reviewer re-run such a trial itself; until it exists, the worker runs it and the reviewer grades the files it saved.
