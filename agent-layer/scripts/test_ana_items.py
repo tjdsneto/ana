@@ -985,6 +985,32 @@ def test_review_and_ship_path() -> None:
         check("[0007](0007-x.md)" in (d / "index.md").read_text(), "cli approve did not update index.md")
 
 
+def test_defer_after_offset() -> None:
+    """`defer(after=)` converts an offset (or Z) to local time, keeps a naive value as given, and refuses an
+    unreadable one (0163)."""
+    from datetime import timezone
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "0001-x.md").write_text(ana_items.dump({"id": "0001", "title": "X", "state": "ready", "assignee": "worker"}, "\n"))
+        for given in ("2099-01-09T09:00:00-03:00", "2099-01-09T12:00:00Z", "2099-01-09T23:00:00+11:00"):
+            meta = ana_items.defer(d, "0001", after=given, reason="test")
+            expected = datetime.fromisoformat(given).astimezone().replace(tzinfo=None).isoformat(timespec="seconds")
+            check(meta["dispatchAfter"] == expected, f"{given} stored as {meta['dispatchAfter']}, not {expected}")
+            check(ana_items.dispatch_after_local(meta["dispatchAfter"]) == ana_items.dispatch_after_local(given),
+                  f"{given}: the stored value names another instant")
+        meta = ana_items.defer(d, "0001", after=" 2099-01-09T09:00 ", reason="test")
+        check(meta["dispatchAfter"] == "2099-01-09T09:00", f"a naive value was rewritten: {meta['dispatchAfter']}")
+        try:
+            ana_items.defer(d, "0001", after="tomorrow", reason="test")
+            fail("defer accepted an unreadable --after")
+        except ana_items.ItemError as err:
+            check("invalid --after" in err.message, f"unreadable --after refused oddly: {err.message}")
+        check(ana_items.dispatch_after_local("9999-12-31T23:59:59-12:00") is None, "an out-of-range offset was not dropped")
+        check(ana_items.dispatch_after_local(None) is None and ana_items.dispatch_after_local("  ") is None, "empty read as a time")
+        utc = datetime(2027, 1, 9, 12, tzinfo=timezone.utc)
+        check(ana_items.dispatch_after_local("2027-01-09T12:00:00Z") == utc.astimezone().replace(tzinfo=None), "Z not read as UTC")
+
+
 def test_defer() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
@@ -2612,6 +2638,7 @@ def main() -> None:
     test_review_and_ship_path()
     test_migrate_states()
     test_defer()
+    test_defer_after_offset()
     test_append_log()
     test_ready_and_backlog()
     test_split_and_close()

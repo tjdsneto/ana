@@ -417,13 +417,8 @@ def diagnose_launch(config: dict, state: dict, agent: Agent, settings: dict, now
 
 
 def _dispatch_after_time(meta: dict) -> datetime | None:
-    raw = meta.get("dispatchAfter")
-    if not raw:
-        return None
-    try:
-        return datetime.fromisoformat(str(raw).strip())
-    except ValueError:
-        return None
+    """`dispatchAfter` as naive local time; an offset is converted, not dropped (ana_items.dispatch_after_local)."""
+    return ana_items.dispatch_after_local(meta.get("dispatchAfter"))
 
 
 def dispatch_deferred(meta: dict, now: datetime | None = None) -> bool:
@@ -431,7 +426,10 @@ def dispatch_deferred(meta: dict, now: datetime | None = None) -> bool:
     when = _dispatch_after_time(meta)
     if when is None:
         return False
-    return when > (now or datetime.now())
+    now = now or datetime.now()
+    if now.tzinfo is not None:
+        now = now.astimezone().replace(tzinfo=None)
+    return when > now
 
 
 def waiting_items(root: Path, agent: str, assigned_only: bool = True, now: datetime | None = None) -> list[Path]:
@@ -4016,7 +4014,10 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
                 cand = Candidate(agent, settings, seq, "followup", "", followup=followup)
             elif agent.flag("triggerAssigned"):
                 # Items handed to it fire it at once; its schedule, if it has one, still runs on its own.
-                found = item_candidate(config, state, agent, settings, seq, now, dry_run)
+                try:
+                    found = item_candidate(config, state, agent, settings, seq, now, dry_run)
+                except Exception as err:  # one bad item skips this agent's items, not the whole tick (0163)
+                    found = Decision(agent.key, "skip", f"could not read its waiting items: {type(err).__name__}: {err}")
                 busy = any(r["project"] == project and r["agent"] == agent.name for r in state.get("running", []))
                 if isinstance(found, Candidate):
                     cand = found

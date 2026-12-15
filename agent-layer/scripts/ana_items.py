@@ -1617,6 +1617,25 @@ def approve(issues_dir: Path, item_id: str, by: str = HUMAN, today: str | None =
     )
 
 
+def dispatch_after_local(raw) -> datetime | None:
+    """A `dispatchAfter` value as the naive local time the daemon compares, or None when absent or unreadable.
+
+    A value with a UTC offset (or `Z`) is converted to local time, so it keeps naming the instant it was
+    written for; a naive value is read as local time, as before. Anything unparseable, or out of range
+    once converted, counts as no defer rather than an error, so one bad value cannot stop the daemon.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        when = datetime.fromisoformat(text)
+        if when.tzinfo is not None:
+            when = when.astimezone().replace(tzinfo=None)
+    except (ValueError, OverflowError, OSError):
+        return None
+    return when
+
+
 def defer(
     issues_dir: Path,
     item_id: str,
@@ -1646,6 +1665,12 @@ def defer(
             )
         if after is not None:
             when = after.strip()
+            local = dispatch_after_local(when)
+            if local is None:
+                raise ItemError(f"invalid --after value {after!r}; use an ISO datetime such as 2027-01-09T09:00:00")
+            if datetime.fromisoformat(when).tzinfo is not None:
+                # An offset (or Z) is converted to the local time the daemon compares, not kept or dropped.
+                when = local.isoformat(timespec="seconds")
         else:
             when = (datetime.now() + timedelta(minutes=int(minutes))).isoformat(timespec="seconds")
         if attempts is not None:
