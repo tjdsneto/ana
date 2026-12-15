@@ -6195,6 +6195,13 @@ def test_agent_guard_wiring() -> None:
             data = json.loads(hooks.read_text())
             command = data["agent-guard"]["PreToolUse"][0]["hooks"][0]["command"]
             check(command == str(adapter), f"agy plugin hook does not carry the adapter: {command}")
+            tampered = json.loads(hooks.read_text())
+            tampered["agent-guard"]["PreToolUse"][0]["hooks"][0]["command"] = "/usr/bin/true"
+            hooks.write_text(json.dumps(tampered))
+            check(core.guard_wiring_problem("agy") is not None,
+                  "tampered agy plugin hook (/usr/bin/true) was confirmed as wired")
+            hooks.write_text(json.dumps(data))
+            check(core.guard_wiring_problem("agy") is None, "restored agy guard wiring not confirmed")
 
             # build_command for agy: own engine, a fallback choice, and resume as ask calls it.
             for name, ag, choice in (("own", agy_agent, ("agy", "agy-model")),

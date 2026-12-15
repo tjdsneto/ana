@@ -84,8 +84,7 @@ AUTOPILOT_AGENT = re.compile(
 )
 # The Antigravity agent-guard wiring lives in the harness's own config folder; a run may not edit it.
 GUARD_WIRING_MENTION = re.compile(
-    r"(?:^|[=\s'\"|;&<>()])(?:[^\s'\"|;&<>()]*/)?\.gemini/config/"
-    r"(?:plugins/agent-guard(?:/[^\s'\"|;&<>()]*)?|config\.json)",
+    r"(?:^|[=\s'\"|;&<>()])(?:[^\s'\"|;&<>()]*/)?\.gemini/+config\b",
     re.IGNORECASE,
 )
 AGY_PLUGIN_TOGGLE = re.compile(
@@ -412,10 +411,17 @@ def guard_wiring_path(path: str, cwd: str, env: dict) -> bool:
     return full == config or full == plugin or full.startswith(plugin + os.sep)
 
 
-def bash_touches_guard_wiring(command: str, env: dict) -> bool:
+def bash_touches_guard_wiring(command: str, env: dict, cwd: str = "") -> bool:
     """True when a shell command writes the Antigravity agent-guard wiring, or turns the plugin off."""
     if GUARD_WIRING_MENTION.search(command) or AGY_PLUGIN_TOGGLE.search(command):
         return not _read_only(command)
+    try:
+        tokens = _tokens(command)
+    except ValueError:
+        tokens = []
+    for word, is_operator in tokens:
+        if not is_operator and guard_wiring_path(word, cwd or os.getcwd(), env):
+            return not _read_only(command)
     return False
 
 
@@ -432,7 +438,7 @@ def decide(event: dict, env: dict) -> tuple[str, str] | None:
         touches = _protected(path, cwd, root) or guard_wiring_path(path, cwd, env)
     elif tool == "Bash":
         command = data.get("command", "")
-        touches = bash_touches_protected(command, cwd, root) or bash_touches_guard_wiring(command, env)
+        touches = bash_touches_protected(command, cwd, root) or bash_touches_guard_wiring(command, env, cwd)
     else:
         return None
     if touches:

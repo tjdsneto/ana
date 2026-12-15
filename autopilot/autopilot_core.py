@@ -3321,6 +3321,8 @@ def _agy_wiring_problem() -> str | None:
             parts = []
         if not parts or not Path(parts[0]).is_file():
             return f"plugin {hooks} points at a missing adapter: {command}"
+        if Path(parts[0]).resolve() != adapter.resolve():
+            return f"plugin {hooks} points at {parts[0]}, not this agent-guard adapter {adapter}"
     config_path = _guard_home() / ".gemini" / "config" / "config.json"
     if config_path.is_file():
         try:

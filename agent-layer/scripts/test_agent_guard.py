@@ -401,6 +401,18 @@ def test_guard_wiring(root: Path) -> None:
                   f"wiring Bash write not denied: {path}")
             check(decision(root, "Bash", {"command": f"rm -f {path}"}, agent) == "deny",
                   f"wiring Bash removal not denied: {path}")
+        config_dir = home / ".gemini" / "config"
+        for command in (
+            f"cd {config_dir} && echo x > config.json",
+            f"cd {config_dir / 'plugins'} && rm -rf agent-guard",
+            f"echo x > {home}/.gemini//config/plugins/agent-guard/hooks.json",
+        ):
+            check(decision(root, "Bash", {"command": command}, agent) == "deny",
+                  f"wiring Bash write not denied: {command}")
+        event = {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                 "tool_input": {"command": "echo x > config.json"}, "cwd": str(config_dir)}
+        verdict = guard.decide(event, {"ANA_AGENT": "worker", "HOME": str(home)})
+        check(verdict is not None and verdict[0] == "deny", "cwd-relative wiring write was not denied")
         check(decision(root, "Bash", {"command": "agy plugin disable agent-guard"}, agent) == "deny",
               "disabling the agy guard plugin was not denied")
         check(decision(root, "Bash", {"command": f"cat {wiring}"}, agent) is None, "reading the wiring was denied")
