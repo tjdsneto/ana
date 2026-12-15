@@ -506,6 +506,9 @@ def test_finder_template() -> None:
 			"every part", "unchecked", "old shape", "git diff <old blob> <new blob>",
 			"30 days", "git diff --unified=10 <shippedAs>^1 <shippedAs>", "context lines",
 			"git grep --cached", "-F -w", "docs/superpowers/", "top 3", "ships",
+			"fenced code block", "breaking ties by doc path", "first line number",
+			"the basename only when it has a `.`", "one token rule",
+			"records only the sections step 2 chose", "check only the sections step 2 chose",
 		):
 			check(phrase in walk[1], f"finder What to walk lacks {phrase!r}")
 	lens = re.search(r"^### conformance\n(.*?)(?=^#{1,3} |\Z)", text, re.MULTILINE | re.DOTALL)
