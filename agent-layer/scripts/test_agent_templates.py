@@ -546,6 +546,36 @@ def test_finder_performance_lens() -> None:
 		check(phrase in lens[1], f"performance lens lacks {phrase!r}")
 
 
+def test_finder_filing_gives_parsed_check_format() -> None:
+	sys.path.insert(0, str(Path(__file__).resolve().parent))
+	import ana_items
+
+	text = (TEMPLATES / "finder" / "agent.md").read_text()
+	filing = re.search(r"^## Filing and promotion\n(.*?)(?=^## |\Z)", text, re.MULTILINE | re.DOTALL)
+	check(filing is not None, "finder must have a Filing and promotion section")
+	if filing is None:
+		return
+	filing = filing[1]
+	for phrase in (
+		"- R-", "(covers R-", "· Steps:", "· Expected:", "Fails on <branch> at <short sha>",
+		"`- **E-1:** …`", "`- **R-1:** …`", "not read as requirements or checks",
+	):
+		check(phrase in filing, f"finder filing step lacks {phrase!r}")
+	for kind in ("command", "test", "page", "manual"):
+		check(re.search(rf"\b{kind}\b", filing) is not None, f"finder filing step lacks the check type {kind!r}")
+	blocks = re.findall(r"^[ \t]*```[^\n]*\n(.*?)^[ \t]*```", filing, re.MULTILINE | re.DOTALL)
+	lines = [line.strip() for block in blocks for line in block.splitlines()]
+	reqs = [line for line in lines if line.startswith("- R-")]
+	checks = [line for line in lines if line.startswith("- E-")]
+	check(bool(reqs) and bool(checks), "finder filing step must give an example requirement and check line")
+	body = ana_items.NEW_SHAPE_BODY.replace(
+		"## Requirements\n", "## Requirements\n\n" + "\n".join(reqs) + "\n", 1,
+	).replace("**Checks**\n", "**Checks**\n\n" + "\n".join(checks) + "\n", 1)
+	check(ana_items.has_eval_checks(body), "the finder's example check line does not parse as a check")
+	problems = ana_items.eval_problems(body)
+	check(problems == [], f"the finder's example lines have eval problems: {problems}")
+
+
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
 	test_shipper_baselines_before_merge_and_does_not_false_revert()
@@ -555,6 +585,7 @@ def main() -> int:
 	test_finder_bug_hunter_lens()
 	test_finder_security_lens()
 	test_finder_performance_lens()
+	test_finder_filing_gives_parsed_check_format()
 	test_worker_finishes_a_shipper_conflict_back_in_review()
 	test_temporary_blocker_rule_shared()
 	test_project_manager_error_backstop()
