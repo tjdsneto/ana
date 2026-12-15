@@ -11,6 +11,7 @@
   ana roadmap [check]                                         the milestones, active first; check reports what is wrong
   ana issue close <id>                                        close it; a split whose parts are all done closes too
   ana agent templates | ana agent add <name>                  list templates; copy one into this project, off
+  ana agent try <template> --project-note F --brief F --out D [--prepare-only] [--keep]  run a filled copy once in a scratch project
   ana agent drift [<name> | --all] [--project P] [--json]    read-only: template changes since the copy, and local edits
   ana agent caught-up <name>                                  mark the copy caught up to its current template
   ana agent export <name> --baseline F [--select 1,3]         read-only: list the copy's changes; print chosen ones as a template patch
@@ -801,24 +802,272 @@ def _write_template_origin(folder: Path, template_name: str, text: str) -> str:
     return digest
 
 
-def cmd_agent_add(args) -> int:
-    """Copy a template into the project as its own agent, off until the project fills it in and turns it on."""
+def _template_source(name: str, templates: Path = TEMPLATES) -> Path:
+    """The template's agent.md, or an error naming the templates there are."""
+    source = templates / name / "agent.md"
+    if not source.is_file():
+        names = ", ".join(sorted(p.parent.name for p in templates.glob("*/agent.md")))
+        raise ana_items.ItemError(f"no template {name!r}; there are: {names}")
+    return source
+
+
+def _add_template(name: str, root: Path, project: str, templates: Path = TEMPLATES) -> Path:
+    """Copy a template into root's .ana/agents as its own agent, and record where the copy came from."""
     from string import Template
 
-    source = TEMPLATES / args.name / "agent.md"
-    if not source.is_file():
-        names = ", ".join(sorted(p.parent.name for p in TEMPLATES.glob("*/agent.md")))
-        raise ana_items.ItemError(f"no template {args.name!r}; there are: {names}")
-    root = project_root(args.dir)
-    target = root / ".ana" / "agents" / args.name / "agent.md"
+    source = _template_source(name, templates)
+    target = root / ".ana" / "agents" / name / "agent.md"
     if target.exists():
         raise ana_items.ItemError(f"{target} exists; the project's copy is its own, so it is never overwritten")
     text = source.read_text()
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(Template(text).safe_substitute(project=args.project or root.name))
-    _write_template_origin(target.parent, args.name, text)
+    target.write_text(Template(text).safe_substitute(project=project))
+    _write_template_origin(target.parent, name, text)
+    return target
+
+
+def cmd_agent_add(args) -> int:
+    """Copy a template into the project as its own agent, off until the project fills it in and turns it on."""
+    root = project_root(args.dir)
+    target = _add_template(args.name, root, args.project or root.name)
     print(f"{target} (enabled: false; fill in its \"This project\" section, then turn it on)")
     return 0
+
+
+THIS_PROJECT = re.compile(r"^## This project[ \t]*\n(.*?)(?=^## |\Z)", re.M | re.S)
+
+# Stands in for `agt` inside a trial: every call is recorded in the scratch folder and nothing leaves it.
+# An inbox post or question gets a made-up entry id, so the agent goes on; no answer will ever come.
+TRY_AGT = """#!{python}
+import json, os, select, shutil, sys, time
+from pathlib import Path
+
+calls = Path({calls!r})
+calls.mkdir(parents=True, exist_ok=True)
+number = len(list(calls.glob("*.json"))) + 1
+stdin = ""
+try:
+    if not sys.stdin.isatty() and select.select([sys.stdin], [], [], 0.2)[0]:
+        stdin = sys.stdin.read()
+except (OSError, ValueError):
+    pass
+files = []
+for arg in sys.argv[1:]:
+    for part in (arg, arg.split("=", 1)[-1]):
+        if os.path.isfile(part):
+            folder = calls / f"{{number:04d}}-files"
+            folder.mkdir(exist_ok=True)
+            shutil.copy(part, folder / os.path.basename(part))
+            files.append(part)
+            break
+(calls / f"{{number:04d}}.json").write_text(json.dumps({{
+    "argv": sys.argv[1:], "stdin": stdin, "cwd": os.getcwd(), "files": files,
+    "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+}}, indent=2) + "\\n")
+if sys.argv[1:2] == ["inbox"] and sys.argv[2:3] in (["ask"], ["post"]):
+    print(f"ib-trial-{{number:04d}}")
+"""
+
+TRY_NOTE = (
+    "\n\n## Trial run\n\n"
+    "This run is a trial of the agent in a scratch project that `ana agent try` made. `agt` is replaced by a "
+    "recorder here: an inbox post or question is saved for whoever grades the trial, and no answer will come, "
+    "so do not wait for one."
+)
+
+
+def _inside(path: Path, folder: Path) -> bool:
+    path, folder = path.resolve(), folder.resolve()
+    return path == folder or folder in path.parents
+
+
+def _git(repo: Path, *args: str) -> str:
+    import subprocess
+
+    out = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise ana_items.ItemError(f"git {' '.join(args)} in {repo} failed: {out.stderr.strip() or out.stdout.strip()}")
+    return out.stdout
+
+
+def _fill_this_project(copy: Path, note: str, template: str) -> None:
+    """Replace the body of the copy's "This project" section with the note, by plain file I/O."""
+    text = copy.read_text()
+    match = THIS_PROJECT.search(text)
+    if not match:
+        raise ana_items.ItemError(f"template {template!r} has no \"## This project\" section to fill with the note")
+    body = note.strip("\n") + "\n\n"
+    copy.write_text(text[:match.start(1)] + "\n" + body + text[match.end(1):])
+
+
+def _prepare_trial(args, scratch: Path) -> tuple[str, dict, Path, Path]:
+    """Build the scratch project and its own registry, state, config and goal; return the `ana run` line (a
+    shell line that puts the recorder `agt` first on PATH), its env without the caller's ANA_* variables, the
+    project root and the harness folder. Nothing outside scratch is written."""
+    project = scratch / "project"
+    harness = scratch / "harness"
+    (project / ".ana" / "issues").mkdir(parents=True)
+    (harness / "bin").mkdir(parents=True)
+    name = args.project or "trial"
+    (project / ".ana" / "settings.json").write_text(json.dumps(
+        {"version": 1, "issueTracker": "ana", "autopilot": {"enabled": False}}, indent=2) + "\n")
+    (project / ".gitignore").write_text(".ana/runs/\n")
+    copy = _add_template(args.template, project, name, args.templates or TEMPLATES)
+    _fill_this_project(copy, args.project_note.read_text(), args.template)
+
+    _git(project, "init", "-q", "-b", "main")
+    _git(project, "config", "user.name", "ana agent try")
+    _git(project, "config", "user.email", "agent-try@localhost")
+    _git(project, "config", "commit.gpgsign", "false")
+    _git(project, "add", "-A")
+    _git(project, "commit", "-q", "-m", f"scratch project for a trial of {args.template}")
+
+    registry = harness / "registry.json"
+    registry.write_text(json.dumps({"protocolVersion": 1, "projects": [{
+        "path": str(project), "name": name, "layout": "local", "appliedVersion": 1, "appliedAt": _today(),
+    }]}, indent=2) + "\n")
+    state = harness / "state.json"
+    autopilot_core.save_json(state, autopilot_core.empty_state())
+    agt = harness / "bin" / "agt"
+    agt.write_text(TRY_AGT.format(python=sys.executable, calls=str(harness / "agt-calls")))
+    agt.chmod(0o755)
+    base = autopilot_core.load_json(args.config, {})
+    config = {
+        key: value for key, value in base.items()
+        if key not in ("digest", "driftCmd", "validateCmd", "helperPort")
+    }
+    config.update({
+        # The trial runs the model the copy names: the budget tool is not asked, so no fallback is picked.
+        "budget": [sys.executable, "-c", "print('available')"],
+        "inbox": [str(agt), "inbox"],
+        "dispatchLog": str(harness / "dispatch.jsonl"),
+        "driftFile": str(harness / "drift.json"),
+        "validateFile": str(harness / "validate.json"),
+    })
+    (harness / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+
+    goal = harness / "goal.md"
+    goal.write_text(args.brief.read_text().strip() + TRY_NOTE + "\n")
+    q = shlex.quote
+    line = (f'PATH={q(str(harness / "bin"))}:"$PATH" {q(sys.executable)} {q(str(ROOT / "cli" / "ana"))} run '
+            f'{q(name)} {q(args.template)} --goal "$(cat {q(str(goal))})" --registry {q(str(registry))} '
+            f'--state {q(str(state))} --config {q(str(harness / "config.json"))}')
+    env = {key: value for key, value in os.environ.items() if not key.startswith("ANA_")}
+    return line, env, project, harness
+
+
+def _wait_for_run(run_dir: Path, timeout_minutes: float) -> str | None:
+    """Wait for the run's shell to write its exit code; None when the run died without one or timed out."""
+    import signal
+
+    meta = autopilot_core.load_json(run_dir / "meta.json", {})
+    pid = meta.get("pid")
+    deadline = time.monotonic() + timeout_minutes * 60
+    exit_file = run_dir / "exit_code"
+    while time.monotonic() < deadline:
+        if exit_file.is_file():
+            return exit_file.read_text().strip()
+        if pid and not autopilot_core.pid_alive(int(pid)):
+            time.sleep(0.2)  # the exit code is written as the shell ends
+            return exit_file.read_text().strip() if exit_file.is_file() else None
+        time.sleep(0.5)
+    if pid:
+        try:
+            os.killpg(int(pid), signal.SIGTERM)
+        except OSError:
+            pass
+    return None
+
+
+def _save_trial(project: Path, harness: Path, run_dir: Path, out: Path, line: str) -> None:
+    """Copy what the run produced into out: its items, the files it changed, the run folder, its final
+    message, and every recorded `agt` call (the inbox posts it would have made)."""
+    import shutil
+
+    out.mkdir(parents=True, exist_ok=True)
+    issues = project / ".ana" / "issues"
+    if issues.is_dir() and any(issues.iterdir()):
+        shutil.copytree(issues, out / "items", ignore=shutil.ignore_patterns(".lock"))
+    base = _git(project, "rev-list", "--max-parents=0", "HEAD").split()[-1]
+    changed = set(_git(project, "diff", "--name-only", base).split("\n"))
+    changed |= set(_git(project, "ls-files", "--others", "--exclude-standard").split("\n"))
+    for rel in sorted(p for p in changed if p):
+        if rel.startswith((".ana/issues/", ".ana/runs/")):
+            continue
+        source = project / rel
+        if source.is_file():
+            (out / "files" / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, out / "files" / rel)
+    shutil.copytree(run_dir, out / "run")
+    (out / "final-message.md").write_text(autopilot_core.engine_result(run_dir) + "\n")
+    if (harness / "agt-calls").is_dir():
+        shutil.copytree(harness / "agt-calls", out / "inbox")
+    (out / "command.txt").write_text(line + "\n")
+
+
+def cmd_agent_try(args) -> int:
+    """Trial a template: a scratch project gets a copy filled from the note, and the copy runs once on the brief.
+
+    Everything is written inside the scratch folder and --out; `agt` is replaced by a recorder for the run."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    templates = args.templates or TEMPLATES
+    _template_source(args.template, templates)
+    for flag, path in (("--project-note", args.project_note), ("--brief", args.brief)):
+        if not path.is_file():
+            raise ana_items.ItemError(f"{flag} {path} is not a file")
+    if not args.brief.read_text().strip():
+        raise ana_items.ItemError(f"--brief {args.brief} is empty")
+    out = args.out.expanduser().resolve()
+    if not args.prepare_only and out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise ana_items.ItemError(f"--out {out} exists and is not an empty folder")
+    if args.scratch:
+        scratch = args.scratch.expanduser().resolve()
+        if _inside(out, scratch):
+            raise ana_items.ItemError(f"--out {out} is inside the scratch folder {scratch}, which is removed after the run")
+        if scratch.exists() and (not scratch.is_dir() or any(scratch.iterdir())):
+            raise ana_items.ItemError(f"--scratch {scratch} exists and is not an empty folder")
+        scratch.mkdir(parents=True, exist_ok=True)
+    else:
+        scratch = Path(tempfile.mkdtemp(prefix=f"ana-agent-try-{args.template}-")).resolve()
+        if _inside(out, scratch):
+            shutil.rmtree(scratch, ignore_errors=True)
+            raise ana_items.ItemError(f"--out {out} is inside the scratch folder {scratch}")
+    keep = args.keep or args.prepare_only
+    try:
+        line, env, project, harness = _prepare_trial(args, scratch)
+        if args.prepare_only:
+            print(line)
+            print(f"scratch kept: {scratch}", file=sys.stderr)
+            return 0
+        launched = subprocess.run(["/bin/sh", "-c", line], env=env, cwd=project, capture_output=True, text=True)
+        if launched.returncode != 0:
+            raise ana_items.ItemError(f"ana run failed to launch {args.template}: "
+                                      f"{(launched.stderr or launched.stdout).strip()}")
+        runs = sorted((project / ".ana" / "runs").glob(f"*-{args.template}"))
+        if not runs:
+            raise ana_items.ItemError(f"ana run made no run folder: {launched.stdout.strip()}")
+        run_dir = runs[-1]
+        code = _wait_for_run(run_dir, args.timeout)
+        _save_trial(project, harness, run_dir, out, line)
+        if code is None:
+            raise ana_items.ItemError(f"the run of {args.template} ended without an exit code (died or timed out "
+                                      f"after {args.timeout:g} minutes); what it left is in {out}")
+        if code != "0":
+            stderr = (run_dir / "stderr.log").read_text().strip().splitlines() if (run_dir / "stderr.log").is_file() else []
+            tail = f": {stderr[-1]}" if stderr else ""
+            raise ana_items.ItemError(f"the run of {args.template} failed with exit code {code}{tail}; "
+                                      f"what it left is in {out}")
+        print(out)
+        return 0
+    finally:
+        if keep:
+            if not args.prepare_only:
+                print(f"scratch kept: {scratch}", file=sys.stderr)
+        else:
+            shutil.rmtree(scratch, ignore_errors=True)
 
 
 def _committed_template_versions(source: Path):
@@ -2139,6 +2388,20 @@ def main() -> int:
     p.add_argument("--project", help="the name the prompt uses (default: the project folder's name)")
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
     p.set_defaults(handler=cmd_agent_add)
+    p = agent.add_parser("try", help="trial a template: run a filled copy once on a brief in a scratch project, save what it made")
+    p.add_argument("template")
+    p.add_argument("--project-note", type=Path, required=True, help="text for the copy's \"This project\" section")
+    p.add_argument("--brief", type=Path, required=True, help="the task the copy runs on (its goal)")
+    p.add_argument("--out", type=Path, required=True, help="where to save the items, files, run folder and final message")
+    p.add_argument("--prepare-only", action="store_true", help="make the scratch project, print the `ana run` line, start nothing")
+    p.add_argument("--keep", action="store_true", help="keep the scratch folder after the run")
+    p.add_argument("--scratch", type=Path, help="make the scratch project here, a new or empty folder (default: a new temporary one)")
+    p.add_argument("--project", help="the project name the copy and the scratch registry use (default: trial)")
+    p.add_argument("--timeout", type=float, default=60, help="minutes to wait for the run (default 60)")
+    p.add_argument("--config", type=Path, default=ROOT / "autopilot" / "config.json",
+                   help="the autopilot config whose engines the run uses (default: this repo's); its logs and inbox are replaced")
+    p.add_argument("--templates", type=Path, help="the templates folder (default: this repo's)")
+    p.set_defaults(handler=cmd_agent_try)
     p = agent.add_parser("drift", help="read-only: template changes since the copy, next to the project's edits")
     p.add_argument("name", nargs="?")
     p.add_argument("--all", action="store_true", help="check every installed agent in this project")
