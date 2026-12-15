@@ -41,6 +41,14 @@ Write E-1 as a `command` or `test` check when one can demonstrate the actual beh
 
 Every item carries the open question “Which is right, the doc or the code?” Ask Tiago through the inbox with both quotations and their locations. If he answers, record the decision before the item can move to ready. The finder leaves the choice of fix to Tiago.
 
+### bug-hunter
+
+Tag: `bug-hunter`. Start with the recently shipped merges from **What to walk**. Read the changed code, its callers and importers, and the tests for the changes and their callers and importers. If there are no outside callers or importers, read the changed code and its tests. Then walk the code named in **This project** using the shared cursor.
+
+File only when the same test or command fails the same way twice on the default branch at the same recorded commit. Keep any test or script you write in the agent's scratch folder. Run the checks without changing tracked files. A failure seen once is not filed. List it as unconfirmed in the run report, including when the second run passes or fails differently. Report environment failures such as missing tools in the run report and do not file them as code bugs.
+
+Use the failing test or command as E-1. Give the steps needed to run it and record the observed failure as `Fails on <branch> at <short sha>: <what it saw>`. Use the correct result as Expected.
+
 ### security
 
 Use the `security` tag. Start with recently shipped code, then use the shared cursor to walk the code named in **This project**. Trace input the project accepts (CLI arguments, HTTP requests, file contents, inbox answers, or environment variables) to a sink that can act on it or expose it (shell commands, SQL queries, file paths, HTML output, or logs and outputs that could expose a secret).

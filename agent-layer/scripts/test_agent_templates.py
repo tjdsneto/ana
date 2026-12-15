@@ -461,6 +461,19 @@ def test_finder_template() -> None:
 			check(phrase in lens[1], f"conformance lens lacks {phrase!r}")
 
 
+def test_finder_bug_hunter_lens() -> None:
+	text = (TEMPLATES / "finder" / "agent.md").read_text()
+	lens = re.search(r"^### bug-hunter\n(.*?)(?=^#{1,3} |\Z)", text, re.MULTILINE | re.DOTALL)
+	check(lens is not None, "finder must have a bug-hunter lens")
+	if lens:
+		for phrase in (
+			"Tag: `bug-hunter`", "callers", "importers", "the tests", "cursor",
+			"twice", "default branch", "Fails on <branch> at <short sha>",
+			"scratch folder", "A failure seen once is not filed", "unconfirmed",
+		):
+			check(phrase in lens[1], f"bug-hunter lens lacks {phrase!r}")
+
+
 def test_finder_security_lens() -> None:
 	text = (TEMPLATES / "finder" / "agent.md").read_text()
 	section = re.search(r"^## Lens\n(.*?)(?=^#{1,2} |\Z)", text, re.MULTILINE | re.DOTALL)
@@ -491,6 +504,7 @@ def main() -> int:
 	test_shipper_checks_eval_before_finishing_the_ship()
 	test_templates_omit_allowed_tools()
 	test_finder_template()
+	test_finder_bug_hunter_lens()
 	test_finder_security_lens()
 	test_worker_finishes_a_shipper_conflict_back_in_review()
 	test_temporary_blocker_rule_shared()
