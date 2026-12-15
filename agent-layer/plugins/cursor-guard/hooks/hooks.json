@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "matcher": "Shell|Write|Delete|Edit|MultiEdit|NotebookEdit",
+        "command": "python3 \"${CURSOR_PLUGIN_ROOT}/hooks/agent-guard-cursor\"",
+        "timeout": 10,
+        "failClosed": true
+      }
+    ]
+  }
+}

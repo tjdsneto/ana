@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Cursor preToolUse adapter for ana's agent-guard.
+
+Turns a Cursor tool call payload into the Claude-shaped event `agent-guard`'s
+`decide` reads, and its deny verdict into Cursor's answer. The decision itself
+stays in `agent-guard`; this file only translates. Inside an autopilot run
+(`ANA_AGENT` set) a refusal is `{"permission": "deny", "user_message": ...,
+"agent_message": ...}` on stdout. Outside a run it stays silent: no deny, no
+ask. On any error it stays silent too; the launch-time hooks.json marks the
+entry `failClosed`, so a crash, a timeout or empty output refuses the call.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+GUARD = HERE.parents[1] / "claude" / "hooks" / "agent-guard"
+
+EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
+DELETE_TOOLS = {"Delete"}
+PATH_KEYS = ("file_path", "path", "notebook_path", "target_file", "targetFile", "FilePath", "file")
+
+
+def _guard_module():
+    sys.path.insert(0, str(GUARD.parent))
+    loader = SourceFileLoader("ana_agent_guard", str(GUARD))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def _path_of(data: dict) -> str:
+    for key in PATH_KEYS:
+        value = data.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def claude_event(payload: dict) -> dict | None:
+    """The Claude-shaped PreToolUse event for one Cursor tool call, or None when it edits nothing."""
+    if payload.get("hook_event_name") != "preToolUse":
+        return None
+    name = str(payload.get("tool_name") or "")
+    raw = payload.get("tool_input")
+    data = raw if isinstance(raw, dict) else {}
+    cwd = payload.get("cwd") or os.getcwd()
+    if name in EDIT_TOOLS or name in DELETE_TOOLS:
+        path = _path_of(data)
+        if not path:
+            return None
+        workdir = data.get("working_directory") or data.get("cwd") or cwd
+        return {"hook_event_name": "PreToolUse", "tool_name": "Edit",
+                "tool_input": {"file_path": path}, "cwd": workdir}
+    if name == "Shell":
+        command = data.get("command")
+        if not isinstance(command, str):
+            return None
+        workdir = data.get("working_directory") or data.get("cwd") or cwd
+        return {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": {"command": command}, "cwd": workdir}
+    return None
+
+
+def main() -> int:
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+        event = claude_event(payload)
+        if event is None:
+            return 0
+        guard = _guard_module()
+        verdict = guard.decide(event, dict(os.environ))
+        if not verdict or verdict[0] != "deny":
+            return 0
+        print(json.dumps({"permission": "deny", "user_message": verdict[1], "agent_message": verdict[1]}))
+    except Exception:  # noqa: BLE001 - a broken adapter must stay silent; failClosed refuses the call
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
