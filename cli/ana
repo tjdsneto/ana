@@ -1836,8 +1836,21 @@ def cmd_validate(args) -> int:
     return 0 if not problems else 1
 
 
+class _Parser(argparse.ArgumentParser):
+    """An ArgumentParser that refuses shortened long flags.
+
+    argparse accepts any unique prefix of a long option by default, so `--as` on a command
+    with no `--as` was read as `--assignee`, and `--sev` as `--severity`, without a word.
+    `add_subparsers` builds each subparser with `type(self)`, so every level gets this too.
+    """
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="ana", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = _Parser(prog="ana", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("issues", help="list this project's issues")
     p.add_argument("--state", action="append", help="only these states (repeat, or comma-separated); default is the open ones")

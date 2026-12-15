@@ -2,6 +2,7 @@
 """Contract tests for .ana/issues item files and the issue migration."""
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import os
@@ -600,6 +601,60 @@ def test_interactive_start() -> None:
         out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "start", "6", "--dir", str(d)],
                              env={**base, "CLAUDE_CODE_SESSION_ID": "sess-c"}, capture_output=True, text=True)
         check(out.returncode == 0 and ana_items.read(d / "0006-y.md")["takenBy"] == "sess-c", f"cli start: {out}")
+
+
+def test_no_flag_abbreviations() -> None:
+    """No `ana` flag matches by prefix: `ready --as`, `new --as` and `new --sev` are refused and change nothing."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        d = root / ".ana" / "issues"
+        d.mkdir(parents=True)
+        (d / "0001-t.md").write_text(ana_items.dump({"id": "0001", "title": "T", "state": "backlog"}, "\n"))
+        env = {k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_AGENT")}
+
+        def ana(*argv: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, str(BIN / "ana"), *argv, "--dir", str(root)], env=env, capture_output=True, text=True)
+
+        # `ready` has no --as: argparse used to read it as --assignee and hand the item to the reviewer.
+        out = ana("issue", "ready", "0001", "--as", "reviewer")
+        check(out.returncode == 2 and "unrecognized arguments" in out.stderr, f"ready --as not refused: {out}")
+        meta = ana_items.read(d / "0001-t.md")
+        check(meta["state"] == "backlog" and meta.get("assignee") != "reviewer", f"ready --as changed the item: {meta}")
+
+        # `new` has no --as either, and a shortened --severity is no longer --severity.
+        for slug, flag in (("as-flag", ["--as", "reviewer"]), ("abbrev", ["--sev", "high"])):
+            out = ana("issue", "new", slug, "x", *flag)
+            check(out.returncode == 2 and "unrecognized arguments" in out.stderr, f"new {flag[0]} not refused: {out}")
+            check(not list(d.glob(f"*-{slug}.md")), f"new {flag[0]} wrote an item: {sorted(p.name for p in d.iterdir())}")
+
+    # Every parser the command builds, at every level, refuses prefixes.
+    from importlib.machinery import SourceFileLoader
+    loader = SourceFileLoader("ana_cli", str(SCRIPTS.parent.parent / "cli" / "ana"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    cli = importlib.util.module_from_spec(spec)
+    loader.exec_module(cli)
+
+    class Built(Exception):
+        pass
+
+    def capture(self, *a, **k):
+        raise Built(self)
+
+    cli._Parser.parse_args = capture
+    try:
+        cli.main()
+        fail("main() did not reach parse_args")
+    except Built as built:
+        top = built.args[0]
+    seen, stack = 0, [top]
+    while stack:
+        p = stack.pop()
+        seen += 1
+        check(p.allow_abbrev is False, f"parser {p.prog!r} allows abbreviations")
+        for action in p._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                stack.extend(action.choices.values())
+    check(seen > 50, f"walked only {seen} parsers")
 
 
 def test_validate_accepts_interactive_session() -> None:
@@ -2308,6 +2363,7 @@ def main() -> None:
     test_new_item_and_duplicates()
     test_take_and_hand_over()
     test_interactive_start()
+    test_no_flag_abbreviations()
     test_validate_accepts_interactive_session()
     test_new_shape_skeleton()
     test_coordinate_and_mine()
