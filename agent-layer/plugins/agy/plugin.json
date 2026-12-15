@@ -1,0 +1,5 @@
+{
+  "name": "agent-guard",
+  "description": "Refuses an autopilot run's change to ana agents, ana skills, or its project's engine agents and skills.",
+  "version": "0.1.0"
+}
