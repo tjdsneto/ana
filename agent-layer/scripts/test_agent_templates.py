@@ -498,6 +498,20 @@ def test_finder_security_lens() -> None:
 	check("scratch copy" not in security, "security lens calls for a scratch copy")
 
 
+def test_finder_performance_lens() -> None:
+	text = (TEMPLATES / "finder" / "agent.md").read_text()
+	lens_section = text.partition("\n## Lens\n")[2].split("\n## ", 1)[0]
+	lens = re.search(r"^### performance\n(.*?)(?=^### |\Z)", lens_section, re.MULTILINE | re.DOTALL)
+	check(lens is not None, "finder must have a performance lens under Lens")
+	if lens is None:
+		return
+	for phrase in (
+		"Tag: `performance`", "median of 3", "commit before the ship",
+		"documented limit", "at least 20%", "Write E-1 as a `command` check",
+	):
+		check(phrase in lens[1], f"performance lens lacks {phrase!r}")
+
+
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
 	test_shipper_baselines_before_merge_and_does_not_false_revert()
@@ -506,6 +520,7 @@ def main() -> int:
 	test_finder_template()
 	test_finder_bug_hunter_lens()
 	test_finder_security_lens()
+	test_finder_performance_lens()
 	test_worker_finishes_a_shipper_conflict_back_in_review()
 	test_temporary_blocker_rule_shared()
 	test_project_manager_error_backstop()

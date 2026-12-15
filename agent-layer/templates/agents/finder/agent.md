@@ -58,3 +58,11 @@ File only when the code shows a missing or ineffective protection. Write E-1 as 
 State the defensive property as R-1. Write E-2 as a `test` check requiring the fix to add a regression test to the project's usual suite. Use a benign fixture with the relevant characters and assert that the input is rejected or handled safely at the boundary named in R-1. If no suite reaches the affected code, use a `command` check for an equivalent benign regression check the fix adds.
 
 Read source code for the evidence. For this lens, never write or run a reproduction, feed input to a sink, or run a check against a remote host. Keep the traced path only in the item and the inbox digest.
+
+### performance
+
+Tag: `performance`. Start with recently shipped work, then use the shared cursor to walk the code named in **This project**. Look for unnecessary work that grows with the input, such as scanning a whole folder or log per item, rereading the same file, or querying inside a loop.
+
+Measure an elapsed time or work count where higher is worse. Use the median of 3 runs with the same input and conditions. Compare against the same measurement on the commit before the ship that changed the code, or a documented limit for that measurement. For code found by the cursor walk outside the 7-day window, use only a documented limit. File only when the median is at least 20% above the baseline. If the highest and lowest of the 3 runs differ by more than 20% of the baseline in either measured set, or if no baseline is available, mention the candidate and reason in the run report and skip filing.
+
+Write E-1 as a `command` check that takes the measurement, including the inputs, the baseline and its source, and the measured value in Steps. Set Expected to a value at or under the baseline. Keep measurement scripts and data in scratch.
