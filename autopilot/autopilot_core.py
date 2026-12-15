@@ -610,6 +610,10 @@ def checkout_dirt_reason(paths: list[str]) -> str:
     return "Main checkout changed during worker run: " + ", ".join(paths)
 
 
+def checkout_write_reason(paths: list[str]) -> str:
+    return "Worker run wrote to the main checkout: " + ", ".join(paths)
+
+
 def checkout_dirt_runs(root: Path) -> dict[str, str]:
     """Match current dirty files to the most recent worker run that recorded the same state."""
     current = checkout_dirt(root) or {}
@@ -845,12 +849,19 @@ def run_post(run: dict, meta: dict) -> dict:
 
     paths = meta.get("dirtiedMainCheckout")
     if paths:
+        writes = meta.get("mainCheckoutWrites") or []
         item_ids = run_taken(run_dir) or _items(run.get("items"))
         if not report.strip():
             detail = summary + "\n\n" + detail
         elif code != "0":
             detail = f"Exit {code}.\n\n" + detail
-        summary = checkout_dirt_reason(paths)
+        summary = checkout_write_reason(writes) if writes else checkout_dirt_reason(paths)
+        if writes:
+            record_line = "Its engine record shows it wrote: " + ", ".join(writes) + ".\n\n"
+        elif engine_write_record(run_dir, meta)[1]:
+            record_line = "Its engine record shows no write to these paths.\n\n"
+        else:
+            record_line = "Its engine keeps no record of file writes.\n\n"
         returned = meta.get("itemsReset") or []
         item_status = f"Issues returned to ready: {', '.join(returned)}\n\n" if returned else ""
         detail = (
@@ -859,11 +870,13 @@ def run_post(run: dict, meta: dict) -> dict:
             + item_status
             + "The tracked changes below appeared or changed during this run. "
             "Another session editing at the same time could have contributed.\n\n"
+            + record_line
             + "\n".join(f"- {json.dumps(path, ensure_ascii=True)}" for path in paths)
             + "\n\n" + detail
         )
         return {
-            "title": f"{run['project']}/{run_dir.name}: main checkout changed",
+            "title": f"{run['project']}/{run_dir.name}: "
+                     + ("wrote to the main checkout" if writes else "main checkout changed"),
             "summary": _one_line(summary),
             "detail": detail,
             "priority": "normal",
@@ -1502,10 +1515,11 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
 
 def run_outcome(meta: dict, exit_code: str | None, has_report: bool) -> str:
     """Same rule as the web app: no exit is lost once the run ended, otherwise still running;
-    a zero exit finishes a run that wrote a report or answered a question, unless checkout edits were flagged."""
+    a zero exit finishes a run that wrote a report or answered a question, unless its engine record
+    shows it wrote to the main checkout."""
     if exit_code is None:
         return "lost" if meta.get("ended") else "running"
-    if exit_code != "0" or meta.get("dirtiedMainCheckout"):
+    if exit_code != "0" or meta.get("mainCheckoutWrites"):
         return "failed"
     return "finished" if has_report or meta.get("trigger") == "question from Tiago" else "failed"
 
@@ -1618,7 +1632,9 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
                 meta.get("started"), meta.get("ended"), meta.get("trigger"), outcome, meta.get("items"),
                 run_taken(run_dir),
             ))
-            if meta.get("dirtiedMainCheckout"):
+            if meta.get("mainCheckoutWrites"):
+                finished[-1]["cause"] = checkout_write_reason(meta["mainCheckoutWrites"])
+            elif meta.get("dirtiedMainCheckout"):
                 finished[-1]["cause"] = checkout_dirt_reason(meta["dirtiedMainCheckout"])
     finished.sort(key=lambda row: (row.get("started") or "", row.get("name") or ""), reverse=True)
     needs = []
@@ -1647,6 +1663,8 @@ def _one_line(text: str, limit: int = 160) -> str:
 def run_cause(run_dir: Path, outcome: str | None = None, exit_code: str | None = None) -> str:
     """One-line cause for a failed or lost run: report.md -> output.json -> stderr.log -> fallback."""
     meta = load_json(run_dir / "meta.json", {})
+    if isinstance(meta, dict) and meta.get("mainCheckoutWrites"):
+        return _one_line(checkout_write_reason(meta["mainCheckoutWrites"]))
     if isinstance(meta, dict) and meta.get("dirtiedMainCheckout"):
         return _one_line(checkout_dirt_reason(meta["dirtiedMainCheckout"]))
     report_path = run_dir / "report.md"
@@ -2708,6 +2726,9 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
                     if changes:
                         meta["dirtiedMainCheckout"] = sorted(changes)
                         meta["mainCheckoutDirtFingerprints"] = changes
+                        writes = main_checkout_writes(run_dir, meta, meta["dirtiedMainCheckout"])
+                        if writes:
+                            meta["mainCheckoutWrites"] = writes
             if config is not None:
                 settle_claims(config, run, meta, state)
             settle_items(config or {}, run, meta)
@@ -2799,6 +2820,115 @@ def claude_transcript(cwd: Path | str, session_id: str) -> Path:
     """The transcript Claude Code writes while a session runs: its project folder is the cwd with every
     character that is not a letter or a digit ("/" and "." in practice) turned into "-"."""
     return claude_projects_dir() / re.sub(r"[^A-Za-z0-9]", "-", str(cwd)) / f"{session_id}.jsonl"
+
+
+WRITE_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+
+
+def _claude_write_paths(transcript: Path) -> list[str]:
+    """Paths named by file-edit tool_use blocks in a Claude-family session transcript."""
+    writes: list[str] = []
+    try:
+        lines = transcript.read_text(errors="replace").splitlines()
+    except OSError:
+        return writes
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        message = row.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                continue
+            name = block.get("name")
+            if name not in WRITE_TOOLS:
+                continue
+            given = block.get("input")
+            if not isinstance(given, dict):
+                continue
+            key = "notebook_path" if name == "NotebookEdit" else "file_path"
+            path = given.get(key)
+            if isinstance(path, str) and path:
+                writes.append(path)
+    return writes
+
+
+def _codex_write_paths(output: Path) -> list[str]:
+    """Paths named by completed `file_change` items in a Codex run's output.json."""
+    writes: list[str] = []
+    try:
+        lines = output.read_text(errors="replace").splitlines()
+    except OSError:
+        return writes
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict) or row.get("type") != "item.completed":
+            continue
+        item = row.get("item")
+        if not isinstance(item, dict) or item.get("type") != "file_change":
+            continue
+        changes = item.get("changes")
+        if not isinstance(changes, list):
+            continue
+        for change in changes:
+            if isinstance(change, dict) and isinstance(change.get("path"), str) and change["path"]:
+                writes.append(change["path"])
+    return writes
+
+
+def engine_write_record(run_dir: Path, meta: dict) -> tuple[list[str], bool]:
+    """The paths the run's own engine record shows it writing, and whether the engine keeps such a record.
+
+    A Claude-family run records file-edit tool calls in its session transcript; a Codex run records
+    `file_change` items in output.json. Every other engine, and a run whose record file is missing,
+    keeps no record of file writes.
+    """
+    run_dir = Path(run_dir)
+    engine = normalize_engine(meta.get("engine") or "claude")
+    if engine in CLAUDE_FAMILY:
+        session_id = meta.get("sessionId")
+        if not session_id or len(run_dir.parents) <= 2:
+            return [], False
+        transcript = claude_transcript(run_dir.parents[2], str(session_id))
+        if not transcript.is_file():
+            return [], False
+        return _claude_write_paths(transcript), True
+    if engine == "codex":
+        output = run_dir / "output.json"
+        if not output.is_file():
+            return [], False
+        return _codex_write_paths(output), True
+    return [], False
+
+
+def _root_relative(recorded: str, root: Path) -> str | None:
+    """A recorded path resolved against the project root, as a root-relative path; None when outside it."""
+    path = Path(recorded)
+    if not path.is_absolute():
+        path = root / path
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return None
+
+
+def main_checkout_writes(run_dir: Path, meta: dict, dirtied: list[str]) -> list[str]:
+    """The dirtied main-checkout paths the run's own engine record shows it writing, sorted."""
+    if not dirtied:
+        return []
+    writes, _ = engine_write_record(run_dir, meta)
+    root = Path(run_dir).parents[2]
+    recorded = {relative for relative in (_root_relative(path, root) for path in writes) if relative is not None}
+    return sorted(path for path in dirtied if path in recorded)
 
 
 def activity_source(run_dir: Path, meta: dict) -> Path | None:
