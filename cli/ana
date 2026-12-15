@@ -650,6 +650,10 @@ def new_shape_warnings(meta: dict, body: str) -> list[str]:
     messages: list[str] = []
     if ana_items.is_new_shape(body):
         messages.extend(ana_items.eval_problems(body))
+        if ana_items.requirements_unparsed(body):
+            messages.append('## Requirements names a requirement but has no "- R-n: …" line')
+        if ana_items.checks_unparsed(body):
+            messages.append('## Eval names a check but has no "- E-n (covers R-…) · …" line')
         # An item waiting for the issue writer is ready so the writer can fill its eval: no warning there.
         if meta.get("state") == "ready" and meta.get("assignee") != "issue-writer" and not ana_items.has_eval_checks(body):
             messages.append("ready with an empty ## Eval (no checks)")
