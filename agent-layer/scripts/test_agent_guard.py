@@ -410,7 +410,13 @@ def cursor_verdict(payload: dict, env: dict) -> dict | None:
     out = subprocess.run([sys.executable, str(CURSOR_ADAPTER)], input=json.dumps(payload),
                          capture_output=True, text=True, env=_cursor_env(env))
     check(out.returncode == 0, f"cursor adapter exited {out.returncode}: {out.stderr}")
-    return json.loads(out.stdout) if out.stdout.strip() else None
+    # The hook is failClosed: Cursor refuses a call whose hook prints nothing, so every answer is one JSON object.
+    check(bool(out.stdout.strip()), f"cursor adapter printed nothing (Cursor would refuse the call): {payload}")
+    if not out.stdout.strip():
+        return None
+    got = json.loads(out.stdout)
+    check(isinstance(got, dict), f"cursor adapter answer is not a JSON object: {out.stdout}")
+    return got
 
 
 def cursor_payload(root: Path, tool_name: str, tool_input: dict, cwd: Path | None = None) -> dict:
@@ -461,9 +467,45 @@ def test_cursor_adapter(root: Path) -> None:
     for payload in allowed:
         got = cursor_verdict(payload, {"ANA_AGENT": "worker"})
         check(got is None or got.get("permission") != "deny", f"cursor harmless call denied: {payload}: {got}")
-    broken = subprocess.run([sys.executable, str(CURSOR_ADAPTER)], input="not json", capture_output=True, text=True,
-                            env=_cursor_env({"ANA_AGENT": "worker"}))
-    check(broken.returncode == 0 and not broken.stdout.strip(), "a broken cursor payload blocked the call")
+    for payload in allowed + denied:
+        got = cursor_verdict(payload, {})
+        check(got == {}, f"cursor adapter gave a verdict outside a run: {payload}: {got}")
+    # Cursor's own shapes: Write/Delete carry only file_path plus workspace_roots; Shell's cwd may be empty.
+    target = ".ana/agents/worker/agent.md"
+    for payload in (
+        {"hook_event_name": "preToolUse", "workspace_roots": [str(root)], "tool_name": "Write",
+         "tool_input": {"file_path": target, "content": "x"}},
+        {"hook_event_name": "preToolUse", "workspace_roots": [str(root)], "tool_name": "Delete",
+         "tool_input": {"file_path": str(root / target)}},
+        {"hook_event_name": "preToolUse", "cwd": "", "workspace_roots": [str(root)], "tool_name": "Shell",
+         "tool_input": {"command": f"sed -i '' s/a/b/ {target}", "cwd": ""}},
+    ):
+        got = cursor_verdict(payload, {"ANA_AGENT": "worker"})
+        check(got is not None and got.get("permission") == "deny", f"cursor-shaped payload not denied: {payload}: {got}")
+    got = cursor_verdict({"hook_event_name": "preToolUse", "cwd": "", "workspace_roots": [str(root)],
+                          "tool_name": "Shell", "tool_input": {"command": "ls", "cwd": ""}}, {"ANA_AGENT": "worker"})
+    check(got == {}, f"cursor harmless Shell with empty cwd got a verdict: {got}")
+    # A tool the guard does not look at, inside a run, is answered with no verdict (not silence).
+    got = cursor_verdict(cursor_payload(root, "Read", {"file_path": target}), {"ANA_AGENT": "worker"})
+    check(got == {}, f"cursor Read got a verdict: {got}")
+    # A payload the guard cannot read is refused inside a run, and left alone outside one.
+    for raw, env, want in (("not json", {"ANA_AGENT": "worker"}, "deny"), ("[1]", {"ANA_AGENT": "worker"}, "deny"),
+                           ("not json", {}, None)):
+        broken = subprocess.run([sys.executable, str(CURSOR_ADAPTER)], input=raw, capture_output=True, text=True,
+                                env=_cursor_env(env))
+        got = json.loads(broken.stdout) if broken.stdout.strip() else None
+        check(broken.returncode == 0 and isinstance(got, dict) and got.get("permission") == want,
+              f"cursor adapter on unreadable payload {raw!r} env={env}: {broken.stdout!r} {broken.stderr}")
+    # An adapter that cannot load agent-guard refuses every call it would check.
+    with tempfile.TemporaryDirectory() as t:
+        lone = Path(t) / "plugins" / "cursor-guard" / "hooks" / "agent-guard-cursor"
+        lone.parent.mkdir(parents=True)
+        lone.write_text(CURSOR_ADAPTER.read_text())
+        out = subprocess.run([sys.executable, str(lone)], input=json.dumps(allowed[0]), capture_output=True, text=True,
+                             env=_cursor_env({"ANA_AGENT": "worker"}))
+        got = json.loads(out.stdout) if out.stdout.strip() else None
+        check(isinstance(got, dict) and got.get("permission") == "deny",
+              f"cursor adapter without agent-guard did not refuse: {out.stdout!r} {out.stderr}")
     # The command Cursor runs from hooks.json, with ${CURSOR_PLUGIN_ROOT} expanded from its env.
     entries = json.loads(CURSOR_HOOKS.read_text())["hooks"]["preToolUse"]
     command = next(e["command"] for e in entries if "agent-guard-cursor" in e["command"])

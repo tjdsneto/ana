@@ -3,11 +3,24 @@
 
 Turns a Cursor tool call payload into the Claude-shaped event `agent-guard`'s
 `decide` reads, and its deny verdict into Cursor's answer. The decision itself
-stays in `agent-guard`; this file only translates. Inside an autopilot run
-(`ANA_AGENT` set) a refusal is `{"permission": "deny", "user_message": ...,
-"agent_message": ...}` on stdout. Outside a run it stays silent: no deny, no
-ask. On any error it stays silent too; the launch-time hooks.json marks the
-entry `failClosed`, so a crash, a timeout or empty output refuses the call.
+stays in `agent-guard`; this file only translates.
+
+The launch-time hooks.json marks the entry `failClosed`, and Cursor then refuses
+a call whose hook crashes, times out, exits non-zero or prints nothing. So the
+adapter always prints one JSON answer:
+
+- a refusal, `{"permission": "deny", "user_message": ..., "agent_message": ...}`,
+  when `decide` denies inside an autopilot run (`ANA_AGENT` set);
+- `{}` (no verdict) for every other call, and always outside a run;
+- a refusal inside a run when the call cannot be checked (an unreadable payload,
+  or `agent-guard` failing to load), so a broken guard refuses rather than allows.
+
+Cursor's tool inputs (Cursor Agent 2026.12.14): `Shell` is `{command, cwd}` and the
+payload's top-level `cwd` is the shell's working directory (empty when unset);
+`Write` is `{file_path, content}` (Cursor reports its edits as `Write` too) and
+`Delete` is `{file_path}`, with no top-level `cwd`. A relative path is resolved
+against the first of the payload `cwd`, the tool input's `cwd` or
+`working_directory`, the first `workspace_roots` entry, and the hook's own cwd.
 """
 from __future__ import annotations
 
@@ -24,6 +37,7 @@ GUARD = HERE.parents[1] / "claude" / "hooks" / "agent-guard"
 EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 DELETE_TOOLS = {"Delete"}
 PATH_KEYS = ("file_path", "path", "notebook_path", "target_file", "targetFile", "FilePath", "file")
+NO_VERDICT = "{}"
 
 
 def _guard_module():
@@ -43,6 +57,15 @@ def _path_of(data: dict) -> str:
     return ""
 
 
+def _workdir(payload: dict, data: dict) -> str:
+    roots = payload.get("workspace_roots")
+    first_root = roots[0] if isinstance(roots, list) and roots and isinstance(roots[0], str) else ""
+    for value in (payload.get("cwd"), data.get("cwd"), data.get("working_directory"), first_root):
+        if isinstance(value, str) and value:
+            return value
+    return os.getcwd()
+
+
 def claude_event(payload: dict) -> dict | None:
     """The Claude-shaped PreToolUse event for one Cursor tool call, or None when it edits nothing."""
     if payload.get("hook_event_name") != "preToolUse":
@@ -50,37 +73,46 @@ def claude_event(payload: dict) -> dict | None:
     name = str(payload.get("tool_name") or "")
     raw = payload.get("tool_input")
     data = raw if isinstance(raw, dict) else {}
-    cwd = payload.get("cwd") or os.getcwd()
     if name in EDIT_TOOLS or name in DELETE_TOOLS:
         path = _path_of(data)
         if not path:
             return None
-        workdir = data.get("working_directory") or data.get("cwd") or cwd
         return {"hook_event_name": "PreToolUse", "tool_name": "Edit",
-                "tool_input": {"file_path": path}, "cwd": workdir}
+                "tool_input": {"file_path": path}, "cwd": _workdir(payload, data)}
     if name == "Shell":
         command = data.get("command")
         if not isinstance(command, str):
             return None
-        workdir = data.get("working_directory") or data.get("cwd") or cwd
         return {"hook_event_name": "PreToolUse", "tool_name": "Bash",
-                "tool_input": {"command": command}, "cwd": workdir}
+                "tool_input": {"command": command}, "cwd": _workdir(payload, data)}
     return None
 
 
-def main() -> int:
+def _deny(reason: str) -> str:
+    return json.dumps({"permission": "deny", "user_message": reason, "agent_message": reason})
+
+
+def answer(raw: str, env: dict) -> str:
+    """Cursor's answer, as one JSON object, for one preToolUse payload."""
+    if not env.get("ANA_AGENT"):
+        return NO_VERDICT
     try:
-        payload = json.loads(sys.stdin.read() or "{}")
+        payload = json.loads(raw or "{}")
+        if not isinstance(payload, dict):
+            raise ValueError("the payload is not a JSON object")
         event = claude_event(payload)
         if event is None:
-            return 0
-        guard = _guard_module()
-        verdict = guard.decide(event, dict(os.environ))
-        if not verdict or verdict[0] != "deny":
-            return 0
-        print(json.dumps({"permission": "deny", "user_message": verdict[1], "agent_message": verdict[1]}))
-    except Exception:  # noqa: BLE001 - a broken adapter must stay silent; failClosed refuses the call
-        return 0
+            return NO_VERDICT
+        verdict = _guard_module().decide(event, env)
+    except Exception as err:  # noqa: BLE001 - a call the guard cannot check is refused
+        return _deny(f"ana agent-guard could not check this tool call, so it is refused: {err}")
+    if verdict and verdict[0] == "deny":
+        return _deny(verdict[1])
+    return NO_VERDICT
+
+
+def main() -> int:
+    print(answer(sys.stdin.read(), dict(os.environ)))
     return 0
 
 
