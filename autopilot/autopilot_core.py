@@ -432,23 +432,29 @@ def dispatch_deferred(meta: dict, now: datetime | None = None) -> bool:
     return when > now
 
 
-def waiting_items(root: Path, agent: str, assigned_only: bool = True, now: datetime | None = None) -> list[Path]:
+def waiting_items(root: Path, agent: str, assigned_only: bool = True, now: datetime | None = None,
+                  readable: list[tuple[Path, dict[str, str]]] | None = None) -> list[Path]:
     """The ready items waiting for `agent`: assigned to it, and unless `assigned_only` the unassigned ones too.
-    An item held back by `dispatchAfter` is left out until then."""
+    An item held back by `dispatchAfter` is left out until then. A caller that already read the folder
+    passes its `readable` snapshot to avoid reading every item file again."""
     issues = root / ".ana" / "issues"
-    if not issues.is_dir():
-        return []
+    if readable is None:
+        if not issues.is_dir():
+            return []
+        readable, _ = ana_items.readable_items(issues)  # an unreadable file is reported, not routed (report_unreadable_items)
     accepted = (agent,) if assigned_only else (None, "", agent)
-    readable, _ = ana_items.readable_items(issues)  # an unreadable file is reported, not routed (report_unreadable_items)
     return [
         path for path, meta in readable
         if meta["state"] == "ready" and meta.get("assignee") in accepted and not dispatch_deferred(meta, now)
     ]
 
 
-def dependency_held(root: Path, paths: list[Path], *, past_review: bool = False) -> dict[Path, str]:
-    """The items among `paths` whose `dependsOn` is not complete yet, each with the reason for the log."""
-    readable, _ = ana_items.readable_items(root / ".ana" / "issues")
+def dependency_held(root: Path, paths: list[Path], *, past_review: bool = False,
+                    readable: list[tuple[Path, dict[str, str]]] | None = None) -> dict[Path, str]:
+    """The items among `paths` whose `dependsOn` is not complete yet, each with the reason for the log.
+    A caller that already read the folder passes its `readable` snapshot to avoid reading it again."""
+    if readable is None:
+        readable, _ = ana_items.readable_items(root / ".ana" / "issues")
     by_id = {meta["id"]: meta for _, meta in readable}
     metas = dict(readable)
     held = {}
@@ -460,16 +466,19 @@ def dependency_held(root: Path, paths: list[Path], *, past_review: bool = False)
     return held
 
 
-def agent_waiting(agent: "Agent", now: datetime | None = None, held: dict | None = None) -> list[Path]:
+def agent_waiting(agent: "Agent", now: datetime | None = None, held: dict | None = None,
+                  readable: list[tuple[Path, dict[str, str]]] | None = None) -> list[Path]:
     """The items an item-triggered agent is started for: the ready ones assigned to it, and with
     `takesUnassigned` the unassigned ones too. No agent is started for an item assigned to `human` or
     `interactive-session`. An item whose `dependsOn` is not complete is left out until it is: for the
     shipper (`shipper` or `mayMerge`), every dependency must be closed as completed; for every other
     agent, every dependency must have passed review (`reviewVerdict: pass`) or closed as completed. The
-    daemon holds that wait with no agent key needed, and adds those left out to `held` with the reason."""
-    waiting = waiting_items(agent.root, agent.name, assigned_only=not agent.flag("takesUnassigned"), now=now)
+    daemon holds that wait with no agent key needed, and adds those left out to `held` with the reason.
+    Passing `readable` (an `ana_items.readable_items` snapshot) reuses it for both checks."""
+    waiting = waiting_items(agent.root, agent.name, assigned_only=not agent.flag("takesUnassigned"), now=now,
+                            readable=readable)
     past_review = agent.name != ana_items.SHIPPER and not agent.flag("mayMerge")
-    blocked = dependency_held(agent.root, waiting, past_review=past_review)
+    blocked = dependency_held(agent.root, waiting, past_review=past_review, readable=readable)
     if held is not None:
         held.update(blocked)
     return [path for path in waiting if path not in blocked]
@@ -4122,8 +4131,10 @@ def item_candidate(config: dict, state: dict, agent: Agent, settings: dict, seq:
     after `retryAfterMinutes` (config, default 15) and twice as long each time after that. Its
     `triggerSchedule`, if it has one, is its own and is left to the caller.
     """
+    issues = agent.root / ".ana" / "issues"
+    readable, bad = ana_items.readable_items(issues) if issues.is_dir() else ([], [])
     held: dict = {}
-    waiting = agent_waiting(agent, now, held)
+    waiting = agent_waiting(agent, now, held, readable=readable)
     seen = state.setdefault("lastItems", {})
     running = any(r["project"] == agent.project and r["agent"] == agent.name for r in state.get("running", []))
     if not waiting:
@@ -4135,7 +4146,6 @@ def item_candidate(config: dict, state: dict, agent: Agent, settings: dict, seq:
         reason = f"no ready item assigned to it{unassigned}"
         if held:
             reason = f"no ready item it can take: {'; '.join(held[p] for p in sorted(held))}"
-        bad = unreadable_items(agent.root)
         if bad:
             reason += f"; skipped unreadable {', '.join(path.name for path, _ in bad)}"
         return Decision(agent.key, "skip", reason)
@@ -4150,7 +4160,8 @@ def item_candidate(config: dict, state: dict, agent: Agent, settings: dict, seq:
     # A defer that came due since the agent last fired lifts the hold once; a run that leaves it behind
     # falls back to the normal unchanged and failed-run rules.
     seen_at = state.setdefault("lastItemsAt", {}).get(agent.key)
-    due = [when for p in waiting if (when := _dispatch_after_time(ana_items.read(p))) is not None]
+    metas = dict(readable)
+    due = [when for p in waiting if (when := _dispatch_after_time(metas[p])) is not None]
     if due and (seen_at is None or max(due) > datetime.fromisoformat(seen_at)):
         seen.pop(agent.key, None)
     unchanged = seen.get(agent.key) == fingerprint

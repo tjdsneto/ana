@@ -4049,6 +4049,91 @@ def test_plan_no_hold() -> None:
         check("plan-held" not in out.stdout and "off the plan" not in out.stdout, f"the text status says nothing of a plan hold: {out.stdout}")
 
 
+def test_item_candidate_routes_waiting_held_and_unreadable() -> None:
+    """item_candidate routes the same with one read of the item folder: a ready item waiting for an
+    agent is fired for, a dependsOn hold is skipped with its reason, and an unreadable file is named."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {
+            "worker": {"triggerAssigned": "true"},
+            "reviewer": {"triggerAssigned": "true"},
+            "shipper": {"triggerAssigned": "true"},
+        }, settings={"enabled": True, "maxAgents": 3})
+        issues = root / ".ana" / "issues"
+
+        def item(slug: str, **meta) -> Path:
+            path = issues / f"{meta['id']}-{slug}.md"
+            path.write_text(core.ana_items.dump({"title": slug, **meta}, "\nnotes\n"))
+            return path
+
+        waiting_path = item("waiting", id="0001", state="ready", assignee="worker")
+        held_path = item("held", id="0002", state="ready", assignee="reviewer", dependsOn="0099")
+        item("base", id="0099", state="in-progress", assignee="worker")
+        bad_path = issues / "0004-broken.md"
+        bad_path.write_text(core.ana_items.dump({"id": "0004", "title": "broken", "state": "nonsense"}, "\nnotes\n"))
+        settings = core.project_settings(root)
+        now = at(-1, "21:05")
+        agents = {name: core.find_agent(registry, "proj", name) for name in ("worker", "reviewer", "shipper")}
+
+        found = core.item_candidate({}, {}, agents["worker"], settings, 0, now, True)
+        check(isinstance(found, core.Candidate), f"worker with a waiting item did not get a candidate: {found}")
+        check([core.item_id(p) for p in found.waiting] == ["0001"],
+              f"worker's waiting items are wrong: {found.waiting}")
+
+        reviewer_held: dict = {}
+        check(core.agent_waiting(agents["reviewer"], now, reviewer_held) == [], "reviewer should wait on 0099")
+        check(reviewer_held.get(held_path) == "0002 waits on 0099 (not yet past review)",
+              f"reviewer's dependsOn hold reason is wrong: {reviewer_held}")
+        found = core.item_candidate({}, {}, agents["reviewer"], settings, 1, now, True)
+        check(isinstance(found, core.Decision) and found.action == "skip", f"reviewer did not skip: {found}")
+        check("0002 waits on 0099 (not yet past review)" in found.reason,
+              f"reviewer's skip reason lost the dependsOn hold: {found.reason}")
+        check("skipped unreadable 0004-broken.md" in found.reason,
+              f"reviewer's skip reason did not report the unreadable file: {found.reason}")
+
+        found = core.item_candidate({}, {}, agents["shipper"], settings, 2, now, True)
+        check(isinstance(found, core.Decision) and found.action == "skip", f"shipper did not skip: {found}")
+        check("skipped unreadable 0004-broken.md" in found.reason,
+              f"shipper's skip reason did not report the unreadable file: {found.reason}")
+
+
+def test_item_candidate_reads_items_once_per_agent() -> None:
+    """One item_candidate call reads the item folder once, however many checks it makes (0164):
+    three agents without waitsForDependencies and nothing waiting read each of 10 item files once per
+    agent (30 reads), at most the two passes per agent 9648a456 made (60); master made three (90)."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, _ = make_world(tmp, {
+            "a": {"triggerAssigned": "true"},
+            "b": {"triggerAssigned": "true"},
+            "c": {"triggerAssigned": "true"},
+        }, settings={"enabled": True, "maxAgents": 3})
+        issues = root / ".ana" / "issues"
+        for i in range(1, 11):
+            (issues / f"{i:04d}-item.md").write_text(core.ana_items.dump(
+                {"id": f"{i:04d}", "title": "item", "state": "backlog", "assignee": "human"}, "\nnotes\n"))
+        settings = core.project_settings(root)
+        agents = [core.find_agent(registry, "proj", name) for name in ("a", "b", "c")]
+        issues_dir = issues.resolve()
+        reads = 0
+        orig_read_text = Path.read_text
+
+        def counting_read_text(self, *a, **k):
+            nonlocal reads
+            try:
+                if self.resolve().is_relative_to(issues_dir):
+                    reads += 1
+            except OSError:
+                pass
+            return orig_read_text(self, *a, **k)
+
+        with patch.object(Path, "read_text", counting_read_text):
+            for seq, agent in enumerate(agents):
+                core.item_candidate({}, {}, agent, settings, seq, at(-1, "21:05"), True)
+        check(reads <= 2 * 10 * len(agents),
+              f"item_candidate read item files {reads} times for 3 agents over 10 item files; expected at most 60")
+
+
 def test_dependency_gate() -> None:
     """Every item-triggered agent is held on incomplete `dependsOn` items with no agent key needed:
     non-shippers wait until each dependency has passed review or closed as completed, the shipper waits
@@ -5965,6 +6050,8 @@ def main() -> None:
     test_validate_command()
     test_validate_on_tick()
     test_unreadable_item_is_skipped_and_reported()
+    test_item_candidate_routes_waiting_held_and_unreadable()
+    test_item_candidate_reads_items_once_per_agent()
     test_dependency_gate()
     test_dependency_reasons_do_not_change_dispatch()
     test_plan_no_hold()
