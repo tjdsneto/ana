@@ -5570,7 +5570,7 @@ else:
             "## Hand-over to project-manager (2026-12-09)\n\n"
             "Needs scope decision before touching OAuth refresh.\n",
         ))
-        # Old pre-answer event must be ignored after item.answered.
+        # Old pre-answer and pre-start events must be ignored after item.answered / item.start.
         old_run = root / ".ana" / "runs" / "20261207-080000-worker"
         old_run.mkdir(parents=True)
         (old_run / "report.md").write_text("Stale pre-answer reset that should not appear\n")
@@ -5579,6 +5579,10 @@ else:
                                  "agent": "worker", "item": "0402", "runDir": str(old_run)}) + "\n")
             fh.write(json.dumps({"ts": "2026-12-07T09:00:00", "event": "item.answered", "project": "am-videos",
                                  "item": "0402", "inbox": "ib-old", "assignee": "worker"}) + "\n")
+            fh.write(json.dumps({"ts": "2026-12-07T09:30:00", "event": "item.reset", "project": "am-videos",
+                                 "agent": "worker", "item": "0402", "runDir": str(old_run)}) + "\n")
+            fh.write(json.dumps({"ts": "2026-12-07T10:00:00", "event": "item.start", "project": "am-videos",
+                                 "agent": "interactive-session", "session": "sess-1", "item": "0402"}) + "\n")
 
         run1 = root / ".ana" / "runs" / "20261209-100000-worker"
         run1.mkdir(parents=True)

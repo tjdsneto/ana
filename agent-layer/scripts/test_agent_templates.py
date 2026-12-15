@@ -230,6 +230,62 @@ def test_issue_writer_template() -> None:
 		check(needle in text, f"issue-writer template lost {needle!r}")
 	# The writer re-freezes after every eval edit that eval-check reports changed, started or not.
 	check("has not started" not in text, "issue-writer still skips the re-freeze on an item that has not started")
+	# A bug's E-1 is a reproduction the writer saw fail on the base branch (ana 0136).
+	for needle in ("type: bug", "E-1 is the reproduction", "base branch", "Fails on <branch> at <short sha>: <what you saw>",
+				   "a `command` or `test` check whose Steps show the bug", "git rev-parse --short HEAD", "Change no tracked file",
+				   "scratch folder"):
+		check(needle in text, f"issue-writer template lost bug-reproduction detail {needle!r}")
+	shape = next((line for line in text.splitlines() if line.startswith("- **A bug** (`type: bug`)")), "")
+	check("or a `page` check, only for a bug that only a page shows" in shape,
+		  f"issue-writer template does not limit a page reproduction to a bug only a page shows: {shape!r}")
+	unreproduced = next((line for line in text.splitlines() if "**A bug you could not reproduce**" in line), "")
+	for needle in ("passed on the base branch or you could not run it", "**Open questions**", "what you ran and what you saw",
+				   "do not mark the item ready", "Unattended, the item goes to `backlog`"):
+		check(needle in unreproduced, f"issue-writer step for a bug it cannot reproduce lost {needle!r}: {unreproduced!r}")
+	# Every place that limits where the writer writes allows the scratch folder and still bans tracked files, so no
+	# bare "never edit a file outside .ana/issues/" makes a bug that needs scratch output look unreproducible.
+	check("never edit a file outside `.ana/issues/`" not in text, "issue-writer template still bans every write outside .ana/issues/")
+	opening = next((line for line in text.splitlines() if line.startswith("You are the issue writer for")), "")
+	hard_rule = next((line for line in text.splitlines() if line.startswith("- You never write code")), "")
+	repro_step = next((line for line in text.splitlines() if line.startswith("   - **A bug** (`type: bug`): reproduce it")), "")
+	for name, place in (("opening", opening), ("hard rule", hard_rule), ("step 3", repro_step)):
+		check(".ana/issues/" in place and "`.ana/tmp/issue-writer/`" in place and "tracked file" in place,
+			  f"issue-writer {name} does not allow the scratch folder while banning tracked-file changes: {place!r}")
+	# The skill states it as a readiness rule for every new-shape bug item, with Tiago's go-ahead as the way past it.
+	skill = (TEMPLATES.parents[1] / "skills" / "ana-project" / "SKILL.md").read_text()
+	new_shape = next((para for para in skill.split("\n\n") if para.startswith("**New-shape items.**")), "")
+	check("A `type: bug` item is not `ready` until its E-1 is a `command` or `test` check, or a `page` check for a bug only a page shows, recorded as failing on the base branch" in new_shape
+		  and "or Tiago has said it may go ahead without one" in new_shape,
+		  "ana-project skill's New-shape items paragraph lost the bug reproduction rule")
+	# Checks the reviewer can run; only real judgment is left for Tiago, marked with its reason (ana 0151).
+	for needle in ("manual, for Tiago", "Why Tiago", "unattended", "taste", "product call", "split"):
+		check(needle in text, f"issue-writer template lost reviewer-runnable check detail {needle!r}")
+	split = next((line for line in text.splitlines() if line.startswith("- **Split a check")), "")
+	for needle in ("a count", "a tag", "a file that exists", "`path:line`", "a second run that files nothing new", "nothing is split"):
+		check(needle in split, f"issue-writer split rule lost {needle!r}: {split!r}")
+	agent_rule = next((line for line in text.splitlines() if line.startswith("- **A check that exercises a new agent")), "")
+	for needle in ("`ana agent add`", "`ana agent rename`", "`ana agent set`", "on the project's own folder", "never installs",
+				   "stand-in run", "~/projects/ana/agent-layer/templates/agents/README.md", "Exercising an agent without installing it"):
+		check(needle in agent_rule, f"issue-writer rule for checks on an agent lost {needle!r}: {agent_rule!r}")
+	check("A check that needs a person's taste is `manual`" not in text,
+		  "issue-writer template still makes every taste check a plain `manual` check")
+
+
+def test_reviewer_runs_manual_checks() -> None:
+	"""The reviewer runs every manual check not marked for Tiago; only those and unrunnable ones hold back --approve (ana 0151)."""
+	reviewer = (TEMPLATES / "reviewer" / "agent.md").read_text()
+	step = reviewer[reviewer.index("9. Record the verdict"):reviewer.index("## Temporary blockers")]
+	for needle in ("manual, for Tiago", "You run every `manual` check yourself unless it is marked", "do not use `--approve`",
+				   "a check you could not run is not passed", "Why Tiago", "## Review", "stand-in run"):
+		check(needle in step, f"reviewer step 9 lost manual-check detail {needle!r}")
+	check("A check of type `manual` that you could not run is not passed. While one remains" not in step,
+		  "reviewer step 9 still holds back --approve on every manual check it did not run, marked or not")
+	readme = (TEMPLATES / "README.md").read_text()
+	check("## Exercising an agent without installing it" in readme, "templates README has no section on exercising an agent")
+	section = readme.split("## Exercising an agent without installing it", 1)[-1].split("\n## ", 1)[0]
+	for needle in ("`.ana/agents/`", "`.ana/issues/`", "the inbox", "`autopilot/state/`", "scratch git repo", "post nothing to the inbox",
+				   "`ana agent try`", "separate ana item", "reviewer grades"):
+		check(needle in section, f"templates README stand-in run section lost {needle!r}")
 
 
 def test_coordinator_template() -> None:
@@ -439,12 +495,66 @@ def test_finder_template() -> None:
 			check(phrase in lens[1], f"conformance lens lacks {phrase!r}")
 
 
+def test_finder_bug_hunter_lens() -> None:
+	text = (TEMPLATES / "finder" / "agent.md").read_text()
+	lens = re.search(r"^### bug-hunter\n(.*?)(?=^#{1,3} |\Z)", text, re.MULTILINE | re.DOTALL)
+	check(lens is not None, "finder must have a bug-hunter lens")
+	if lens:
+		for phrase in (
+			"Tag: `bug-hunter`", "callers", "importers", "the tests", "cursor",
+			"twice", "default branch", "Fails on <branch> at <short sha>",
+			"scratch folder", "A failure seen once is not filed", "unconfirmed",
+		):
+			check(phrase in lens[1], f"bug-hunter lens lacks {phrase!r}")
+
+
+def test_finder_security_lens() -> None:
+	text = (TEMPLATES / "finder" / "agent.md").read_text()
+	section = re.search(r"^## Lens\n(.*?)(?=^#{1,2} |\Z)", text, re.MULTILINE | re.DOTALL)
+	lens = section and re.search(r"^### security\n(.*?)(?=^### |\Z)", section[1], re.MULTILINE | re.DOTALL)
+	check(lens is not None, "finder must have a security subsection under Lens")
+	if not lens:
+		return
+	security = lens[1]
+	for phrase in (
+		"`security` tag", "recently shipped", "This project", "cursor", "input", "sink",
+		"`path:line` for each hop", "value it carries", "validation or escaping",
+		"E-1 as a `manual` check", "remediation note", "Expected", "only in the item and the inbox digest",
+		"defensive property as R-1", "E-2 as a `test` check", "benign fixture", "`command` check",
+		"`severity: low`", "Open questions",
+	):
+		check(phrase in security, f"security lens lacks {phrase!r}")
+	check(
+		"For this lens, never write or run a reproduction, feed input to a sink, "
+		"or run a check against a remote host." in security,
+		"security lens must prohibit reproductions, feeding input to a sink, and remote checks",
+	)
+	check("scratch copy" not in security, "security lens calls for a scratch copy")
+
+
+def test_finder_performance_lens() -> None:
+	text = (TEMPLATES / "finder" / "agent.md").read_text()
+	lens_section = text.partition("\n## Lens\n")[2].split("\n## ", 1)[0]
+	lens = re.search(r"^### performance\n(.*?)(?=^### |\Z)", lens_section, re.MULTILINE | re.DOTALL)
+	check(lens is not None, "finder must have a performance lens under Lens")
+	if lens is None:
+		return
+	for phrase in (
+		"Tag: `performance`", "median of 3", "commit before the ship",
+		"documented limit", "at least 20%", "Write E-1 as a `command` check",
+	):
+		check(phrase in lens[1], f"performance lens lacks {phrase!r}")
+
+
 def main() -> int:
 	test_shipper_conflict_is_origin_analysis_not_ship_blocked()
 	test_shipper_baselines_before_merge_and_does_not_false_revert()
 	test_shipper_checks_eval_before_finishing_the_ship()
 	test_templates_omit_allowed_tools()
 	test_finder_template()
+	test_finder_bug_hunter_lens()
+	test_finder_security_lens()
+	test_finder_performance_lens()
 	test_worker_finishes_a_shipper_conflict_back_in_review()
 	test_temporary_blocker_rule_shared()
 	test_project_manager_error_backstop()
@@ -452,6 +562,7 @@ def main() -> int:
 	test_project_manager_status_section()
 	test_changelog_flow_across_templates()
 	test_issue_writer_template()
+	test_reviewer_runs_manual_checks()
 	test_coordinator_template()
 	test_planner_template()
 	test_planner_added_and_reachable()
