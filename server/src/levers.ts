@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import type { IncomingMessage } from "node:http"
 import type { Config } from "./config.js"
 
@@ -31,9 +32,11 @@ export function leverPayload(action: LeverAction, body: unknown): body is Record
 	})
 }
 
+// Browsers send Origin on the web app's POST fetches. A request without one is a local process, not the
+// web app, so it is refused: the levers are Tiago's.
 export function leverOriginAllowed(config: Config, req: IncomingMessage): boolean {
 	const origin = req.headers.origin
-	if (!origin) return req.headers["sec-fetch-site"] !== "cross-site"
+	if (!origin) return false
 	if (origin === config.webOrigin) return true
 	return /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?$/.test(origin)
 }
@@ -50,10 +53,22 @@ export async function callLever(config: Config, action: LeverAction, payload: Re
 	status: number
 	body: LeverResponse
 }> {
+	let secret: string
+	try {
+		secret = readFileSync(config.helperSecretFile, "utf8").trim()
+	} catch {
+		secret = ""
+	}
+	if (!secret) {
+		return {
+			status: 503,
+			body: { exitCode: null, error: `Host lever helper secret is missing: ${config.helperSecretFile} (start the helper to create it)` },
+		}
+	}
 	try {
 		const response = await fetch(new URL(`/levers/${action}`, config.helperUrl), {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", authorization: `Bearer ${secret}` },
 			body: JSON.stringify(payload),
 			redirect: "error",
 			signal: AbortSignal.timeout(35_000),

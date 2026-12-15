@@ -4294,7 +4294,7 @@ def test_lever_helper() -> None:
                 request, peer = super().get_request()
                 return request, self.peer_override or peer
 
-        with FixtureServer(0, registry, {"dispatchLog": str(log)}) as server:
+        with FixtureServer(0, registry, {"dispatchLog": str(log)}, secret_file=tmp / "helper-secret") as server:
             check(server.server_address[0] == "127.0.0.1", f"helper bound to {server.server_address}")
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
@@ -4303,7 +4303,7 @@ def test_lever_helper() -> None:
                 conn = http.client.HTTPConnection(*server.server_address, timeout=10)
                 try:
                     conn.request("POST", f"/levers/{action}", json.dumps({"project": "proj", **fields}),
-                                 {"Content-Type": "application/json"})
+                                 {"Content-Type": "application/json", "Authorization": f"Bearer {server.secret}"})
                     response = conn.getresponse()
                     return response.status, json.loads(response.read())
                 finally:
@@ -4419,6 +4419,83 @@ def test_lever_helper() -> None:
         check(entries[0]["project"] == "proj" and entries[0]["id"] == "0001"
               and entries[3]["agent"] == "worker" and entries[4]["run"] == run_name,
               f"missing lever target details: {entries}")
+
+
+def test_lever_helper_secret() -> None:
+    """The helper creates its secret 0600 at start and refuses, before building any CLI call, a lever
+    request with no secret or a wrong one, whatever its peer and headers; the right secret goes through."""
+    import http.client
+    import threading
+    from unittest.mock import patch
+
+    import helper
+
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, _ = make_world(tmp, {"worker": {"enabled": "true"}})
+        issue = root / ".ana" / "issues" / "0001-fixture.md"
+        issue.write_text(core.ana_items.dump(
+            {"id": "0001", "title": "Fixture", "state": "ready", "assignee": "human", "reviewVerdict": "pass"}, "\n# Fixture\n"))
+        before = issue.read_bytes()
+        secret_file = tmp / "state" / "helper-secret"
+        check(not secret_file.exists(), "the fixture secret file exists before the helper starts")
+        calls = []
+        real_command = helper.command
+
+        def recording(*args, **kwargs):
+            calls.append(args[0])
+            return real_command(*args, **kwargs)
+
+        with patch.object(helper, "command", side_effect=recording), \
+                helper.LeverServer(0, registry, {"dispatchLog": str(tmp / "dispatch.jsonl")}, secret_file=secret_file) as server:
+            mode = secret_file.stat().st_mode & 0o777
+            token = secret_file.read_text().strip()
+            check(mode == 0o600 and len(token) == 64 and token == server.secret,
+                  f"the secret file is not a 0600 token: mode {oct(mode)} token {token!r}")
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+
+            def post(headers, body=None):
+                conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+                try:
+                    payload = body if body is not None else json.dumps({"project": "proj", "id": "0001"})
+                    conn.request("POST", "/levers/issue.approve", payload, {"Content-Type": "application/json", **headers})
+                    response = conn.getresponse()
+                    return response.status, json.loads(response.read())
+                finally:
+                    conn.close()
+
+            try:
+                for label, headers in (
+                    ("no secret", {}),
+                    ("wrong secret", {"Authorization": "Bearer " + "0" * 64}),
+                    ("not a bearer token", {"Authorization": token}),
+                    ("forged Host", {"Host": "localhost"}),
+                ):
+                    status, actual = post(headers)
+                    check(400 <= status < 500 and actual["exitCode"] is None and "secret" in actual.get("error", ""),
+                          f"{label}: the helper did not refuse: {status} {actual}")
+                status, actual = post({"Authorization": "Bearer wrong"}, body="x" * (helper.MAX_BODY + 1))
+                check(status == 400 and actual.get("error") == "invalid body length",
+                      f"an oversized body was not refused for its length first: {status} {actual}")
+                check(calls == [] and issue.read_bytes() == before,
+                      f"a refused request built a CLI call or changed the item: {calls}")
+                status, actual = post({"Authorization": f"Bearer {token}"})
+                meta = core.ana_items.read(issue)
+                check(status == 200 and actual["exitCode"] == 0 and meta.get("approvedBy") == "human",
+                      f"the right secret did not approve: {status} {actual} {meta}")
+            finally:
+                server.shutdown()
+                thread.join()
+
+        with helper.LeverServer(0, registry, {"dispatchLog": str(tmp / "dispatch.jsonl")}, secret_file=secret_file) as again:
+            check(again.secret == token, "a restart replaced an existing secret")
+        secret_file.write_text("")
+        try:
+            helper.LeverServer(0, registry, {}, secret_file=secret_file).server_close()
+            fail("an empty secret file was accepted")
+        except OSError as error:
+            check("empty" in str(error), f"the empty-secret error does not say so: {error}")
 
 
 def test_service_python() -> None:
@@ -5895,6 +5972,7 @@ def main() -> None:
     test_run_saved_at_launch_and_orphans_adopted()
     test_service_python()
     test_lever_helper()
+    test_lever_helper_secret()
     test_run_env_dotenv()
     test_digest_needs_a_look_idempotency_and_retry()
     test_scheduled_digest_and_cli()
