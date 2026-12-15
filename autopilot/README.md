@@ -171,8 +171,18 @@ LaunchAgent and `ana service uninstall --helper` to remove it. It listens on
 `127.0.0.1:8802`. Set `helperPort` in `autopilot/config.json` or pass `--port`
 when running it in the foreground. There is no browser-facing endpoint here.
 
-Send `POST /levers/<action>` with `Content-Type: application/json`, a registered
-project name in `project`, and these string fields:
+Every request needs the helper's per-install secret as `Authorization: Bearer <token>`.
+The token lives in `autopilot/state/helper-secret`, which the helper creates with mode
+0600 at start when the file is missing (a random `secrets.token_hex(32)`). The helper
+refuses a request with no secret or a wrong one with 401 and a null `exitCode`, before it
+builds any CLI command, whatever the peer and headers. The secret is never put in an
+environment variable, so an autopilot run, which inherits the daemon's environment and
+`.env`, does not get it. To rotate it, delete the file and restart the helper
+(`ana service install --helper`); the server reads the file on every call, so it needs no
+restart.
+
+Send `POST /levers/<action>` with `Content-Type: application/json`, the secret, a
+registered project name in `project`, and these string fields:
 
 | Action | Additional fields |
 | --- | --- |
@@ -187,7 +197,18 @@ by the helper appends a `lever` event to the dispatch log, including the target
 and CLI exit code if available.
 
 The Compose server sends web writes to this helper using `ANA_HELPER_URL`
-(default `http://host.docker.internal:8802` in Compose). Its project mount is
-read-only. Browser writes are accepted from localhost or the configured
-`ANA_WEB_ORIGIN` (the ana tailnet URL by default in Compose). The Log page's
-`lever` filter shows the command target and result.
+(default `http://host.docker.internal:8802` in Compose). It reads the secret from
+the file named by `ANA_HELPER_SECRET_FILE` (in Compose,
+`${PWD}/autopilot/state/helper-secret`, reached through the read-only projects
+mount; only the path is in the environment) and sends it on every helper call. When
+the file is missing or empty it answers 503 and does not call the helper.
+
+The server's lever routes (`POST /api/levers/<action>` and `POST /api/runs/look`)
+accept only a request whose `Origin` is the configured `ANA_WEB_ORIGIN` (the ana
+tailnet URL by default in Compose) or a localhost origin (`http://localhost`,
+`http://127.0.0.1` or `http://[::1]`, any port). A request with no `Origin`, such as
+a plain `curl`, gets 403: browsers send `Origin` on the web app's POSTs, other local
+processes usually do not. These checks stop a confused or well-meaning agent that
+reaches for the HTTP API. A same-user process that forges `Origin` or reads the
+secret file can still pull a lever, as it can already edit item files. The Log
+page's `lever` filter shows the command target and result.
