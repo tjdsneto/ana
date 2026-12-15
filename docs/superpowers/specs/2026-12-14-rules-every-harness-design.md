@@ -123,7 +123,7 @@ Filed as a part of 0148 once 0150 has measured them. What is known now: agy's pl
 **Real sessions (after the install):**
 
 - `probe-instructions` gets a compass token in the fixture's `.ana/compass.md` (the fixture gains a `.ana/` folder at the wrapper and in the local project). Claude, from every folder, must report it through the rules file; Codex, from every folder (the team repo included), through the hook. Run Codex with hook trust bypassed (`--dangerously-bypass-hook-trust`), since trust is not what is being measured.
-- Cursor the same, once its usage limit resets.
+- Cursor the same, once its usage limit resets. Tiago uses Cursor both in the app and through the `agent` command line, and the probe covers only the command line, so the Cursor app gets a manual check too: with the probe's fixture kept (`--keep`), Tiago opens the wrapper's team repo in the Cursor app, starts a chat, and asks it to list the `ZQ-` tokens it has without reading any file. The compass token must be there, once.
 - The existing probe columns must not change: a hook token must not also appear through a file.
 
 ## 7. Rollout
@@ -131,7 +131,7 @@ Filed as a part of 0148 once 0150 has measured them. What is known now: agy's pl
 1. Build, with the tests in section 6.
 2. `ana service install`, because the daemon imports `ana_rules.py` and renders the preamble; and `install-plugins`, which puts the new Codex hook into the Codex plugin copy (and the Cursor script, not yet wired, into the Cursor copy).
 3. Tiago trusts the Codex hook once, in his next Codex session.
-4. Re-run the probe for Codex now. For Cursor, when its limit resets: probe, decide the Cursor hook per 5.3, and wire it if it stays. Record the results on 0148.
+4. Re-run the probe for Codex now. For Cursor, when its limit resets: probe, decide the Cursor hook per 5.3, wire it if it stays, and have Tiago run the manual app check (section 6). Record the results on 0148.
 
 ## 8. Decisions
 
@@ -141,6 +141,7 @@ Filed as a part of 0148 once 0150 has measured them. What is known now: agy's pl
 - Cover the whole rules file, not only the compass.
 - Two levels: the ana level is personal and ana may write there; the team repo below it is never touched.
 - Cursor's probe waits for its usage limit to reset; no other model.
+- Tiago uses Cursor both in the app and through the `agent` command line, so both are checked (section 6).
 
 **Writer's calls, open to correction**
 
