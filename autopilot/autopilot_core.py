@@ -4,6 +4,8 @@ No model runs here. Every judgment happens in an agent this launches.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -12,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -51,14 +54,80 @@ def load_json(path: Path, default: dict) -> dict:
 
 
 def save_json(path: Path, data: dict) -> None:
+    """Write `data` whole: through a temporary file of this save's own in the same folder, moved into place
+    with an atomic replace. A reader sees the old file or the new one, never half of one, and two processes
+    saving the same path at the same moment do not trip over each other's temporary file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n")
-    tmp.replace(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp")
+    # O_EXCL on a unique name; mode 0o666 under the umask, so the file keeps the permissions write_text gave it.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def empty_state() -> dict:
     return {"override": None, "lastFired": {}, "running": []}
+
+
+# How long a writer waits for the state lock before it says it is waiting.
+STATE_LOCK_NOTICE_SECONDS = 1.0
+# State files whose lock this process holds now, so a nested update_state fails instead of deadlocking.
+_HELD_STATE_LOCKS: set[str] = set()
+
+
+def state_lock_path(path: Path) -> Path:
+    return path.with_name(path.name + ".lock")
+
+
+@contextlib.contextmanager
+def update_state(path: Path):
+    """Serialize a read-modify-write of a state file across processes (the daemon and every CLI writer).
+
+    Takes `fcntl.flock(LOCK_EX)` on the sibling `<path>.lock` (created when missing), reads the state fresh
+    from `path` (`empty_state()` when missing) and yields it. A clean exit saves it with `save_json`, then
+    releases the lock; a block that raises saves nothing, releases the lock and re-raises. A writer that
+    waits longer than a second prints one line to stderr and keeps waiting: there is no timeout, because a
+    CLI writer such as `ana run` has already launched its agent when it saves.
+
+    The lock lives on an open file description: the kernel releases it when the process exits, however it
+    exits. The descriptor is not inheritable, so an agent the block launches does not keep the lock."""
+    path = Path(path)
+    key = str(path.resolve())
+    if key in _HELD_STATE_LOCKS:
+        raise AutopilotError(f"update_state({path}) is already held by this process")
+    lock_path = state_lock_path(path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o666)
+    try:
+        _acquire_state_lock(fd, lock_path)
+        _HELD_STATE_LOCKS.add(key)
+        try:
+            state = load_json(path, empty_state())
+            yield state
+            save_json(path, state)
+        finally:
+            _HELD_STATE_LOCKS.discard(key)
+    finally:
+        os.close(fd)  # closing the only descriptor on it releases the flock
+
+
+def _acquire_state_lock(fd: int, lock_path: Path) -> None:
+    deadline = time.monotonic() + STATE_LOCK_NOTICE_SECONDS
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+    print(f"waiting for {lock_path}: another autopilot process holds it", file=sys.stderr, flush=True)
+    fcntl.flock(fd, fcntl.LOCK_EX)
 
 
 # ---------- intensity ----------
@@ -2650,8 +2719,9 @@ RUN_KEYS = ("project", "agent", "runDir", "sessionId", "started", "trigger", "es
 
 def adopt_orphans(state: dict, registry: Path, config: dict | None = None) -> list[dict]:
     """Track again a run the state lost: one launched (its meta.json has a pid) and never reaped (no `ended`),
-    with no entry in state["running"]. A daemon stopped between a launch and its save, or a manual run whose
-    save lost a race with the daemon's, leaves one; unadopted, its item stays in progress for good. Reaping
+    with no entry in state["running"]. A daemon or a manual run stopped or crashed between a launch and its
+    save leaves one (every writer holds the state lock from 0175, so a save no longer loses a race with
+    another's); unadopted, its item stays in progress for good. Reaping
     an adopted run then settles it like any other: items put back, inbox post, run.end."""
     known = {r.get("runDir") for r in state.get("running", [])}
     adopted = []
@@ -2673,7 +2743,8 @@ def adopt_orphans(state: dict, registry: Path, config: dict | None = None) -> li
     return adopted
 
 
-# Set by the daemon: saves the state at once, so a run is on disk from its launch, not only at the tick's end.
+# Set by a tick while it holds the state lock (update_state): saves the state at once, under that lock and
+# without taking it again, so a run is on disk from its launch, not only at the tick's end.
 persist_state = None
 
 

@@ -4350,6 +4350,198 @@ def test_run_saved_at_launch_and_orphans_adopted() -> None:
             alive.wait()
 
 
+def _state_writer(tmp: Path) -> Path:
+    """A script that writes a state file as a separate autopilot process would: `append NAME N` appends N
+    running entries through update_state, `save N` saves N times with no lock, `hold SECONDS` holds the lock."""
+    script = tmp / "state-writer.py"
+    script.write_text(
+        f"import sys, time\nsys.path.insert(0, {str(HERE)!r})\nimport autopilot_core as core\n"
+        "from pathlib import Path\n"
+        "path, mode = Path(sys.argv[1]), sys.argv[2]\n"
+        "if mode == 'append':\n"
+        "    for i in range(int(sys.argv[4])):\n"
+        "        with core.update_state(path) as state:\n"
+        "            state['running'].append({'runDir': f'{sys.argv[3]}-{i}'})\n"
+        "elif mode == 'save':\n"
+        "    for i in range(int(sys.argv[3])):\n"
+        "        core.save_json(path, {**core.empty_state(), 'n': i, 'pad': 'x' * 2000})\n"
+        "elif mode == 'hold':\n"
+        "    with core.update_state(path) as state:\n"
+        "        print('held', flush=True)\n"
+        "        time.sleep(float(sys.argv[3]))\n"
+        "        state['held'] = True\n"
+    )
+    return script
+
+
+def test_state_writers_lose_nothing() -> None:
+    """update_state serializes writers across processes (none loses an entry); save_json survives two
+    processes saving one path at once; a block that raises saves nothing and releases the lock (0175)."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        script = _state_writer(tmp)
+        path = tmp / "state" / "state.json"  # the folder does not exist yet: the first writer creates it
+
+        writers = [subprocess.Popen([sys.executable, str(script), str(path), "append", name, "200"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for name in ("a", "b")]
+        results = [(w.wait(timeout=120), w.stderr.read()) for w in writers]
+        for w in writers:
+            w.stdout.close()
+            w.stderr.close()
+        check(all(code == 0 for code, _ in results), f"a locked writer failed: {results}")
+        running = json.loads(path.read_text())["running"]
+        check(len(running) == 400 and len({r["runDir"] for r in running}) == 400,
+              f"locked writers lost entries: {len(running)} entries, {len({r['runDir'] for r in running})} distinct")
+        check(core.state_lock_path(path) == tmp / "state" / "state.json.lock" and core.state_lock_path(path).is_file(),
+              "update_state did not create <path>.lock")
+
+        plain = tmp / "plain" / "state.json"
+        savers = [subprocess.Popen([sys.executable, str(script), str(plain), "save", "200"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+        results = [(w.wait(timeout=120), w.stderr.read()) for w in savers]
+        for w in savers:
+            w.stdout.close()
+            w.stderr.close()
+        check(all(code == 0 for code, _ in results), f"two processes saving one path collided: {results}")
+        check(isinstance(json.loads(plain.read_text()), dict), "the saved file is not one whole JSON document")
+        check(sorted(p.name for p in plain.parent.iterdir()) == ["state.json"],
+              f"save_json left a temporary file behind: {sorted(p.name for p in plain.parent.iterdir())}")
+
+        before = path.read_bytes()
+        raised = None
+        try:
+            with core.update_state(path) as state:
+                state["running"].clear()
+                state["override"] = {"intensity": "high", "until": None}
+                raise ValueError("boom")
+        except ValueError as err:
+            raised = err
+        check(str(raised) == "boom", f"the block's exception did not reach the caller: {raised!r}")
+        check(path.read_bytes() == before, "a block that raised still saved the state")
+        started = time.monotonic()
+        after = subprocess.run([sys.executable, str(script), str(path), "hold", "0"], capture_output=True, text=True, timeout=30)
+        check(after.returncode == 0 and time.monotonic() - started < 5 and after.stderr == "",
+              f"the lock was not released after a raise: {after.returncode} {time.monotonic() - started:.1f}s {after.stderr!r}")
+        with core.update_state(path) as state:
+            nested = None
+            try:
+                with core.update_state(path):
+                    pass
+            except core.AutopilotError as err:
+                nested = err
+            check(nested is not None, "a nested update_state on the same path did not refuse (it would deadlock)")
+
+
+def test_state_lock_wait_notice() -> None:
+    """A writer that waits more than a second for the state lock says so once on stderr and keeps waiting;
+    one that gets it at once says nothing (0175)."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        script = _state_writer(tmp)
+        path = tmp / "state.json"
+        holder = subprocess.Popen([sys.executable, str(script), str(path), "hold", "2"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            check(holder.stdout.readline().strip() == "held", "the holder did not get the lock")
+            waiter = subprocess.run([sys.executable, str(script), str(path), "append", "w", "1"],
+                                    capture_output=True, text=True, timeout=30)
+        finally:
+            holder.wait(timeout=30)
+            holder.stdout.close()
+            holder.stderr.close()
+        check(waiter.returncode == 0, f"the waiting writer failed: {waiter.returncode} {waiter.stderr}")
+        check(waiter.stderr.splitlines() == [f"waiting for {path}.lock: another autopilot process holds it"],
+              f"the waiting writer's stderr is not the one notice line: {waiter.stderr!r}")
+        saved = json.loads(path.read_text())
+        check(saved.get("held") is True and [r["runDir"] for r in saved["running"]] == ["w-0"],
+              f"the waiter did not apply its change to the holder's saved state: {saved}")
+        quick = subprocess.run([sys.executable, str(script), str(path), "append", "q", "1"],
+                               capture_output=True, text=True, timeout=30)
+        check(quick.returncode == 0 and quick.stderr == "", f"a writer that got the lock at once printed: {quick.stderr!r}")
+
+
+def test_cli_write_during_tick_survives() -> None:
+    """`autopilot intensity` started during a daemon tick waits for the tick's save, then applies its change
+    to the state the tick saved: the override and the tick's reap both survive (0175)."""
+    import signal
+
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        _, registry, config = make_world(tmp, {"project-manager": {}})
+        posts = tmp / "posts.jsonl"
+        inbox = tmp / "slow-inbox"
+        inbox.write_text(  # slow enough that the intensity command starts while the tick is posting
+            f"#!{sys.executable}\nimport json, sys, time\ntime.sleep(3)\n"
+            f"open({str(posts)!r}, 'a').write(json.dumps(json.loads(sys.stdin.read())) + '\\n')\n"
+            "print(json.dumps({'entry': 'ib-slow', 'state': 'open'}))\n"
+        )
+        inbox.chmod(0o755)
+        quiet = {**config, "presets": {"off": {"maxAgents": 0}, "low": {"maxAgents": 0}}, "schedule": [],
+                 "defaultIntensity": "off", "inbox": [str(inbox)], "dispatchLog": str(tmp / "dispatch.jsonl")}
+        cfg = tmp / "config.json"
+        cfg.write_text(json.dumps(quiet))
+        run = finished_run(tmp, "a-done", "0", "# Report\n\nDone.\n")
+        state_path = tmp / "state.json"
+        state_path.write_text(json.dumps({**core.empty_state(), "running": [run]}))
+        base = [sys.executable, str(CLI), "--config", str(cfg), "--state", str(state_path), "--registry", str(registry)]
+
+        daemon = subprocess.Popen([*base, "daemon", "--interval", "60"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            time.sleep(1)  # inside the tick: its inbox post is still sleeping
+            cli = subprocess.Popen([*base, "intensity", "low", "--for", "1h"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(0.5)
+            check(cli.poll() is None, "the intensity command did not wait for the tick holding the lock")
+            out, err = cli.communicate(timeout=30)
+            check(cli.returncode == 0, f"the intensity command failed: {cli.returncode} {out} {err}")
+            check(posts.is_file(), "the intensity command finished before the tick's save")
+        finally:
+            daemon.send_signal(signal.SIGTERM)
+            daemon_out, _ = daemon.communicate(timeout=30)
+        check(daemon.returncode == 0, f"the daemon did not exit 0: {daemon.returncode} {daemon_out}")
+        saved = json.loads(state_path.read_text())
+        check((saved.get("override") or {}).get("intensity") == "low", f"the CLI's override was lost: {saved.get('override')}")
+        check(saved["running"] == [], f"the tick's reap was lost: {saved['running']}")
+
+
+def test_tick_launch_under_lock() -> None:
+    """`autopilot tick` that launches a run saves it at launch under the lock it holds, without deadlocking,
+    and the agent it launched does not keep the lock (0175)."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {"triggerAssigned": "true", "takesUnassigned": "true"}})
+        (root / ".ana" / "issues" / "0001-x.md").write_text(core.ana_items.dump({"id": "0001", "title": "x", "state": "ready"}, "\n"))
+        busy = {**config, "schedule": [], "defaultIntensity": "high", "dispatchLog": str(tmp / "dispatch.jsonl")}
+        cfg = tmp / "config.json"
+        cfg.write_text(json.dumps(busy))
+        state_path = tmp / "state.json"
+        base = [sys.executable, str(CLI), "--config", str(cfg), "--state", str(state_path), "--registry", str(registry)]
+        tick = subprocess.run([*base, "tick"], capture_output=True, text=True, timeout=30)
+        check(tick.returncode == 0 and "FIRE" in tick.stdout, f"the tick did not launch and exit 0: {tick.returncode} {tick.stdout} {tick.stderr}")
+        saved = json.loads(state_path.read_text())
+        run_dirs = [r["runDir"] for r in saved["running"]]
+        launched = sorted((root / ".ana" / "runs").glob("*-worker"))
+        check(len(launched) == 1, f"expected one launched run folder: {launched}")
+        meta = json.loads((launched[0] / "meta.json").read_text())
+        check(str(launched[0]) in run_dirs or "ended" in meta, f"the launched run is neither in the state nor reaped: {run_dirs} {meta}")
+
+        # An agent still running after the tick must not hold the lock: its descriptor is not inherited.
+        (tmp / "fake-engine").write_text(f"#!{sys.executable}\nimport sys, time\nsys.stdin.read()\ntime.sleep(5)\n")
+        (root / ".ana" / "issues" / "0002-y.md").write_text(core.ana_items.dump({"id": "0002", "title": "y", "state": "ready"}, "\n"))
+        for _ in range(50):  # the first run's shell exits at once; wait for it so the worker is free again
+            if (launched[0] / "exit_code").is_file():
+                break
+            time.sleep(0.1)
+        tick = subprocess.run([*base, "tick"], capture_output=True, text=True, timeout=30)
+        check(tick.returncode == 0 and "FIRE" in tick.stdout, f"the second tick did not launch: {tick.stdout} {tick.stderr}")
+        live = [r for r in json.loads(state_path.read_text())["running"] if core.pid_alive(int(r["pid"]))]
+        check(live, "the sleeping agent is not running after the tick")
+        script = _state_writer(tmp)
+        started = time.monotonic()
+        after = subprocess.run([sys.executable, str(script), str(state_path), "hold", "0"], capture_output=True, text=True, timeout=30)
+        check(after.returncode == 0 and time.monotonic() - started < 5 and after.stderr == "",
+              f"a running agent kept the state lock: {time.monotonic() - started:.1f}s {after.stderr!r}")
+
+
 def test_lever_helper() -> None:
     import http.client
     import threading
@@ -6057,6 +6249,10 @@ def main() -> None:
     test_plan_no_hold()
     test_daemon_stops_cleanly()
     test_run_saved_at_launch_and_orphans_adopted()
+    test_state_writers_lose_nothing()
+    test_state_lock_wait_notice()
+    test_cli_write_during_tick_survives()
+    test_tick_launch_under_lock()
     test_service_python()
     test_lever_helper()
     test_lever_helper_secret()

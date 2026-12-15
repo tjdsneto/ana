@@ -72,16 +72,30 @@ def print_decisions(decisions) -> None:
         print("nothing due")
 
 
-def cmd_tick(args, config, state) -> int:
+def _tick(args, config, state, dry_run: bool = False):
     drift_out = None if core.drift_path(config) else args.state.parent / "drift.json"
     validate_out = None if core.validate_path(config) else args.state.parent / "validate.json"
-    decisions = core.tick(
-        config, state, args.registry, datetime.now(), dry_run=args.dry_run,
+    return core.tick(
+        config, state, args.registry, datetime.now(), dry_run=dry_run,
         drift_out=drift_out, validate_out=validate_out,
     )
-    print_decisions(decisions)
-    if not args.dry_run:
-        core.save_json(args.state, state)
+
+
+def locked_tick(args, config):
+    """One tick holding the state lock from its read of the state to its save at the end (0175). A CLI
+    writer that starts meanwhile waits, then changes the state this tick saved. The save at launch
+    (persist_state) writes under the held lock, without taking it again."""
+    with core.update_state(args.state) as state:
+        core.persist_state = lambda current: core.save_json(args.state, current)
+        try:
+            return _tick(args, config, state)
+        finally:
+            core.persist_state = None
+
+
+def cmd_tick(args, config, state) -> int:
+    # A dry run saves nothing, so it reads the state as any reader does, without the lock.
+    print_decisions(_tick(args, config, state, dry_run=True) if args.dry_run else locked_tick(args, config))
     return 0
 
 
@@ -100,19 +114,11 @@ def cmd_daemon(args, config, state) -> int:
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
-    core.persist_state = lambda current: core.save_json(args.state, current)
     print(f"autopilot daemon: tick every {args.interval}s", flush=True)
     while not stop.is_set():
         try:
             config = core.load_json(args.config, {})
-            state = core.load_json(args.state, core.empty_state())
-            drift_out = None if core.drift_path(config) else args.state.parent / "drift.json"
-            validate_out = None if core.validate_path(config) else args.state.parent / "validate.json"
-            decisions = core.tick(
-                config, state, args.registry, datetime.now(),
-                drift_out=drift_out, validate_out=validate_out,
-            )
-            core.save_json(args.state, state)
+            decisions = locked_tick(args, config)
             for d in decisions:
                 if d.action != "wait":
                     print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {d.action.upper()} {d.agent}: {d.reason}", flush=True)
@@ -133,6 +139,13 @@ def cmd_daemon(args, config, state) -> int:
 
 
 def cmd_run(args, config, state) -> int:
+    if args.dry_run:  # saves nothing: the state main() read will do
+        return _run(args, config, state)
+    with core.update_state(args.state) as state:  # launch and save from a state read inside the lock
+        return _run(args, config, state)
+
+
+def _run(args, config, state) -> int:
     raw_issue = getattr(args, "issue", None)
     raw_goal = getattr(args, "goal", None)
     if raw_issue is not None and raw_goal is not None:
@@ -164,7 +177,6 @@ def cmd_run(args, config, state) -> int:
         if goal:
             print(f"  goal: {goal}")
     else:
-        core.save_json(args.state, state)
         print(f"launched {agent.key} pid {run['pid']} session {run['sessionId']}")
     print(f"  run dir: {run['runDir']}")
     return 0
@@ -221,19 +233,16 @@ def cmd_agent(args, config, state) -> int:
     if args.action == "install":
         changes = agents.install(args.project, root, Path(args.source).expanduser(), args.name)
     else:
-        changes = agents.rename(args.project, root, args.old, args.new, state)
-        core.save_json(args.state, state)
+        with core.update_state(args.state) as state:
+            changes = agents.rename(args.project, root, args.old, args.new, state)
     print("\n".join(changes))
     return 0
 
 
 def cmd_intensity(args, config, state) -> int:
-    if args.level == "auto":
-        state["override"] = None
-    else:
-        until = (datetime.now() + core.parse_duration(args.for_)).isoformat(timespec="minutes") if args.for_ else None
-        state["override"] = {"intensity": args.level, "until": until}
-    core.save_json(args.state, state)
+    until = (datetime.now() + core.parse_duration(args.for_)).isoformat(timespec="minutes") if args.for_ and args.level != "auto" else None
+    with core.update_state(args.state) as state:
+        state["override"] = None if args.level == "auto" else {"intensity": args.level, "until": until}
     intensity, why = core.current_intensity(config, state, datetime.now())
     print(f"intensity: {intensity} ({why})")
     return 0
@@ -354,6 +363,8 @@ def main() -> int:
     }
     try:
         config = core.load_json(args.config, {})
+        # Read without the lock, for the handlers that only read it. A handler that writes the state ignores
+        # this copy and changes one it reads inside core.update_state, so it never saves a stale state.
         state = core.load_json(args.state, core.empty_state())
         return handlers[args.command](args, config, state)
     except (core.AutopilotError, core.ana_registry.RegistryError, core.ana_items.ItemError) as err:
