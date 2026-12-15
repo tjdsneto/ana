@@ -311,8 +311,15 @@ def test_coordinator_template() -> None:
 				   "that does not apply: you are that session, so ask Tiago in chat."):
 		check(needle in text, f"coordinator template lost role sentence {needle!r}")
 	check("ana agent add issue-writer" in text, "coordinator template does not say what to do with no issue writer")
-	watch = next((para for para in text.split("\n\n") if "ana runs --poll" in para), "")
-	check(watch, "coordinator template has no background watch on ana runs --poll")
+	# 0174: the watch is on the coordinator's own items, with their progress, not on every run in every project.
+	watch = next((para for para in text.split("\n\n") if "ana issue mine --poll --json" in para), "")
+	check(watch, "coordinator template has no background watch on ana issue mine --poll")
+	check("ana runs --poll" not in text, "coordinator template still watches ana runs --poll")
+	for needle in ("`beat`", "stuck", "every 15 minutes"):
+		check(needle in watch, f"the background watch does not mention {needle!r}: {watch!r}")
+	board = next((para for para in text.split("\n\n") if para.startswith("At the start of each reply")), "")
+	for needle in ("progress board", "even when nothing changed", "waits on you", "stuck item first"):
+		check(needle in board, f"the reply board does not say {needle!r}: {board!r}")
 	check("wait in the background" in watch, f"the background watch is not marked as for harnesses that can wait: {watch!r}")
 	# A run that asks with --wait leaves the run list unchanged, so only an inbox watch sees its question.
 	check("agt inbox poll --kind ask --state open --project <path> --follow" in watch,

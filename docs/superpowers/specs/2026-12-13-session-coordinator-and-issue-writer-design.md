@@ -93,9 +93,10 @@ A session takes the role the way it takes any ana role today: `/coordinator` in 
 
 **Reporting: at every turn, and live where the harness can wait.**
 
-- At the start of each reply, the coordinator checks its items and runs, and leads with what changed. This works on every harness, but it is silent while Tiago is away from the session.
-- On a harness that can keep a command waiting in the background and wake the session when it ends (Claude Code today), the coordinator also keeps a watch on its runs and open questions. It speaks up when a run finishes or asks something. One wake costs a little context. The watch mechanism (a waiting `ana runs` call, or a small poll over its items) is the builder's.
-- Elsewhere, the turn check is the only report.
+- At the start of each reply, the coordinator checks its items and runs, and leads with a progress board of its items in flight, even when nothing changed (Tiago, 2026-12-15, ana 0174), then with what changed. This works on every harness, but it is silent while Tiago is away from the session.
+- The board's facts are computed, not judged: `ana issue mine` gives each item its step (the agent whose turn it is: worker, reviewer, Tiago's approval when the ship mode needs it, shipper), the run on it against that agent's usual time (the median of its last 10 finished runs in the project, known from 3), the steps and agent minutes left, and a stuck reason when the run has run more than twice the usual and at least 10 minutes past it, or the last run of that agent on the item failed or was lost and none is running. A silent run cannot be seen: a running Claude run writes nothing to `output.json` until it ends.
+- On a harness that can keep a command waiting in the background and wake the session when it prints (Claude Code today), the coordinator also keeps two watches: `ana issue mine --poll --json` on its own items, which prints on each change of step, run, stuck reason or inbox entry and on a 15-minute heartbeat while nothing changed, and the inbox poll for questions. It reports each change, raises a stuck item at once, and on a heartbeat says in one line per item that the work is still going and what is left. One wake costs a little context.
+- Elsewhere, the board at each turn is the only report.
 
 ### 5.5 Following up on work already handed off
 
