@@ -1994,6 +1994,17 @@ def test_codex_engine() -> None:
             check("codex" in err.message and "guard" in err.message, f"codex build refusal wrong: {err.message}")
         else:
             fail("codex build_command did not refuse an unguarded engine")
+        # The argv itself stays as it was, for the day Codex gets a guard: launch_command does not check the guard.
+        cmd = core.launch_command(config, agent, "sid-we-chose", tmp / "run", resume=False, context="ctx")
+        check(cmd[0] == str(tmp / "fake-engine") and cmd[1] == "-c" and cmd[3] == "exec",
+              f"codex base wrong: {cmd}")
+        check("--allowedTools" not in cmd and "--session-id" not in cmd and "--disallowedTools" not in cmd
+              and "sid-we-chose" not in cmd, f"claude flags passed to codex: {cmd}")
+        check(cmd[cmd.index("-c") + 1] == 'shell_environment_policy.inherit="all"',
+              f"codex run does not override shell env inherit: {cmd}")
+        check(cmd[cmd.index("--model") + 1] == "gpt-6-astra", f"model not passed: {cmd}")
+        check(cmd[-1] == "-" and cmd[cmd.index("--output-last-message") + 1] == str(tmp / "run" / "last_message.md"),
+              f"stdin or last-message path wrong: {cmd}")
         state = core.empty_state()
         try:
             core.dispatch(config, state, agent, datetime.now(), "manual", dry_run=True)
