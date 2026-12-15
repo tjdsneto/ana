@@ -1617,7 +1617,7 @@ def test_dispatch_and_reap() -> None:
 
 
 def check_worker_main_checkout_dirt(layout: str) -> None:
-    with tempfile.TemporaryDirectory() as t:
+    with tempfile.TemporaryDirectory() as t, patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(Path(t) / "claude")}):
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"worker": {}, "shipper": {}})
         config["inbox"] = ["fake-inbox"]
@@ -1645,7 +1645,7 @@ def check_worker_main_checkout_dirt(layout: str) -> None:
         engine = Path(config["engines"]["claude"][0])
         start = datetime.now() - timedelta(minutes=1)
 
-        def run_worker(body: str, offset: int, expected_code: str = "0"):
+        def run_worker(body: str, offset: int, expected_code: str = "0", writes: list[Path] | None = None):
             engine.write_text(
                 f"#!{sys.executable}\nimport os\nfrom pathlib import Path\n"
                 + f"os.chdir({str(checkout)!r})\n"
@@ -1656,6 +1656,11 @@ def check_worker_main_checkout_dirt(layout: str) -> None:
             run = core.dispatch(config, state, agent, start + timedelta(seconds=offset),
                                 "manual", dry_run=False, items=["0042"])
             run_dir = Path(run["runDir"])
+            if writes is not None:
+                transcript = core.claude_transcript(root, run["sessionId"])
+                transcript.parent.mkdir(parents=True, exist_ok=True)
+                transcript.write_text("\n".join(
+                    _tool_use("Write", {"file_path": str(path)}) for path in writes) + "\n")
             for _ in range(100):
                 exit_file = run_dir / "exit_code"
                 if exit_file.is_file() and exit_file.read_text().strip():
@@ -1677,17 +1682,22 @@ def check_worker_main_checkout_dirt(layout: str) -> None:
         dirty, meta, report = run_worker(
             "Path('edited file.txt').write_text('new edit')\n"
             "Path('existing.txt').write_text('changed an existing edit')", 1,
+            writes=[edited, existing],
         )
         files = [prefix + edited.name, prefix + existing.name]
         check(meta.get("dirtiedMainCheckout") == files, f"wrong dirt record: {meta}")
-        check(all(text in report["detail"] for text in [dirty.name, "0042", *files]),
-              f"inbox report lacks run, issue or paths: {report}")
+        check(meta.get("mainCheckoutWrites") == files, f"wrong write record: {meta}")
+        check(core.run_outcome(meta, "0", True) == "failed", f"attributed run not failed: {meta}")
+        check(all(text in report["detail"] for text in [dirty.name, "0042", *files, "Its engine record shows it wrote:"]),
+              f"inbox report lacks run, issue, paths or engine record: {report}")
+        check(report["title"].endswith(": wrote to the main checkout"), f"wrong checkout report title: {report}")
         needs = core.list_runs(registry, core.empty_state())["needsLook"]
-        check([row["name"] for row in needs] == [dirty.name] and "Main checkout changed" in needs[0]["cause"],
-              f"missing checkout reason: {needs}")
+        check([row["name"] for row in needs] == [dirty.name]
+              and needs[0]["cause"] == core.checkout_write_reason(files),
+              f"missing checkout write reason: {needs}")
         check(not core.needs_a_look_undigested(registry, core.empty_state()),
               "the digest would post the same checkout alert again")
-        check(core.run_cause(dirty) == core.checkout_dirt_reason(files), "wrong failure cause")
+        check(core.run_cause(dirty) == core.checkout_write_reason(files), "wrong failure cause")
 
         ana = HERE.parent / "cli" / "ana"
         command = [sys.executable, str(ana), "runs", "checkout-dirt", "--dir", str(root)]
@@ -1709,12 +1719,75 @@ def check_worker_main_checkout_dirt(layout: str) -> None:
             "import sys\nprint('engine failure fixture', file=sys.stderr)\nraise SystemExit(1)", 2, "1",
         )
         check(meta.get("dirtiedMainCheckout") == [prefix + held.name], f"staged edit missed: {meta}")
+        check("mainCheckoutWrites" not in meta, f"a failed run without a transcript had writes: {meta}")
         check("Issues returned to ready: 0042" in report["detail"] and "state: ready" in issue.read_text(),
               f"item reset missing from checkout report: {report}")
 
         check("Exit 1, no report.md written." in report["detail"]
-              and "engine failure fixture" in report["detail"],
+              and "engine failure fixture" in report["detail"]
+              and "Its engine keeps no record of file writes." in report["detail"],
               f"engine failure missing from checkout report: {report}")
+
+        if layout == "local":
+            # A write outside the project root (an item worktree, say) is never attributed to the main checkout.
+            outside, meta, report = run_worker(
+                "Path('edited file.txt').write_text('outside-root case edit')", 3,
+                writes=[tmp / "outside.txt"],
+            )
+            check(meta.get("dirtiedMainCheckout") == [edited.name], f"outside-root case dirt wrong: {meta}")
+            check("mainCheckoutWrites" not in meta, f"a write outside the project root was attributed: {meta}")
+            check(core.run_outcome(meta, "0", True) == "finished", f"outside-root run not finished: {meta}")
+            check(outside.name not in [row["name"] for row in core.list_runs(registry, core.empty_state())["needsLook"]],
+                  "outside-root run needs a look")
+            check(report["title"].endswith(": main checkout changed")
+                  and "Its engine record shows no write to these paths." in report["detail"],
+                  f"outside-root report wrong: {report}")
+
+            # A Codex run's output.json file_change items attribute its writes the same way.
+            target = edited
+            codex_engine = tmp / "codex-engine"
+            codex_engine.write_text(
+                f"#!{sys.executable}\nimport json, os\nfrom pathlib import Path\n"
+                f"target = Path({str(target)!r})\n"
+                "run = Path(os.environ['ANA_RUN_DIR'])\n"
+                "print(json.dumps({'type': 'thread.started', 'thread_id': 'thread-codex-fixture'}))\n"
+                "print(json.dumps({'type': 'item.completed', 'item': {'id': 'item_1', 'type': 'file_change', "
+                "'changes': [{'path': str(target)}]}}))\n"
+                "target.write_text('changed by codex\\n')\n"
+                "(run / 'report.md').write_text('Worker report.')\n"
+            )
+            codex_engine.chmod(0o755)
+            config["engines"]["codex"] = [str(codex_engine), "exec"]
+            codex_agent = core.find_agent(registry, "proj", "worker")
+            codex_agent.meta["engine"] = "codex"
+            codex_agent.meta["model"] = "gpt-6-astra"
+            state = core.empty_state()
+            run = core.dispatch(config, state, codex_agent, start + timedelta(seconds=4),
+                                "manual", dry_run=False, items=["0042"])
+            codex_dir = Path(run["runDir"])
+            for _ in range(100):
+                exit_file = codex_dir / "exit_code"
+                if exit_file.is_file() and exit_file.read_text().strip():
+                    break
+                time.sleep(0.05)
+            check(exit_file.is_file() and exit_file.read_text().strip() == "0",
+                  f"fake codex failed: {(codex_dir / 'stderr.log').read_text()}")
+            with patch.object(core, "post_entry", return_value="ib-test") as inbox:
+                core.reap(state, config)
+                core.reap({**state, "running": [run]}, config)
+            check(inbox.call_count == 1, f"expected one inbox report, got {inbox.call_args_list}")
+            meta = core.load_json(codex_dir / "meta.json", {})
+            report = inbox.call_args.args[2]
+            check(meta.get("dirtiedMainCheckout") == [target.name], f"codex dirt wrong: {meta}")
+            check(meta.get("mainCheckoutWrites") == [target.name], f"codex write attribution wrong: {meta}")
+            check(core.run_outcome(meta, "0", True) == "failed", f"codex run not failed: {meta}")
+            needs = {row["name"]: row for row in core.list_runs(registry, core.empty_state())["needsLook"]}
+            check(codex_dir.name in needs
+                  and needs[codex_dir.name]["cause"] == core.checkout_write_reason([target.name]),
+                  f"codex needsLook wrong: {needs}")
+            check(report["title"].endswith(": wrote to the main checkout")
+                  and "Its engine record shows it wrote:" in report["detail"],
+                  f"codex report wrong: {report}")
 
         shipper = core.find_agent(registry, "proj", "shipper")
         context = core.run_context(shipper, tmp / "shipper-run")
@@ -1725,6 +1798,80 @@ def check_worker_main_checkout_dirt(layout: str) -> None:
 def test_worker_main_checkout_dirt() -> None:
     for layout in ("local", "wrapper", "wrapper-git"):
         check_worker_main_checkout_dirt(layout)
+
+
+def test_main_checkout_dirt_without_a_write_is_a_note() -> None:
+    """E-2 (0170): another session's edit leaves an exit-0 run finished with a note and one inbox report;
+    the report says whether the engine record shows a write or keeps no record."""
+    with tempfile.TemporaryDirectory() as t, patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(Path(t) / "claude")}):
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {}})
+        config["inbox"] = ["fake-inbox"]
+        git = ["git", "-C", str(root), "-c", "core.hooksPath=/dev/null",
+               "-c", "user.email=ana@example.invalid", "-c", "user.name=Ana Test"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        tracked = root / "tracked.txt"
+        tracked.write_text("original\n")
+        subprocess.run([*git, "add", "--", tracked.name], check=True)
+        subprocess.run([*git, "commit", "-qm", "fixture", "--no-gpg-sign"], check=True)
+        agent = core.find_agent(registry, "proj", "worker")
+        engine = Path(config["engines"]["claude"][0])
+        start = datetime.now() - timedelta(minutes=2)
+
+        def run_case(offset: int, with_transcript: bool):
+            transcript_line = _tool_use("Read", {"file_path": str(tracked)})
+            engine.write_text(
+                f"#!{sys.executable}\nimport os, time\nfrom pathlib import Path\n"
+                "run = Path(os.environ['ANA_RUN_DIR'])\n"
+                "for _ in range(200):\n"
+                "    if (run / 'go').exists():\n"
+                "        break\n"
+                "    time.sleep(0.05)\n"
+                + ("import re\n"
+                   "transcript = Path(os.environ['CLAUDE_CONFIG_DIR']) / 'projects' / "
+                   f"re.sub(r'[^A-Za-z0-9]', '-', {str(root)!r}) / (os.environ['ANA_SESSION_ID'] + '.jsonl')\n"
+                   "transcript.parent.mkdir(parents=True, exist_ok=True)\n"
+                   f"transcript.write_text({repr(transcript_line + chr(10))})\n"
+                   if with_transcript else "")
+                + "(run / 'report.md').write_text('Worker report.')\n"
+            )
+            state = core.empty_state()
+            run = core.dispatch(config, state, agent, start + timedelta(seconds=offset),
+                                "manual", dry_run=False, items=["0042"])
+            run_dir = Path(run["runDir"])
+            tracked.write_text(f"edited by another session {offset}\n")
+            (run_dir / "go").touch()
+            for _ in range(200):
+                exit_file = run_dir / "exit_code"
+                if exit_file.is_file() and exit_file.read_text().strip():
+                    break
+                time.sleep(0.05)
+            check(exit_file.is_file() and exit_file.read_text().strip() == "0",
+                  f"fake worker failed: {(run_dir / 'stderr.log').read_text()}")
+            with patch.object(core, "post_entry", return_value="ib-test") as inbox:
+                core.reap(state, config)
+                core.reap({**state, "running": [run]}, config)
+            check(inbox.call_count == 1, f"expected one inbox report, got {inbox.call_args_list}")
+            return run_dir, core.load_json(run_dir / "meta.json", {}), inbox.call_args.args[2]
+
+        run_dir, meta, report = run_case(0, True)
+        check(meta.get("dirtiedMainCheckout") == [tracked.name], f"wrong dirt record: {meta}")
+        check("mainCheckoutWrites" not in meta, f"a read-only run was attributed writes: {meta}")
+        check(core.run_outcome(meta, "0", True) == "finished", f"dirt-only run is not finished: {meta}")
+        check(not core.list_runs(registry, core.empty_state())["needsLook"], "dirt-only run needs a look")
+        check(not core.needs_a_look_undigested(registry, core.empty_state()), "dirt-only run left undigested")
+        check(core.run_cause(run_dir) == core.checkout_dirt_reason([tracked.name]), "wrong dirt cause")
+        check(report["title"].endswith(": main checkout changed"), f"wrong report title: {report}")
+        check(tracked.name in report["detail"]
+              and "Its engine record shows no write to these paths." in report["detail"],
+              f"report missing path or engine-record note: {report}")
+
+        _, meta, report = run_case(1, False)
+        check(meta.get("dirtiedMainCheckout") == [tracked.name], f"wrong second dirt record: {meta}")
+        check("mainCheckoutWrites" not in meta, f"a run without a record was attributed writes: {meta}")
+        check(report["title"].endswith(": main checkout changed")
+              and "Its engine keeps no record of file writes." in report["detail"],
+              f"report missing no-record note: {report}")
 
 
 def test_codex_engine() -> None:
@@ -6002,6 +6149,7 @@ def main() -> None:
     test_archive_agents_window()
     test_dispatch_and_reap()
     test_worker_main_checkout_dirt()
+    test_main_checkout_dirt_without_a_write_is_a_note()
     test_codex_engine()
     test_edit_claude_folders_opt_in()
     test_claude_ignores_allowed_tools_frontmatter()

@@ -130,6 +130,8 @@ export interface RunMeta {
 	inboxPost?: string
 	pid?: number
 	dirtiedMainCheckout?: string[]
+	// Paths of dirtiedMainCheckout the run's own engine record shows it writing (ana 0170).
+	mainCheckoutWrites?: string[]
 	resumedFrom?: string
 	// The item ids this run was started for (the daemon's `items`), so a run links to the issue it worked on.
 	items?: string[]
@@ -169,10 +171,11 @@ export type Outcome = "running" | "finished" | "failed" | "lost"
 
 // Same rules as the daemon's run.end: a run without an exit code is running until the daemon stamps
 // it ended (then its process vanished: lost). Exit 0 is finished only with a report, except a
-// question, which answers in its output. A checkout alert also flags a zero exit for review.
+// question, which answers in its output. A run whose engine record shows it wrote to the main
+// checkout is failed even at exit 0; checkout changes alone are a note on a finished run.
 export function runOutcome(meta: RunMeta, exitCode: string | null, hasReport: boolean): Outcome {
 	if (exitCode === null) return meta.ended ? "lost" : "running"
-	if (exitCode !== "0" || meta.dirtiedMainCheckout?.length) return "failed"
+	if (exitCode !== "0" || meta.mainCheckoutWrites?.length) return "failed"
 	return hasReport || meta.trigger === "question from Tiago" ? "finished" : "failed"
 }
 
@@ -252,8 +255,10 @@ function jsonErrors(text: string): string[] {
 // → the last stderr line → an exit-code fallback. `failed` is still `failed` — this only says why, so a
 // zero-exit run with no report reads "exit 0 without report.md".
 export const CHECKOUT_DIRT_CAUSE = "Main checkout changed during worker run: "
+export const CHECKOUT_WRITES_CAUSE = "Worker run wrote to the main checkout: "
 
-function runCause(runDir: string, outcome: Outcome, exitCode: string | null, paths?: string[]): string | null {
+function runCause(runDir: string, outcome: Outcome, exitCode: string | null, paths?: string[], writes?: string[]): string | null {
+	if (writes?.length) return oneLine(CHECKOUT_WRITES_CAUSE + writes.join(", "))
 	if (paths?.length) return oneLine(CHECKOUT_DIRT_CAUSE + paths.join(", "))
 	if (outcome !== "failed" && outcome !== "lost") return null
 	// The cause of an ended run comes from files that rarely change after it ends, so the full scan reads
@@ -546,7 +551,7 @@ export function readRun(project: Project, name: string, options?: { pricing?: Pr
 		meta,
 		exitCode,
 		outcome,
-		cause: runCause(runDir, outcome, exitCode, meta.dirtiedMainCheckout),
+		cause: runCause(runDir, outcome, exitCode, meta.dirtiedMainCheckout, meta.mainCheckoutWrites),
 		lookedAt: looked?.trim() || null,
 	}
 }
