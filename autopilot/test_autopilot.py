@@ -6200,6 +6200,14 @@ def test_agent_guard_wiring() -> None:
             hooks.write_text(json.dumps(tampered))
             check(core.guard_wiring_problem("agy") is not None,
                   "tampered agy plugin hook (/usr/bin/true) was confirmed as wired")
+            tampered["agent-guard"]["PreToolUse"][0]["hooks"][0]["command"] = str(adapter) + " extra"
+            hooks.write_text(json.dumps(tampered))
+            check(core.guard_wiring_problem("agy") is not None,
+                  "agy plugin hook with extra arguments was confirmed as wired")
+            tampered["agent-guard"]["PreToolUse"][0]["hooks"][0]["command"] = "sh -c true"
+            hooks.write_text(json.dumps(tampered))
+            check(core.guard_wiring_problem("agy") is not None,
+                  "agy plugin hook wrapped in sh was confirmed as wired")
             hooks.write_text(json.dumps(data))
             check(core.guard_wiring_problem("agy") is None, "restored agy guard wiring not confirmed")
 
