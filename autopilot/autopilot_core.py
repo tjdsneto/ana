@@ -3419,9 +3419,80 @@ def _dsh_wiring_problem() -> str | None:
     return None
 
 
+CURSOR_GUARD_TOOLS = ("Shell", "Write", "Delete", "Edit", "MultiEdit", "NotebookEdit")
+
+
+def _cursor_wiring_problem() -> str | None:
+    """What is missing from the Cursor agent-guard guard plugin, or None when it is wired.
+
+    The plugin lives in ana's own sources and is passed at launch with `--plugin-dir`. Its
+    `preToolUse` entry must run ana's Cursor adapter (through ${CURSOR_PLUGIN_ROOT}) and set
+    `failClosed: true`, and its matcher must cover the shell and write/edit/delete tools.
+    """
+    plugin = PLUGINS_DIR / "cursor-guard"
+    manifest = plugin / ".cursor-plugin" / "plugin.json"
+    hooks = plugin / "hooks" / "hooks.json"
+    adapter = plugin / "hooks" / "agent-guard-cursor"
+    if not plugin.is_dir():
+        return f"plugin folder {plugin} is missing"
+    if not manifest.is_file():
+        return f"plugin manifest {manifest} is missing"
+    if not hooks.is_file():
+        return f"plugin hooks {hooks} is missing"
+    if not adapter.is_file():
+        return f"adapter {adapter} is missing"
+    try:
+        data = json.loads(hooks.read_text())
+    except (OSError, json.JSONDecodeError) as err:
+        return f"plugin {hooks} is unreadable: {err}"
+    pre = (data.get("hooks") or {}).get("preToolUse") if isinstance(data, dict) else None
+    entries = [entry for entry in pre if isinstance(entry, dict)] if isinstance(pre, list) else []
+    if not entries:
+        return f"plugin {hooks} has no preToolUse hook entry"
+    expected = adapter.resolve()
+    matched: dict | None = None
+    for entry in entries:
+        command = entry.get("command")
+        if not isinstance(command, str):
+            continue
+        resolved = command.replace("${CURSOR_PLUGIN_ROOT}", str(plugin)).replace("${CLAUDE_PLUGIN_ROOT}", str(plugin))
+        try:
+            parts = shlex.split(resolved)
+        except ValueError:
+            parts = []
+        if len(parts) == 2 and os.path.basename(parts[0]).startswith("python"):
+            script = Path(parts[1])
+        elif len(parts) == 1:
+            script = Path(parts[0])
+        else:
+            continue
+        if script.resolve() == expected:
+            matched = entry
+            break
+    if matched is None:
+        return f"plugin {hooks} has no preToolUse agent-guard entry naming {adapter}"
+    if matched.get("failClosed") is not True:
+        return f"plugin {hooks} agent-guard preToolUse entry is not failClosed"
+    matcher = matched.get("matcher")
+    try:
+        pattern = re.compile(matcher) if isinstance(matcher, str) and matcher else None
+    except re.error:
+        pattern = None
+    if pattern is None:
+        return f"plugin {hooks} agent-guard preToolUse entry has no valid tool matcher"
+    missing = [tool for tool in CURSOR_GUARD_TOOLS if not pattern.search(tool)]
+    if missing:
+        return f"plugin {hooks} agent-guard preToolUse matcher misses {', '.join(missing)}"
+    return None
+
+
 def guard_wiring_problem(engine: str) -> str | None:
     """Why the agent-guard wiring for this engine cannot be confirmed, or None when it is."""
     engine = normalize_engine(engine)
+    if engine == "cursor":
+        return _cursor_wiring_problem()
+    if engine == "codex":
+        return "codex has no agent-guard adapter"
     if engine == "agy":
         return _agy_wiring_problem()
     if engine == "dsh":
@@ -3863,7 +3934,8 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
     Claude takes a session id we choose, the definition deny list, and the preamble as a system prompt. Codex (`codex exec`)
     and Cursor (`agent -p`) assign the session themselves, take the model only, and read the prompt on stdin.
     The preamble is part of that prompt: neither has a system-prompt flag that keeps its own instructions.
-    Cursor is `--force` and `--trust` so an unattended run does not stop on an approval or a trust prompt.
+    Cursor is `--force` and `--trust` so an unattended run does not stop on an approval or a trust prompt, and
+    loads the agent-guard plugin from `agent-layer/plugins/cursor-guard` with `--plugin-dir` on new runs and resumes.
     """
     if choice is None:
         engine, model = agent.meta.get("engine", "claude"), agent.meta.get("model")
@@ -3873,8 +3945,6 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
     base = [str(part) for part in config.get("engines", {}).get(engine) or []]
     if not base:
         raise AutopilotError(f"{agent.key}: engine {engine!r} is not configured")
-    if problem := guard_wiring_problem(engine):
-        raise AutopilotError(f"{agent.key}: {engine} guard wiring missing: {problem}")
     base[0] = resolve_tool(base[0])
     if engine == "codex":
         # ana 0039: codex's shell_environment_policy inherit="core" (~/.codex/config.toml) strips the
@@ -3894,7 +3964,8 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
         cmd += ["--output-last-message", str(Path(run_dir) / "last_message.md"), "-"]
         return cmd
     if engine == "cursor":
-        cmd = [*base, "--print", "--output-format", "json", "--force", "--trust"]
+        cmd = [*base, "--print", "--output-format", "json", "--force", "--trust",
+               "--plugin-dir", str(PLUGINS_DIR / "cursor-guard")]
         if resume and session_id:
             cmd += ["--resume", session_id]
         if model:
@@ -3940,6 +4011,9 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
 def build_command(config: dict, agent: Agent, session_id: str, run_dir: Path, items: list[str] | None = None,
                   choice: tuple[str, str | None] | None = None, goal: str | None = None) -> list[str]:
     which = choice[0] if choice is not None else agent.meta.get("engine", "claude")
+    engine = normalize_engine(which)
+    if problem := guard_wiring_problem(engine):
+        raise AutopilotError(f"{agent.key}: {engine} guard wiring missing: {problem}")
     return launch_command(config, agent, session_id, run_dir, resume=False,
                           context=run_context(agent, run_dir, items, engine=which, goal=goal), choice=choice)
 
@@ -4101,6 +4175,9 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
     else:
         session_id = previous["sessionId"]
     run_dir = agent.root / ".ana" / "runs" / f"{now:%Y%m%d-%H%M%S}-{agent.name}"
+    # Refuse a missing guard before creating the folder.
+    if problem := guard_wiring_problem(engine):
+        raise AutopilotError(f"{agent.key}: {engine} guard wiring missing: {problem}")
     # Refuse a missing engine before creating the folder. The last-message path does not need the folder yet.
     cmd = launch_command(config, agent, session_id, run_dir, resume=True, context=ASK_CONTEXT)
     run_dir.mkdir(parents=True, exist_ok=False)
