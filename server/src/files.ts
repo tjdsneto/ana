@@ -256,6 +256,31 @@ export const CHECKOUT_DIRT_CAUSE = "Main checkout changed during worker run: "
 function runCause(runDir: string, outcome: Outcome, exitCode: string | null, paths?: string[]): string | null {
 	if (paths?.length) return oneLine(CHECKOUT_DIRT_CAUSE + paths.join(", "))
 	if (outcome !== "failed" && outcome !== "lost") return null
+	// The cause of an ended run comes from files that rarely change after it ends, so the full scan reads
+	// them again only when one of them changed (size, mtime or inode), or the outcome or exit code did.
+	const key = [outcome, exitCode ?? "", ...CAUSE_FILES.map((file) => fileStamp(join(runDir, file)))].join("|")
+	const cached = runCauseCache.get(runDir)
+	if (cached && cached.key === key) return cached.cause
+	const cause = readRunCause(runDir, outcome, exitCode)
+	runCauseCache.set(runDir, { key, cause })
+	return cause
+}
+
+// Every file readRunCause reads.
+const CAUSE_FILES = ["report.md", "last_message.md", "output.json", "stderr.log"]
+const runCauseCache = new Map<string, { key: string; cause: string | null }>()
+
+// A file's identity for a cache: size, mtime and inode, or "-" when it does not exist.
+function fileStamp(path: string): string {
+	try {
+		const stat = statSync(path)
+		return `${stat.size}:${stat.mtimeMs}:${stat.ino}`
+	} catch {
+		return "-"
+	}
+}
+
+function readRunCause(runDir: string, outcome: Outcome, exitCode: string | null): string | null {
 	const report = readText(join(runDir, "report.md"))
 	if (report) {
 		const line = oneLine(firstParagraph(report, 200))
@@ -419,12 +444,34 @@ function resumedBaselineCost(resumedDir: string): number | null {
 	return num(prior.usage.sessionCostUsd) ?? num(prior.usage.costUsd)
 }
 
+// The usage parsed from each output.json, keyed by its path and stamped with the file's identity when it
+// was read. The full scan reads every run every 30 s and a finished run's output.json never changes, so a
+// file whose size, mtime and inode match its stamp is not read and parsed again. A run still writing its
+// output, or one rewritten after it ended, changes the stamp and is read afresh.
+const outputUsageCache = new Map<string, { stamp: string; usage: Record<string, unknown> | null }>()
+
 // Usage from the engine's JSON result, as the daemon reads it at reap (autopilot_core.run_usage). Runs
 // reaped before the daemon recorded usage, or with null costUsd / zeroed camelCase tokens, still carry it in output.json.
+// Returns a fresh copy each call, so a caller that changes the record does not change the cache.
 export function usageFromOutput(runDir: string): Record<string, unknown> | null {
+	const path = join(runDir, "output.json")
+	const stamp = fileStamp(path)
+	if (stamp === "-") {
+		outputUsageCache.delete(path)
+		return null
+	}
+	let entry = outputUsageCache.get(path)
+	if (!entry || entry.stamp !== stamp) {
+		entry = { stamp, usage: parseOutputUsage(path) }
+		outputUsageCache.set(path, entry)
+	}
+	return entry.usage && { ...entry.usage }
+}
+
+function parseOutputUsage(path: string): Record<string, unknown> | null {
 	let text: string
 	try {
-		text = readFileSync(join(runDir, "output.json"), "utf8")
+		text = readFileSync(path, "utf8")
 	} catch {
 		return null
 	}
