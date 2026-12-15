@@ -1350,6 +1350,13 @@ def test_antigravity_and_dsh_engines() -> None:
     takes its model from a profile patch. Both record the session id their engine assigned."""
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
+        home = tmp / "home"
+        hooks = home / ".gemini" / "config" / "plugins" / "agent-guard" / "hooks.json"
+        hooks.parent.mkdir(parents=True)
+        hooks.write_text(json.dumps({"agent-guard": {"PreToolUse": [{"matcher": "run_command", "hooks": [
+            {"type": "command", "command": str(core.PLUGINS_DIR / "agy" / "agent-guard-agy"), "timeout": 10}]}]}}))
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(home)
         agy = tmp / "fake-agy"
         agy.write_text("#!" + sys.executable + "\n"
                        "import json\n"
@@ -1408,7 +1415,9 @@ def test_antigravity_and_dsh_engines() -> None:
         # DeepSeek Harness: the model is pinned with a profile patch on the profile's own provider.
         cmd = core.build_command(config, agent, "sid", tmp / "dsh-run", choice=("dsh", "deepseek-v4-pro"))
         check(cmd[:3] == [str(dsh), "--profile", "headless"] and cmd[-1] == "-", f"dsh command wrong: {cmd}")
-        check("--patch" in cmd and cmd[cmd.index("--patch") + 1].endswith("model.yml"), f"dsh model not pinned: {cmd}")
+        patches = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--patch"]
+        check(any(p.endswith("model.yml") for p in patches), f"dsh model not pinned: {cmd}")
+        check(any(p.endswith("agent-guard.yml") for p in patches), f"dsh guard wiring not passed: {cmd}")
         check("--json" in cmd and cmd[cmd.index("--permission-mode") + 1] == "danger-full-access"
               and cmd[cmd.index("--approval-policy") + 1] == "never", f"dsh permissions wrong: {cmd}")
 
@@ -1428,7 +1437,12 @@ def test_antigravity_and_dsh_engines() -> None:
         meta = core.load_json(run_dir / "meta.json", {})
         core.note_agents_window(meta, {"runDir": str(run_dir), "sessionId": meta.get("sessionId")})
         check(meta.get("engineSessionId") == "session-1", f"dsh session id not recorded: {meta}")
+        check((run_dir / "agent-guard.yml").is_file(), "dsh guard patch was not written before launch")
         core._DSH_ROUTE.clear()
+        if old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = old_home
 
 def test_cursor_engine() -> None:
     """Cursor is `agent -p`: the model, no approval prompt, and the preamble on stdin with the role."""
@@ -6107,6 +6121,217 @@ else:
         check(dispatch_log.read_text() == before_lines, "non-matching ANA_RUN_DIR wrote to inherited ANA_DISPATCH_LOG")
 
 
+def test_agent_guard_wiring() -> None:
+    """agy and dsh launches carry agent-guard on every path; missing wiring is skipped or refused."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {
+            "worker": {"engine": "agy", "model": "agy-model", "fallbacks": "claude/claude-opus-5-5"},
+            "dsh-worker": {"engine": "dsh", "model": "dsh-model", "fallbacks": "claude/claude-opus-5-5"},
+            "both-worker": {"engine": "agy", "model": "agy-model", "fallbacks": "dsh/dsh-model"},
+        })
+        home = tmp / "guard-home"
+        hooks = home / ".gemini" / "config" / "plugins" / "agent-guard" / "hooks.json"
+        hooks.parent.mkdir(parents=True)
+        adapter = core.PLUGINS_DIR / "agy" / "agent-guard-agy"
+        hooks.write_text(json.dumps({"agent-guard": {"PreToolUse": [{"matcher": "run_command", "hooks": [
+            {"type": "command", "command": str(adapter), "timeout": 10}]}]}}))
+        empty_home = tmp / "empty-home"
+        empty_home.mkdir()
+
+        marker = tmp / "invoked"
+        seen = tmp / "dsh-seen.json"
+        fake_agy = tmp / "fake-agy"
+        fake_agy.write_text("#!" + sys.executable + "\n"
+                            "import json\n"
+                            "open(" + repr(str(marker)) + ", 'w').write('agy')\n"
+                            "print(json.dumps({'conversation_id': 'conv-1', 'status': 'SUCCESS', 'response': 'OK-AGY'}))\n")
+        fake_agy.chmod(0o755)
+        fake_dsh = tmp / "fake-dsh"
+        fake_dsh.write_text("#!" + sys.executable + "\n"
+                            "import json, os, sys\n"
+                            "args = sys.argv\n"
+                            "if '--dump-config' in args:\n"
+                            "    print(\"- id: agent-default-model\")\n"
+                            "    print(\"  name: '@deepseek-ai/dsh-agent-default-model'\")\n"
+                            "    print(\"  config:\")\n"
+                            "    print(\"    provider: deepseek-official\")\n"
+                            "    print(\"    model: deepseek-flash\")\n"
+                            "    sys.exit(0)\n"
+                            "patches = [args[i + 1] for i, a in enumerate(args) if a == '--patch']\n"
+                            "sys.stdin.read()\n"
+                            "open(" + repr(str(seen)) + ", 'w').write(json.dumps({'patches': patches, 'exists': {p: os.path.exists(p) for p in patches}}))\n"
+                            "open(" + repr(str(marker)) + ", 'w').write('dsh')\n"
+                            "print(json.dumps({'type': 'session', 'sessionId': 'session-1', 'cwd': os.getcwd()}))\n"
+                            "print(json.dumps({'type': 'final', 'sessionId': 'session-1', 'text': 'OK-DSH'}))\n")
+        fake_dsh.chmod(0o755)
+        config["engines"]["agy"] = [str(fake_agy)]
+        config["engines"]["dsh"] = [str(fake_dsh)]
+        config["engines"]["deepseek"] = [config["engines"]["claude"][0]]
+        worker = core.find_agent(registry, "proj", "worker")
+        dsh_worker = core.find_agent(registry, "proj", "dsh-worker")
+        both_worker = core.find_agent(registry, "proj", "both-worker")
+        agy_agent = core.Agent("proj", root, "agy-agent", root / ".ana/agents/worker/agent.md",
+                               {"engine": "agy", "model": "agy-model"}, "work\n")
+        dsh_agent = core.Agent("proj", root, "dsh-agent", root / ".ana/agents/worker/agent.md",
+                               {"engine": "dsh", "model": "dsh-model"}, "work\n")
+        claude_agent = core.Agent("proj", root, "claude-agent", root / ".ana/agents/worker/agent.md",
+                                  {"engine": "claude", "model": "claude-opus-5-5"}, "work\n")
+        deepseek_agent = core.Agent("proj", root, "deepseek-agent", root / ".ana/agents/worker/agent.md",
+                                    {"engine": "deepseek", "model": "deepseek-flash"}, "work\n")
+        # Earlier finished runs, so ask has a session to resume.
+        for name, engine in (("worker", "agy"), ("dsh-worker", "dsh")):
+            earlier = root / ".ana" / "runs" / f"20260101-000000-{name}"
+            earlier.mkdir(parents=True)
+            (earlier / "exit_code").write_text("0\n")
+            (earlier / "meta.json").write_text(json.dumps(
+                {"agent": name, "sessionId": f"old-{name}", "engine": engine, "exitCode": "0"}))
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(home)
+        try:
+            # The installed agy plugin hook carries the adapter path; dsh carries its patch template.
+            check(core.guard_wiring_problem("agy") is None, "agy guard wiring not confirmed")
+            check(core.guard_wiring_problem("dsh") is None, "dsh guard wiring not confirmed")
+            data = json.loads(hooks.read_text())
+            command = data["agent-guard"]["PreToolUse"][0]["hooks"][0]["command"]
+            check(command == str(adapter), f"agy plugin hook does not carry the adapter: {command}")
+
+            # build_command for agy: own engine, a fallback choice, and resume as ask calls it.
+            for name, ag, choice in (("own", agy_agent, ("agy", "agy-model")),
+                                     ("fallback", claude_agent, ("agy", "agy-model"))):
+                cmd = core.build_command(config, ag, "sid", tmp / f"run-{name}", choice=choice)
+                check("--dangerously-skip-permissions" in cmd and "--print" in cmd,
+                      f"agy {name} command lost its flags: {cmd}")
+                check(core.guard_wiring_problem("agy") is None, f"agy {name} command has no guard wiring")
+            resumed = core.launch_command(config, agy_agent, "sess-1", tmp / "resume-agy", resume=True,
+                                           context=core.ASK_CONTEXT)
+            check("--conversation" in resumed and resumed[resumed.index("--conversation") + 1] == "sess-1",
+                  f"agy resume wrong: {resumed}")
+
+            # build_command for dsh: own engine, a fallback choice, and resume as ask calls it.
+            for name, ag, choice in (("own", dsh_agent, ("dsh", "dsh-model")),
+                                     ("fallback", claude_agent, ("dsh", "dsh-model"))):
+                cmd = core.build_command(config, ag, "sid", tmp / f"run-dsh-{name}", choice=choice)
+                patches = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--patch"]
+                check(any(p.endswith("agent-guard.yml") for p in patches),
+                      f"dsh {name} command lost the guard patch: {cmd}")
+                check("--permission-mode" in cmd and cmd[cmd.index("--permission-mode") + 1] == "danger-full-access"
+                      and cmd[cmd.index("--approval-policy") + 1] == "never", f"dsh {name} permissions wrong: {cmd}")
+            resumed = core.launch_command(config, dsh_agent, "sess-1", tmp / "resume-dsh", resume=True,
+                                          context=core.ASK_CONTEXT)
+            patches = [resumed[i + 1] for i, a in enumerate(resumed) if a == "--patch"]
+            check(any(p.endswith("agent-guard.yml") for p in patches), f"dsh resume lost the guard patch: {resumed}")
+
+            # Claude-family argv still carries exactly guard_rules(agent) as --disallowedTools.
+            rules = core.guard_rules(claude_agent)
+            for name, ag, choice in (("claude", claude_agent, ("claude", "claude-opus-5-5")),
+                                      ("deepseek", deepseek_agent, ("deepseek", "deepseek-flash"))):
+                cmd = core.build_command(config, ag, "sid", tmp / f"run-{name}", choice=choice)
+                check("--disallowedTools" in cmd, f"{name} lost --disallowedTools: {cmd}")
+                i = cmd.index("--disallowedTools")
+                check(cmd[i + 1:i + 1 + len(rules)] == rules, f"{name} disallowedTools changed: {cmd[i:i + len(rules) + 2]}")
+                if choice[0] == name and i + 1 + len(rules) < len(cmd):
+                    check(cmd[i + 1 + len(rules)].startswith("--"), f"{name} rules not exact: {cmd[i:i + len(rules) + 3]}")
+
+            # The dsh per-run patch is written before launch from the template under agent-layer/.
+            state = core.empty_state()
+            run = core.dispatch(config, state, dsh_worker, datetime.now(), "manual", dry_run=False,
+                                choice=("dsh", None))
+            run_dir = Path(run["runDir"])
+            for _ in range(50):
+                if (run_dir / "exit_code").is_file():
+                    break
+                time.sleep(0.1)
+            data = json.loads(seen.read_text())
+            patch_path = run_dir / "agent-guard.yml"
+            check(str(patch_path) in data["patches"] and data["exists"].get(str(patch_path)) is True,
+                  f"dsh guard patch was not written before launch: {data}")
+            template = core.PLUGINS_DIR / "dsh" / "agent-guard.yml"
+            expected = template.read_text().replace("__ADAPTER__", str(core.PLUGINS_DIR / "dsh" / "index.js"))
+            check(patch_path.read_text() == expected, "dsh guard patch is not from the agent-layer source")
+
+            # dsh ask writes the patch before launching too, and passes it on resume.
+            marker.unlink(missing_ok=True)
+            seen.unlink(missing_ok=True)
+            code, answer, ask_dir = core.ask(config, dsh_worker, "why?", datetime.now() + timedelta(seconds=5))
+            data = json.loads(seen.read_text())
+            check(code == 0 and answer == "OK-DSH", f"dsh ask failed: {code} {answer}")
+            ask_patch = ask_dir / "agent-guard.yml"
+            check(str(ask_patch) in data["patches"] and data["exists"].get(str(ask_patch)) is True,
+                  f"dsh ask wrote no guard patch before launch: {data}")
+
+            # agent-guard refuses a run's edit or shell write to the installed agy wiring.
+            guard_path = core.PLUGINS_DIR / "claude" / "hooks" / "agent-guard"
+            guard_env = {**os.environ, "ANA_AGENT": "worker", "HOME": str(home), "ANA_ROOT": str(root)}
+            for event in (
+                {"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": str(hooks)}, "cwd": str(root)},
+                {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                 "tool_input": {"command": f"echo x >> {hooks}"}, "cwd": str(root)},
+            ):
+                out = subprocess.run([sys.executable, str(guard_path)], input=json.dumps(event),
+                                     capture_output=True, text=True, env=guard_env)
+                got = json.loads(out.stdout) if out.stdout.strip() else {}
+                check(got.get("hookSpecificOutput", {}).get("permissionDecision") == "deny",
+                      f"agent-guard allowed wiring change {event['tool_name']}: {got}")
+            payload = {"hookEventName": "PreToolUse", "cwd": str(root),
+                       "toolCall": {"id": "c1", "name": "run_command",
+                                    "args": {"CommandLine": f"echo x >> {hooks}"}}}
+            out = subprocess.run([sys.executable, str(core.PLUGINS_DIR / "agy" / "agent-guard-agy")],
+                                 input=json.dumps(payload), capture_output=True, text=True, env=guard_env)
+            got = json.loads(out.stdout) if out.stdout.strip() else {}
+            check(got.get("decision") == "deny", f"agy run_command allowed a wiring write: {got}")
+
+            # choose_launch / diagnose_launch: wiring present picks the engine; missing skips it.
+            now = at(0, "12:00")
+            choice, reason = core.choose_launch(config, core.empty_state(), worker, {}, now)
+            check(choice == ("agy", "agy-model"), f"agy with wiring was not picked: {choice} {reason}")
+            choice, reason = core.choose_launch(config, core.empty_state(), dsh_worker, {}, now)
+            check(choice == ("dsh", "dsh-model"), f"dsh with wiring was not picked: {choice} {reason}")
+
+            os.environ["HOME"] = str(empty_home)
+            choice, reason = core.choose_launch(config, core.empty_state(), worker, {}, now)
+            check(choice == ("claude", "claude-opus-5-5") and "agy" in reason and "guard wiring" in reason,
+                  f"agy without wiring did not fall back: {choice} {reason}")
+            rows = core.diagnose_launch(config, core.empty_state(), worker, {}, now)
+            check(rows[0]["pickable"] is False and rows[0]["reason"].startswith("agy/agy-model guard wiring missing:"),
+                  f"diagnose_launch hid the missing agy wiring: {rows[0]}")
+            os.environ["HOME"] = str(home)
+            with patch.object(core, "PLUGINS_DIR", tmp / "missing-plugins"):
+                choice, reason = core.choose_launch(config, core.empty_state(), dsh_worker, {}, now)
+                check(choice == ("claude", "claude-opus-5-5") and "dsh" in reason and "guard wiring" in reason,
+                      f"dsh without wiring did not fall back: {choice} {reason}")
+                rows = core.diagnose_launch(config, core.empty_state(), dsh_worker, {}, now)
+                check(rows[0]["pickable"] is False
+                      and rows[0]["reason"].startswith("dsh/dsh-model guard wiring missing:"),
+                      f"diagnose_launch hid the missing dsh wiring: {rows[0]}")
+                os.environ["HOME"] = str(empty_home)
+                choice, reason = core.choose_launch(config, core.empty_state(), both_worker, {}, now)
+                check(choice is None and reason.count("guard wiring missing") == 2,
+                      f"no wiring candidate did not skip every engine: {choice} {reason}")
+                os.environ["HOME"] = str(home)
+
+                # ask refuses a resume when wiring cannot be confirmed: no process, no new run folder.
+                marker.unlink(missing_ok=True)
+                for ag, engine in ((worker, "agy"), (dsh_worker, "dsh")):
+                    runs = root / ".ana" / "runs"
+                    before = {p.name for p in runs.iterdir()} if runs.is_dir() else set()
+                    try:
+                        core.ask(config, ag, "why?", now)
+                    except core.AutopilotError as err:
+                        check(engine in err.message and "guard wiring" in err.message,
+                              f"{engine} ask refusal message wrong: {err.message}")
+                    else:
+                        fail(f"{engine} ask did not refuse an unconfirmable guard")
+                    after = {p.name for p in runs.iterdir()} if runs.is_dir() else set()
+                    check(after == before, f"{engine} ask created a run folder while refusing: {after - before}")
+                check(not marker.exists(), "ask invoked the fake engine despite missing wiring")
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+
+
 def main() -> None:
     test_guard_rules_cover_linked_worktrees()
     test_cron()
@@ -6144,6 +6369,7 @@ def main() -> None:
     test_exhausted_mark()
     test_try_again_reset()
     test_antigravity_and_dsh_engines()
+    test_agent_guard_wiring()
     test_cursor_engine()
     test_deepseek_engine()
     test_archive_agents_window()

@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -19,6 +20,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+PLUGINS_DIR = HERE.parent / "agent-layer" / "plugins"
 sys.path.insert(0, str(HERE.parent / "agent-layer" / "scripts"))
 import ana_items  # noqa: E402
 import ana_registry  # noqa: E402
@@ -344,6 +346,9 @@ def choose_launch(config: dict, state: dict, agent: Agent, settings: dict, now: 
         if allowed and engine not in allowed:
             notes.append(f"{key} engine not allowed")
             continue
+        if problem := guard_wiring_problem(engine):
+            notes.append(f"{key} guard wiring missing: {problem}")
+            continue
         answer, _reset = budget_answer(config, engine, model)
         mark = state.get("exhausted", {}).get(agent.key, {}).get(key)
         if mark:
@@ -392,6 +397,8 @@ def diagnose_launch(config: dict, state: dict, agent: Agent, settings: dict, now
             row["reason"] = f"{key} engine not configured"
         elif allowed and engine not in allowed:
             row["reason"] = f"{key} engine not allowed"
+        elif (problem := guard_wiring_problem(engine)):
+            row["reason"] = f"{key} guard wiring missing: {problem}"
         else:
             answer, _reset = budget_answer(config, engine, model)
             mark = snapshot.get("exhausted", {}).get(agent.key, {}).get(key)
@@ -3278,6 +3285,89 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, eng
     ).strip()
 
 
+def _guard_home() -> Path:
+    return Path(os.environ.get("HOME") or str(Path.home()))
+
+
+def _agy_wiring_problem() -> str | None:
+    """What is missing from the installed Antigravity agent-guard plugin, or None when it is wired."""
+    adapter = PLUGINS_DIR / "agy" / "agent-guard-agy"
+    if not adapter.is_file():
+        return f"adapter {adapter} is missing"
+    plugin = _guard_home() / ".gemini" / "config" / "plugins" / "agent-guard"
+    hooks = plugin / "hooks.json"
+    if not hooks.is_file():
+        return f"plugin {hooks} is not installed (run agent-layer/scripts/install-plugins)"
+    try:
+        data = json.loads(hooks.read_text())
+    except (OSError, json.JSONDecodeError) as err:
+        return f"plugin {hooks} is unreadable: {err}"
+    commands: list[str] = []
+    if isinstance(data, dict):
+        for value in data.values():
+            if isinstance(value, dict) and isinstance(value.get("PreToolUse"), list):
+                for entry in value["PreToolUse"]:
+                    if not isinstance(entry, dict):
+                        continue
+                    for hook in entry.get("hooks") or []:
+                        if isinstance(hook, dict) and isinstance(hook.get("command"), str):
+                            commands.append(hook["command"])
+    if not commands:
+        return f"plugin {hooks} has no PreToolUse hook command"
+    for command in commands:
+        try:
+            parts = shlex.split(command)
+        except ValueError:
+            parts = []
+        if not parts or not Path(parts[0]).is_file():
+            return f"plugin {hooks} points at a missing adapter: {command}"
+    config_path = _guard_home() / ".gemini" / "config" / "config.json"
+    if config_path.is_file():
+        try:
+            config = json.loads(config_path.read_text())
+            entry = (config.get("plugins") or {}).get("agent-guard") if isinstance(config, dict) else None
+        except (OSError, json.JSONDecodeError, AttributeError):
+            entry = None
+        if isinstance(entry, dict) and entry.get("enabled") is False:
+            return f"plugin agent-guard is disabled in {config_path}"
+    return None
+
+
+def _dsh_wiring_problem() -> str | None:
+    """What is missing from the DeepSeek Harness guard wiring, or None when it is wired."""
+    adapter = PLUGINS_DIR / "dsh" / "index.js"
+    template = PLUGINS_DIR / "dsh" / "agent-guard.yml"
+    if not adapter.is_file():
+        return f"adapter {adapter} is missing"
+    if not template.is_file():
+        return f"patch template {template} is missing"
+    return None
+
+
+def guard_wiring_problem(engine: str) -> str | None:
+    """Why the agent-guard wiring for this engine cannot be confirmed, or None when it is."""
+    engine = normalize_engine(engine)
+    if engine == "agy":
+        return _agy_wiring_problem()
+    if engine == "dsh":
+        return _dsh_wiring_problem()
+    return None
+
+
+def dsh_guard_patch() -> str:
+    """The per-run Cordis patch that loads ana's dsh agent-guard adapter, from the source in agent-layer."""
+    template = PLUGINS_DIR / "dsh" / "agent-guard.yml"
+    adapter = PLUGINS_DIR / "dsh" / "index.js"
+    return template.read_text().replace("__ADAPTER__", str(adapter))
+
+
+def write_guard_wiring(engine: str, run_dir: Path) -> None:
+    """Write the per-run guard wiring file for an engine, when its wiring is per-run (dsh)."""
+    if normalize_engine(engine) != "dsh":
+        return
+    (Path(run_dir) / "agent-guard.yml").write_text(dsh_guard_patch())
+
+
 def guard_rules(agent: Agent) -> list[str]:
     """Deny rules for the only paths an autopilot agent may not change: ana agents, ana skills, and this
     project's Claude, Codex and Cursor agents and skills. Edit, Write and MultiEdit. They hold in every
@@ -3708,6 +3798,8 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
     base = [str(part) for part in config.get("engines", {}).get(engine) or []]
     if not base:
         raise AutopilotError(f"{agent.key}: engine {engine!r} is not configured")
+    if problem := guard_wiring_problem(engine):
+        raise AutopilotError(f"{agent.key}: {engine} guard wiring missing: {problem}")
     base[0] = resolve_tool(base[0])
     if engine == "codex":
         # ana 0039: codex's shell_environment_policy inherit="core" (~/.codex/config.toml) strips the
@@ -3745,6 +3837,7 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
     if engine == "dsh":
         # The launcher's own flags (--profile, --patch) must precede the headless app's; `-` reads the task from stdin.
         cmd = [base[0], "--profile", "headless", *base[1:]]
+        cmd += ["--patch", str(Path(run_dir) / "agent-guard.yml")]
         if model:
             cmd += ["--patch", str(Path(run_dir) / "model.yml")]
         cmd += ["--json", "--permission-mode", "danger-full-access", "--approval-policy", "never"]
@@ -3806,6 +3899,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     if role is None:
         role = agent.prompt if agent.prompt.endswith("\n") else agent.prompt + "\n"
     engine = normalize_engine(engine)
+    write_guard_wiring(engine, run_dir)
     # Codex, Cursor, Antigravity and DeepSeek Harness have no system-prompt flag, so the preamble goes in
     # front of the role. Claude gets it as a system prompt.
     if engine in ("codex", "cursor", "agy", "dsh"):
@@ -3935,6 +4029,7 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
     # Refuse a missing engine before creating the folder. The last-message path does not need the folder yet.
     cmd = launch_command(config, agent, session_id, run_dir, resume=True, context=ASK_CONTEXT)
     run_dir.mkdir(parents=True, exist_ok=False)
+    write_guard_wiring(engine, run_dir)
     (run_dir / "prompt.md").write_text(question.strip() + "\n")
     meta = {
         "project": agent.project, "agent": agent.name, "runDir": str(run_dir), "sessionId": session_id,
