@@ -585,6 +585,123 @@ def changelog_entry(body: str) -> str | None:
     return " ".join(lines) if lines else None
 
 
+# The changelog format check. It refuses only on signals a valid entry never has and warns on the rest,
+# which the reviewer judges. Spans are masked with NUL so offsets still index the original entry.
+_CL_MASK = "\0"
+_CL_CODE = re.compile(r"(`+)(.+?)\1")
+_CL_LINK_TARGET = re.compile(r"\]\((?:[^()\s]|\((?:[^()\s]|\([^()\s]*\))*\))*\)")
+_CL_URL = re.compile(r"(?<![\w@])(?:[a-z][a-z0-9+.-]*://|www\.)[^\s<>`\0]+", re.I)
+_CL_COMMIT = re.compile(r"(?<![\w.+/-])(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![\w+/-])(?!\.\w)", re.I)
+_CL_TEST_COMMAND = re.compile(r"(?<![\w/.-])(?:(?:pytest|npm\s+test|go\s+test)(?![\w-])|(?:python3|bash)\s+tests/[^\s`\0]*)")
+_CL_SENTENCE_END = re.compile(r"""[.!?][)\]"'”’*_~]*\s+(?=[(\["'“‘*_~]*[A-Z])""")
+_CL_ABBREVIATIONS = frozenset({"e.g.", "i.e.", "etc.", "vs."})
+_CL_INITIALISM = re.compile(r"(?:[A-Za-z]{1,2}\.){2,}")
+_CL_LEAD = "([{\"'“‘*_~<"
+_CL_TRAIL = ")]}\"'”’*_~>,;:!?."
+_CL_BETWEEN_NAMES = re.compile(r"[^/\s]/[^/\s]")
+_CL_EXTENSION = re.compile(r"(?:^|[^./])\.[A-Za-z][A-Za-z0-9]*$")
+_CL_NEVER_A_PATH = frozenset({"and/or"})
+
+
+def _cl_mask(text: str, spans) -> str:
+    chars = list(text)
+    for start, end in spans:
+        chars[start:end] = _CL_MASK * (end - start)
+    return "".join(chars)
+
+
+def _cl_url_end(url: str) -> int:
+    """Where a bare URL ends: before an unmatched closing bracket and before trailing prose punctuation."""
+    end, closing = len(url), []
+    for index, char in enumerate(url):
+        if char in "([":
+            closing.append(")" if char == "(" else "]")
+        elif char in ")]":
+            if not closing or char != closing[-1]:
+                end = index
+                break
+            closing.pop()
+    return len(url[:end].rstrip(".,;:!?'\"*_~”’"))
+
+
+def changelog_findings(body: str) -> tuple[list[str], list[str]]:
+    """The `## Changelog` entry's format findings: (refusals, warnings). Each names its rule and quotes the
+    whole token or sentence. Whether the entry matches the diff is the reviewer's to judge."""
+    entry = changelog_entry(body)
+    if entry is None:
+        return ["missing entry: ## Changelog is missing or empty; add one or two sentences"], []
+    refusals: list[str] = []
+    warnings: list[str] = []
+
+    code = [match for match in _CL_CODE.finditer(entry)]
+    no_code = _cl_mask(entry, [match.span() for match in code])
+    links = [match.span() for match in _CL_LINK_TARGET.finditer(no_code)]
+    no_links = _cl_mask(no_code, links)
+    urls = [(match.start(), match.start() + _cl_url_end(match[0])) for match in _CL_URL.finditer(no_links)]
+    literal = _cl_mask(entry, links + urls)  # code spans kept: a backticked commit id or command still counts
+    prose = _cl_mask(no_links, urls)
+
+    for match in _CL_COMMIT.finditer(literal):
+        refusals.append(f"commit id: `{match[0]}`")
+    for match in _CL_TEST_COMMAND.finditer(literal):
+        refusals.append(f"test command: `{match[0].rstrip(_CL_TRAIL)}`")
+
+    for match in code:
+        for token in match[2].split():
+            if token.casefold() in _CL_NEVER_A_PATH:
+                continue
+            if _CL_BETWEEN_NAMES.search(token) or _CL_EXTENSION.search(token):
+                refusals.append(f"path in backticks: `{token}`")
+
+    for raw in re.split(r"[\s\0]+", prose):
+        token = raw.lstrip(_CL_LEAD)
+        if _CL_INITIALISM.fullmatch(token.rstrip(_CL_TRAIL.replace(".", ""))):
+            continue  # e.g., i.e., U.K.
+        token = token.rstrip(_CL_TRAIL)
+        if not token or token.casefold() in _CL_NEVER_A_PATH or re.fullmatch(r"[0-9/]+", token):
+            continue  # a ratio or a date such as 24/7 is not a path
+        between, extension = _CL_BETWEEN_NAMES.search(token), _CL_EXTENSION.search(token)
+        if between and extension:
+            refusals.append(f"path: `{token}`")
+        elif extension:
+            warnings.append(f"file name?: `{token}`")
+        elif between:
+            warnings.append(f"folder or path?: `{token}`")
+
+    starts = [0]
+    for match in _CL_SENTENCE_END.finditer(prose):
+        if prose[match.start()] == ".":
+            word = prose[:match.start() + 1].rsplit(None, 1)[-1].lstrip(_CL_LEAD)
+            if word.casefold() in _CL_ABBREVIATIONS or _CL_INITIALISM.fullmatch(word):
+                continue
+        starts.append(match.end())
+    if len(starts) >= 3:
+        sentences = [entry[start:end].strip() for start, end in zip(starts, starts[1:] + [len(entry)])]
+        refusals.append(f"three or more sentences ({len(sentences)}): " + " ".join(repr(s) for s in sentences))
+
+    return list(dict.fromkeys(refusals)), list(dict.fromkeys(warnings))
+
+
+def _cl_lines(title: str, findings: list[str]) -> str:
+    return title + "".join(f"\n- {finding}" for finding in findings)
+
+
+def changelog_warning_text(warnings: list[str]) -> str:
+    return _cl_lines("## Changelog warnings, for the reviewer to judge:", warnings)
+
+
+def check_changelog(body: str) -> list[str]:
+    """Refuse (ItemError) an entry with any refusal finding, listing every finding; otherwise return the
+    warnings for the caller to print."""
+    refusals, warnings = changelog_findings(body)
+    if refusals:
+        message = _cl_lines("## Changelog breaks a format rule; fix it and try again:", refusals)
+        if warnings:
+            message += "\n" + changelog_warning_text(warnings)
+        raise ItemError(message)
+    return warnings
+
+
 # The server reads the changelog with JavaScript's `trim()` and `\s`, whose whitespace set differs from
 # Python's (Python adds U+001C–U+001F and U+0085; JavaScript adds the byte-order mark). Use the server's set
 # so the close reminder and the page agree on every line.
@@ -1345,9 +1462,10 @@ def project_ship_mode(issues_dir: Path) -> str | None:
     return mode if isinstance(mode, str) else None
 
 
-def to_review(issues_dir: Path, item_id: str, by: str) -> dict[str, str]:
+def to_review(issues_dir: Path, item_id: str, by: str, warnings: list[str] | None = None) -> dict[str, str]:
     """`by` finished an item it holds: it goes to review, `ready` for the reviewer, with no verdict and no
-    approval left from an earlier round."""
+    approval left from an earlier round. A Changelog that breaks a format rule refuses the hand-over and
+    leaves the item as it was; the format warnings are added to `warnings` for the caller to print."""
     def change(meta: dict) -> None:
         if meta.get("state") != "in-progress":
             raise ItemError(f"item {meta.get('id')} is {meta.get('state')}, not in-progress; take it first")
@@ -1355,7 +1473,14 @@ def to_review(issues_dir: Path, item_id: str, by: str) -> dict[str, str]:
             raise ItemError(f"item {meta['id']} is held by {meta['assignee']}, not {by}")
         meta.update(state="ready", assignee=REVIEWER, handedBy=by, takenBy=None, reviewVerdict=None,
                     **{key: None for key in APPROVAL_KEYS})
-    return update(issues_dir, item_id, change)
+
+    def validate_changelog(body: str, _meta: dict) -> str:
+        found = check_changelog(body)
+        if warnings is not None:
+            warnings.extend(found)
+        return body
+
+    return update(issues_dir, item_id, change, body_change=validate_changelog)
 
 
 def in_review(meta: dict) -> bool:

@@ -637,11 +637,11 @@ print(json.dumps({{"entry": "ib-limit"}}))
         (issues / "0001-paused.md").write_text(ana_items.dump(
             {"id": "0001", "title": "Paused", "state": "ready", "assignee": "human",
              "handedBy": "worker", "inbox": "ib-9", "handoffs": "3"},
-            "\n# 0001 — Paused\n",
+            "\n# 0001 — Paused\n\n## Changelog\n\nResets the hand-over count when an interactive session starts.\n",
         ))
         (issues / "0002-below.md").write_text(ana_items.dump(
             {"id": "0002", "title": "Below", "state": "ready", "assignee": "worker", "handoffs": "1"},
-            "\n# 0002 — Below\n",
+            "\n# 0002 — Below\n\n## Changelog\n\nResets the hand-over count when an interactive session starts.\n",
         ))
         (issues / "0003-fresh.md").write_text(ana_items.dump(
             {"id": "0003", "title": "Fresh", "state": "backlog"},
@@ -824,7 +824,7 @@ def test_review_and_ship_path() -> None:
         settings = root / ".ana" / "settings.json"
 
         def item(number: str, **meta) -> None:
-            (d / f"{number}-x.md").write_text(ana_items.dump({"id": number, "title": "X", "state": "ready", **meta}, "\nbody\n"))
+            (d / f"{number}-x.md").write_text(ana_items.dump({"id": number, "title": "X", "state": "ready", **meta}, "\n## Changelog\n\nAdds a clearer review handover.\n"))
 
         def refused(fn, *args, **kwargs) -> str:
             try:
@@ -1902,6 +1902,126 @@ def test_label_catalog_validation_and_cli() -> None:
               f"legacy --group tag failed: {leg_group.stdout}{leg_group.stderr}")
 
 
+def test_changelog_review_gate() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        path = issues / "0001-changelog.md"
+        meta = {"id": "0001", "title": "Check changelog", "state": "in-progress", "assignee": "worker"}
+
+        def run(action: str, *args: str) -> subprocess.CompletedProcess:
+            env = {k: v for k, v in os.environ.items() if k not in ("ANA_ROOT", "ANA_RUN_DIR", "ANA_AGENT")}
+            return subprocess.run(
+                [sys.executable, str(BIN / "ana"), "issue", action, "0001", "--dir", str(root), *args],
+                capture_output=True, text=True, env=env,
+            )
+
+        def write(entry: str | None, **fields: str) -> bytes:
+            body = f"\n## Changelog\n\n{entry}\n\n## Log\n\nTaken by the worker.\n" if entry is not None else "\n"
+            path.write_text(ana_items.dump({**meta, **fields}, body))
+            return path.read_bytes()
+
+        # Refusals: review exits 1, names the rule, quotes the token, and leaves the item byte for byte.
+        refused = [
+            ("E-1", "Adds a linker. It links skills. It keeps a ledger.",
+             ["three or more sentences (3): 'Adds a linker.' 'It links skills.' 'It keeps a ledger.'"]),
+            ("E-1 punctuation", "Adds a linker! Does it link? It keeps a ledger.", ["three or more sentences (3)"]),
+            ("E-1 emphasis", "It shows a clearer label. **It also shows the owner.** It closes after approval.",
+             ["three or more sentences (3)"]),
+            ("E-2", "Validation now runs in `scripts/manifest`.", ["path in backticks: `scripts/manifest`"]),
+            ("E-3 backticked", "`install.sh` now calls the linker.", ["path in backticks: `install.sh`"]),
+            ("E-3 bare", "The linker now reads scripts/check.py.", ["path: `scripts/check.py`"]),
+            ("E-4", "Shipped as a6cb9d7.", ["commit id: `a6cb9d7`"]),
+            ("E-5", "Run pytest to see it.", ["test command: `pytest`"]),
+            ("E-6 absent", None, ["missing entry"]),
+            ("E-6 empty", "", ["missing entry"]),
+            ("E-6 comment only", "<!-- add a changelog -->", ["missing entry"]),
+            ("whole token", "The launcher now reads `build+prod.json`.", ["path in backticks: `build+prod.json`"]),
+            ("home path", "Skills now live in `~/.cursor/skills`.", ["path in backticks: `~/.cursor/skills`"]),
+            ("every test command", "Run python3 tests/check.py or bash tests/check.sh, then `npm test` and go test.",
+             ["test command: `python3 tests/check.py`", "test command: `bash tests/check.sh`",
+              "test command: `npm test`", "test command: `go test`"]),
+            ("refusal with warning", "Shipped as a6cb9d7 for install.sh users.",
+             ["commit id: `a6cb9d7`", "warnings, for the reviewer to judge:\n- file name?: `install.sh`"]),
+        ]
+        for check_id, entry, expected in refused:
+            before = write(entry)
+            review = run("review", "--as", "worker")
+            check(review.returncode == 1 and all(part in review.stderr for part in expected),
+                  f"{check_id}: entry not refused or finding missing: {review}")
+            check(path.read_bytes() == before, f"{check_id}: a refused review changed the item")
+            standalone = run("changelog-check")
+            check(standalone.returncode == 1 and standalone.stderr == review.stderr and standalone.stdout == "",
+                  f"{check_id} (E-9): standalone findings differ from review: {standalone}")
+            check(path.read_bytes() == before, f"{check_id}: the standalone check changed the item")
+            print(f"{check_id}: refused, item unchanged: {review.stderr.strip()!r}")
+
+        def handed(review: subprocess.CompletedProcess) -> bool:
+            after = ana_items.read(path)
+            return (review.returncode == 0 and review.stdout == "0001 in review, waiting for reviewer\n"
+                    and (after["state"], after["assignee"]) == ("ready", "reviewer"))
+
+        # Warnings: printed, quoting the whole token, and the hand-over goes ahead.
+        warned = [
+            ("E-7", "install.sh now calls the linker.", "file name?: `install.sh`"),
+            ("E-7", "Node.js projects get the fix.", "file name?: `Node.js`"),
+            ("E-7", "Agents get read/write access to the inbox.", "folder or path?: `read/write`"),
+            ("whole bare token", "The launcher now reads build+prod.json.", "file name?: `build+prod.json`"),
+            ("slash prose", "The /project-manager command can turn agents on/off.", "folder or path?: `on/off`"),
+        ]
+        for check_id, entry, expected in warned:
+            write(entry)
+            standalone = run("changelog-check")
+            check(standalone.returncode == 0 and standalone.stdout == "" and expected in standalone.stderr,
+                  f"{check_id} (E-9): standalone did not exit 0 with the warning: {standalone}")
+            review = run("review", "--as", "worker")
+            check(handed(review) and review.stderr == standalone.stderr,
+                  f"{check_id}: warned entry not handed to the reviewer with the same warning: {review}")
+            print(f"{check_id}: warned and handed over: {review.stderr.strip()!r}")
+
+        # Clean: review hands over with only its status line, the standalone check prints nothing.
+        clean = [
+            ("E-8 published",
+             "The harness list and skill roots can now come from a per-user config. "
+             "Manifest commands report malformed harness lists and skill-root overrides as config errors, "
+             "and extra skill folders resolve beside the config's real file."),
+            ("E-8 published",
+             "There is now one linker that puts agent-tools' skills and the skill folders you declare into "
+             "each harness you enabled, one folder link per skill. It only ever moves or removes links it made "
+             "itself, and nothing runs it yet."),
+            ("E-8 published",
+             "The models list, the agent registry and the inbox now take the harness list from your per-user "
+             "config, the same list the manifest commands already use, so all of them agree on one machine. "
+             "On this Mac nothing changes yet: there is no user config, so the detected list is the same six "
+             "harnesses `[enabled]` lists today."),
+            ("E-8 slash command", "The `/caveman` command now asks before it compresses a file."),
+            ("E-8 abbreviations", "Readers in the U.K. now see dates day first, e.g. in the status line."),
+            ("E-8 version and link",
+             "The plugin reports version 1.4.0+build.7 in its status line, and the "
+             "[release notes](https://example.com/notes/v1.4.html) link works."),
+            ("and/or", "Labels accept a name and/or a colour, i.e. both. See https://example.com/a6cb9d7/reach.py."),
+            ("versions", "U.K. readers see 1.2 first. Version 1.2.3-beta.1+build.7 ships, etc. as before."),
+            ("URL with brackets", "See https://example.com/releases/(stable)/notes for the guide. Read it."),
+            ("backticked and/or", "Choose `and/or` in the filter."),
+        ]
+        for check_id, entry in clean:
+            before = write(entry)
+            standalone = run("changelog-check")
+            check((standalone.returncode, standalone.stdout, standalone.stderr) == (0, "", ""),
+                  f"{check_id} (E-9): standalone was not silent on a clean entry: {standalone}")
+            check(path.read_bytes() == before, f"{check_id}: the standalone check changed the item")
+            review = run("review", "--as", "worker")
+            check(handed(review) and review.stderr == "", f"{check_id}: clean entry not handed over silently: {review}")
+            print(f"{check_id}: clean; standalone silent, review handed over.")
+
+        before = write("Run pytest to see it.", assignee="interactive-session")
+        interactive = run("review", "--as", "interactive-session")
+        check(interactive.returncode == 1 and "test command: `pytest`" in interactive.stderr
+              and path.read_bytes() == before, f"interactive review bypassed the changelog gate: {interactive}")
+        print("Interactive review: same gate, item unchanged.")
+
+
 def test_changelog_lists_item_matches_server_whitespace() -> None:
     # The server trims and matches with JavaScript's whitespace set; Python's is wider (U+001C, U+0085)
     # and narrower (no BOM). Each case must agree with the server's reading of the same line.
@@ -2433,6 +2553,7 @@ def main() -> None:
     test_priority_sorting_and_cli_help()
     test_migrate_priorities()
     test_label_catalog_validation_and_cli()
+    test_changelog_review_gate()
     test_changelog_lists_item_matches_server_whitespace()
     test_close_changelog_reminder()
     test_cli_dispatch_log_isolation()
