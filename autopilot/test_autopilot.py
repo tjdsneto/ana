@@ -4531,6 +4531,7 @@ def test_tick_launch_under_lock() -> None:
             if (launched[0] / "exit_code").is_file():
                 break
             time.sleep(0.1)
+        time.sleep(1.1)  # run folders are named to the second: a second launch in the same second collides
         tick = subprocess.run([*base, "tick"], capture_output=True, text=True, timeout=30)
         check(tick.returncode == 0 and "FIRE" in tick.stdout, f"the second tick did not launch: {tick.stdout} {tick.stderr}")
         live = [r for r in json.loads(state_path.read_text())["running"] if core.pid_alive(int(r["pid"]))]
