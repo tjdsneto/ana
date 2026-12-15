@@ -4405,6 +4405,40 @@ def test_service_python() -> None:
     check(result.returncode == 0 and [c[0] for c in calls] == ["bootstrap", "bootstrap"],
           f"bootstrap did not wait for the old job and retry the I/O error: {calls}")
 
+    # The old daemon finishes its tick on SIGTERM, which can outlast ten polls (24 s on 2026-12-15, 0172):
+    # wait as long as launchd lets it stop. launchctl refuses the bootstrap while the old job is loaded.
+    def fake_launchd(stays: int):
+        polls = {"n": 0}
+        def is_loaded(label: str) -> bool:
+            polls["n"] += 1
+            return polls["n"] <= stays
+        def launchctl(*args):
+            ok = polls["n"] > stays
+            return subprocess.CompletedProcess(args, 0 if ok else 5, "", "" if ok else "Bootstrap failed: 5: Input/output error")
+        return is_loaded, launchctl, polls
+
+    saved = service._launchctl, service.loaded, service.time.sleep
+    slept = []
+    service.time.sleep = slept.append
+    try:
+        service.loaded, service._launchctl, polls = fake_launchd(30)
+        said = []
+        result = service.bootstrap(say=said.append)
+        check(result.returncode == 0, f"bootstrap gave up while the old daemon was still finishing its tick: {result} after {polls['n']} polls")
+        check(len(said) == 1 and "finish" in said[0], f"the wait was not announced once: {said}")
+        service.loaded, service._launchctl, polls = fake_launchd(10**6)
+        slept.clear()
+        said = []
+        result = service.bootstrap(say=said.append)
+        check(result.returncode != 0 and sum(slept) <= service.EXIT_TIMEOUT + 30, f"a job that never goes was waited on without a bound: {sum(slept)}s")
+        service.loaded, service._launchctl, polls = fake_launchd(0)
+        said = []
+        result = service.bootstrap(say=said.append)
+        check(result.returncode == 0 and said == [], f"a job already gone was waited on: {said}")
+    finally:
+        service._launchctl, service.loaded, service.time.sleep = saved
+    check(service.plist_data(60)["ExitTimeOut"] == service.EXIT_TIMEOUT, "ExitTimeOut and the install's wait come from different values")
+
     for name in ("cli/ana", "autopilot/autopilot"):
         script = HERE.parent / name
         check("sys.version_info < (3, 11)" in script.read_text(), f"{name} lost its Python version guard")
