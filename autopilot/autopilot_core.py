@@ -3027,8 +3027,15 @@ RULES = ana_rules.RULES
 
 def boundaries_in_instructions(root: Path) -> bool:
     """True when the project has no boundaries, or its rules file (`.claude/rules/ana.md`) carries them as
-    they are now. Brings the file up to date first, so an edit to boundaries.md never holds a run back."""
+    they are now. Brings the file up to date first, so an edit to boundaries.md never holds a run back.
+    A project with a compass also gets its file refreshed, since a Claude run is told the compass is
+    there; the compass never holds a run (0173)."""
     if not ana_rules.boundaries_text(root):
+        if ana_rules.compass_text(root):
+            try:
+                ana_rules.ensure(root)
+            except OSError:
+                pass  # the run goes ahead; the next tick's sync tries again
         return True
     try:
         ana_rules.ensure(root)

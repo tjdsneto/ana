@@ -77,7 +77,7 @@ The script:
 
 1. Reads the hook payload from stdin. The start folder is `cwd`; for Cursor, the first of `workspace_roots` when `cwd` is absent (the registry hook reads Cursor the same way).
 2. Finds the project in the registry (`agent-layer/registry.json`, through `ana_registry.load`): walking up from the start folder, the first folder that is a registered project's `path`. A session started in a wrapper's team repo finds the wrapper. Not the nearest `.ana/` folder, the rule `project_root` in `cli/ana` uses (writer's call): this machine has unregistered `.ana/` folders that would win, such as `agent-tools/modules/registry/.ana/` (ignored by git, only `issues/` and `notes/`), and the hook would hand those sessions bare rules while Claude, walking up, loads the project's full file. A worktree outside the project folder (a sibling `<project>-wt/` checkout) is under no registered path and gets nothing; Claude gets nothing there today either, and an autopilot run there has its preamble. Worktrees inside the project folder (such as Claude desktop's `.claude/worktrees/`) are covered.
-3. Prints nothing (Codex) or `{}` (Cursor) and exits 0 when: `ANA_RUN_DIR` is set, because an autopilot run gets its text from the preamble (5.4) and must not get it twice; no project is found; or anything fails while reading or rendering.
+3. Prints nothing (Codex) or `{}` (Cursor) and exits 0 when: `ANA_RUN_DIR` is set, because an autopilot run gets its text from the preamble (5.4) and must not get it twice; no project is found; or anything fails while reading or rendering. An unreadable compass is not a failure: the rules print without their Compass section, so the boundaries still arrive (0173).
 4. Otherwise renders `ana_rules.render(root)` without its first line (the marker that says the file is generated, which means nothing outside the file) and prints it in the engine's shape.
 
 The hook renders from `.ana/` at session start, so it is always current; nothing is cached and nothing is written.
@@ -117,7 +117,7 @@ Filed as a part of 0148 once 0150 has measured them. What is known now: agy's pl
 **Unit tests (stdlib, in `agent-layer/scripts/test_ana_rules.py`, `autopilot/test_autopilot.py` and a new `test_session_rules.py`):**
 
 - `render` with a compass, an empty compass (headings and comments only) and no compass file: section present, absent, absent; placed before `## Issues`.
-- The hook script, for each engine, against a scratch registry: a payload whose `cwd` is a wrapper's team repo finds the wrapper and prints the engine's JSON with the compass in it; `ANA_RUN_DIR` set prints nothing; a folder under no registered path prints nothing, an unregistered `.ana/` folder on the way up included; an unreadable compass or registry prints nothing and exits 0; a Cursor payload with only `workspace_roots` works.
+- The hook script, for each engine, against a scratch registry: a payload whose `cwd` is a wrapper's team repo finds the wrapper and prints the engine's JSON with the compass in it; `ANA_RUN_DIR` set prints nothing; a folder under no registered path prints nothing, an unregistered `.ana/` folder on the way up included; an unreadable registry prints nothing and exits 0, and an unreadable compass prints the rules without it; a Cursor payload with only `workspace_roots` works.
 - `run_context` pastes the compass for Codex and refers to the rules file for Claude; omits it when empty. The same for the non-Claude subagent files.
 
 **Real sessions (after the install):**

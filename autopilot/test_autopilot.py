@@ -1112,6 +1112,23 @@ def test_compass_in_preambles() -> None:
             check("## Compass" not in text and "\n\n\n" not in text, f"a preamble without a compass kept a gap or section: {text}")
 
 
+def test_compass_refreshed_before_a_claude_run() -> None:
+    """A Claude run is told the compass is in its rules file, so the file is brought up to date first,
+    boundaries or not; a missing or unwritable compass copy never holds the run (0173)."""
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t)
+        (root / ".ana").mkdir()
+        check(core.boundaries_in_instructions(root) and not (root / core.RULES).exists(),
+              "a project with neither compass nor boundaries got a rules file")
+        compass = root / ".ana" / "compass.md"
+        compass.write_text("# Compass\n\nOld focus.\n")
+        core.ana_rules.ensure(root)
+        compass.write_text("# Compass\n\nNew focus, ação já.\n")
+        check(core.boundaries_in_instructions(root), "a compass held a run")
+        rules = (root / core.RULES).read_text()
+        check("New focus, ação já." in rules and "Old focus." not in rules, f"the rules file kept the old compass: {rules}")
+
+
 def test_window_failure_tries_the_next_model() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -5736,6 +5753,7 @@ def main() -> None:
     test_codex_fallback_pastes_boundaries()
     test_boundaries_sections_in_preambles()
     test_compass_in_preambles()
+    test_compass_refreshed_before_a_claude_run()
     test_window_failure_tries_the_next_model()
     test_exhausted_mark()
     test_try_again_reset()

@@ -767,6 +767,20 @@ def test_validate_accepts_interactive_session() -> None:
         check(not [p for p in problems if "assignee" in p["message"]], f"validate refused the interactive-session assignee: {problems}")
 
 
+def test_validate_names_the_compass() -> None:
+    """The rules file goes stale on a compass edit too, so validate's message names both sources (0173)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / ".ana").mkdir()
+        (root / ".ana" / "boundaries.md").write_text("# Boundaries\n\n## Every session\n\n- Never push.\n\n## Unattended runs\n")
+        (root / ".ana" / "compass.md").write_text("# Compass\n\nOld focus.\n")
+        ana_rules.ensure(root)
+        (root / ".ana" / "compass.md").write_text("# Compass\n\nNew focus.\n")
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "validate", "--json", "--dir", str(root)], capture_output=True, text=True)
+        stale = [p for p in json.loads(out.stdout)["problems"] if p["ref"] == ana_rules.RULES]
+        check(stale and ".ana/compass.md" in stale[0]["message"], f"a stale compass copy was not named: {stale}")
+
+
 def test_coordinate_and_mine() -> None:
     """A session owns an item with coordinate; mine lists the open items it owns."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -2591,6 +2605,7 @@ def main() -> None:
     test_interactive_start_resets_handoffs()
     test_no_flag_abbreviations()
     test_validate_accepts_interactive_session()
+    test_validate_names_the_compass()
     test_new_shape_skeleton()
     test_coordinate_and_mine()
     test_log()
