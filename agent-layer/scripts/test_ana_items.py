@@ -1814,9 +1814,10 @@ def test_changelog_review_gate() -> None:
         meta = {"id": "0001", "title": "Check changelog", "state": "in-progress", "assignee": "worker"}
 
         def run(action: str, *args: str) -> subprocess.CompletedProcess:
+            env = {k: v for k, v in os.environ.items() if k not in ("ANA_ROOT", "ANA_RUN_DIR", "ANA_AGENT")}
             return subprocess.run(
                 [sys.executable, str(BIN / "ana"), "issue", action, "0001", "--dir", str(root), *args],
-                capture_output=True, text=True,
+                capture_output=True, text=True, env=env,
             )
 
         def write(entry: str | None, **fields: str) -> bytes:
@@ -1824,89 +1825,104 @@ def test_changelog_review_gate() -> None:
             path.write_text(ana_items.dump({**meta, **fields}, body))
             return path.read_bytes()
 
-        bad = [
+        # Refusals: review exits 1, names the rule, quotes the token, and leaves the item byte for byte.
+        refused = [
             ("E-1", "Adds a linker. It links skills. It keeps a ledger.",
-             ["more than two sentences", "Adds a linker. It links skills. It keeps a ledger."]),
-            ("emphasized sentence", "It shows a clearer label. **It also shows the owner.** It closes after approval.",
-             ["more than two sentences"]),
-            ("emphasized URL sentence", "See the report. **Read https://example.com/guide.** Try it.",
-             ["more than two sentences"]),
-            ("E-2", "Validation now runs in `scripts/manifest`.", ["path", "`scripts/manifest`"]),
-            ("E-3", "install.sh now calls the linker.", ["path", "`install.sh`"]),
-            ("E-4", "Shipped as a6cb9d7.", ["commit id", "`a6cb9d7`"]),
-            ("E-5", "Run pytest to see it.", ["test command", "`pytest`"]),
-            ("E-6", None, ["missing or empty"]),
-            ("E-6", "", ["missing or empty"]),
-            ("E-6", "<!-- add a changelog -->", ["missing or empty"]),
-            ("combined", "Run npm test. Try go test. Use reach.py at a6cb9d7.",
-             ["more than two sentences", "path `reach.py`", "commit id `a6cb9d7`",
-              "test command `npm test`", "test command `go test`"]),
-            ("review archive path", "Downloads now include bundle.7z.", ["path `bundle.7z`"]),
-            ("hidden filename", "The launcher now checks `.config.json`.", ["path `.config.json`"]),
-            ("numeric extension", "The output now includes report.123.", ["path `report.123`"]),
-            ("review directory path", "The output marks docs/config/ as stale.", ["path `docs/config/`"]),
-            ("directory path", "Use docs/ for guides.", ["path `docs/`"]),
-            ("path after URL", "See (https://example.com/releases/(stable)/notes) and scripts/manifest.",
-             ["format problems:\n- path `scripts/manifest`\n"]),
-            ("sentences around URL", "See (https://example.com/releases/(stable)/notes). Read it. Try it.",
-             ["format problems:\n- more than two sentences"]),
-            ("script commands", "Run python3 tests/check.py or bash tests/check.sh.",
-             ["test command `python3 tests/check.py`", "test command `bash tests/check.sh`"]),
+             ["three or more sentences (3): 'Adds a linker.' 'It links skills.' 'It keeps a ledger.'"]),
+            ("E-1 punctuation", "Adds a linker! Does it link? It keeps a ledger.", ["three or more sentences (3)"]),
+            ("E-1 emphasis", "It shows a clearer label. **It also shows the owner.** It closes after approval.",
+             ["three or more sentences (3)"]),
+            ("E-2", "Validation now runs in `scripts/manifest`.", ["path in backticks: `scripts/manifest`"]),
+            ("E-3 backticked", "`install.sh` now calls the linker.", ["path in backticks: `install.sh`"]),
+            ("E-3 bare", "The linker now reads scripts/check.py.", ["path: `scripts/check.py`"]),
+            ("E-4", "Shipped as a6cb9d7.", ["commit id: `a6cb9d7`"]),
+            ("E-5", "Run pytest to see it.", ["test command: `pytest`"]),
+            ("E-6 absent", None, ["missing entry"]),
+            ("E-6 empty", "", ["missing entry"]),
+            ("E-6 comment only", "<!-- add a changelog -->", ["missing entry"]),
+            ("whole token", "The launcher now reads `build+prod.json`.", ["path in backticks: `build+prod.json`"]),
+            ("home path", "Skills now live in `~/.cursor/skills`.", ["path in backticks: `~/.cursor/skills`"]),
+            ("every test command", "Run python3 tests/check.py or bash tests/check.sh, then `npm test` and go test.",
+             ["test command: `python3 tests/check.py`", "test command: `bash tests/check.sh`",
+              "test command: `npm test`", "test command: `go test`"]),
+            ("refusal with warning", "Shipped as a6cb9d7 for install.sh users.",
+             ["commit id: `a6cb9d7`", "warnings, for the reviewer to judge:\n- file name?: `install.sh`"]),
         ]
-        for check_id, entry, expected in bad:
+        for check_id, entry, expected in refused:
             before = write(entry)
             review = run("review", "--as", "worker")
             check(review.returncode == 1 and all(part in review.stderr for part in expected),
-                  f"{check_id} bad entry accepted or diagnostic missing: {review}")
+                  f"{check_id}: entry not refused or finding missing: {review}")
+            check(path.read_bytes() == before, f"{check_id}: a refused review changed the item")
             standalone = run("changelog-check")
-            check(standalone.returncode == 1 and standalone.stderr == review.stderr,
-                  f"{check_id} different standalone findings: {standalone}")
-            check(path.read_bytes() == before, f"{check_id} invalid review or standalone check changed the item")
-            print(f"{check_id}: refused {entry!r} with matching findings; item bytes preserved: {review.stderr.strip()!r}")
+            check(standalone.returncode == 1 and standalone.stderr == review.stderr and standalone.stdout == "",
+                  f"{check_id} (E-9): standalone findings differ from review: {standalone}")
+            check(path.read_bytes() == before, f"{check_id}: the standalone check changed the item")
+            print(f"{check_id}: refused, item unchanged: {review.stderr.strip()!r}")
 
-        good = [
-            "The harness list and skill roots can now come from a per-user config. "
-            "Manifest commands report malformed harness lists and skill-root overrides as config errors, "
-            "and extra skill folders resolve beside the config's real file.",
-            "There is now one linker that puts agent-tools' skills and the skill folders you declare into "
-            "each harness you enabled, one folder link per skill. It only ever moves or removes links it made "
-            "itself, and nothing runs it yet.",
-            "The models list, the agent registry and the inbox now take the harness list from your per-user "
-            "config, the same list the manifest commands already use, so all of them agree on one machine. "
-            "On this Mac nothing changes yet: there is no user config, so the detected list is the same six "
-            "harnesses `[enabled]` lists today.",
-            "See https://example.com/releases/(stable)/notes for the new guide.",
-            "See the [new guide](https://example.com/releases/(stable)/notes).",
-            "See https://example.com/releases/(stable(v2))/notes for the new guide.",
-            "Read/write access is now shown in the item report.",
-            "The CI/CD summary now shows who ran the build.",
-            "The report now groups input/output settings.",
-            "The report shows a clearer label. _It also shows the owner._",
-            "Support can now monitor the queue 24/7.",
-            "The server uses Node.js for reporting.",
-            "The report shows team names. U.S. readers can also see the owner.",
-            "The guide is now hosted at https://example.com/O'Reilly/guide.",
-            "See the [guide](https://example.com/O'Reilly/(stable)/notes).",
-            "The report lists versions 1.2, 1.2.3 and v1.2.3-rc1.",
-            "This accepts, e.g. version 1.2 and/or a label, i.e. a name. See https://example.com/a6cb9d7/reach.py.",
+        def handed(review: subprocess.CompletedProcess) -> bool:
+            after = ana_items.read(path)
+            return (review.returncode == 0 and review.stdout == "0001 in review, waiting for reviewer\n"
+                    and (after["state"], after["assignee"]) == ("ready", "reviewer"))
+
+        # Warnings: printed, quoting the whole token, and the hand-over goes ahead.
+        warned = [
+            ("E-7", "install.sh now calls the linker.", "file name?: `install.sh`"),
+            ("E-7", "Node.js projects get the fix.", "file name?: `Node.js`"),
+            ("E-7", "Agents get read/write access to the inbox.", "folder or path?: `read/write`"),
+            ("whole bare token", "The launcher now reads build+prod.json.", "file name?: `build+prod.json`"),
+            ("slash prose", "The /project-manager command can turn agents on/off.", "folder or path?: `on/off`"),
         ]
-        for entry in good:
+        for check_id, entry, expected in warned:
+            write(entry)
+            standalone = run("changelog-check")
+            check(standalone.returncode == 0 and standalone.stdout == "" and expected in standalone.stderr,
+                  f"{check_id} (E-9): standalone did not exit 0 with the warning: {standalone}")
+            review = run("review", "--as", "worker")
+            check(handed(review) and review.stderr == standalone.stderr,
+                  f"{check_id}: warned entry not handed to the reviewer with the same warning: {review}")
+            print(f"{check_id}: warned and handed over: {review.stderr.strip()!r}")
+
+        # Clean: review hands over with only its status line, the standalone check prints nothing.
+        clean = [
+            ("E-8 published",
+             "The harness list and skill roots can now come from a per-user config. "
+             "Manifest commands report malformed harness lists and skill-root overrides as config errors, "
+             "and extra skill folders resolve beside the config's real file."),
+            ("E-8 published",
+             "There is now one linker that puts agent-tools' skills and the skill folders you declare into "
+             "each harness you enabled, one folder link per skill. It only ever moves or removes links it made "
+             "itself, and nothing runs it yet."),
+            ("E-8 published",
+             "The models list, the agent registry and the inbox now take the harness list from your per-user "
+             "config, the same list the manifest commands already use, so all of them agree on one machine. "
+             "On this Mac nothing changes yet: there is no user config, so the detected list is the same six "
+             "harnesses `[enabled]` lists today."),
+            ("E-8 slash command", "The `/caveman` command now asks before it compresses a file."),
+            ("E-8 abbreviations", "Readers in the U.K. now see dates day first, e.g. in the status line."),
+            ("E-8 version and link",
+             "The plugin reports version 1.4.0+build.7 in its status line, and the "
+             "[release notes](https://example.com/notes/v1.4.html) link works."),
+            ("and/or", "Labels accept a name and/or a colour, i.e. both. See https://example.com/a6cb9d7/reach.py."),
+            ("versions", "U.K. readers see 1.2 first. Version 1.2.3-beta.1+build.7 ships, etc. as before."),
+            ("URL with brackets", "See https://example.com/releases/(stable)/notes for the guide. Read it."),
+            ("backticked and/or", "Choose `and/or` in the filter."),
+        ]
+        for check_id, entry in clean:
             before = write(entry)
             standalone = run("changelog-check")
             check((standalone.returncode, standalone.stdout, standalone.stderr) == (0, "", ""),
-                  f"E-8 standalone rejected a clean entry or wrote output: {standalone}")
-            check(path.read_bytes() == before, "E-8 standalone check changed the item")
+                  f"{check_id} (E-9): standalone was not silent on a clean entry: {standalone}")
+            check(path.read_bytes() == before, f"{check_id}: the standalone check changed the item")
             review = run("review", "--as", "worker")
-            after = ana_items.read(path)
-            check(review.returncode == 0 and (after["state"], after["assignee"]) == ("ready", "reviewer"),
-                  f"E-7 clean entry did not go to the reviewer: {review}")
-            print(f"E-7/E-8: accepted {entry!r}; standalone was silent and review reassigned the item.")
+            check(handed(review) and review.stderr == "", f"{check_id}: clean entry not handed over silently: {review}")
+            print(f"{check_id}: clean; standalone silent, review handed over.")
 
         before = write("Run pytest to see it.", assignee="interactive-session")
         interactive = run("review", "--as", "interactive-session")
-        check(interactive.returncode == 1 and "test command `pytest`" in interactive.stderr
+        check(interactive.returncode == 1 and "test command: `pytest`" in interactive.stderr
               and path.read_bytes() == before, f"interactive review bypassed the changelog gate: {interactive}")
-        print("Interactive review: same gate and unchanged item bytes.")
+        print("Interactive review: same gate, item unchanged.")
 
 
 def test_changelog_lists_item_matches_server_whitespace() -> None:
