@@ -17,7 +17,8 @@ It spends model tokens on Tiago's accounts, so it is run by hand, never by the t
 Both levels also get a compass (`.ana/compass.md`) and the real rules file `ana_rules.ensure` writes from it,
 and the fixture has its own registry, passed to every session as `ANA_REGISTRY`, so the probe also reports
 how the compass reaches each harness (ana 0148): through `.claude/rules/ana.md`, or through the
-`session-rules` hook once it is installed for that harness.
+`session-rules` hook once it is installed for that harness. Codex sessions run with
+`--dangerously-bypass-hook-trust`, so every enabled hook in `~/.codex/hooks.json` runs in them, trusted or not.
 
 A token counts only if the session did not read files. Where a harness can run with tools off, it does;
 elsewhere the session is told not to, and the tool-call count says whether it obeyed. A row with tool calls
@@ -146,7 +147,8 @@ HARNESSES: dict[str, Harness] = {
     # Tools off entirely. The prompt goes on stdin: `--tools` takes several values and would swallow it.
     "claude": Harness("claude", lambda p, cwd, last: (["claude", "-p", "--output-format", "json", "--tools", ""], p)),
     # No tools flag: read-only sandbox, and the answer from its last-message file. Hook trust is not what the
-    # probe measures, so an untrusted session-rules hook still runs.
+    # probe measures, so --dangerously-bypass-hook-trust runs every enabled hook in ~/.codex/hooks.json,
+    # untrusted ones included, not only session-rules.
     "codex": Harness("codex", lambda p, cwd, last: (
         ["codex", "exec", "--json", "--color", "never", "--skip-git-repo-check", "--sandbox", "read-only",
          "--dangerously-bypass-hook-trust", "--output-last-message", str(last), "-"], p)),
