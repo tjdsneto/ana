@@ -76,6 +76,7 @@ sys.path.insert(0, str(ROOT / "autopilot"))
 import ana_items  # noqa: E402
 import ana_errors  # noqa: E402
 import ana_origin  # noqa: E402
+import ana_progress  # noqa: E402
 import ana_registry  # noqa: E402
 import ana_report  # noqa: E402
 import ana_roadmap  # noqa: E402
@@ -306,25 +307,119 @@ def _last_log_line(body: str) -> str:
     return next((text.strip() for text in reversed(log.split("\n")) if text.strip()), "")
 
 
-def cmd_mine(args) -> int:
-    """List the open items this session coordinates, with where each stands."""
-    session = _session(args)
+def _resolved(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path
+
+
+def _run_items(value) -> list[str]:
+    return [str(item) for item in value] if isinstance(value, list) else []
+
+
+def _project_runs(root: Path, state_path: Path) -> tuple[list[dict], list[dict]]:
+    """This project's running runs, from the daemon's state, and its finished ones, newest first: for each
+    agent, the newest folders until `USUAL_RUNS` of them finished (at most three times that many read), so
+    the scan stays small however many runs the project has. A folder whose meta.json does not parse is skipped."""
+    runs_dir = root / ".ana" / "runs"
+    try:
+        state = autopilot_core.load_json(state_path, autopilot_core.empty_state())
+    except autopilot_core.AutopilotError:
+        state = autopilot_core.empty_state()
+    running, running_names = [], set()
+    for run in (state.get("running") or []) if isinstance(state, dict) else []:
+        run_dir = Path(str(run.get("runDir") or ""))
+        if not run.get("runDir") or _resolved(run_dir.parent) != _resolved(runs_dir):
+            continue
+        running_names.add(run_dir.name)
+        running.append({"agent": run.get("agent"), "name": run_dir.name, "started": run.get("started"), "ended": None,
+                        "outcome": "running", "items": _run_items(run.get("items")),
+                        "taken": autopilot_core.run_taken(run_dir)})
+    by_agent: dict[str, list[Path]] = {}
+    if runs_dir.is_dir():
+        for run_dir in sorted((p for p in runs_dir.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True):
+            if run_dir.name not in running_names:
+                by_agent.setdefault(ana_progress.run_name_agent(run_dir.name), []).append(run_dir)
+    finished = []
+    for folders in by_agent.values():
+        kept = 0
+        for run_dir in folders[:3 * ana_progress.USUAL_RUNS]:
+            try:
+                meta = autopilot_core.load_json(run_dir / "meta.json", {})
+            except autopilot_core.AutopilotError:
+                continue
+            if not isinstance(meta, dict) or not meta:
+                continue
+            exit_file = run_dir / "exit_code"
+            exit_code = exit_file.read_text().strip() if exit_file.is_file() else None
+            outcome = autopilot_core.run_outcome(meta, exit_code, (run_dir / "report.md").is_file())
+            if outcome == "running":
+                continue
+            finished.append({"agent": meta.get("agent"), "name": run_dir.name, "started": meta.get("started"),
+                             "ended": meta.get("ended"), "outcome": outcome, "items": _run_items(meta.get("items")),
+                             "taken": autopilot_core.run_taken(run_dir)})
+            if outcome == "finished":
+                kept += 1
+            if kept >= ana_progress.USUAL_RUNS:
+                break
+    finished.sort(key=lambda r: r["name"], reverse=True)
+    return running, finished
+
+
+def _mine_rows(args, session: str) -> list[dict]:
+    """The open items `session` coordinates, each with where it stands."""
+    folder = issues_dir(args.dir)
+    running, finished = _project_runs(folder.parent.parent, args.state or DEFAULT_STATE)
+    usual = ana_progress.usual_by_agent(finished)
+    ship_mode = ana_items.project_ship_mode(folder)
+    now = datetime.now()
     rows = []
-    found, _ = ana_items.readable_items(issues_dir(args.dir))
+    found, _ = ana_items.readable_items(folder)
     for path, meta in found:
         if path.parent.name == ana_items.CLOSED_DIR or meta.get("state") == "done" or meta.get("coordinatedBy") != session:
             continue
+        last_log = _last_log_line(ana_items.parse(path.read_text())[1])
         rows.append({"id": meta.get("id"), "title": meta.get("title"), "state": meta.get("state"),
                      "assignee": meta.get("assignee"), "reviewVerdict": meta.get("reviewVerdict"),
-                     "inbox": meta.get("inbox"), "lastLog": _last_log_line(ana_items.parse(path.read_text())[1])})
-    if args.json:
-        print(json.dumps(rows, ensure_ascii=False, indent=2))
-        return 0
+                     "inbox": meta.get("inbox"), "lastLog": last_log,
+                     "progress": ana_progress.progress(meta, last_log, running, finished, usual, ship_mode, now)})
+    return rows
+
+
+def _print_mine(rows: list[dict]) -> None:
     for r in rows:
         extra = [f"verdict {r['reviewVerdict']}" if r["reviewVerdict"] else "", f"inbox {r['inbox']}" if r["inbox"] else ""]
         print(f"{r['id']}  {r['state']}  {r['assignee'] or '-'}  {r['title']}" + "".join(f"  [{e}]" for e in extra if e))
+        print(f"      {ana_progress.describe(r['progress'])}")
         if r["lastLog"]:
             print(f"      {r['lastLog']}")
+
+
+def cmd_mine(args) -> int:
+    """List the open items this session coordinates, with where each stands; --poll keeps printing them."""
+    session = _session(args)
+    if not args.poll:
+        rows = _mine_rows(args, session)
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        else:
+            _print_mine(rows)
+        return 0
+
+    def emit(reason: str, rows: list[dict]) -> None:
+        at = datetime.now().isoformat(timespec="seconds")
+        if args.json:
+            print(json.dumps({"reason": reason, "at": at, "items": rows}, ensure_ascii=False), flush=True)
+            return
+        print(f"-- {reason} {at} --")
+        _print_mine(rows)
+        sys.stdout.flush()
+
+    try:
+        ana_progress.poll(lambda: _mine_rows(args, session), emit, time.sleep, time.monotonic, args.interval, args.beat * 60)
+    except KeyboardInterrupt:
+        return 0
     return 0
 
 
@@ -1931,10 +2026,15 @@ def main() -> int:
     p.add_argument("--session", help="the session (default: $CLAUDE_CODE_SESSION_ID, $ANA_SESSION_ID, then the harness's own variable)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_coordinate)
-    p = issue.add_parser("mine", help="list the open items this session coordinates")
+    p = issue.add_parser("mine", help="list the open items this session coordinates, with where each stands")
     p.add_argument("--session", help="the session (default: $CLAUDE_CODE_SESSION_ID, $ANA_SESSION_ID, then the harness's own variable)")
     p.add_argument("--json", action="store_true", help="print JSON output")
     p.add_argument("--dir", type=Path)
+    p.add_argument("--poll", action="store_true",
+                   help="print now, on each change of step, run, stuck or inbox, and every --beat minutes; stop when no item is with an agent")
+    p.add_argument("--beat", type=float, default=15, help="minutes between prints with no change (default 15)")
+    p.add_argument("--interval", type=float, default=10, help="seconds between checks (default 10)")
+    p.add_argument("--state", type=Path, help="the daemon's state file, for its running runs (default: autopilot/state/state.json)")
     p.set_defaults(handler=cmd_mine)
     p = issue.add_parser("eval-freeze", help="record the item's current ## Eval fingerprint (anyone but the worker)")
     p.add_argument("id")
