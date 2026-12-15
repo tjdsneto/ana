@@ -46,7 +46,7 @@ Prior art that changes the picture: agent-tools' agent-registry already injects 
 
 - **A. Files per harness.** A marked block in each harness's own file at the ana level (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`), and untracked files in local projects. Simple, no plugin. Fails where the probe says it fails: Codex and agy started in a team repo, and Codex in a local project.
 - **B. A session-start hook on every harness.** One mechanism; `.claude/rules/ana.md` goes away. Depends on the hook working on each harness, and agy, dsh and Gemini need new plugins first. For Claude it either duplicates the rules file or replaces a path already measured to work.
-- **C. Hybrid (chosen by Tiago).** Claude Code keeps `.claude/rules/ana.md`, which now also carries the compass. Codex and Cursor get a session-start hook in ana's own plugin, which today has only a Stop hook. Autopilot runs get the compass through the preamble on every engine. agy, dsh and Gemini wait for their own part.
+- **C. Hybrid (chosen by Tiago).** Claude Code keeps `.claude/rules/ana.md`, which now also carries the compass. Codex and Cursor get a session-start hook that ana's installer sets up (ana's plugins today have only a Stop hook). Autopilot runs get the compass through the preamble on every engine. agy, dsh and Gemini wait for their own part.
 
 ## 5. Design
 
@@ -68,12 +68,12 @@ The roadmap reminder and the issue rule stay where they are in the file.
 
 ### 5.3 Codex and Cursor: a session-start hook
 
-ana's plugins get one new hook each:
+One script, `agent-layer/scripts/session-rules <engine>`, is the hook on both engines, called by its absolute path in the agent-layer checkout, so no plugin cache holds a copy of the logic:
 
-- **Codex** (`agent-layer/plugins/codex/hooks/hooks.json`): `SessionStart` runs `hooks/session-rules codex`, which prints `{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": <text>}}`.
-- **Cursor** (`agent-layer/plugins/cursor/hooks/hooks.json`, wired only after the Cursor probe, below): `sessionStart` runs `hooks/session-rules cursor`, which prints `{"additional_context": <text>}`. Not on `subagentStart`: ana's Cursor subagents already carry what they need in their files (5.5).
+- **Codex:** a `SessionStart` entry (`"matcher": "*"`) in the user's `~/.codex/hooks.json`, written by `install-plugins` and appended after the entries already there. It prints `{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": <text>}}`. Not ana's Codex plugin `hooks/hooks.json`: Codex records the hooks Tiago trusted in `~/.codex/config.toml` (`[hooks.state."<file>:<event>:<group>:<hook>"]`), and on 2026-12-14 every trusted entry there was in `~/.codex/hooks.json`, none in a plugin's hook file; agent-registry's Codex `SessionStart` runs from that file. Appending keeps the indexes of the entries already trusted.
+- **Cursor** (wired only after the Cursor probe, below): a `sessionStart` entry in the user's `~/.cursor/hooks.json`, where agent-registry's Cursor hooks are, printing `{"additional_context": <text>}`. Not on `subagentStart`: ana's Cursor subagents already carry what they need in their files (5.5).
 
-`hooks/session-rules` is a thin launcher like `hooks/extract-learnings`: it finds the real script in the agent-layer checkout (in the repo, or through `hooks/script-path`, which `install-plugins` writes) and runs it, so a plugin cache never holds a stale copy of the logic. The real script:
+The script:
 
 1. Reads the hook payload from stdin. The start folder is `cwd`; for Cursor, the first of `workspace_roots` when `cwd` is absent (the registry hook reads Cursor the same way).
 2. Finds the project in the registry (`agent-layer/registry.json`, through `ana_registry.load`): walking up from the start folder, the first folder that is a registered project's `path`. A session started in a wrapper's team repo finds the wrapper. Not the nearest `.ana/` folder, the rule `project_root` in `cli/ana` uses (writer's call): this machine has unregistered `.ana/` folders that would win, such as `agent-tools/modules/registry/.ana/` (ignored by git, only `issues/` and `notes/`), and the hook would hand those sessions bare rules while Claude, walking up, loads the project's full file. A worktree outside the project folder (a sibling `<project>-wt/` checkout) is under no registered path and gets nothing; Claude gets nothing there today either, and an autopilot run there has its preamble. Worktrees inside the project folder (such as Claude desktop's `.claude/worktrees/`) are covered.
@@ -84,9 +84,9 @@ The hook renders from `.ana/` at session start, so it is always current; nothing
 
 The Codex hook prints on every `SessionStart`, a resume or a compaction included, as the registry's Codex hook does (`"matcher": "*"`) (writer's call). A resumed session then holds the text twice, the old copy and the current one; that is accepted, because the inbox and wakers resume Codex sessions routinely and a resumed session that keeps an old compass or old boundaries is the worse failure, and after a compaction the old copy may be gone. Whether Codex also fires `SessionStart` for a subagent thread is checked during the build: if it does and the payload tells a subagent apart, the hook skips it, because `.codex/agents` files already carry the text (5.5); if the payload does not tell, the paste in 5.5 stays and the duplicate is recorded on 0148.
 
-**The Cursor hook is built and tested but not turned on in this build (writer's call).** Its script and tests ship; `agent-layer/plugins/cursor/hooks/hooks.json` gets the `sessionStart` entry only after the Cursor probe (section 10) shows whether Cursor already loads `.claude/rules/ana.md`. If Cursor loads that file from every folder of the fixture, the Cursor hook is dropped and the file is Cursor's path; if it loads it only from the start folder, the hook goes on and the overlap at the ana level is recorded. Cursor autopilot runs and `.cursor/agents` files paste the boundaries today; if Cursor also loads the rules file, they already hold the boundaries twice. That is not made worse here beyond the compass, and is settled with the Cursor result.
+**The Cursor hook is built and tested but not turned on in this build (writer's call).** Its script and tests ship; `install-plugins` writes the `sessionStart` entry into `~/.cursor/hooks.json` only after the Cursor probe (section 10) shows whether Cursor already loads `.claude/rules/ana.md`. If Cursor loads that file from every folder of the fixture, the Cursor hook is dropped and the file is Cursor's path; if it loads it only from the start folder, the hook goes on and the overlap at the ana level is recorded. Cursor autopilot runs and `.cursor/agents` files paste the boundaries today; if Cursor also loads the rules file, they already hold the boundaries twice. That is not made worse here beyond the compass, and is settled with the Cursor result.
 
-Codex runs a plugin's hooks only once they are trusted. Tiago trusts the new hook once, in his first Codex session after the install (rollout, section 7).
+Codex runs a hook only once it is trusted. Tiago trusts the new hook once, in his first Codex session after the install (rollout, section 7).
 
 ### 5.4 Autopilot runs: the compass in the preamble
 
@@ -123,13 +123,13 @@ Filed as a part of 0148 once 0150 has measured them. What is known now: agy's pl
 **Real sessions (after the install):**
 
 - `probe-instructions` gets a compass token in the fixture's `.ana/compass.md` (the fixture gains a `.ana/` folder at the wrapper and in the local project). Claude, from every folder, must report it through the rules file; Codex, from every folder (the team repo included), through the hook. Run Codex with hook trust bypassed (`--dangerously-bypass-hook-trust`), since trust is not what is being measured.
-- Cursor the same, once its usage limit resets. Tiago uses Cursor both in the app and through the `agent` command line, and the probe covers only the command line, so the Cursor app gets a manual check too: with the probe's fixture kept (`--keep`), Tiago opens the wrapper's team repo in the Cursor app, starts a chat, and asks it to list the `ZQ-` tokens it has without reading any file. The compass token must be there, once.
+- Cursor the same, once its usage limit resets. Tiago uses Cursor both in the app and through the `agent` command line, and the probe covers only the command line, so the Cursor app gets a manual check too: with the probe's fixture kept (`--keep`), Tiago opens the wrapper's team repo in the Cursor app, starts a chat, and asks it to list the `ZQ-` tokens it has without reading any file. The compass token must be there. Whether the app also loads the rules file is read from the probe's `CLAUDE-RULES` token, not from how often the compass token is named.
 - The existing probe columns must not change: a hook token must not also appear through a file.
 
 ## 7. Rollout
 
 1. Build, with the tests in section 6.
-2. `ana service install`, because the daemon imports `ana_rules.py` and renders the preamble; and `install-plugins`, which puts the new Codex hook into the Codex plugin copy (and the Cursor script, not yet wired, into the Cursor copy).
+2. `ana service install`, because the daemon imports `ana_rules.py` and renders the preamble; and `install-plugins`, which appends the Codex entry to `~/.codex/hooks.json`.
 3. Tiago trusts the Codex hook once, in his next Codex session.
 4. Re-run the probe for Codex now. For Cursor, when its limit resets: probe, decide the Cursor hook per 5.3, wire it if it stays, and have Tiago run the manual app check (section 6). Record the results on 0148.
 
@@ -150,13 +150,14 @@ Filed as a part of 0148 once 0150 has measured them. What is known now: agy's pl
 - The hook skips autopilot runs (`ANA_RUN_DIR`), which get the text from the preamble (5.3).
 - The hook finds the project in the registry, not by the nearest `.ana/` folder; worktrees outside the project folder are not covered (5.3).
 - The Codex hook prints on every `SessionStart`, resumes included (5.3).
+- The hooks are user-level entries (`~/.codex/hooks.json`, later `~/.cursor/hooks.json`) calling the script in the checkout, not entries in ana's plugin hook files (5.3).
 - The Cursor hook ships off and is turned on only after the Cursor probe (5.3).
 - Non-Claude subagent files get the compass pasted, like the boundaries (5.5).
 
 ## 9. Left to the builder
 
 - The JSON building, the launcher, the test layout, and where the real hook script lives in `agent-layer/scripts/`.
-- Which variable Codex sets for a plugin's own folder in a plugin hook command: ana's Stop hook uses `${PLUGIN_ROOT}`, the registry's hooks use `${CODEX_PLUGIN_ROOT}`. Check which one Codex expands before relying on it.
+- Whether Codex passes the session's environment (`ANA_RUN_DIR`, and the probe's `ANA_REGISTRY`) to a hook process. Check it before relying on it.
 
 ## 10. Open
 
