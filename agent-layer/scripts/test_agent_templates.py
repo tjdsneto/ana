@@ -495,6 +495,19 @@ def test_finder_template() -> None:
 		"agt inbox post --script autopilot --agent <its name>",
 	):
 		check(phrase in text, f"finder instructions lack {phrase!r}")
+	project = re.search(r"^## This project\n(.*?)(?=^## |\Z)", text, re.MULTILINE | re.DOTALL)
+	check(project is not None and "Re-check age" in project[1] and "30" in project[1],
+		  "finder This project does not name the re-check age and its default of 30 days")
+	walk = re.search(r"^## What to walk\n(.*?)(?=^## |\Z)", text, re.MULTILINE | re.DOTALL)
+	check(walk is not None, "finder must have a What to walk section")
+	if walk:
+		for phrase in (
+			"cursor.json", "git ls-files -s", "heading section", "(top)", "line range",
+			"every part", "unchecked", "old shape", "git diff <old blob> <new blob>",
+			"30 days", "git diff --unified=10 <shippedAs>^1 <shippedAs>", "context lines",
+			"git grep --cached", "-F -w", "docs/superpowers/", "top 3", "ships",
+		):
+			check(phrase in walk[1], f"finder What to walk lacks {phrase!r}")
 	lens = re.search(r"^### conformance\n(.*?)(?=^#{1,3} |\Z)", text, re.MULTILINE | re.DOTALL)
 	check(lens is not None, "finder must have a conformance lens")
 	if lens:
