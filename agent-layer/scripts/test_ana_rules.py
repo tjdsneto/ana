@@ -132,6 +132,9 @@ def test_compass_section() -> None:
         body = ana_rules.session_text(root)
         check(not body.startswith(ana_rules.MARKER) and body.startswith("# ana project"), f"session text kept the marker: {body[:120]}")
         check(ana_rules.MARKER + "\n\n" + body == ana_rules.render(root), "session text is not the rules file minus its marker")
+        # A compass saved in another encoding is no compass: render() runs on every daemon tick for every project.
+        compass.write_bytes("# Compass\n\nOrganizar a obra; ação já.\n".encode("latin-1"))
+        check(ana_rules.compass_text(root) == "" and "## Compass" not in ana_rules.render(root), "a compass that is not UTF-8 was not dropped")
 
 
 def test_boundaries_starter() -> None:

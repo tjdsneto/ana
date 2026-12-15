@@ -130,8 +130,12 @@ def boundaries_text(root: Path) -> str:
 
 
 def compass_text(root: Path) -> str:
-    """The project's compass, whole, or "" when it has none yet: no file, or only headings and comments."""
-    return _written(root / COMPASS)
+    """The project's compass, whole, or "" when it has none yet: no file, or only headings and comments.
+    A compass that is not UTF-8 counts as none, so one badly saved file cannot stop every daemon tick."""
+    try:
+        return _written(root / COMPASS)
+    except UnicodeDecodeError:
+        return ""
 
 
 def _heading(line: str) -> tuple[int, str] | None:
