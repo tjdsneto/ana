@@ -3769,6 +3769,68 @@ def test_run_list() -> None:
               f"polled intensity: {emitted[1]['intensity']}")
 
 
+def test_run_list_orders_by_end() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, _ = make_world(tmp, {"worker": {}, "reviewer": {}})
+        write_run(root, "20261126-100000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T10:00:00",
+            "ended": "2026-11-26T12:00:00", "trigger": "1 ready item",
+        }, exit_code="0", report="done\n")
+        write_run(root, "20261126-110000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T11:00:00",
+            "ended": "2026-11-26T11:05:00", "trigger": "1 ready item",
+        }, exit_code="0", report="done\n")
+        write_run(root, "20261126-113000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T11:30:00",
+            "ended": "2026-11-26T11:35:00", "trigger": "1 ready item",
+        }, exit_code="0", report="done\n")
+        state = {"running": []}
+        when = datetime(2026, 11, 26, 18, 0, 0)
+        got = core.list_runs(registry, state, limit=2, now=when)
+        check([r["name"] for r in got["latest"]] == ["20261126-100000-worker", "20261126-113000-worker"],
+              f"latest did not order by end time: {got['latest']}")
+
+        # Same end second ties on name (reverse), and a run with no `ended` falls back to `started`
+        # across both `latest` and `needsLook`.
+        write_run(root, "20261126-090000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T09:00:00",
+            "ended": "2026-11-26T11:50:00", "trigger": "1 ready item",
+        }, exit_code="1")
+        write_run(root, "20261126-103000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T10:30:00",
+            "ended": "2026-11-26T10:32:00", "trigger": "1 ready item",
+        }, exit_code="1")
+        write_run(root, "20261126-111000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T11:10:00",
+            "trigger": "1 ready item",
+        }, exit_code="1")
+        write_run(root, "20261126-112000-reviewer", {
+            "project": "proj", "agent": "reviewer", "started": "2026-11-26T11:20:00",
+            "ended": "2026-11-26T11:45:00", "trigger": "1 ready item",
+        }, exit_code="0", report="done\n")
+        write_run(root, "20261126-112000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T11:20:00",
+            "ended": "2026-11-26T11:45:00", "trigger": "1 ready item",
+        }, exit_code="0", report="done\n")
+        full = core.list_runs(registry, state, limit=10, now=when)
+        check([r["name"] for r in full["latest"]] == [
+            "20261126-100000-worker",
+            "20261126-090000-worker",
+            "20261126-112000-worker",
+            "20261126-112000-reviewer",
+            "20261126-113000-worker",
+            "20261126-111000-worker",
+            "20261126-110000-worker",
+            "20261126-103000-worker",
+        ], f"latest edge-case order wrong: {[r['name'] for r in full['latest']]}")
+        check([r["name"] for r in full["needsLook"]] == [
+            "20261126-090000-worker",
+            "20261126-111000-worker",
+            "20261126-103000-worker",
+        ], f"needsLook order wrong: {[r['name'] for r in full['needsLook']]}")
+
+
 def test_dispatch_log_names_items() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -6927,6 +6989,7 @@ def main() -> None:
     test_install_rename()
     test_cli()
     test_run_list()
+    test_run_list_orders_by_end()
     test_dispatch_log_names_items()
     test_take_records_the_issue()
     test_projects_counts_open_issues()
