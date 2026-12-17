@@ -70,7 +70,7 @@ describe("Now intensity control", () => {
 		expect(html).toContain('<input type="radio" name="intensity-level" checked="" value="low"/>')
 		expect(html).not.toContain('class="intensity-actions"')
 		expect(html).toContain('<option value="change" selected="">Until ')
-		expect(html).toContain("when the schedule turns high</option>")
+		expect(html).toContain(", when it turns high</option>")
 		for (const label of ["1 hour", "2 hours", "4 hours", "No end"]) expect(html).toContain(`>${label}</option>`)
 		expect(html).toContain('<span class="intensity-choice-name">off</span><span class="chip-count">none run</span>')
 		expect(html).toContain('<span class="intensity-choice-name">high</span><span class="chip-count">4 at a time</span>')
