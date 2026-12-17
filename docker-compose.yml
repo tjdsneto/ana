@@ -25,6 +25,14 @@ services:
       - "127.0.0.1:${ANA_PORT:-8796}:8796"
     volumes:
       - ${HOME}/projects:${HOME}/projects:ro
+      # Guard against `docker compose up -d server` (without --build) recreating ana-server-1 from a worktree:
+      # .git/objects exists only in the main checkout (in a worktree .git is a file), so Docker refuses the mount before touching the live container.
+      - type: bind
+        source: ./.git/objects
+        target: /run/ana-main-checkout-only
+        read_only: true
+        bind:
+          create_host_path: false
     restart: unless-stopped
 
   # Dev toolbox: `./x npm ci`, `./x npm test`, `./x npm run build`, `./x sh`. The repo is mounted live

@@ -36,7 +36,7 @@ The daemon and the agent layer are Python 3 standard library only; run them and 
 | Add a dependency | `./x npm install <pkg> -w @ana/server` (or `-w @ana/web`) |
 | Test (vitest; the db tests use `ana_test`) | `./x npm test` |
 | Typecheck | `./x npm run typecheck` |
-| Run the app | `docker compose up -d --build server`, then http://localhost:8796 |
+| Run the app | `docker compose up -d --build server` (from the main checkout, after the merge), then http://localhost:8796 |
 | Python tests | `python3 autopilot/test_autopilot.py`, `python3 agent-layer/scripts/test_*.py` |
 | The command line (`cli/ana`: `ana issue …`, `ana runs --poll`) | `./agent-layer/install` links it into `~/.local/bin` |
 

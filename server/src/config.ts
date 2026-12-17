@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs"
+import { existsSync, readFileSync, statSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 
 export interface Config {
@@ -60,5 +60,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 		driftFile,
 		validateFile,
 		staticDir: env.STATIC_DIR ?? resolve(import.meta.dirname, "..", "..", "web", "dist"),
+	}
+}
+
+/** Refuse to start the server against a git worktree (`.git` is a file rather than a directory). */
+export function assertMainCheckout(anaHome: string): void {
+	const gitPath = join(anaHome, ".git")
+	if (existsSync(gitPath) && !statSync(gitPath).isDirectory()) {
+		throw new Error(`refusing to start ana server from a worktree (${anaHome}); run from the main checkout (/Users/tjdsneto/projects/ana)`)
 	}
 }
