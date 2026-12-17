@@ -135,10 +135,14 @@ def test_intensity() -> None:
 
     # `ana runs` carries the level now, why, and its agent slots, for the herdr Ana Runs panel.
     until = at(0, "12:00").isoformat()
+    # It also carries every level's slots, so the panel's level menu can say what each one allows.
+    levels = {"off": 0, "low": 0, "medium": 1, "high": 2}
     now_manual = core.intensity_now(CONFIG, state, at(0, "11:00"))
-    check(now_manual == {"level": "high", "reason": f"manual until {until}", "slots": 2}, f"manual level: {now_manual}")
+    check(now_manual == {"level": "high", "reason": f"manual until {until}", "slots": 2, "levels": levels},
+          f"manual level: {now_manual}")
     now_night = core.intensity_now(CONFIG, {}, at(0, "04:00"))
-    check(now_night == {"level": "off", "reason": "schedule * 03:00-08:00", "slots": 0}, f"scheduled level: {now_night}")
+    check(now_night == {"level": "off", "reason": "schedule * 03:00-08:00", "slots": 0, "levels": levels},
+          f"scheduled level: {now_night}")
     broken = {"schedule": [{"days": "someday", "from": "08:00", "to": "18:00", "intensity": "low"}]}
     check(core.intensity_now(broken, {}, at(0, "10:00")) is None, "a bad schedule raised instead of leaving the level unknown")
 
@@ -3760,7 +3764,9 @@ def test_run_list() -> None:
         levels = [e.get("intensity", {}).get("level") for e in emitted]
         check(len(emitted) == 2 and levels[0] in ("off", "low", "high") and levels[1] == "medium",
               f"a change of intensity alone was not streamed: {levels}")
-        check(emitted[1]["intensity"] == {"level": "medium", "reason": "manual", "slots": 1}, f"polled intensity: {emitted[1]['intensity']}")
+        check(emitted[1]["intensity"] == {"level": "medium", "reason": "manual", "slots": 1,
+                                          "levels": {"off": 0, "low": 0, "medium": 1, "high": 2}},
+              f"polled intensity: {emitted[1]['intensity']}")
 
 
 def test_dispatch_log_names_items() -> None:
@@ -3861,7 +3867,8 @@ def test_take_records_the_issue() -> None:
         config_path.write_text(json.dumps({"presets": {"high": {"maxAgents": 3}}, "defaultIntensity": "high"}))
         shown = ana("runs", "--json", "--registry", str(registry), "--state", str(state_path), "--config", str(config_path))
         check(shown.returncode == 0, f"ana runs --config failed: {shown.stdout}{shown.stderr}")
-        check(json.loads(shown.stdout).get("intensity") == {"level": "high", "reason": "schedule default", "slots": 3},
+        check(json.loads(shown.stdout).get("intensity") == {"level": "high", "reason": "schedule default", "slots": 3,
+                                                            "levels": {"high": 3}},
               f"ana runs --json omitted the intensity: {shown.stdout}")
         text = ana("runs", "--registry", str(registry), "--state", str(state_path), "--config", str(config_path))
         check(text.stdout.splitlines()[:1] == ["intensity: high (schedule default); agent slots 3"],

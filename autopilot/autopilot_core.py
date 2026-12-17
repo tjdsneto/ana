@@ -207,11 +207,13 @@ def max_agents(config: dict, intensity: str) -> int:
 def intensity_now(config: dict, state: dict, now: datetime) -> dict | None:
     """The level now, why, and its agent slots, as `ana status` prints them: for `ana runs`.
 
+    `levels` gives every preset's slots, so a level picker can say what each one allows.
     None when the config cannot say, so a bad schedule leaves the level unknown instead of breaking the run list.
     """
     try:
         level, why = current_intensity(config, state, now)
-        return {"level": level, "reason": why, "slots": max_agents(config, level)}
+        levels = {name: max_agents(config, name) for name in config.get("presets", {})}
+        return {"level": level, "reason": why, "slots": max_agents(config, level), "levels": levels}
     except (AutopilotError, KeyError, TypeError, ValueError):
         return None
 
