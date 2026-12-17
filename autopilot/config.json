@@ -40,17 +40,19 @@
       "codex",
       "exec"
     ],
-    "deepseek": [
-      "claude-deepseek",
-      "-p",
-      "--output-format",
-      "json"
-    ],
     "cursor": [
       "agent"
     ],
     "agy": [
       "agy"
+    ]
+  },
+  "disabledEngines": {
+    "deepseek": [
+      "claude-deepseek",
+      "-p",
+      "--output-format",
+      "json"
     ],
     "dsh": [
       "dsh"
