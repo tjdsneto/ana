@@ -530,6 +530,10 @@ code,
 .fact-intensity:has(.intensity-form) {
 	flex-basis: 100%;
 }
+/* On a phone the facts are a two-column grid: while the form is open, each fact takes a whole row. */
+.facts:has(.intensity-form) > div {
+	grid-column: 1 / -1;
+}
 .intensity-actions {
 	display: inline-flex;
 	flex-wrap: wrap;
