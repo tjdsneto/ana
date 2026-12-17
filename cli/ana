@@ -31,6 +31,7 @@
   ana issue defer <id> --minutes <n>|--after <ISO> --reason <text>  arm a later re-dispatch (soft stop)
   ana issue report-post <id> --commit <sha> [--attach …]      publish the latest ## Work as an inbox info post
   ana project set <key> <value>                               write one value in .ana/settings.json (dotted key)
+  ana project list [--json]                                   every registered project's open issues by state
   ana note add "<line>"                                       append a bullet to today's note
   ana memory                                                  print .ana/memory/MEMORY.md
   ana mistake add --slug <slug> --text "<sentence>"           count a mistake and append its learning
@@ -784,6 +785,41 @@ def cmd_project_set(args) -> int:
     temp.write_text(json.dumps(settings, indent=2) + "\n")
     temp.replace(path)
     print(f"{path}: {args.key} = {json.dumps(value)}")
+    return 0
+
+
+OPEN_COUNTED = ("backlog", "ready", "in-progress", "split")
+
+
+def project_issue_counts(root: Path) -> dict:
+    """A project's open items (the issue folder, not `closed/`) by state; a file that does not parse is unreadable."""
+    counts = {state: 0 for state in OPEN_COUNTED}
+    unreadable = 0
+    issues = root / ".ana" / "issues"
+    for path in sorted(issues.glob("*.md")) if issues.is_dir() else []:
+        if not ana_items.FILE_RE.match(path.name):
+            continue
+        try:
+            state = ana_items.read(path, old_ok=True).get("state")
+        except (ana_items.ItemError, OSError, ValueError):
+            unreadable += 1
+            continue
+        if state in counts:
+            counts[state] += 1
+    return {"counts": counts, "open": sum(counts.values()), "unreadable": unreadable}
+
+
+def cmd_project_list(args) -> int:
+    """Every registered project's open issues by state: for `ana project list` and the herdr Issues panel."""
+    rows = [{"name": name, "root": str(root), **project_issue_counts(root)}
+            for name, root in autopilot_core.registry_projects(args.registry or DEFAULT_REGISTRY)]
+    if args.json:
+        print(json.dumps({"projects": rows}))
+        return 0
+    for row in rows:
+        counts = ", ".join(f"{row['counts'][state]} {state}" for state in ("ready", "in-progress", "backlog", "split"))
+        broken = f", {row['unreadable']} unreadable" if row["unreadable"] else ""
+        print(f"{row['name']}  {counts}{broken}")
     return 0
 
 
@@ -2400,6 +2436,10 @@ def main() -> int:
     p.add_argument("value", help="JSON when it parses (2, true, [\"codex\"]), else a string")
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
     p.set_defaults(handler=cmd_project_set)
+    p = project.add_parser("list", help="every registered project's open issues by state")
+    p.add_argument("--json", action="store_true", help="one JSON object: {projects: [{name, root, counts, open, unreadable}]}")
+    p.add_argument("--registry", type=Path, help="project registry (default: this repo's)")
+    p.set_defaults(handler=cmd_project_list)
     agent = sub.add_parser("agent", help="the project's standing agents (.ana/agents)").add_subparsers(dest="action", required=True)
     p = agent.add_parser("templates", help="list the agent templates")
     p.set_defaults(handler=cmd_agent_templates)

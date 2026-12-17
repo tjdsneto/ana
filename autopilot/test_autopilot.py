@@ -3788,6 +3788,43 @@ def test_dispatch_log_names_items() -> None:
         check(len(ends) == 1 and ends[0].get("items") == ["0007"], f"run.end omitted the issue: {ends}")
 
 
+def test_projects_counts_open_issues() -> None:
+    """`ana project list --json`: each registered project's open issues by state, for the herdr Issues panel."""
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, _ = make_world(tmp, {"worker": {}})
+        issues = root / ".ana" / "issues"
+        for item_id, state in (("0001", "ready"), ("0002", "ready"), ("0003", "in-progress"), ("0004", "backlog"),
+                               ("0005", "split"), ("0006", "done")):
+            (issues / f"{item_id}-x.md").write_text(core.ana_items.dump({"id": item_id, "title": "x", "state": state}, "\n"))
+        (issues / "closed").mkdir()
+        (issues / "closed" / "0007-y.md").write_text(core.ana_items.dump({"id": "0007", "title": "y", "state": "done"}, "\n"))
+        (issues / "0008-broken.md").write_text("no front matter\n")
+        bare = tmp / "bare"
+        bare.mkdir()
+        data = json.loads(registry.read_text())
+        data["projects"].append({**data["projects"][0], "path": str(bare), "name": "bare"})
+        registry.write_text(json.dumps(data))
+
+        out = subprocess.run([sys.executable, str(cli), "project", "list", "--json", "--registry", str(registry)],
+                             capture_output=True, text=True, timeout=20)
+        check(out.returncode == 0, f"ana project list --json failed: {out.stdout}{out.stderr}")
+        rows = {row["name"]: row for row in json.loads(out.stdout)["projects"]}
+        check(set(rows) == {"proj", "bare"}, f"projects listed: {sorted(rows)}")
+        proj = rows["proj"]
+        check(proj["root"] == str(root), f"root: {proj}")
+        check(proj["counts"] == {"backlog": 1, "ready": 2, "in-progress": 1, "split": 1}, f"counts: {proj['counts']}")
+        check(proj["open"] == 5 and proj["unreadable"] == 1, f"open/unreadable: {proj}")
+        check(rows["bare"]["counts"] == {"backlog": 0, "ready": 0, "in-progress": 0, "split": 0} and rows["bare"]["open"] == 0,
+              f"a project with no issues folder: {rows['bare']}")
+
+        text = subprocess.run([sys.executable, str(cli), "project", "list", "--registry", str(registry)],
+                              capture_output=True, text=True, timeout=20)
+        check(text.returncode == 0 and "proj  2 ready, 1 in-progress, 1 backlog, 1 split" in text.stdout,
+              f"ana project list text: {text.stdout}{text.stderr}")
+
+
 def test_take_records_the_issue() -> None:
     cli = HERE.parent / "cli" / "ana"
     with tempfile.TemporaryDirectory() as t:
@@ -6873,6 +6910,7 @@ def main() -> None:
     test_run_list()
     test_dispatch_log_names_items()
     test_take_records_the_issue()
+    test_projects_counts_open_issues()
     test_nearest_ana_dir()
     test_project_set()
     test_agent_set()
