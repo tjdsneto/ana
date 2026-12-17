@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { INBOX_URL, post, type IssueRow, type NeedLookGroup, type NeedLookRow, type Now as NowData, type Outcome, type RunRow, type RunningRun, type Usage, type WatchdogFlag } from "../api"
+import { INBOX_URL, INTENSITY_LEVELS, post, postIntensity, type IssueRow, type NeedLookGroup, type NeedLookRow, type Now as NowData, type Outcome, type RunRow, type RunningRun, type Usage, type WatchdogFlag } from "../api"
 import { ago, clock, duration, href, hrefQuery, OutcomeBadge, Problem, RunCost, Skeleton, TotalCost, useData } from "../lib"
 import { severityClass, sortIssues } from "./Issues"
 import { shortTrigger } from "./Runs"
@@ -135,17 +135,151 @@ function formatIntensityReason(reason: string | null): string {
 	return `schedule ${days} ${from}–${to}`
 }
 
+const DURATIONS = [
+	{ value: "1h", label: "1 hour" },
+	{ value: "2h", label: "2 hours" },
+	{ value: "4h", label: "4 hours" },
+	{ value: "", label: "No end" },
+]
+
+function slotsLabel(slots: number | undefined): string {
+	if (!slots) return "none run"
+	return `${slots} at a time`
+}
+
+type SetIntensity = (level: string, until: string) => Promise<void>
+
+// The manual override on top of the schedule: the same `ana intensity` a terminal runs, through the helper.
+export function IntensityControl({ now, onSet, onDone, startOpen = false }: {
+	now: Pick<NowData, "intensity" | "override" | "scheduleNext" | "levelSlots">
+	onSet?: SetIntensity
+	onDone?: () => void
+	startOpen?: boolean
+}) {
+	const { intensity, override, scheduleNext, levelSlots } = now
+	const [open, setOpen] = useState(startOpen)
+	const [level, setLevel] = useState(intensity ?? "high")
+	const [until, setUntil] = useState(scheduleNext ? "change" : "")
+	const [saving, setSaving] = useState<"set" | "auto" | null>(null)
+	const [error, setError] = useState("")
+	const changeRef = useRef<HTMLButtonElement>(null)
+	const formRef = useRef<HTMLFormElement>(null)
+	const returnFocus = useRef(false)
+
+	useEffect(() => {
+		if (open) formRef.current?.querySelector<HTMLInputElement>("input:checked")?.focus()
+		else if (returnFocus.current) {
+			returnFocus.current = false
+			changeRef.current?.focus()
+		}
+	}, [open])
+
+	function close() {
+		returnFocus.current = true
+		setOpen(false)
+	}
+
+	async function apply(nextLevel: string, nextUntil: string, kind: "set" | "auto") {
+		setSaving(kind)
+		setError("")
+		try {
+			await (onSet ?? (async (l, u) => void (await postIntensity(l, u))))(nextLevel, nextUntil)
+			if (kind === "set") close()
+			else changeRef.current?.focus()
+		} catch (err) {
+			setError(err instanceof Error ? err.message : String(err))
+		} finally {
+			setSaving(null)
+			onDone?.()
+		}
+	}
+
+	function start() {
+		setLevel(intensity ?? "high")
+		setUntil(scheduleNext ? "change" : "")
+		setError("")
+		setOpen(true)
+	}
+
+	return (
+		<>
+			{(override || !open) && <span className="intensity-actions">
+				{override && (
+					<button type="button" className="button-quiet" disabled={saving !== null} onClick={() => void apply("auto", "", "auto")}>
+						{saving === "auto" ? "Returning…" : "Back to schedule"}
+					</button>
+				)}
+				{!open && (
+					<button ref={changeRef} type="button" className="button-quiet" onClick={start}>
+						Change
+					</button>
+				)}
+			</span>}
+			{error && !open && <span className="intensity-error small" role="alert">{error}</span>}
+			{open && (
+				<form
+					ref={formRef}
+					className="intensity-form"
+					aria-label="Change intensity"
+					onKeyDown={(event) => {
+						if (event.key === "Escape" && saving === null) close()
+					}}
+					onSubmit={(event) => {
+						event.preventDefault()
+						void apply(level, until, "set")
+					}}
+				>
+					<fieldset className="intensity-levels">
+						<legend>Level</legend>
+						{INTENSITY_LEVELS.map((name) => (
+							<label key={name} className={`chip intensity-choice${level === name ? " chip-active" : ""}`}>
+								<input type="radio" name="intensity-level" value={name} checked={level === name} onChange={() => setLevel(name)} />
+								<span className="intensity-choice-name">{name}</span>
+								<span className="chip-count">{slotsLabel(levelSlots?.[name])}</span>
+							</label>
+						))}
+					</fieldset>
+					<label className="intensity-for">
+						<span>For</span>
+						<select value={until} onChange={(event) => setUntil(event.target.value)}>
+							{scheduleNext && (
+								<option value="change">Until {clock(scheduleNext.at)}, when the schedule turns {scheduleNext.intensity}</option>
+							)}
+							{DURATIONS.map((d) => (
+								<option key={d.value} value={d.value}>{d.label}</option>
+							))}
+						</select>
+					</label>
+					<div className="intensity-submit">
+						<button type="submit" className="button" disabled={saving !== null}>
+							{saving === "set" ? "Setting…" : `Set ${level}`}
+						</button>
+						<button type="button" className="button-quiet" disabled={saving !== null} onClick={close}>
+							Cancel
+						</button>
+					</div>
+					{error && <p className="intensity-error small" role="alert">{error}</p>}
+				</form>
+			)}
+		</>
+	)
+}
+
 export function NowView({
 	now,
 	runs,
 	issues,
 	onLook,
+	onIntensity,
+	refresh,
 	clockNow,
 }: {
 	now: NowData
 	runs: RunRow[]
 	issues: IssueRow[]
 	onLook?: (dirs: string[]) => Promise<void>
+	onIntensity?: SetIntensity
+	refresh?: () => void
 	clockNow?: number
 }) {
 	const [hidden, setHidden] = useState<string[]>([])
@@ -214,7 +348,7 @@ export function NowView({
 			</section>
 
 			<dl className="facts">
-				<div>
+				<div className="fact-intensity">
 					<dt>Intensity</dt>
 					<dd>
 						<span className={`intensity intensity-${intensity ?? "unknown"}`}>{intensity ?? "unknown"}</span>
@@ -223,6 +357,7 @@ export function NowView({
 						) : (
 							<span className="muted"> · {formatIntensityReason(intensityReason)}</span>
 						)}
+						<IntensityControl now={now} onSet={onIntensity} onDone={refresh} />
 					</dd>
 				</div>
 				<div>
@@ -393,12 +528,13 @@ export function NowView({
 }
 
 export function Now() {
-	const now = useData<NowData>("/api/now")
+	const [tick, setTick] = useState(0)
+	const now = useData<NowData>("/api/now", tick)
 	const runs = useData<RunRow[]>("/api/runs?limit=16")
 	const issues = useData<IssueRow[]>("/api/issues")
 	if (now.error || runs.error || issues.error) return <Problem error={now.error ?? runs.error ?? issues.error ?? "unknown error"} />
 	if (!now.data || !runs.data || !issues.data) return <Skeleton rows={6} />
-	return <NowView now={now.data} runs={runs.data} issues={issues.data} />
+	return <NowView now={now.data} runs={runs.data} issues={issues.data} refresh={() => setTick((n) => n + 1)} />
 }
 
 export interface RunListItem {

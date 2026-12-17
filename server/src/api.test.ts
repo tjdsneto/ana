@@ -190,6 +190,53 @@ describe.skipIf(!url)("api", () => {
 		}
 	})
 
+	it("proxies the intensity lever with no project and refuses a bad level or duration", async () => {
+		const calls: unknown[] = []
+		const helper = createServer(async (req, res) => {
+			let raw = ""
+			for await (const chunk of req) raw += String(chunk)
+			calls.push([req.url, JSON.parse(raw)])
+			res.writeHead(200, { "content-type": "application/json" }).end('{"stdout":"intensity: high","stderr":"","exitCode":0}')
+		})
+		writeFileSync(config.helperSecretFile, "lever-token\n", { mode: 0o600 })
+		const cfg = { ...config, helperUrl: await listen(helper) }
+		const api = createServer((req, res) => void handle(cfg, db, req, res))
+		const base = await listen(api)
+		const post = (body: unknown) => fetch(`${base}/api/levers/intensity.set`, {
+			method: "POST", headers: { "content-type": "application/json", origin: base }, body: JSON.stringify(body),
+		})
+		try {
+			for (const body of [
+				{ level: "max", for: "" },
+				{ level: "high", for: "forever" },
+				{ level: "high", for: "0h" },
+				{ level: "auto", for: "2h" },
+				{ level: "auto", for: "change" },
+				{ level: "high", for: "", project: "proj" },
+				{ level: "high" },
+				{ level: "high", for: 2 },
+			]) {
+				expect((await post(body)).status, JSON.stringify(body)).toBe(400)
+			}
+			expect(calls).toHaveLength(0)
+			for (const body of [{ level: "high", for: "change" }, { level: "low", for: "2h" }, { level: "off", for: "" }, { level: "auto", for: "" }]) {
+				const ok = await post(body)
+				expect(ok.status).toBe(200)
+				expect(await ok.json()).toMatchObject({ exitCode: 0 })
+			}
+			expect(calls).toEqual([
+				["/levers/intensity.set", { level: "high", for: "change" }],
+				["/levers/intensity.set", { level: "low", for: "2h" }],
+				["/levers/intensity.set", { level: "off", for: "" }],
+				["/levers/intensity.set", { level: "auto", for: "" }],
+			])
+		} finally {
+			rmSync(config.helperSecretFile, { force: true })
+			await Promise.all([new Promise<void>((resolve) => api.close(() => resolve())),
+				new Promise<void>((resolve) => helper.close(() => resolve()))])
+		}
+	})
+
 	it("marks Looked through the helper and updates the run before broadcasting", async () => {
 		const name = "20261127-090000-worker"
 		const root = join(home, "proj")
@@ -358,6 +405,7 @@ describe.skipIf(!url)("api", () => {
 			intensity: "low",
 			intensityReason: "schedule mon-fri 08:00-18:00",
 			override: null,
+			scheduleNext: { at: "2026-12-11T18:00", intensity: "high" },
 			slots: 1,
 		})
 
@@ -367,6 +415,7 @@ describe.skipIf(!url)("api", () => {
 			intensity: "high",
 			intensityReason: "schedule default",
 			override: null,
+			scheduleNext: { at: "2026-12-11T22:00", intensity: "medium" },
 			slots: 2,
 		})
 
@@ -376,6 +425,7 @@ describe.skipIf(!url)("api", () => {
 			intensity: "medium",
 			intensityReason: "schedule fri 22:00-02:00",
 			override: null,
+			scheduleNext: { at: "2026-12-12T02:00", intensity: "high" },
 			slots: 1,
 		})
 
@@ -386,6 +436,8 @@ describe.skipIf(!url)("api", () => {
 			intensity: "high",
 			intensityReason: "manual until 2026-12-11T12:00",
 			override: { intensity: "high", until: "2026-12-11T12:00" },
+			// The schedule's own next change, which `--until-change` would end the override at.
+			scheduleNext: { at: "2026-12-11T18:00", intensity: "high" },
 			slots: 2,
 		})
 
@@ -397,6 +449,19 @@ describe.skipIf(!url)("api", () => {
 			override: null,
 			slots: 1,
 		})
+
+		// Sunday 23:00 local: the next change is Monday's work window, a day later.
+		const sunday = (await now(config, db, await localInstant("2026-12-13T23:00:00"))) as Record<string, unknown>
+		expect(sunday).toMatchObject({ intensity: "high", scheduleNext: { at: "2026-12-14T08:00", intensity: "low" } })
+
+		// No rules: the schedule never changes.
+		writeAutopilotFiles({ presets: cfg.presets, defaultIntensity: "high" }, { override: null, running: [] })
+		const flat = (await now(config, db, await localInstant("2026-12-11T10:00:00"))) as Record<string, unknown>
+		expect(flat).toMatchObject({ intensity: "high", scheduleNext: null })
+		expect(flat.levelSlots).toEqual({ off: 0, low: 1, medium: 1, high: 2 })
+		writeAutopilotFiles({ presets: { high: { maxAgents: 3 } }, defaultIntensity: "high" }, { override: null, running: [] })
+		const sparse = (await now(config, db, await localInstant("2026-12-11T10:00:00"))) as Record<string, unknown>
+		expect(sparse.levelSlots).toEqual({ off: 0, low: 0, medium: 0, high: 3 })
 	})
 
 	it("returns the 24-hour run count and cost from SQL without a page cap", async () => {

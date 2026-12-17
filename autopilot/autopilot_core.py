@@ -169,6 +169,28 @@ def scheduled_intensity(config: dict, now: datetime) -> tuple[str, str]:
     return config.get("defaultIntensity", "off"), "schedule default"
 
 
+def next_schedule_change(config: dict, now: datetime, horizon: timedelta = timedelta(days=8)) -> tuple[datetime, str] | None:
+    """The first minute after `now` at which the scheduled level differs from the one now, and that level.
+
+    The scheduled level can only change on a minute some rule starts or ends at, so only those minutes are
+    checked, in order. None when it does not change within `horizon`.
+    """
+    current, _ = scheduled_intensity(config, now)
+    marks = sorted({_minutes(rule[key]) for rule in config.get("schedule", []) for key in ("from", "to")})
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    for day in range(horizon.days + 2):
+        for minute in marks:
+            at = midnight + timedelta(days=day, minutes=minute)
+            if at <= now:
+                continue
+            if at - now > horizon:
+                return None
+            level, _ = scheduled_intensity(config, at)
+            if level != current:
+                return at, level
+    return None
+
+
 def current_intensity(config: dict, state: dict, now: datetime) -> tuple[str, str]:
     override = state.get("override")
     if override:

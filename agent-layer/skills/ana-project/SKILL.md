@@ -265,7 +265,7 @@ A run the daemon started already has `ANA_AGENT` and `ANA_RUN_DIR`. `take`, `han
 
 `ana status` prints the intensity, the running runs, and which projects and agents are on. `ana run <project> <agent>` starts that agent now, ignoring the schedule and the intensity; `--dry-run` decides without starting. `ana ask <project> <agent> "<question>"` resumes that agent's latest session; with no question it reads stdin. `ana tick` is one dispatch pass, and `--dry-run` only decides. The login service starts `autopilot/autopilot daemon`. `ana daemon` is that same loop. `ana service install` restarts the service after a change to the daemon or the item, registry, or rules code; `uninstall` and `print` are the other actions.
 
-`ana intensity <off|low|medium|high|auto>` sets the manual lever. `--for 30m`, `--for 2h`, or `--for 1d` returns to the schedule when it ends. `auto` returns now.
+`ana intensity <off|low|medium|high|auto>` sets the manual lever. `--for 30m`, `--for 2h`, or `--for 1d` returns to the schedule when it ends; `--until-change` returns to it when the scheduled level next changes. `auto` returns now.
 
 ### Agents, claim, and the registry
 
