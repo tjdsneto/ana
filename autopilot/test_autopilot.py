@@ -133,6 +133,15 @@ def test_intensity() -> None:
     check(core.current_intensity(CONFIG, state, at(0, "11:00"))[0] == "high", "override ignored")
     check(core.current_intensity(CONFIG, state, at(0, "12:30"))[0] == "low", "expired override still applied")
 
+    # `ana runs` carries the level now, why, and its agent slots, for the herdr Ana Runs panel.
+    until = at(0, "12:00").isoformat()
+    now_manual = core.intensity_now(CONFIG, state, at(0, "11:00"))
+    check(now_manual == {"level": "high", "reason": f"manual until {until}", "slots": 2}, f"manual level: {now_manual}")
+    now_night = core.intensity_now(CONFIG, {}, at(0, "04:00"))
+    check(now_night == {"level": "off", "reason": "schedule * 03:00-08:00", "slots": 0}, f"scheduled level: {now_night}")
+    broken = {"schedule": [{"days": "someday", "from": "08:00", "to": "18:00", "intensity": "low"}]}
+    check(core.intensity_now(broken, {}, at(0, "10:00")) is None, "a bad schedule raised instead of leaving the level unknown")
+
     # 0199: when the scheduled level next changes, for `ana intensity --until-change`.
     nxt = core.next_schedule_change
     for when, expected, label in (
@@ -3739,6 +3748,19 @@ def test_run_list() -> None:
         slept: list[float] = []
         core.poll_runs(registry, state_path, limit=8, interval=2, sleep=slept.append, emit=emitted.append, rounds=2)
         check(len(emitted) == 1 and slept == [2], f"an unchanged list was streamed again: {len(emitted)} sleeps {slept}")
+        check("intensity" not in emitted[0], f"a poll with no config reported an intensity: {emitted[0]}")
+
+        emitted.clear()
+
+        def override_after_sleep(_seconds: float) -> None:
+            state_path.write_text(json.dumps({**state, "override": {"intensity": "medium", "until": None}}))
+
+        # CONFIG's schedule never says medium, so only the override can change the level here.
+        core.poll_runs(registry, state_path, limit=8, interval=2, sleep=override_after_sleep, emit=emitted.append, rounds=2, config=CONFIG)
+        levels = [e.get("intensity", {}).get("level") for e in emitted]
+        check(len(emitted) == 2 and levels[0] in ("off", "low", "high") and levels[1] == "medium",
+              f"a change of intensity alone was not streamed: {levels}")
+        check(emitted[1]["intensity"] == {"level": "medium", "reason": "manual", "slots": 1}, f"polled intensity: {emitted[1]['intensity']}")
 
 
 def test_dispatch_log_names_items() -> None:
@@ -3798,6 +3820,15 @@ def test_take_records_the_issue() -> None:
         check(listed.returncode == 0, f"ana runs failed: {listed.stdout}{listed.stderr}")
         data = json.loads(listed.stdout)
         check(data["running"][0]["taken"] == ["0008", "0003"], f"the running line omitted the issues: {data['running']}")
+        config_path = tmp / "config.json"
+        config_path.write_text(json.dumps({"presets": {"high": {"maxAgents": 3}}, "defaultIntensity": "high"}))
+        shown = ana("runs", "--json", "--registry", str(registry), "--state", str(state_path), "--config", str(config_path))
+        check(shown.returncode == 0, f"ana runs --config failed: {shown.stdout}{shown.stderr}")
+        check(json.loads(shown.stdout).get("intensity") == {"level": "high", "reason": "schedule default", "slots": 3},
+              f"ana runs --json omitted the intensity: {shown.stdout}")
+        text = ana("runs", "--registry", str(registry), "--state", str(state_path), "--config", str(config_path))
+        check(text.stdout.splitlines()[:1] == ["intensity: high (schedule default); agent slots 3"],
+              f"ana runs did not lead with the intensity: {text.stdout}")
         text = ana("runs", "--registry", str(registry), "--state", str(state_path), "--limit", "8")
         check("issue 0008, 0003" in text.stdout or "issues 0008, 0003" in text.stdout, f"the list did not name the issues: {text.stdout}")
 

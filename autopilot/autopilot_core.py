@@ -204,6 +204,18 @@ def max_agents(config: dict, intensity: str) -> int:
     return int(config.get("presets", {}).get(intensity, {}).get("maxAgents", 0))
 
 
+def intensity_now(config: dict, state: dict, now: datetime) -> dict | None:
+    """The level now, why, and its agent slots, as `ana status` prints them: for `ana runs`.
+
+    None when the config cannot say, so a bad schedule leaves the level unknown instead of breaking the run list.
+    """
+    try:
+        level, why = current_intensity(config, state, now)
+        return {"level": level, "reason": why, "slots": max_agents(config, level)}
+    except (AutopilotError, KeyError, TypeError, ValueError):
+        return None
+
+
 # ---------- projects and agents ----------
 
 @dataclass
@@ -2056,8 +2068,12 @@ def scheduled_digest(
     return result
 
 
-def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sleep, emit, rounds: int | None = None) -> None:
-    """Emit a snapshot now, then again whenever the list changes. `rounds` stops a test."""
+def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sleep, emit, rounds: int | None = None,
+              config: dict | None = None) -> None:
+    """Emit a snapshot now, then again whenever the list changes. `rounds` stops a test.
+
+    With `config`, each snapshot also carries the intensity, so a change of level alone is emitted too.
+    """
     previous = None
     n = 0
     while rounds is None or n < rounds:
@@ -2065,6 +2081,8 @@ def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sle
         if not isinstance(state, dict):
             state = empty_state()
         snapshot = list_runs(registry, state, limit)
+        if config is not None:
+            snapshot["intensity"] = intensity_now(config, state, datetime.now())
         encoded = json.dumps(snapshot, sort_keys=True)
         if encoded != previous:
             emit(snapshot)
