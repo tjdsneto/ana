@@ -1634,19 +1634,37 @@ def note_taken(run_dir: Path, item_id: str) -> list[str]:
     return taken
 
 
-def _taken_by(root: Path, run_name: str) -> list[str]:
-    """Issue ids whose `takenBy` is still this run. A later take of the same item replaces it."""
+def _taken_index(root: Path) -> dict[str, list[str]]:
+    """Run name -> issue ids whose `takenBy` still names that run, from one read of the issues."""
     issues = root / ".ana" / "issues"
     if not issues.is_dir():
-        return []
+        return {}
     try:
         entries = ana_items.items(issues)
     except ana_items.ItemError:
-        return []
-    return [meta["id"] for _, meta in entries if meta.get("takenBy") == run_name and meta.get("id")]
+        return {}
+    index: dict[str, list[str]] = {}
+    for _, meta in entries:
+        run_name = meta.get("takenBy")
+        if run_name and meta.get("id"):
+            index.setdefault(str(run_name), []).append(meta["id"])
+    return index
 
 
-def run_taken(run_dir: Path) -> list[str]:
+def _taken_by(root: Path, run_name: str, cache: dict | None = None) -> list[str]:
+    """Issue ids whose `takenBy` is still this run. A later take of the same item replaces it.
+
+    Pass the same `cache` across calls to read each project's issues once, not once per run.
+    """
+    if cache is None:
+        return list(_taken_index(root).get(run_name, []))
+    key = str(root)
+    if key not in cache:
+        cache[key] = _taken_index(root)
+    return list(cache[key].get(run_name, []))
+
+
+def run_taken(run_dir: Path, cache: dict | None = None) -> list[str]:
     """The issues this run took, from its own record, or from an item that still names the run."""
     meta = load_json(Path(run_dir) / "meta.json", {})
     taken = _items(meta.get("taken")) if isinstance(meta, dict) else []
@@ -1654,7 +1672,7 @@ def run_taken(run_dir: Path) -> list[str]:
         return taken
     path = Path(run_dir)
     root = path.parents[2] if len(path.parents) > 2 else None
-    return _taken_by(root, path.name) if root is not None else []
+    return _taken_by(root, path.name, cache) if root is not None else []
 
 
 def mark_looked(run_dir: Path, now: datetime | None = None) -> str:
@@ -1674,6 +1692,7 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
     A run the daemon still lists is not repeated. A folder with no exit and no end stays out until it ends.
     """
     moment = now or datetime.now()
+    taken_cache: dict = {}
     running = []
     running_dirs = set()
     for run in state.get("running") or []:
@@ -1683,7 +1702,7 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
         running.append(_run_row(
             run.get("project"), run.get("agent"), Path(run_dir).name, run_dir,
             run.get("started"), None, run.get("trigger"), "running", run.get("items"),
-            run_taken(Path(run_dir)) if run_dir else [],
+            run_taken(Path(run_dir), taken_cache) if run_dir else [],
         ))
     finished = []
     for _project, root in registry_projects(registry):
@@ -1706,7 +1725,7 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
             finished.append(_run_row(
                 meta.get("project"), meta.get("agent"), run_dir.name, str(run_dir),
                 meta.get("started"), meta.get("ended"), meta.get("trigger"), outcome, meta.get("items"),
-                run_taken(run_dir),
+                run_taken(run_dir, taken_cache),
             ))
             if meta.get("mainCheckoutWrites"):
                 finished[-1]["cause"] = checkout_write_reason(meta["mainCheckoutWrites"])

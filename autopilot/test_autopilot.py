@@ -3682,6 +3682,14 @@ def test_run_list() -> None:
         check(seen["latest"][0]["taken"] == ["0001"], f"a run that recorded its take omitted it: {seen['latest'][0]}")
         by_taken = {r["name"]: r["taken"] for r in seen["latest"]}
         check(by_taken["20261126-140000-worker"] == ["0004"], f"a take still on the item was not shown: {by_taken}")
+        scans = []
+        real_items = core.ana_items.items
+        core.ana_items.items = lambda path: scans.append(path) or real_items(path)
+        try:
+            core.list_runs(registry, state, limit=8, now=when)
+        finally:
+            core.ana_items.items = real_items
+        check(len(scans) == 1, f"listing runs read the issues once per run, not once per project: {len(scans)} reads")
         check(seen["running"][0]["taken"] == ["0009"], f"a running run omitted the issue it took: {seen['running'][0]}")
         names = [r["name"] for r in got["latest"]]
         check(names == ["20261126-150000-worker", "20261126-140000-worker"], f"latest not newest-first or over the limit: {names}")
