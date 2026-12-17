@@ -243,7 +243,7 @@ export function IntensityControl({ now, onSet, onDone, startOpen = false }: {
 						<span>For</span>
 						<select value={until} onChange={(event) => setUntil(event.target.value)}>
 							{scheduleNext && (
-								<option value="change">Until {clock(scheduleNext.at)}, when the schedule turns {scheduleNext.intensity}</option>
+								<option value="change">Until {clock(scheduleNext.at)}, when it turns {scheduleNext.intensity}</option>
 							)}
 							{DURATIONS.map((d) => (
 								<option key={d.value} value={d.value}>{d.label}</option>
