@@ -1633,11 +1633,13 @@ def _items(value) -> list:
     return [str(item) for item in value] if isinstance(value, list) else []
 
 
-def _run_row(project, agent, name, run_dir, started, ended, trigger, outcome, items, taken) -> dict:
+def _run_row(project, agent, name, run_dir, started, ended, trigger, outcome, items, taken,
+             engine=None, model=None) -> dict:
     return {
         "project": project, "agent": agent, "name": name, "runDir": run_dir,
         "started": started, "ended": ended, "trigger": trigger, "outcome": outcome,
         "items": _items(items), "taken": _items(taken),
+        "engine": engine, "model": model,
     }
 
 
@@ -1686,9 +1688,10 @@ def _taken_by(root: Path, run_name: str, cache: dict | None = None) -> list[str]
     return list(cache[key].get(run_name, []))
 
 
-def run_taken(run_dir: Path, cache: dict | None = None) -> list[str]:
+def run_taken(run_dir: Path, cache: dict | None = None, meta: dict | None = None) -> list[str]:
     """The issues this run took, from its own record, or from an item that still names the run."""
-    meta = load_json(Path(run_dir) / "meta.json", {})
+    if meta is None:
+        meta = load_json(Path(run_dir) / "meta.json", {})
     taken = _items(meta.get("taken")) if isinstance(meta, dict) else []
     if taken:
         return taken
@@ -1721,10 +1724,15 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
         run_dir = str(run.get("runDir") or "")
         if run_dir:
             running_dirs.add(_resolved(run_dir))
+        meta = load_json(Path(run_dir) / "meta.json", {}) if run_dir else {}
+        if not isinstance(meta, dict):
+            meta = {}
         running.append(_run_row(
             run.get("project"), run.get("agent"), Path(run_dir).name, run_dir,
             run.get("started"), None, run.get("trigger"), "running", run.get("items"),
-            run_taken(Path(run_dir), taken_cache) if run_dir else [],
+            run_taken(Path(run_dir), taken_cache, meta=meta) if run_dir else [],
+            engine=meta.get("engine") or run.get("engine") or None,
+            model=meta.get("model") or run.get("model") or None,
         ))
     finished = []
     for _project, root in registry_projects(registry):
@@ -1747,7 +1755,9 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
             finished.append(_run_row(
                 meta.get("project"), meta.get("agent"), run_dir.name, str(run_dir),
                 meta.get("started"), meta.get("ended"), meta.get("trigger"), outcome, meta.get("items"),
-                run_taken(run_dir, taken_cache),
+                run_taken(run_dir, taken_cache, meta=meta),
+                engine=meta.get("engine") or None,
+                model=meta.get("model") or None,
             ))
             if meta.get("mainCheckoutWrites"):
                 finished[-1]["cause"] = checkout_write_reason(meta["mainCheckoutWrites"])
@@ -2817,7 +2827,7 @@ def auth_failure(run_dir: Path) -> bool:
 
 
 # What a run record in state["running"] carries; meta.json holds the same keys, so a lost run can be rebuilt.
-RUN_KEYS = ("project", "agent", "runDir", "sessionId", "started", "trigger", "essential", "items", "goal", "pid")
+RUN_KEYS = ("project", "agent", "runDir", "sessionId", "started", "trigger", "essential", "engine", "model", "items", "goal", "pid")
 
 
 def adopt_orphans(state: dict, registry: Path, config: dict | None = None) -> list[dict]:
@@ -4043,6 +4053,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     if items and goal:
         raise AutopilotError("cannot set both items and goal on one run")
     engine, model = choice if choice is not None else (agent.meta.get("engine", "claude"), agent.meta.get("model"))
+    engine = normalize_engine(engine)
     if engine in CLAUDE_FAMILY and not boundaries_in_instructions(agent.root):
         raise AutopilotError(f"{agent.key}: {RULES} does not carry .ana/boundaries.md and could not be updated")
     stamp = now.strftime("%Y%m%d-%H%M%S")
@@ -4053,6 +4064,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
         "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
         "sessionId": session_id, "started": now.isoformat(timespec="seconds"),
         "trigger": trigger, "essential": agent.flag("essential"),
+        "engine": engine, "model": model,
     }
     if items:
         run["items"] = items
@@ -4065,14 +4077,13 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     run_dir.mkdir(parents=True, exist_ok=False)
     if role is None:
         role = agent.prompt if agent.prompt.endswith("\n") else agent.prompt + "\n"
-    engine = normalize_engine(engine)
     write_guard_wiring(engine, run_dir)
     # Codex, Cursor, Antigravity and DeepSeek Harness have no system-prompt flag, so the preamble goes in
     # front of the role. Claude gets it as a system prompt.
     if engine in ("codex", "cursor", "agy", "dsh"):
         role = f"{run_context(agent, run_dir, items, engine=engine, goal=goal)}\n\n# Your role\n\n{role}"
     (run_dir / "prompt.md").write_text(role)
-    meta = {**run, "engine": engine, "model": model, "command": cmd, **(meta_extra or {})}
+    meta = {**run, "command": cmd, **(meta_extra or {})}
     if agent.name == "worker":
         baseline = checkout_dirt(agent.root)
         if baseline is not None:
