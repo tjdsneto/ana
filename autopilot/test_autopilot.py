@@ -3799,7 +3799,7 @@ def test_projects_counts_open_issues() -> None:
     cli = HERE.parent / "cli" / "ana"
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        root, registry, _ = make_world(tmp, {"worker": {}})
+        root, registry, _ = make_world(tmp, {"worker": {}}, {"enabled": True, "maxAgents": 3, "maxAgentsWhenContended": 5})
         issues = root / ".ana" / "issues"
         for item_id, state in (("0001", "ready"), ("0002", "ready"), ("0003", "in-progress"), ("0004", "backlog"),
                                ("0005", "split"), ("0006", "done")):
@@ -3811,19 +3811,31 @@ def test_projects_counts_open_issues() -> None:
         bare.mkdir()
         data = json.loads(registry.read_text())
         data["projects"].append({**data["projects"][0], "path": str(bare), "name": "bare"})
+        odd = tmp / "odd"
+        (odd / ".ana").mkdir(parents=True)
+        (odd / ".ana" / "settings.json").write_text(json.dumps({"version": 1, "autopilot": {"enabled": True, "maxAgents": "lots"}}))
+        data["projects"].append({**data["projects"][0], "path": str(odd), "name": "odd"})
         registry.write_text(json.dumps(data))
 
         out = subprocess.run([sys.executable, str(cli), "project", "list", "--json", "--registry", str(registry)],
                              capture_output=True, text=True, timeout=20)
         check(out.returncode == 0, f"ana project list --json failed: {out.stdout}{out.stderr}")
         rows = {row["name"]: row for row in json.loads(out.stdout)["projects"]}
-        check(set(rows) == {"proj", "bare"}, f"projects listed: {sorted(rows)}")
+        check(set(rows) == {"proj", "bare", "odd"}, f"projects listed: {sorted(rows)}")
         proj = rows["proj"]
         check(proj["root"] == str(root), f"root: {proj}")
         check(proj["counts"] == {"backlog": 1, "ready": 2, "in-progress": 1, "split": 1}, f"counts: {proj['counts']}")
         check(proj["open"] == 5 and proj["unreadable"] == 1, f"open/unreadable: {proj}")
         check(rows["bare"]["counts"] == {"backlog": 0, "ready": 0, "in-progress": 0, "split": 0} and rows["bare"]["open"] == 0,
               f"a project with no issues folder: {rows['bare']}")
+        # Each project's own agent cap, as the daemon reads it, for the herdr project caps panel: the contended
+        # cap never above maxAgents, and a project with no settings has autopilot off at the default cap of 1.
+        check(proj["autopilot"] == {"enabled": True, "maxAgents": 3, "maxAgentsWhenContended": 3},
+              f"caps: {proj.get('autopilot')}")
+        check(rows["bare"]["autopilot"] == {"enabled": False, "maxAgents": 1, "maxAgentsWhenContended": 1},
+              f"caps with no settings: {rows['bare'].get('autopilot')}")
+        check(rows["odd"]["autopilot"] == {"enabled": True, "maxAgents": None, "maxAgentsWhenContended": None},
+              f"a cap that is not a number: {rows['odd'].get('autopilot')}")
 
         text = subprocess.run([sys.executable, str(cli), "project", "list", "--registry", str(registry)],
                               capture_output=True, text=True, timeout=20)

@@ -809,9 +809,21 @@ def project_issue_counts(root: Path) -> dict:
     return {"counts": counts, "open": sum(counts.values()), "unreadable": unreadable}
 
 
+def project_autopilot(root: Path) -> dict:
+    """Whether the autopilot runs a project and its own agent caps, as the daemon reads them; a cap that is not a
+    number is None, so one bad settings file leaves its caps unknown instead of breaking the list."""
+    settings = autopilot_core.project_settings(root)
+    try:
+        cap, contended = autopilot_core.project_caps(settings)
+    except (TypeError, ValueError):
+        cap = contended = None
+    return {"enabled": bool(settings.get("enabled")), "maxAgents": cap, "maxAgentsWhenContended": contended}
+
+
 def cmd_project_list(args) -> int:
-    """Every registered project's open issues by state: for `ana project list` and the herdr Issues panel."""
-    rows = [{"name": name, "root": str(root), **project_issue_counts(root)}
+    """Every registered project's open issues by state and its agent caps: for `ana project list` and the herdr
+    Issues and project caps panels."""
+    rows = [{"name": name, "root": str(root), **project_issue_counts(root), "autopilot": project_autopilot(root)}
             for name, root in autopilot_core.registry_projects(args.registry or DEFAULT_REGISTRY)]
     if args.json:
         print(json.dumps({"projects": rows}))
@@ -2437,7 +2449,8 @@ def main() -> int:
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
     p.set_defaults(handler=cmd_project_set)
     p = project.add_parser("list", help="every registered project's open issues by state")
-    p.add_argument("--json", action="store_true", help="one JSON object: {projects: [{name, root, counts, open, unreadable}]}")
+    p.add_argument("--json", action="store_true",
+                   help="one JSON object: {projects: [{name, root, counts, open, unreadable, autopilot}]}")
     p.add_argument("--registry", type=Path, help="project registry (default: this repo's)")
     p.set_defaults(handler=cmd_project_list)
     agent = sub.add_parser("agent", help="the project's standing agents (.ana/agents)").add_subparsers(dest="action", required=True)
