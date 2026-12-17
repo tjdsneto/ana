@@ -5,7 +5,7 @@
   autopilot tick [--dry-run]           one pass: fire every due agent that fits
   autopilot daemon [--interval 60]     tick forever
   autopilot run PROJECT AGENT [--issue ID | --goal TEXT]  launch one agent now, ignoring schedule and intensity
-  autopilot intensity LEVEL [--for 2h] manual lever; `auto` returns to the schedule
+  autopilot intensity LEVEL [--for 2h | --until-change]  manual lever; `auto` returns to the schedule
   autopilot scan [--base DIR]          discover .ana projects into the registry
   autopilot index PROJECT              regenerate .ana/issues/index.md
   autopilot helper [--port PORT]       serve allowlisted levers on IPv4 loopback
@@ -240,7 +240,17 @@ def cmd_agent(args, config, state) -> int:
 
 
 def cmd_intensity(args, config, state) -> int:
-    until = (datetime.now() + core.parse_duration(args.for_)).isoformat(timespec="minutes") if args.for_ and args.level != "auto" else None
+    now = datetime.now()
+    until_change = getattr(args, "until_change", False)
+    if until_change and (args.for_ or args.level == "auto"):
+        raise core.AutopilotError("--until-change takes a level and no --for")
+    until = None
+    if until_change:
+        # No change within the horizon: the schedule stays as it is, so neither does the override.
+        change = core.next_schedule_change(config, now)
+        until = change[0].isoformat(timespec="minutes") if change else None
+    elif args.for_ and args.level != "auto":
+        until = (now + core.parse_duration(args.for_)).isoformat(timespec="minutes")
     with core.update_state(args.state) as state:
         state["override"] = None if args.level == "auto" else {"intensity": args.level, "until": until}
     intensity, why = core.current_intensity(config, state, datetime.now())
@@ -273,7 +283,7 @@ def cmd_helper(args, config, state) -> int:
     if type(port) is not int or not 0 <= port <= 65535:
         raise core.AutopilotError("helper port must be an integer between 0 and 65535")
     try:
-        with helper.LeverServer(port, args.registry, config) as server:
+        with helper.LeverServer(port, args.registry, config, config_path=args.config, state_path=args.state) as server:
             print(f"autopilot helper: listening on {helper.BIND}:{server.server_port}", flush=True)
             server.serve_forever()
     except KeyboardInterrupt:
@@ -344,7 +354,9 @@ def main() -> int:
     q.add_argument("new")
     p = sub.add_parser("intensity")
     p.add_argument("level", choices=[*core.INTENSITIES, "auto"])
-    p.add_argument("--for", dest="for_", default=None)
+    until = p.add_mutually_exclusive_group()
+    until.add_argument("--for", dest="for_", default=None, help="how long it lasts, e.g. 30m, 2h, 1d")
+    until.add_argument("--until-change", action="store_true", help="until the scheduled level next changes")
     p = sub.add_parser("scan")
     p.add_argument("--base", default="~/projects")
     p = sub.add_parser("index")

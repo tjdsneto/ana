@@ -34,6 +34,10 @@ ACTIONS = {
     "agent.set": (("agent", "set"), ("agent", "key", "value")),
     "project.set": (("project", "set"), ("key", "value")),
 }
+# Levers that act on the daemon itself, not on a project: no `project` field.
+DAEMON_ACTIONS = {"intensity.set"}
+# `for` on intensity.set: no end, until the scheduled level next changes, or a duration.
+INTENSITY_FOR = re.compile(r"|change|[1-9][0-9]{0,3}[mhd]")
 
 
 class Refused(ValueError):
@@ -60,7 +64,29 @@ def load_secret(path: Path) -> str:
     return token
 
 
-def command(action: str, body: dict, registry: Path, event: dict) -> tuple[list[str], Path]:
+def intensity_command(body: dict, event: dict, daemon_paths: list[str]) -> tuple[list[str], Path]:
+    """`ana intensity` for the web app's control: the same override Tiago sets in a terminal."""
+    if body.keys() != {"level", "for"}:
+        raise Refused("expected fields: level, for")
+    level, until = body["level"], body["for"]
+    if not isinstance(level, str) or level not in (*core.INTENSITIES, "auto"):
+        raise Refused("invalid level")
+    if not isinstance(until, str) or not INTENSITY_FOR.fullmatch(until):
+        raise Refused("invalid for: use \"\", change, or a duration like 2h")
+    if level == "auto" and until:
+        raise Refused("auto returns to the schedule now and takes no for")
+    event.update({"level": level, "for": until})
+    args = [sys.executable, str(CLI), "intensity", level, *daemon_paths]
+    if until == "change":
+        args.append("--until-change")
+    elif until:
+        args += ["--for", until]
+    return args, CLI.parent.parent
+
+
+def command(action: str, body: dict, registry: Path, event: dict, daemon_paths: list[str] | None = None) -> tuple[list[str], Path]:
+    if action in DAEMON_ACTIONS:
+        return intensity_command(body, event, daemon_paths or [])
     if action not in ACTIONS:
         raise Refused("unknown action")
     project = body.get("project")
@@ -132,7 +158,7 @@ class LeverHandler(BaseHTTPRequestHandler):
         status = 200
         try:
             payload = self.read_payload()
-            args, root = command(action, payload, self.server.registry, event)
+            args, root = command(action, payload, self.server.registry, event, self.server.daemon_paths)
             try:
                 # Refuse the command if the destination cannot even be opened for append.
                 with core.open_dispatch_log(self.server.config):
@@ -172,8 +198,15 @@ class LeverHandler(BaseHTTPRequestHandler):
 
 
 class LeverServer(HTTPServer):
-    def __init__(self, port: int, registry: Path, config: dict, secret_file: Path = SECRET_FILE):
+    def __init__(self, port: int, registry: Path, config: dict, secret_file: Path = SECRET_FILE,
+                 config_path: Path | None = None, state_path: Path | None = None):
         self.secret = load_secret(secret_file)
         self.registry = registry.resolve()
+        # The daemon files a daemon lever changes: the helper's own, so `ana intensity` from the web app
+        # writes the state this helper's daemon reads. Unset, the CLI's defaults apply.
+        self.daemon_paths = [
+            *(["--config", str(config_path.resolve())] if config_path else []),
+            *(["--state", str(state_path.resolve())] if state_path else []),
+        ]
         self.config = {**config, "dispatchLog": config.get("dispatchLog") or "state/dispatch.jsonl"}
         super().__init__((BIND, port), LeverHandler)

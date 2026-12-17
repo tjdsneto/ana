@@ -61,6 +61,9 @@ export interface Now {
 	intensityReason: string | null
 	intensitySince: string | null
 	override: { intensity: string; until: string | null } | null
+	// When the schedule's level next changes; host-local wall time with no offset, like `override.until`.
+	scheduleNext: { at: string; intensity: string } | null
+	levelSlots: Record<string, number>
 	slots: number | null
 	slotsUsed: number
 	last24h: { runs: number; costUsd: number; costEstimated?: boolean }
@@ -411,6 +414,14 @@ export type IssueLever = "ready" | "backlog" | "approve"
 
 export function postIssueLever(action: IssueLever, project: string, id: string) {
 	return post<{ stdout: string }>(`/api/levers/issue.${action}`, { project, id })
+}
+
+export const INTENSITY_LEVELS = ["off", "low", "medium", "high"] as const
+
+// `for`: "" for no end, "change" for until the schedule's level next changes, or a duration like "2h".
+// `auto` returns to the schedule and takes "".
+export function postIntensity(level: string, until: string) {
+	return post<{ stdout: string }>("/api/levers/intensity.set", { level, for: until })
 }
 
 export function query(params: Record<string, string | undefined>): string {

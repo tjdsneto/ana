@@ -133,6 +133,30 @@ def test_intensity() -> None:
     check(core.current_intensity(CONFIG, state, at(0, "11:00"))[0] == "high", "override ignored")
     check(core.current_intensity(CONFIG, state, at(0, "12:30"))[0] == "low", "expired override still applied")
 
+    # 0199: when the scheduled level next changes, for `ana intensity --until-change`.
+    nxt = core.next_schedule_change
+    for when, expected, label in (
+        (at(0, "10:00"), (at(0, "18:00"), "high"), "weekday work hours"),
+        (at(0, "02:00"), (at(0, "03:00"), "off"), "before the night window"),
+        (at(0, "07:59") + timedelta(seconds=30), (at(0, "08:00"), "low"), "inside the night window, seconds in"),
+        (at(0, "18:00"), (at(1, "03:00"), "off"), "on the minute a window ends"),
+        (at(0, "08:00"), (at(0, "18:00"), "high"), "on the minute a window starts"),
+        (at(4, "18:00"), (at(5, "03:00"), "off"), "Friday evening"),
+        (at(5, "12:00"), (at(6, "03:00"), "off"), "Saturday noon"),
+        (at(6, "08:00"), (at(7, "03:00"), "off"), "Sunday after the night window"),
+    ):
+        check(nxt(CONFIG, when) == expected, f"next change from {label}: {nxt(CONFIG, when)} != {expected}")
+    check(nxt({"defaultIntensity": "high"}, at(0, "10:00")) is None, "a schedule with no rules changed")
+    same = {"schedule": [{"days": "*", "from": "00:00", "to": "12:00", "intensity": "low"},
+                         {"days": "*", "from": "12:00", "to": "23:00", "intensity": "low"}], "defaultIntensity": "high"}
+    check(nxt(same, at(0, "01:00")) == (at(0, "23:00"), "high"), f"a boundary with the same level counted: {nxt(same, at(0, '01:00'))}")
+    check(nxt(same, at(0, "23:30")) == (at(1, "00:00"), "low"), f"a window starting at midnight missed: {nxt(same, at(0, '23:30'))}")
+    check(nxt(wrap, at(4, "21:00")) == (at(4, "22:00"), "medium") and nxt(wrap, at(5, "01:00")) == (at(5, "02:00"), "off"),
+          f"a window wrapping past midnight: {nxt(wrap, at(4, '21:00'))}, {nxt(wrap, at(5, '01:00'))}")
+    saturday = {"schedule": [{"days": "sat", "from": "10:00", "to": "11:00", "intensity": "high"}], "defaultIntensity": "off"}
+    check(nxt(saturday, at(5, "11:00")) == (at(12, "10:00"), "high"), f"a change a week out missed: {nxt(saturday, at(5, '11:00'))}")
+    check(nxt(CONFIG, at(0, "10:00"), timedelta(hours=1)) is None, "a change past the horizon returned")
+
 
 FAKE_ENGINE = f"""#!{sys.executable}
 import json, os, sys
@@ -4201,6 +4225,17 @@ def test_ana_daemon_verbs() -> None:
         check(out.returncode == 0 and "DRY RUN" in out.stdout, f"ana run --dry-run failed: {out.stdout}{out.stderr}")
         out = run("intensity", "off", "--for", "2h")
         check(out.returncode == 0 and "intensity: off (manual" in out.stdout, f"ana intensity failed: {out.stdout}{out.stderr}")
+        before = core.next_schedule_change(config, datetime.now())
+        out = run("intensity", "high", "--until-change")
+        after = core.next_schedule_change(config, datetime.now())
+        override = json.loads(state.read_text())["override"]
+        ends = {change[0].isoformat(timespec="minutes") if change else None for change in (before, after)}
+        check(out.returncode == 0 and override["intensity"] == "high" and override["until"] in ends,
+              f"ana intensity --until-change: {override} not in {ends}: {out.stdout}{out.stderr}")
+        saved = state.read_bytes()
+        for bad in (("high", "--until-change", "--for", "2h"), ("auto", "--until-change")):
+            out = run("intensity", *bad)
+            check(out.returncode != 0 and state.read_bytes() == saved, f"ana intensity {bad} accepted: {out.stdout}{out.stderr}")
         out = subprocess.run([sys.executable, str(cli), "agent"], capture_output=True, text=True, timeout=20)
         check(out.returncode != 0 and "install" in out.stdout + out.stderr and "rename" in out.stdout + out.stderr, f"ana agent lost install/rename: {out.stdout}{out.stderr}")
         _, shipper_registry, _ = make_world(tmp / "ship", {"shipper": {"devEnv": "true"}})
@@ -4966,6 +5001,92 @@ def test_lever_helper() -> None:
         check(entries[0]["project"] == "proj" and entries[0]["id"] == "0001"
               and entries[3]["agent"] == "worker" and entries[4]["run"] == run_name,
               f"missing lever target details: {entries}")
+
+
+def test_lever_helper_intensity() -> None:
+    """0199: intensity.set writes the same override `ana intensity` writes, into the helper's own state
+    file, and refuses a bad payload before the CLI runs."""
+    import http.client
+    import threading
+    from unittest.mock import patch
+
+    import helper
+
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        _, registry, config = make_world(tmp, {"worker": {}})
+        cfg = tmp / "config.json"
+        cfg.write_text(json.dumps(config))
+        state = tmp / "state.json"
+        log = tmp / "dispatch.jsonl"
+
+        def direct(*args):
+            return subprocess.run([sys.executable, str(helper.CLI), "intensity", *args, "--config", str(cfg), "--state", str(state)],
+                                  capture_output=True, text=True, timeout=10)
+
+        with helper.LeverServer(0, registry, {"dispatchLog": str(log)}, secret_file=tmp / "helper-secret",
+                                config_path=cfg, state_path=state) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+
+            def post(body):
+                conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+                try:
+                    conn.request("POST", "/levers/intensity.set", json.dumps(body),
+                                 {"Content-Type": "application/json", "Authorization": f"Bearer {server.secret}"})
+                    response = conn.getresponse()
+                    return response.status, json.loads(response.read())
+                finally:
+                    conn.close()
+
+            outside_run = patch.dict(os.environ)
+            outside_run.start()
+            os.environ.pop("ANA_RUN_DIR", None)
+            try:
+                for level, until, cli_args in (
+                    ("high", "change", ("high", "--until-change")),
+                    ("low", "2h", ("low", "--for", "2h")),
+                    ("medium", "", ("medium",)),
+                    ("auto", "", ("auto",)),
+                ):
+                    expected = direct(*cli_args)
+                    want = json.loads(state.read_text())["override"]
+                    state.write_text(json.dumps({"override": {"intensity": "off", "until": None}}))
+                    status, actual = post({"level": level, "for": until})
+                    got = json.loads(state.read_text())["override"]
+                    # A duration ends relative to the call's clock: allow the minute to tick over between them.
+                    same = got == want or (until == "2h" and got["intensity"] == want["intensity"]
+                                           and abs(datetime.fromisoformat(got["until"]) - datetime.fromisoformat(want["until"])) <= timedelta(minutes=1))
+                    check(status == 200 and expected.returncode == 0 and actual["exitCode"] == 0 and same,
+                          f"intensity.set {level} {until!r}: {status} {actual} wrote {got}, the CLI wrote {want}")
+
+                state.write_text(json.dumps({"override": {"intensity": "off", "until": None}}))
+                saved = state.read_bytes()
+                for body in (
+                    {"level": "max", "for": ""},
+                    {"level": "high", "for": "forever"},
+                    {"level": "high", "for": "0h"},
+                    {"level": "high", "for": "2h --help"},
+                    {"level": "auto", "for": "2h"},
+                    {"level": "auto", "for": "change"},
+                    {"level": "high", "for": "", "project": "proj"},
+                    {"level": "high"},
+                    {"level": ["high"], "for": ""},
+                ):
+                    status, actual = post(body)
+                    check(status == 400 and actual["exitCode"] is None and state.read_bytes() == saved,
+                          f"intensity.set accepted {body}: {status} {actual}")
+            finally:
+                outside_run.stop()
+                server.shutdown()
+                thread.join()
+
+        entries = [json.loads(line) for line in log.read_text().splitlines()]
+        check(len(entries) == 13 and all(e["event"] == "lever" and e["action"] == "intensity.set" and e["project"] is None for e in entries),
+              f"expected one intensity lever event per POST: {entries}")
+        check([(e["level"], e["for"], e["exitCode"]) for e in entries[:4]]
+              == [("high", "change", 0), ("low", "2h", 0), ("medium", "", 0), ("auto", "", 0)]
+              and all(e["exitCode"] is None for e in entries[4:]), f"intensity lever events: {entries}")
 
 
 def test_lever_helper_secret() -> None:
@@ -6755,6 +6876,7 @@ def main() -> None:
     test_tick_launch_under_lock()
     test_service_python()
     test_lever_helper()
+    test_lever_helper_intensity()
     test_lever_helper_secret()
     test_run_env_dotenv()
     test_digest_needs_a_look_idempotency_and_retry()
