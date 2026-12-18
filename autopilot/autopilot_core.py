@@ -1777,7 +1777,7 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
                 finished[-1]["cause"] = checkout_write_reason(meta["mainCheckoutWrites"])
             elif meta.get("dirtiedMainCheckout"):
                 finished[-1]["cause"] = checkout_dirt_reason(meta["dirtiedMainCheckout"])
-    finished.sort(key=lambda row: (row.get("started") or "", row.get("name") or ""), reverse=True)
+    finished.sort(key=lambda row: (row.get("ended") or row.get("started") or "", row.get("name") or ""), reverse=True)
     needs = []
     for row in finished:
         if row["outcome"] not in ("failed", "lost") or not row.get("started"):
