@@ -1767,6 +1767,107 @@ def test_dispatch_and_reap() -> None:
         check("inboxPost" not in meta, "posted to the inbox without an inbox command configured")
 
 
+def test_reap_ended_from_exit_mtime() -> None:
+    """reap() uses exit_code's mtime for ended and holds, falling back to now when missing or skewed (ana 0204)."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, _registry, config = make_world(tmp, {"worker": {"model": "claude-opus-5-5"}})
+        runs = root / ".ana" / "runs"
+
+        def make_run(name: str, meta_extra: dict | None = None) -> Path:
+            run_dir = runs / name
+            run_dir.mkdir(parents=True)
+            meta = {"project": "proj", "agent": "worker", "engine": "claude", "model": "claude-opus-5-5",
+                    "started": (datetime.now() - timedelta(minutes=95)).isoformat(timespec="seconds"), "pid": 999999}
+            if meta_extra:
+                meta.update(meta_extra)
+            (run_dir / "meta.json").write_text(json.dumps(meta))
+            return run_dir
+
+        past = (datetime.now() - timedelta(minutes=80)).replace(microsecond=0)
+        past_iso = past.isoformat(timespec="seconds")
+
+        # (a1) exit_code mtime 80 min ago: ended and auth hold count from exit_code mtime.
+        auth_dir = make_run("20261218-140001-worker")
+        (auth_dir / "output.json").write_text(json.dumps({
+            "type": "result", "is_error": True, "api_error_status": 401,
+            "api_error_type": "authentication_error", "result": "API Error: 401",
+        }))
+        auth_exit = auth_dir / "exit_code"
+        auth_exit.write_text("1\n")
+        os.utime(auth_exit, (past.timestamp(), past.timestamp()))
+        state = {**core.empty_state(), "running": [
+            {"project": "proj", "agent": "worker", "runDir": str(auth_dir), "pid": 999999},
+        ]}
+        core.reap(state, config)
+        auth_meta = json.loads((auth_dir / "meta.json").read_text())
+        check(auth_meta["ended"] == past_iso, f"auth ended did not match exit_code mtime: {auth_meta}")
+        auth_mark = state["exhausted"]["proj/worker"]["claude/claude-opus-5-5"]
+        check(auth_mark["at"] == past_iso
+              and auth_mark["until"] == (past + timedelta(minutes=core.AUTH_HOLD_MINUTES)).isoformat(timespec="seconds"),
+              f"auth hold did not count from exit_code mtime: {auth_mark} vs {past_iso}")
+
+        # (a2) exit_code mtime 80 min ago: rate-limit window hold also counts from exit_code mtime.
+        win_dir = make_run("20261218-140002-worker")
+        (win_dir / "stderr.log").write_text("rate limit reached\n")
+        win_exit = win_dir / "exit_code"
+        win_exit.write_text("1\n")
+        os.utime(win_exit, (past.timestamp(), past.timestamp()))
+        state = {**core.empty_state(), "running": [
+            {"project": "proj", "agent": "worker", "runDir": str(win_dir), "pid": 999999},
+        ]}
+        core.reap(state, config)
+        win_meta = json.loads((win_dir / "meta.json").read_text())
+        check(win_meta["ended"] == past_iso, f"window ended did not match exit_code mtime: {win_meta}")
+        win_mark = state["exhausted"]["proj/worker"]["claude/claude-opus-5-5"]
+        check(win_mark["at"] == past_iso
+              and win_mark["until"] == (past + timedelta(hours=5)).isoformat(timespec="seconds"),
+              f"window hold did not count from exit_code mtime: {win_mark} vs {past_iso}")
+
+        # (b) No exit_code and a dead pid: ended stays the reap time.
+        lost_dir = make_run("20261218-140003-worker")
+        state = {**core.empty_state(), "running": [
+            {"project": "proj", "agent": "worker", "runDir": str(lost_dir), "pid": 999999},
+        ]}
+        before = datetime.now().replace(microsecond=0)
+        core.reap(state, config)
+        after = datetime.now().replace(microsecond=0)
+        lost_meta = json.loads((lost_dir / "meta.json").read_text())
+        lost_ended = datetime.fromisoformat(lost_meta["ended"])
+        check(lost_meta["exitCode"] is None and before <= lost_ended <= after,
+              f"lost run did not use reap time: {lost_meta} not in [{before}, {after}]")
+
+        # (c) meta.json already has ended: existing ended is kept.
+        preset = "2026-12-18T11:22:33"
+        kept_dir = make_run("20261218-140004-worker", {"ended": preset})
+        kept_exit = kept_dir / "exit_code"
+        kept_exit.write_text("0\n")
+        os.utime(kept_exit, (past.timestamp(), past.timestamp()))
+        state = {**core.empty_state(), "running": [
+            {"project": "proj", "agent": "worker", "runDir": str(kept_dir), "pid": 999999},
+        ]}
+        core.reap(state, config)
+        kept_meta = json.loads((kept_dir / "meta.json").read_text())
+        check(kept_meta["ended"] == preset, f"preset ended was overwritten: {kept_meta}")
+
+        # Edge case: exit_code mtime in the future (clock skew) falls back to reap time.
+        skew_dir = make_run("20261218-140005-worker")
+        skew_exit = skew_dir / "exit_code"
+        skew_exit.write_text("0\n")
+        future = (datetime.now() + timedelta(minutes=30)).replace(microsecond=0)
+        os.utime(skew_exit, (future.timestamp(), future.timestamp()))
+        state = {**core.empty_state(), "running": [
+            {"project": "proj", "agent": "worker", "runDir": str(skew_dir), "pid": 999999},
+        ]}
+        before = datetime.now().replace(microsecond=0)
+        core.reap(state, config)
+        after = datetime.now().replace(microsecond=0)
+        skew_meta = json.loads((skew_dir / "meta.json").read_text())
+        skew_ended = datetime.fromisoformat(skew_meta["ended"])
+        check(before <= skew_ended <= after,
+              f"future exit_code mtime did not fall back to now: {skew_meta} not in [{before}, {after}]")
+
+
 def check_worker_main_checkout_dirt(layout: str) -> None:
     with tempfile.TemporaryDirectory() as t, patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(Path(t) / "claude")}):
         tmp = Path(t)
@@ -7030,6 +7131,7 @@ def main() -> None:
     test_deepseek_engine()
     test_archive_agents_window()
     test_dispatch_and_reap()
+    test_reap_ended_from_exit_mtime()
     test_worker_main_checkout_dirt()
     test_main_checkout_dirt_without_a_write_is_a_note()
     test_codex_engine()

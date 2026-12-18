@@ -2881,6 +2881,17 @@ def adopt_orphans(state: dict, registry: Path, config: dict | None = None) -> li
 persist_state = None
 
 
+def _ended_at(exit_file: Path, now: datetime) -> datetime:
+    """Exit time from `exit_code`'s mtime when present and not ahead of `now`, else `now`."""
+    if not exit_file.is_file():
+        return now
+    try:
+        mtime = datetime.fromtimestamp(exit_file.stat().st_mtime)
+    except OSError:
+        return now
+    return mtime if mtime <= now else now
+
+
 def reap(state: dict, config: dict | None = None) -> list[dict]:
     """Drop finished runs from state and stamp their meta.json. Returns the finished ones.
 
@@ -2895,7 +2906,8 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
             meta_path = run_dir / "meta.json"
             meta = load_json(meta_path, {})
             code = exit_file.read_text().strip() if exit_file.is_file() else None
-            meta.setdefault("ended", datetime.now().isoformat(timespec="seconds"))
+            ended_at = _ended_at(exit_file, datetime.now())
+            meta.setdefault("ended", ended_at.isoformat(timespec="seconds"))
             meta["exitCode"] = code
             thread_id = codex_thread_id(run_dir)
             if thread_id:
