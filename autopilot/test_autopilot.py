@@ -3769,6 +3769,71 @@ def test_run_list() -> None:
               f"polled intensity: {emitted[1]['intensity']}")
 
 
+def test_run_list_engine_and_model() -> None:
+    """E-2: running, needsLook, and latest rows carry engine and model from meta.json / running state."""
+    expected_keys = {
+        "project", "agent", "name", "runDir", "started", "ended",
+        "trigger", "outcome", "items", "taken", "engine", "model",
+    }
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {"engine": "claude", "model": "claude-opus-5-5"}})
+        # Finished manual run with engine and model in meta.json.
+        write_run(root, "20261126-150000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T15:00:00",
+            "ended": "2026-11-26T15:05:00", "trigger": "manual",
+            "engine": "claude", "model": "claude-opus-5-5",
+        }, exit_code="0", report="done\n")
+        # Failed run in needsLook with engine and no model.
+        write_run(root, "20261126-140000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T14:00:00",
+            "ended": "2026-11-26T14:01:00", "trigger": "1 ready item",
+            "engine": "cursor", "model": None,
+        }, exit_code="1")
+        # Legacy run without engine or model keys.
+        write_run(root, "20261126-130000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T13:00:00",
+            "ended": "2026-11-26T13:01:00", "trigger": "1 ready item",
+        }, exit_code="0", report="done\n")
+        # Running run whose state entry lacks engine/model (looks them up in meta.json)
+        # plus a dispatched-like running entry carrying engine/model directly.
+        running_meta = write_run(root, "20261126-160000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T16:00:00",
+            "trigger": "manual", "engine": "claude", "model": "claude-opus-5-5",
+        })
+        agent = core.find_agent(registry, "proj", "worker")
+        dry = core.dispatch(config, core.empty_state(), agent, datetime(2026, 11, 26, 16, 5, 0),
+                            "1 ready item", dry_run=True)
+        check(dry["engine"] == "claude" and dry["model"] == "claude-opus-5-5",
+              f"dispatch dry_run record omitted engine/model: {dry}")
+        state = {"running": [
+            {
+                "project": "proj", "agent": "worker", "runDir": str(running_meta),
+                "started": "2026-11-26T16:00:00", "trigger": "manual",
+            },
+            dry,
+        ]}
+        got = core.list_runs(registry, state, limit=8, now=datetime(2026, 11, 26, 18, 0, 0))
+        check(len(got["running"]) == 2, f"running count wrong: {got['running']}")
+        for row in got["running"]:
+            check(set(row.keys()) == expected_keys, f"running row keys changed: {row}")
+            check(row["engine"] == "claude" and row["model"] == "claude-opus-5-5",
+                  f"running row engine/model wrong: {row}")
+        by_name = {r["name"]: r for r in got["latest"]}
+        check(set(by_name["20261126-150000-worker"].keys()) == expected_keys,
+              f"finished row keys changed: {by_name['20261126-150000-worker']}")
+        check(by_name["20261126-150000-worker"]["engine"] == "claude"
+              and by_name["20261126-150000-worker"]["model"] == "claude-opus-5-5",
+              f"finished manual row engine/model wrong: {by_name['20261126-150000-worker']}")
+        check(by_name["20261126-130000-worker"]["engine"] is None
+              and by_name["20261126-130000-worker"]["model"] is None,
+              f"legacy row engine/model not None: {by_name['20261126-130000-worker']}")
+        check(len(got["needsLook"]) == 1
+              and got["needsLook"][0]["engine"] == "cursor"
+              and got["needsLook"][0]["model"] is None,
+              f"needsLook row engine/model wrong: {got['needsLook']}")
+
+
 def test_dispatch_log_names_items() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -4271,7 +4336,8 @@ def test_ana_runs_command() -> None:
         root, registry, _ = make_world(tmp, {"worker": {}})
         write_run(root, "20261126-150000-worker", {
             "project": "proj", "agent": "worker", "started": "2026-11-26T15:00:00",
-            "ended": "2026-11-26T15:05:00", "trigger": "2 ready items",
+            "ended": "2026-11-26T15:05:00", "trigger": "manual",
+            "engine": "claude", "model": "claude-opus-5-5",
         }, exit_code="0", report="done\n")
         state_path = tmp / "state.json"
         state_path.write_text(json.dumps({"running": []}))
@@ -4282,6 +4348,8 @@ def test_ana_runs_command() -> None:
         check(out.returncode == 0, f"ana runs failed: {out.stdout}{out.stderr}")
         data = json.loads(out.stdout)
         check(data["latest"][0]["outcome"] == "finished" and data["latest"][0]["name"] == "20261126-150000-worker", f"ana runs json wrong: {data}")
+        check(data["latest"][0]["engine"] == "claude" and data["latest"][0]["model"] == "claude-opus-5-5",
+              f"ana runs json omitted engine/model: {data['latest'][0]}")
         check(data["needsLook"] == [] and data["running"] == [], f"a finished run was filed under needs a look or running: {data}")
         created = subprocess.run(
             [sys.executable, str(cli), "issue", "new", "thing", "A title", "--dir", str(root / ".ana" / "issues")],
@@ -6927,6 +6995,7 @@ def main() -> None:
     test_install_rename()
     test_cli()
     test_run_list()
+    test_run_list_engine_and_model()
     test_dispatch_log_names_items()
     test_take_records_the_issue()
     test_projects_counts_open_issues()
