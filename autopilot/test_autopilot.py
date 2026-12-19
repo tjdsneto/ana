@@ -6513,37 +6513,55 @@ def test_watchdog_quiet() -> None:
             proc.wait()
 
 
+def _agy_guard_home(tmp: Path) -> Path:
+    """A HOME whose Antigravity plugin points at this checkout's adapter, so launch_command can build agy argv."""
+    home = tmp / "home"
+    hooks = home / ".gemini" / "config" / "plugins" / "agent-guard" / "hooks.json"
+    hooks.parent.mkdir(parents=True)
+    hooks.write_text(json.dumps({"agent-guard": {"PreToolUse": [{"matcher": "run_command", "hooks": [
+        {"type": "command", "command": str(core.PLUGINS_DIR / "agy" / "agent-guard-agy"), "timeout": 10}]}]}}))
+    return home
+
+
 def test_cursor_and_agy_streams() -> None:
     with tempfile.TemporaryDirectory() as t:
         run_dir = Path(t)
         output = run_dir / "output.json"
-        for engine, sid, tokens, duration in (
-            ("cursor", "b04c1ccb-eb34-495a-a7f3-637d6852bf34", (19656, 125, 20480), 7395),
-            ("agy", "5a1a5054-91d3-49ae-8711-dfa28a370f85", (26797, 101, 22262), 8676),
-        ):
-            agent = core.Agent("proj", run_dir, "worker", run_dir / "agent.md", {"engine": engine}, "work")
-            config = {"engines": {engine: ["/usr/bin/true"]}}
-            for resume in (False, True):
-                cmd = core.launch_command(config, agent, sid, run_dir, resume=resume, context="")
-                check(cmd[cmd.index("--output-format") + 1] == "stream-json", f"{engine}: {cmd}")
-                check("--output-format" in cmd and "json" not in cmd, f"{engine}: old format in {cmd}")
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(_agy_guard_home(run_dir))
+        try:
+            for engine, sid, tokens, duration in (
+                ("cursor", "b04c1ccb-eb34-495a-a7f3-637d6852bf34", (19656, 125, 20480), 7395),
+                ("agy", "5a1a5054-91d3-49ae-8711-dfa28a370f85", (26797, 101, 22262), 8676),
+            ):
+                agent = core.Agent("proj", run_dir, "worker", run_dir / "agent.md", {"engine": engine}, "work")
+                config = {"engines": {engine: ["/usr/bin/true"]}}
+                for resume in (False, True):
+                    cmd = core.launch_command(config, agent, sid, run_dir, resume=resume, context="")
+                    check(cmd[cmd.index("--output-format") + 1] == "stream-json", f"{engine}: {cmd}")
+                    check("--output-format" in cmd and "json" not in cmd, f"{engine}: old format in {cmd}")
 
-            fixture = (HERE / "fixtures" / f"{engine}-stream.jsonl").read_text()
-            output.write_text("stdout warning\n" + fixture + '{"cut off":')
-            usage = core.run_usage(run_dir) or {}
-            check(tuple(usage.get(k) for k in ("inputTokens", "outputTokens", "cacheReadTokens")) == tokens,
-                  f"{engine}: unexpected stream tokens {usage}")
-            check(usage.get("durationMs") == duration, f"{engine}: unexpected stream duration {usage}")
-            session = core.cursor_session_id(run_dir) if engine == "cursor" else core.engine_session_id(run_dir, engine)
-            check(session == sid, f"{engine}: unexpected session {session}")
-            final = ("AMBER-1. Running `ls` next.AMBER-1\n\nPermission denied: Command blocked by permissions configuration"
-                     if engine == "cursor" else "STREAM_PROBE_OK")
-            check(core.engine_result(run_dir) == final, f"{engine}: final result missing")
-            check(core.run_cause(run_dir) == " ".join(final.split()), f"{engine}: final result missing from cause")
+                fixture = (HERE / "fixtures" / f"{engine}-stream.jsonl").read_text()
+                output.write_text("stdout warning\n" + fixture + '{"cut off":')
+                usage = core.run_usage(run_dir) or {}
+                check(tuple(usage.get(k) for k in ("inputTokens", "outputTokens", "cacheReadTokens")) == tokens,
+                      f"{engine}: unexpected stream tokens {usage}")
+                check(usage.get("durationMs") == duration, f"{engine}: unexpected stream duration {usage}")
+                session = core.cursor_session_id(run_dir) if engine == "cursor" else core.engine_session_id(run_dir, engine)
+                check(session == sid, f"{engine}: unexpected session {session}")
+                final = ("AMBER-1. Running `ls` next.AMBER-1\n\nPermission denied: Command blocked by permissions configuration"
+                         if engine == "cursor" else "STREAM_PROBE_OK")
+                check(core.engine_result(run_dir) == final, f"{engine}: final result missing")
+                check(core.run_cause(run_dir) == " ".join(final.split()), f"{engine}: final result missing from cause")
 
-            output.write_text("\n".join(fixture.splitlines()[:-1]) + '\n{"cut off":')
-            check(core.run_usage(run_dir) is None and not core.engine_result(run_dir),
-                  f"{engine}: a partial stream had a final result or usage")
+                output.write_text("\n".join(fixture.splitlines()[:-1]) + '\n{"cut off":')
+                check(core.run_usage(run_dir) is None and not core.engine_result(run_dir),
+                      f"{engine}: a partial stream had a final result or usage")
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
 
         for error in (
             {"type": "result", "subtype": "error", "error": "rate_limit"},
@@ -6567,36 +6585,45 @@ def test_cursor_and_agy_ask_from_legacy_result() -> None:
     with tempfile.TemporaryDirectory() as t, patch.object(core, "archive_cursor_session", return_value="skipped"):
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"cursor": {"engine": "cursor"}, "agy": {"engine": "agy"}})
-        for engine, resume_flag in (("cursor", "--resume"), ("agy", "--conversation")):
-            agent = core.find_agent(registry, "proj", engine)
-            previous_dir = root / ".ana" / "runs" / f"20261213-100000-{engine}"
-            previous_dir.mkdir(parents=True)
-            (previous_dir / "meta.json").write_text(json.dumps({
-                "agent": engine, "engine": engine, "sessionId": "launch-id", "engineSessionId": "old-session",
-            }))
-            (previous_dir / "output.json").write_text(json.dumps({"total_cost_usd": 1.25, "usage": {}}))
-            (previous_dir / "exit_code").write_text("0\n")
-            result = {"result": "asked", "session_id": "old-session",
-                      "total_cost_usd": 1.5, "usage": {"inputTokens": 5}}
-            finish = ({"type": "result", **result} if engine == "cursor"
-                      else {"event": "result", "result": {**result, "conversation_id": "old-session"}})
-            executable = tmp / f"fake-{engine}"
-            executable.write_text(
-                f"#!{sys.executable}\nimport json, sys\n"
-                f"assert sys.argv[sys.argv.index({resume_flag!r}) + 1] == 'old-session'\n"
-                "assert sys.argv[sys.argv.index('--output-format') + 1] == 'stream-json'\n"
-                f"prompt = {'sys.stdin.read()' if engine == 'cursor' else 'sys.argv[-1]'}\n"
-                "assert 'Follow up on the item' in prompt\n"
-                "print(json.dumps({'type': 'system'}))\n"
-                f"print(json.dumps({finish!r}))\n"
-            )
-            executable.chmod(0o755)
-            config["engines"][engine] = [str(executable)]
-            code, answer, run_dir = core.ask(config, agent, "Follow up on the item", WATCH_NOW)
-            check((code, answer) == (0, "asked"), f"{engine}: ask returned {code}, {answer}")
-            usage = json.loads((run_dir / "meta.json").read_text())["usage"]
-            check(usage["costUsd"] == 0.25 and usage["sessionCostUsd"] == 1.5,
-                  f"{engine}: mixed-format resume cost wrong: {usage}")
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(_agy_guard_home(tmp))
+        try:
+            for engine, resume_flag in (("cursor", "--resume"), ("agy", "--conversation")):
+                agent = core.find_agent(registry, "proj", engine)
+                previous_dir = root / ".ana" / "runs" / f"20261213-100000-{engine}"
+                previous_dir.mkdir(parents=True)
+                (previous_dir / "meta.json").write_text(json.dumps({
+                    "agent": engine, "engine": engine, "sessionId": "launch-id", "engineSessionId": "old-session",
+                }))
+                (previous_dir / "output.json").write_text(json.dumps({"total_cost_usd": 1.25, "usage": {}}))
+                (previous_dir / "exit_code").write_text("0\n")
+                result = {"result": "asked", "session_id": "old-session",
+                          "total_cost_usd": 1.5, "usage": {"inputTokens": 5}}
+                finish = ({"type": "result", **result} if engine == "cursor"
+                          else {"event": "result", "result": {**result, "conversation_id": "old-session"}})
+                executable = tmp / f"fake-{engine}"
+                executable.write_text(
+                    f"#!{sys.executable}\nimport json, sys\n"
+                    f"assert sys.argv[sys.argv.index({resume_flag!r}) + 1] == 'old-session'\n"
+                    "assert sys.argv[sys.argv.index('--output-format') + 1] == 'stream-json'\n"
+                    f"prompt = {'sys.stdin.read()' if engine == 'cursor' else 'sys.argv[-1]'}\n"
+                    "assert 'Follow up on the item' in prompt\n"
+                    "print(json.dumps({'type': 'system'}))\n"
+                    f"print(json.dumps({finish!r}))\n"
+                )
+                executable.chmod(0o755)
+                config["engines"][engine] = [str(executable)]
+                code, answer, run_dir = core.ask(config, agent, "Follow up on the item", WATCH_NOW)
+                check((code, answer) == (0, "asked"), f"{engine}: ask returned {code}, {answer}")
+                usage = json.loads((run_dir / "meta.json").read_text())["usage"]
+                check(usage["costUsd"] == 0.25 and usage["sessionCostUsd"] == 1.5,
+                      f"{engine}: mixed-format resume cost wrong: {usage}")
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+
 
 
 def test_watchdog_cursor_and_agy() -> None:
