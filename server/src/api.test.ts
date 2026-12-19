@@ -124,7 +124,7 @@ describe.skipIf(!url)("api", () => {
 			let raw = ""
 			for await (const chunk of req) raw += String(chunk)
 			const body = JSON.parse(raw)
-			calls.push([req.url, body, req.headers.origin])
+			calls.push([req.url, body, req.headers.origin, req.headers.authorization])
 			const success = body.id === "0001"
 			if (success) writeFileSync(config.dispatchLog, JSON.stringify({
 				ts: at.toISOString(), event: "lever", project: "proj", action: "issue.ready", id: body.id, exitCode: 0,
@@ -134,21 +134,38 @@ describe.skipIf(!url)("api", () => {
 				? { error: "unregistered project", exitCode: null }
 				: { stdout: success ? "ready" : "", stderr: success ? "" : "already closed", exitCode: success ? 0 : 1 }))
 		})
-		const cfg = { ...config, helperUrl: await listen(helper) }
+		writeFileSync(config.helperSecretFile, "lever-token\n", { mode: 0o600 })
+		const cfg = { ...config, helperUrl: await listen(helper), webOrigin: "https://ana.example.test:8446" }
 		const api = createServer((req, res) => void handle(cfg, db, req, res))
 		const base = await listen(api)
-		const post = (action: string, body: unknown, origin = base) => fetch(`${base}/api/levers/${action}`, {
-			method: "POST", headers: { "content-type": "application/json", origin }, body: JSON.stringify(body),
+		const post = (action: string, body: unknown, origin: string | null = base) => fetch(`${base}/api/levers/${action}`, {
+			method: "POST", headers: { "content-type": "application/json", ...(origin === null ? {} : { origin }) }, body: JSON.stringify(body),
+		})
+		const look = (origin: string | null) => fetch(`${base}/api/runs/look`, {
+			method: "POST", headers: { "content-type": "application/json", ...(origin === null ? {} : { origin }) },
+			body: JSON.stringify({ runDirs: [join(home, "proj", ".ana", "runs", "20261127-090000-worker")] }),
 		})
 		try {
 			expect((await post("toString", {})).status).toBe(404)
 			expect((await post("issue.ready", { project: "proj", id: "0001", extra: "x" })).status).toBe(400)
-			expect((await post("issue.ready", { project: "proj", id: "0001" }, "http://example.test")).status).toBe(403)
+			for (const origin of [null, "http://example.test", "null", "http://localhost.example.test"]) {
+				const refused = await post("issue.ready", { project: "proj", id: "0001" }, origin)
+				expect(refused.status).toBe(403)
+				expect(await refused.json()).toEqual({ error: "Origin is not allowed" })
+			}
+			expect((await look(null)).status).toBe(403)
+			expect((await look("http://example.test")).status).toBe(403)
 			expect(calls).toHaveLength(0)
 			const success = await post("issue.ready", { project: "proj", id: "0001" })
 			expect(success.status).toBe(200)
 			expect(await success.json()).toEqual({ stdout: "ready", stderr: "", exitCode: 0 })
-			expect(calls[0]).toEqual(["/levers/issue.ready", { project: "proj", id: "0001" }, undefined])
+			expect(calls[0]).toEqual(["/levers/issue.ready", { project: "proj", id: "0001" }, undefined, "Bearer lever-token"])
+			for (const origin of [cfg.webOrigin, "http://localhost:8796"]) {
+				calls.length = 0
+				expect((await post("issue.ready", { project: "proj", id: "0001" }, origin)).status).toBe(200)
+				expect(calls).toEqual([["/levers/issue.ready", { project: "proj", id: "0001" }, undefined, "Bearer lever-token"]])
+			}
+			calls.length = 0
 			expect(await log(db, new URL(`${base}/api/log?event=lever`))).toMatchObject([
 				{ event: "lever", data: { action: "issue.ready", id: "0001", exitCode: 0 } },
 			])
@@ -158,8 +175,63 @@ describe.skipIf(!url)("api", () => {
 			const refused = await post("issue.ready", { project: "unknown", id: "0003" })
 			expect(refused.status).toBe(400)
 			expect(await refused.json()).toEqual({ error: "unregistered project", exitCode: null })
-			expect(calls).toHaveLength(3)
+			expect(calls).toHaveLength(2)
+
+			calls.length = 0
+			rmSync(config.helperSecretFile)
+			const missing = await post("issue.ready", { project: "proj", id: "0001" }, cfg.webOrigin)
+			expect(missing.status).toBe(503)
+			expect(await missing.json()).toMatchObject({ exitCode: null, error: expect.stringContaining("secret is missing") })
+			expect(calls).toHaveLength(0)
 		} finally {
+			rmSync(config.helperSecretFile, { force: true })
+			await Promise.all([new Promise<void>((resolve) => api.close(() => resolve())),
+				new Promise<void>((resolve) => helper.close(() => resolve()))])
+		}
+	})
+
+	it("proxies the intensity lever with no project and refuses a bad level or duration", async () => {
+		const calls: unknown[] = []
+		const helper = createServer(async (req, res) => {
+			let raw = ""
+			for await (const chunk of req) raw += String(chunk)
+			calls.push([req.url, JSON.parse(raw)])
+			res.writeHead(200, { "content-type": "application/json" }).end('{"stdout":"intensity: high","stderr":"","exitCode":0}')
+		})
+		writeFileSync(config.helperSecretFile, "lever-token\n", { mode: 0o600 })
+		const cfg = { ...config, helperUrl: await listen(helper) }
+		const api = createServer((req, res) => void handle(cfg, db, req, res))
+		const base = await listen(api)
+		const post = (body: unknown) => fetch(`${base}/api/levers/intensity.set`, {
+			method: "POST", headers: { "content-type": "application/json", origin: base }, body: JSON.stringify(body),
+		})
+		try {
+			for (const body of [
+				{ level: "max", for: "" },
+				{ level: "high", for: "forever" },
+				{ level: "high", for: "0h" },
+				{ level: "auto", for: "2h" },
+				{ level: "auto", for: "change" },
+				{ level: "high", for: "", project: "proj" },
+				{ level: "high" },
+				{ level: "high", for: 2 },
+			]) {
+				expect((await post(body)).status, JSON.stringify(body)).toBe(400)
+			}
+			expect(calls).toHaveLength(0)
+			for (const body of [{ level: "high", for: "change" }, { level: "low", for: "2h" }, { level: "off", for: "" }, { level: "auto", for: "" }]) {
+				const ok = await post(body)
+				expect(ok.status).toBe(200)
+				expect(await ok.json()).toMatchObject({ exitCode: 0 })
+			}
+			expect(calls).toEqual([
+				["/levers/intensity.set", { level: "high", for: "change" }],
+				["/levers/intensity.set", { level: "low", for: "2h" }],
+				["/levers/intensity.set", { level: "off", for: "" }],
+				["/levers/intensity.set", { level: "auto", for: "" }],
+			])
+		} finally {
+			rmSync(config.helperSecretFile, { force: true })
 			await Promise.all([new Promise<void>((resolve) => api.close(() => resolve())),
 				new Promise<void>((resolve) => helper.close(() => resolve()))])
 		}
@@ -175,10 +247,11 @@ describe.skipIf(!url)("api", () => {
 		writeFileSync(join(runDir, "meta.json"), JSON.stringify({ agent: "worker", started: hoursAgo(3).toISOString() }))
 		writeFileSync(join(runDir, "exit_code"), "1")
 		const calls: unknown[] = []
+		writeFileSync(config.helperSecretFile, "look-token\n", { mode: 0o600 })
 		const helper = createServer(async (req, res) => {
 			let raw = ""
 			for await (const chunk of req) raw += String(chunk)
-			calls.push([req.url, JSON.parse(raw)])
+			calls.push([req.url, JSON.parse(raw), req.headers.authorization])
 			writeFileSync(join(runDir, "looked"), stamp + "\n")
 			res.writeHead(200, { "content-type": "application/json" }).end('{"exitCode":0}')
 		})
@@ -191,16 +264,26 @@ describe.skipIf(!url)("api", () => {
 			const notifications: (string | undefined)[] = []
 			listener.on("notification", (message) => notifications.push(message.payload))
 			await ingestOnce(db, config.dispatchLog, config.registry, true)
-			const response = await fetch(`${base}/api/runs/look`, {
-				method: "POST", headers: { "content-type": "application/json" },
+			const lookAt = (origin?: string) => fetch(`${base}/api/runs/look`, {
+				method: "POST", headers: { "content-type": "application/json", ...(origin ? { origin } : {}) },
 				body: JSON.stringify({ runDirs: [runDir, join(home, "missing")] }),
 			})
+			expect((await lookAt()).status).toBe(403)
+			expect(calls).toEqual([])
+			const response = await lookAt("http://127.0.0.1:8796")
 			expect(response.status).toBe(200)
 			expect(await response.json()).toMatchObject({ looked: [{ lookedAt: stamp }], missing: [join(home, "missing")] })
-			expect(calls).toEqual([["/levers/runs.look", { project: "proj", run: name }]])
+			expect(calls).toEqual([["/levers/runs.look", { project: "proj", run: name }, "Bearer look-token"]])
 			expect((await db.query("SELECT looked_at FROM runs WHERE project = 'proj' AND name = $1", [name])).rows)
 				.toEqual([{ looked_at: at }])
 			await expect.poll(() => notifications).toContain("looked")
+
+			calls.length = 0
+			rmSync(config.helperSecretFile)
+			const missing = await lookAt("http://127.0.0.1:8796")
+			expect(missing.status).toBe(503)
+			expect(await missing.json()).toMatchObject({ exitCode: null, error: expect.stringContaining("secret is missing") })
+			expect(calls).toEqual([])
 		} finally {
 			await listener.query("UNLISTEN *")
 			listener.removeAllListeners("notification")
@@ -208,6 +291,7 @@ describe.skipIf(!url)("api", () => {
 			await Promise.all([new Promise<void>((resolve) => api.close(() => resolve())),
 				new Promise<void>((resolve) => helper.close(() => resolve()))])
 			rmSync(root, { recursive: true })
+			rmSync(config.helperSecretFile, { force: true })
 			rmSync(config.dispatchLog, { force: true })
 			writeFileSync(config.registry, JSON.stringify({ projects: [] }))
 		}
@@ -230,22 +314,24 @@ describe.skipIf(!url)("api", () => {
 		expect(names).toEqual(["old-failed", "old-lost"])
 	})
 
-	it("shows a checkout alert beside a later failure for the same issue", async () => {
+	it("shows a checkout alert beside a later failure for the same issue, and hides a finished run with only a checkout note", async () => {
 		const root = join(home, "checkout-alert-project")
 		const alert = "20261209-150000-worker"
 		const retry = "20261209-160000-worker"
-		const cause = "Main checkout changed during worker run: server/src/api.ts"
-		for (const [name, started, paths] of [
-			[alert, hoursAgo(2), ["server/src/api.ts"]],
-			[retry, hoursAgo(1), undefined],
+		const note = "20261209-140000-worker"
+		const cause = "Worker run wrote to the main checkout: server/src/api.ts"
+		for (const [name, started, dirtied, writes] of [
+			[note, hoursAgo(3), ["server/src/api.ts"], undefined],
+			[alert, hoursAgo(2), ["server/src/api.ts"], ["server/src/api.ts"]],
+			[retry, hoursAgo(1), undefined, undefined],
 		] as const) {
 			const folder = join(root, ".ana", "runs", name)
 			mkdirSync(folder, { recursive: true })
 			writeFileSync(join(folder, "meta.json"), JSON.stringify({
-				agent: "worker", started, items: ["0042"], dirtiedMainCheckout: paths,
+				agent: "worker", started, items: ["0042"], dirtiedMainCheckout: dirtied, mainCheckoutWrites: writes,
 			}))
-			writeFileSync(join(folder, "exit_code"), paths ? "0\n" : "1\n")
-			if (paths) writeFileSync(join(folder, "report.md"), "Worker report.")
+			writeFileSync(join(folder, "exit_code"), dirtied ? "0\n" : "1\n")
+			if (dirtied) writeFileSync(join(folder, "report.md"), "Worker report.")
 		}
 		writeFileSync(config.registry, JSON.stringify({ projects: [{ name: "proj", path: root }] }))
 		try {
@@ -255,6 +341,11 @@ describe.skipIf(!url)("api", () => {
 				{ name: retry, attempts: 1 },
 				{ name: alert, reason: cause, outcome: "failed", attempts: 1 },
 			])
+			expect(groups.flatMap((g) => g.rows.map((r) => r.name))).not.toContain(note)
+			const noteRow = (await db.query<{ outcome: string; cause: string | null }>(
+				"SELECT outcome, cause FROM runs WHERE name = $1", [note],
+			)).rows[0]
+			expect(noteRow).toEqual({ outcome: "finished", cause: "Main checkout changed during worker run: server/src/api.ts" })
 		} finally {
 			writeFileSync(config.registry, JSON.stringify({ projects: [] }))
 			rmSync(root, { recursive: true })
@@ -314,6 +405,7 @@ describe.skipIf(!url)("api", () => {
 			intensity: "low",
 			intensityReason: "schedule mon-fri 08:00-18:00",
 			override: null,
+			scheduleNext: { at: "2026-12-11T18:00", intensity: "high" },
 			slots: 1,
 		})
 
@@ -323,6 +415,7 @@ describe.skipIf(!url)("api", () => {
 			intensity: "high",
 			intensityReason: "schedule default",
 			override: null,
+			scheduleNext: { at: "2026-12-11T22:00", intensity: "medium" },
 			slots: 2,
 		})
 
@@ -332,6 +425,7 @@ describe.skipIf(!url)("api", () => {
 			intensity: "medium",
 			intensityReason: "schedule fri 22:00-02:00",
 			override: null,
+			scheduleNext: { at: "2026-12-12T02:00", intensity: "high" },
 			slots: 1,
 		})
 
@@ -342,6 +436,8 @@ describe.skipIf(!url)("api", () => {
 			intensity: "high",
 			intensityReason: "manual until 2026-12-11T12:00",
 			override: { intensity: "high", until: "2026-12-11T12:00" },
+			// The schedule's own next change, which `--until-change` would end the override at.
+			scheduleNext: { at: "2026-12-11T18:00", intensity: "high" },
 			slots: 2,
 		})
 
@@ -353,6 +449,19 @@ describe.skipIf(!url)("api", () => {
 			override: null,
 			slots: 1,
 		})
+
+		// Sunday 23:00 local: the next change is Monday's work window, a day later.
+		const sunday = (await now(config, db, await localInstant("2026-12-13T23:00:00"))) as Record<string, unknown>
+		expect(sunday).toMatchObject({ intensity: "high", scheduleNext: { at: "2026-12-14T08:00", intensity: "low" } })
+
+		// No rules: the schedule never changes.
+		writeAutopilotFiles({ presets: cfg.presets, defaultIntensity: "high" }, { override: null, running: [] })
+		const flat = (await now(config, db, await localInstant("2026-12-11T10:00:00"))) as Record<string, unknown>
+		expect(flat).toMatchObject({ intensity: "high", scheduleNext: null })
+		expect(flat.levelSlots).toEqual({ off: 0, low: 1, medium: 1, high: 2 })
+		writeAutopilotFiles({ presets: { high: { maxAgents: 3 } }, defaultIntensity: "high" }, { override: null, running: [] })
+		const sparse = (await now(config, db, await localInstant("2026-12-11T10:00:00"))) as Record<string, unknown>
+		expect(sparse.levelSlots).toEqual({ off: 0, low: 0, medium: 0, high: 3 })
 	})
 
 	it("returns the 24-hour run count and cost from SQL without a page cap", async () => {

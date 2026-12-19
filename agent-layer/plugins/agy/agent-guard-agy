@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Antigravity PreToolUse adapter for ana's agent-guard.
+
+Turns an Antigravity tool call payload into the Claude-shaped event `agent-guard`'s
+`decide` reads, and its deny verdict into Antigravity's answer. The decision itself
+stays in `agent-guard`; this file only translates. Inside an autopilot run
+(`ANA_AGENT` set) a refusal is `{"decision": "deny", "reason": ...}` on stdout.
+Outside a run it stays silent: no deny, no ask. On any error it stays silent too,
+since Antigravity user and workspace hooks fail open on execution errors.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+GUARD = HERE.parent / "claude" / "hooks" / "agent-guard"
+
+EDIT_TOOLS = {
+    "write_file", "edit_file", "write_to_file", "replace_file_content",
+    "multi_replace_file_content", "notebook_edit",
+}
+PATH_KEYS = (
+    "Path", "path", "file_path", "FilePath", "filepath", "TargetFile", "target_file",
+    "AbsolutePath", "absolute_path", "absolutepath", "File", "file", "Filename", "filename",
+    "NotebookPath", "notebook_path",
+)
+
+
+def _guard_module():
+    sys.path.insert(0, str(GUARD.parent))
+    loader = SourceFileLoader("ana_agent_guard", str(GUARD))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def _path_of(args: dict):
+    for key in PATH_KEYS:
+        value = args.get(key)
+        if isinstance(value, str) and value:
+            return value
+    for key, value in args.items():
+        if key.lower() in {"path", "file_path", "filepath", "targetfile", "target_file", "absolute_path", "absolutepath", "filename", "notebookpath", "notebook_path"} and isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def claude_event(payload: dict) -> dict | None:
+    """The Claude-shaped PreToolUse event for one Antigravity tool call, or None when it edits nothing."""
+    if payload.get("hookEventName") != "PreToolUse":
+        return None
+    call = payload.get("toolCall") or {}
+    name = str(call.get("name") or "")
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    cwd = payload.get("cwd") or os.getcwd()
+    if name in EDIT_TOOLS:
+        path = _path_of(args)
+        if not path:
+            return None
+        return {"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": path}, "cwd": cwd}
+    if name == "run_command":
+        command = args.get("CommandLine") or args.get("command") or args.get("command_line") or args.get("commandline")
+        if not isinstance(command, str):
+            return None
+        return {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd}
+    return None
+
+
+def main() -> int:
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+        event = claude_event(payload)
+        if event is None:
+            return 0
+        guard = _guard_module()
+        verdict = guard.decide(event, dict(os.environ))
+        if not verdict or verdict[0] != "deny":
+            return 0
+        print(json.dumps({"decision": "deny", "reason": verdict[1]}))
+    except Exception:  # noqa: BLE001 - a broken guard must never block a session
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

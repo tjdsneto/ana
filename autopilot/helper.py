@@ -1,8 +1,11 @@
 """Host-side HTTP adapter for a fixed set of ana CLI commands."""
 from __future__ import annotations
 
+import hmac
 import json
+import os
 import re
+import secrets
 import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -17,6 +20,10 @@ DEFAULT_PORT = 8802
 LOCAL_PEERS = {BIND, "::1"}
 HOSTS = LOCAL_PEERS | {"localhost", "host.docker.internal"}
 MAX_BODY = 8192
+# Every lever request carries this per-install token as `Authorization: Bearer <token>`. It lives only in
+# this 0600 file, never in an environment variable, so a run (which inherits the daemon's environment
+# and .env) cannot pick it up by accident. The Compose server reads the file through its projects mount.
+SECRET_FILE = Path(__file__).resolve().parent / "state" / "helper-secret"
 
 # The fields are also the positional CLI arguments, in their command's order.
 ACTIONS = {
@@ -27,13 +34,59 @@ ACTIONS = {
     "agent.set": (("agent", "set"), ("agent", "key", "value")),
     "project.set": (("project", "set"), ("key", "value")),
 }
+# Levers that act on the daemon itself, not on a project: no `project` field.
+DAEMON_ACTIONS = {"intensity.set"}
+# `for` on intensity.set: no end, until the scheduled level next changes, or a duration.
+INTENSITY_FOR = re.compile(r"|change|[1-9][0-9]{0,3}[mhd]")
 
 
 class Refused(ValueError):
     pass
 
 
-def command(action: str, body: dict, registry: Path, event: dict) -> tuple[list[str], Path]:
+class Unauthorized(Refused):
+    pass
+
+
+def load_secret(path: Path) -> str:
+    """The helper's token, written 0600 with a fresh random value when the file is missing."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(secrets.token_hex(32) + "\n")
+    token = path.read_text().strip()
+    if not token:
+        raise OSError(f"{path} is empty: delete it and restart the helper to create a new secret")
+    return token
+
+
+def intensity_command(body: dict, event: dict, daemon_paths: list[str]) -> tuple[list[str], Path]:
+    """`ana intensity` for the web app's control: the same override Tiago sets in a terminal."""
+    if body.keys() != {"level", "for"}:
+        raise Refused("expected fields: level, for")
+    level, until = body["level"], body["for"]
+    if not isinstance(level, str) or level not in (*core.INTENSITIES, "auto"):
+        raise Refused("invalid level")
+    if not isinstance(until, str) or not INTENSITY_FOR.fullmatch(until):
+        raise Refused("invalid for: use \"\", change, or a duration like 2h")
+    if level == "auto" and until:
+        raise Refused("auto returns to the schedule now and takes no for")
+    event.update({"level": level, "for": until})
+    args = [sys.executable, str(CLI), "intensity", level, *daemon_paths]
+    if until == "change":
+        args.append("--until-change")
+    elif until:
+        args += ["--for", until]
+    return args, CLI.parent.parent
+
+
+def command(action: str, body: dict, registry: Path, event: dict, daemon_paths: list[str] | None = None) -> tuple[list[str], Path]:
+    if action in DAEMON_ACTIONS:
+        return intensity_command(body, event, daemon_paths or [])
     if action not in ACTIONS:
         raise Refused("unknown action")
     project = body.get("project")
@@ -89,6 +142,11 @@ class LeverHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         if not 0 < length <= MAX_BODY:
             raise Refused("invalid body length")
+        scheme, _, token = self.headers.get("Authorization", "").partition(" ")
+        if scheme != "Bearer" or not token:
+            raise Unauthorized("missing helper secret (Authorization: Bearer)")
+        if not hmac.compare_digest(token.strip().encode("utf-8", "surrogateescape"), self.server.secret.encode()):
+            raise Unauthorized("wrong helper secret")
         payload = json.loads(self.rfile.read(length))
         if not isinstance(payload, dict):
             raise Refused("expected a JSON object")
@@ -100,7 +158,7 @@ class LeverHandler(BaseHTTPRequestHandler):
         status = 200
         try:
             payload = self.read_payload()
-            args, root = command(action, payload, self.server.registry, event)
+            args, root = command(action, payload, self.server.registry, event, self.server.daemon_paths)
             try:
                 # Refuse the command if the destination cannot even be opened for append.
                 with core.open_dispatch_log(self.server.config):
@@ -114,6 +172,9 @@ class LeverHandler(BaseHTTPRequestHandler):
                 if result.returncode:
                     status = 422
                 response = {"stdout": result.stdout, "stderr": result.stderr, "exitCode": result.returncode}
+        except Unauthorized as error:
+            status = 401
+            response = {"error": str(error), "exitCode": None}
         except (ValueError, TimeoutError) as error:
             status = 400
             response = {"error": str(error), "exitCode": None}
@@ -137,7 +198,15 @@ class LeverHandler(BaseHTTPRequestHandler):
 
 
 class LeverServer(HTTPServer):
-    def __init__(self, port: int, registry: Path, config: dict):
+    def __init__(self, port: int, registry: Path, config: dict, secret_file: Path = SECRET_FILE,
+                 config_path: Path | None = None, state_path: Path | None = None):
+        self.secret = load_secret(secret_file)
         self.registry = registry.resolve()
+        # The daemon files a daemon lever changes: the helper's own, so `ana intensity` from the web app
+        # writes the state this helper's daemon reads. Unset, the CLI's defaults apply.
+        self.daemon_paths = [
+            *(["--config", str(config_path.resolve())] if config_path else []),
+            *(["--state", str(state_path.resolve())] if state_path else []),
+        ]
         self.config = {**config, "dispatchLog": config.get("dispatchLog") or "state/dispatch.jsonl"}
         super().__init__((BIND, port), LeverHandler)

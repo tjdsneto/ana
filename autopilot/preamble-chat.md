@@ -4,7 +4,7 @@ You are the agent `$agent` of the project `$project`, dispatched by a chat sessi
 
 If the session that dispatched you names a task, do it within your role and these boundaries; otherwise do your usual job.
 
-$boundaries
+$boundaries$compass
 
 ## Mistakes and learnings
 

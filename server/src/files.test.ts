@@ -1,9 +1,22 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { compareIssues, enrichIssues, hasRules, issueMetadata, parseChangelog, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readChangelog, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, readValidateFile, renderTemplate, resolveRunDir, runOutcome, usageFromOutput } from "./files.js"
 import { readPricing } from "./pricing.js"
+
+// readFileSync stays the real one; the spy only lets a test count which files a read opened.
+vi.mock("node:fs", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs")>()
+	return { ...actual, readFileSync: vi.fn(actual.readFileSync) }
+})
+
+// The paths readFileSync opened since the spy was last cleared, as base names.
+function readsSince(): string[] {
+	const calls = vi.mocked(readFileSync).mock.calls.map(([path]) => String(path).split("/").pop() ?? "")
+	vi.mocked(readFileSync).mockClear()
+	return calls
+}
 
 function project(): { name: string; path: string } {
 	const path = mkdtempSync(join(tmpdir(), "ana-files-"))
@@ -26,6 +39,21 @@ describe("parseFrontmatter", () => {
 		expect(body).toBe("\nbody\n")
 	})
 
+	it("reads backslashes the way ana_items.parse does", () => {
+		// Each title line is what ana_items.dump writes for the value beside it.
+		const cases: [string, string][] = [
+			[String.raw`title: "C:\\Users\\x"`, String.raw`C:\Users\x`],
+			[String.raw`title: "regex: \\d+"`, String.raw`regex: \d+`],
+			[String.raw`title: "say \"hi\" \\ there"`, String.raw`say "hi" \ there`],
+			[String.raw`title: "ends with a backslash: \\"`, "ends with a backslash: \\"],
+			[String.raw`title: "both: \\\\ and \\\""`, String.raw`both: \\ and \"`],
+		]
+		for (const [line, value] of cases) {
+			const { meta } = parseFrontmatter(`---\nid: "0001"\n${line}\nstate: backlog\n---\n\nbody\n`)
+			expect(meta.title).toBe(value)
+		}
+	})
+
 	it("passes text without frontmatter through", () => {
 		expect(parseFrontmatter("plain\n")).toEqual({ meta: {}, body: "plain\n" })
 	})
@@ -39,6 +67,8 @@ describe("runOutcome", () => {
 		expect(runOutcome({}, "0", false)).toBe("failed")
 		expect(runOutcome({}, "0", true)).toBe("finished")
 		expect(runOutcome({ trigger: "question from Tiago" }, "0", false)).toBe("finished")
+		expect(runOutcome({ dirtiedMainCheckout: ["a.txt"] }, "0", true)).toBe("finished")
+		expect(runOutcome({ dirtiedMainCheckout: ["a.txt"], mainCheckoutWrites: ["a.txt"] }, "0", true)).toBe("failed")
 	})
 })
 
@@ -264,7 +294,7 @@ describe("readRun", () => {
 		expect(readRun(p, "20261209-040000-worker")?.cause).toBeNull()
 	})
 
-	it("flags a worker run with main checkout edits even when it wrote a report and exited zero", () => {
+	it("leaves a run finished with a checkout note when only the main checkout changed (0170)", () => {
 		const p = project()
 		const name = "20261209-040001-worker"
 		runDir(p, name, {
@@ -273,9 +303,74 @@ describe("readRun", () => {
 			"report.md": "# Done\n",
 		})
 		expect(readRun(p, name)).toMatchObject({
-			outcome: "failed",
+			outcome: "finished",
 			cause: "Main checkout changed during worker run: server/src/api.ts",
 		})
+	})
+
+	it("flags a run failed when its engine record shows it wrote to the main checkout (0170)", () => {
+		const p = project()
+		const name = "20261209-040002-worker"
+		runDir(p, name, {
+			"meta.json": JSON.stringify({
+				agent: "worker",
+				dirtiedMainCheckout: ["server/src/api.ts"],
+				mainCheckoutWrites: ["server/src/api.ts"],
+			}),
+			exit_code: "0\n",
+			"report.md": "# Done\n",
+		})
+		expect(readRun(p, name)).toMatchObject({
+			outcome: "failed",
+			cause: "Worker run wrote to the main checkout: server/src/api.ts",
+		})
+	})
+
+	it("does not re-read an unchanged output.json, and reads it again once it changes (0165)", () => {
+		const p = project()
+		const name = "20261215-100000-reviewer"
+		const dir = runDir(p, name, {
+			"meta.json": JSON.stringify({ agent: "reviewer", engine: "codex", model: "gpt-5.5" }),
+			exit_code: "0\n",
+			"report.md": "# Done\n",
+			"output.json": JSON.stringify({ type: "turn.completed", usage: { input_tokens: 300, cached_input_tokens: 100, output_tokens: 45 } }) + "\n",
+		})
+		readsSince()
+		const first = readRun(p, name)
+		expect(readsSince()).toContain("output.json")
+		expect(first?.meta.usage).toMatchObject({ inputTokens: 300, cacheReadTokens: 100, outputTokens: 45 })
+		const second = readRun(p, name)
+		expect(readsSince()).not.toContain("output.json")
+		expect(second).toEqual(first)
+		// A caller that changes the record it got does not change what the next read returns.
+		second!.meta.usage!.outputTokens = 999
+		expect(readRun(p, name)?.meta.usage?.outputTokens).toBe(45)
+		readsSince()
+		appendFileSync(join(dir, "output.json"), JSON.stringify({ type: "turn.completed", usage: { input_tokens: 500, cached_input_tokens: 200, output_tokens: 70 } }) + "\n")
+		const third = readRun(p, name)
+		expect(readsSince()).toContain("output.json")
+		expect(third?.meta.usage).toMatchObject({ inputTokens: 500, cacheReadTokens: 200, outputTokens: 70, turns: 2 })
+	})
+
+	it("does not re-read an unchanged failed run's cause files, and reads them again once one changes (0165)", () => {
+		const p = project()
+		const name = "20261215-110000-worker"
+		const dir = runDir(p, name, {
+			"meta.json": JSON.stringify({ agent: "worker" }),
+			exit_code: "1\n",
+			"stderr.log": "first line\nengine crashed\n",
+		})
+		readsSince()
+		expect(readRun(p, name)?.cause).toBe("engine crashed")
+		expect(readsSince()).toContain("stderr.log")
+		expect(readRun(p, name)?.cause).toBe("engine crashed")
+		expect(readsSince()).not.toContain("stderr.log")
+		appendFileSync(join(dir, "stderr.log"), "retried and gave up\n")
+		expect(readRun(p, name)?.cause).toBe("retried and gave up")
+		expect(readsSince()).toContain("stderr.log")
+		// A report written later is a new cause file, so the cause follows it.
+		writeFileSync(join(dir, "report.md"), "The engine kept crashing.\n")
+		expect(readRun(p, name)?.cause).toBe("The engine kept crashing.")
 	})
 
 	it("mirrors the daemon's engine-specific cause paths", () => {

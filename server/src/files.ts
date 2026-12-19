@@ -92,10 +92,11 @@ export function readValidateFile(path: string): ValidateEntry[] | null {
 	return entries
 }
 
+// One pass undoes the two escapes ana_items._quote writes (`\\` and `\"`), the same as ana_items._unquote.
 const unquote = (v: string): string => {
 	if (v.length >= 2 && v[0] === v.at(-1) && (v[0] === '"' || v[0] === "'")) {
 		const inner = v.slice(1, -1)
-		return v[0] === '"' ? inner.replace(/\\"/g, '"').replace(/\\\\/g, "\\") : inner.replace(/''/g, "'")
+		return v[0] === '"' ? inner.replace(/\\(["\\])/g, "$1") : inner.replace(/''/g, "'")
 	}
 	return v
 }
@@ -129,6 +130,8 @@ export interface RunMeta {
 	inboxPost?: string
 	pid?: number
 	dirtiedMainCheckout?: string[]
+	// Paths of dirtiedMainCheckout the run's own engine record shows it writing (ana 0170).
+	mainCheckoutWrites?: string[]
 	resumedFrom?: string
 	// The item ids this run was started for (the daemon's `items`), so a run links to the issue it worked on.
 	items?: string[]
@@ -168,10 +171,11 @@ export type Outcome = "running" | "finished" | "failed" | "lost"
 
 // Same rules as the daemon's run.end: a run without an exit code is running until the daemon stamps
 // it ended (then its process vanished: lost). Exit 0 is finished only with a report, except a
-// question, which answers in its output. A checkout alert also flags a zero exit for review.
+// question, which answers in its output. A run whose engine record shows it wrote to the main
+// checkout is failed even at exit 0; checkout changes alone are a note on a finished run.
 export function runOutcome(meta: RunMeta, exitCode: string | null, hasReport: boolean): Outcome {
 	if (exitCode === null) return meta.ended ? "lost" : "running"
-	if (exitCode !== "0" || meta.dirtiedMainCheckout?.length) return "failed"
+	if (exitCode !== "0" || meta.mainCheckoutWrites?.length) return "failed"
 	return hasReport || meta.trigger === "question from Tiago" ? "finished" : "failed"
 }
 
@@ -273,10 +277,37 @@ function jsonErrors(text: string): string[] {
 // → the last stderr line → an exit-code fallback. `failed` is still `failed` — this only says why, so a
 // zero-exit run with no report reads "exit 0 without report.md".
 export const CHECKOUT_DIRT_CAUSE = "Main checkout changed during worker run: "
+export const CHECKOUT_WRITES_CAUSE = "Worker run wrote to the main checkout: "
 
-function runCause(runDir: string, outcome: Outcome, exitCode: string | null, paths?: string[]): string | null {
+function runCause(runDir: string, outcome: Outcome, exitCode: string | null, paths?: string[], writes?: string[]): string | null {
+	if (writes?.length) return oneLine(CHECKOUT_WRITES_CAUSE + writes.join(", "))
 	if (paths?.length) return oneLine(CHECKOUT_DIRT_CAUSE + paths.join(", "))
 	if (outcome !== "failed" && outcome !== "lost") return null
+	// The cause of an ended run comes from files that rarely change after it ends, so the full scan reads
+	// them again only when one of them changed (size, mtime or inode), or the outcome or exit code did.
+	const key = [outcome, exitCode ?? "", ...CAUSE_FILES.map((file) => fileStamp(join(runDir, file)))].join("|")
+	const cached = runCauseCache.get(runDir)
+	if (cached && cached.key === key) return cached.cause
+	const cause = readRunCause(runDir, outcome, exitCode)
+	runCauseCache.set(runDir, { key, cause })
+	return cause
+}
+
+// Every file readRunCause reads.
+const CAUSE_FILES = ["report.md", "last_message.md", "output.json", "stderr.log"]
+const runCauseCache = new Map<string, { key: string; cause: string | null }>()
+
+// A file's identity for a cache: size, mtime and inode, or "-" when it does not exist.
+function fileStamp(path: string): string {
+	try {
+		const stat = statSync(path)
+		return `${stat.size}:${stat.mtimeMs}:${stat.ino}`
+	} catch {
+		return "-"
+	}
+}
+
+function readRunCause(runDir: string, outcome: Outcome, exitCode: string | null): string | null {
 	const report = readText(join(runDir, "report.md"))
 	if (report) {
 		const line = oneLine(firstParagraph(report, 200))
@@ -431,12 +462,34 @@ function resumedBaselineCost(resumedDir: string): number | null {
 	return num(prior.usage.sessionCostUsd) ?? num(prior.usage.costUsd)
 }
 
+// The usage parsed from each output.json, keyed by its path and stamped with the file's identity when it
+// was read. The full scan reads every run every 30 s and a finished run's output.json never changes, so a
+// file whose size, mtime and inode match its stamp is not read and parsed again. A run still writing its
+// output, or one rewritten after it ended, changes the stamp and is read afresh.
+const outputUsageCache = new Map<string, { stamp: string; usage: Record<string, unknown> | null }>()
+
 // Usage from the engine's JSON result, as the daemon reads it at reap (autopilot_core.run_usage). Runs
 // reaped before the daemon recorded usage, or with null costUsd / zeroed camelCase tokens, still carry it in output.json.
+// Returns a fresh copy each call, so a caller that changes the record does not change the cache.
 export function usageFromOutput(runDir: string): Record<string, unknown> | null {
+	const path = join(runDir, "output.json")
+	const stamp = fileStamp(path)
+	if (stamp === "-") {
+		outputUsageCache.delete(path)
+		return null
+	}
+	let entry = outputUsageCache.get(path)
+	if (!entry || entry.stamp !== stamp) {
+		entry = { stamp, usage: parseOutputUsage(path) }
+		outputUsageCache.set(path, entry)
+	}
+	return entry.usage && { ...entry.usage }
+}
+
+function parseOutputUsage(path: string): Record<string, unknown> | null {
 	let text: string
 	try {
-		text = readFileSync(join(runDir, "output.json"), "utf8")
+		text = readFileSync(path, "utf8")
 	} catch {
 		return null
 	}
@@ -513,7 +566,7 @@ export function readRun(project: Project, name: string, options?: { pricing?: Pr
 		meta,
 		exitCode,
 		outcome,
-		cause: runCause(runDir, outcome, exitCode, meta.dirtiedMainCheckout),
+		cause: runCause(runDir, outcome, exitCode, meta.dirtiedMainCheckout, meta.mainCheckoutWrites),
 		lookedAt: looked?.trim() || null,
 	}
 }

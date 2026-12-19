@@ -3,7 +3,7 @@ import { join } from "node:path"
 import type { Config } from "./config.js"
 import type { Db } from "./db.js"
 import { notify } from "./db.js"
-import { AGENT_NAME_RE, CHECKOUT_DIRT_CAUSE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, type IssueLiveRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, type ProjectValidation, readAgentDetail, readAgents, readChangelog, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE, type RunMeta, type ValidationProblem, watchdogFlags } from "./files.js"
+import { AGENT_NAME_RE, CHECKOUT_DIRT_CAUSE, CHECKOUT_WRITES_CAUSE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, type IssueLiveRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, type ProjectValidation, readAgentDetail, readAgents, readChangelog, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE, type RunMeta, type ValidationProblem, watchdogFlags } from "./files.js"
 
 import { ingestOnce } from "./ingest.js"
 import { callLever, isLeverAction, leverOriginAllowed, leverPayload } from "./levers.js"
@@ -45,6 +45,8 @@ type Json = Record<string, unknown> | unknown[]
 
 const OUTCOMES = new Set(["running", "finished", "failed", "lost"])
 const DAY_NAMES = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const
+// `autopilot_core.INTENSITIES`: the levels `ana intensity` accepts, lowest first.
+const INTENSITIES = ["off", "low", "medium", "high"] as const
 
 function limitOf(url: URL, fallback: number, max: number): number {
 	const n = Number(url.searchParams.get("limit") ?? fallback)
@@ -118,6 +120,28 @@ function scheduledIntensity(cfg: AutopilotConfig, weekday: number, minute: numbe
 	return { intensity: cfg.defaultIntensity ?? "off", reason: "schedule default" }
 }
 
+// Mirrors `autopilot_core.next_schedule_change`: the level can only change on a minute a rule starts or ends
+// at, so only those minutes are checked, in order, for 8 days. `at` is host-local wall time with no offset,
+// like an override's `until`, so it is what `ana intensity --until-change` writes.
+function nextScheduleChange(cfg: AutopilotConfig, local: { wallMs: number; weekday: number; minute: number }): { at: string; intensity: string } | null {
+	const current = scheduledIntensity(cfg, local.weekday, local.minute).intensity
+	const marks = [...new Set((cfg.schedule ?? []).flatMap((rule) => [parseMinutes(rule.from), parseMinutes(rule.to)])
+		.filter((m): m is number => m !== null))].sort((a, b) => a - b)
+	const wall = new Date(local.wallMs)
+	const midnight = Date.UTC(wall.getUTCFullYear(), wall.getUTCMonth(), wall.getUTCDate())
+	const horizon = local.wallMs + 8 * 24 * 60 * 60_000
+	for (let day = 0; day < 10; day++) {
+		for (const minute of marks) {
+			const ms = midnight + (day * 24 * 60 + minute) * 60_000
+			if (ms <= local.wallMs) continue
+			if (ms > horizon) return null
+			const level = scheduledIntensity(cfg, (local.weekday + day) % 7, minute).intensity
+			if (level !== current) return { at: new Date(ms).toISOString().slice(0, 16), intensity: level }
+		}
+	}
+	return null
+}
+
 export async function now(config: Config, db: Db, at: Date = new Date()): Promise<Json> {
 	const state = readJson<DaemonState>(config.state, {})
 	const autopilotCfg = readJson<AutopilotConfig>(config.autopilotConfig, {})
@@ -159,6 +183,10 @@ export async function now(config: Config, db: Db, at: Date = new Date()): Promis
 		intensityReason,
 		intensitySince: last?.ts ?? null,
 		override,
+		scheduleNext: hasScheduleConfig ? nextScheduleChange(autopilotCfg, local) : null,
+		// What each level the intensity control offers allows; a level missing from the presets allows none,
+		// as in `autopilot_core.max_agents`.
+		levelSlots: Object.fromEntries(INTENSITIES.map((level) => [level, presets[level]?.maxAgents ?? 0])),
 		slots: intensity ? presets[intensity]?.maxAgents ?? null : null,
 		slotsUsed: running.filter((r) => !r.essential).length,
 		last24h: { runs: stats.runs_24h, costUsd: stats.cost_24h, costEstimated: stats.has_estimated_24h },
@@ -234,7 +262,7 @@ export async function needsLook(db: Db, at: Date = new Date(), failures: Record<
 		}
 		// Keep checkout alerts visible even when a newer attempt at the same item fails for another reason.
 		const items = row.items && row.items.length ? row.items : null
-		const checkoutAlert = row.cause?.startsWith(CHECKOUT_DIRT_CAUSE)
+		const checkoutAlert = row.cause?.startsWith(CHECKOUT_DIRT_CAUSE) || row.cause?.startsWith(CHECKOUT_WRITES_CAUSE)
 		const issueKey = items && !checkoutAlert ? items.join("\u0000") : row.run_dir
 		const folded = byIssue.get(`${groupKey}\u0000${issueKey}`)
 		if (folded) {

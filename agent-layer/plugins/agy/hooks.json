@@ -1,0 +1,16 @@
+{
+  "agent-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|notebook_edit|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__GUARD__",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

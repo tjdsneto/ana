@@ -5,6 +5,8 @@ export interface Config {
 	databaseUrl: string
 	port: number
 	helperUrl: string
+	// The host helper's per-install token, read on every lever call. Only the path is configured.
+	helperSecretFile: string
 	webOrigin?: string
 	anaHome: string
 	registry: string
@@ -46,6 +48,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 		databaseUrl: env.DATABASE_URL ?? "postgres://localhost:5433/ana",
 		port: Number(env.PORT ?? 8796),
 		helperUrl: env.ANA_HELPER_URL ?? "http://127.0.0.1:8802",
+		helperSecretFile: env.ANA_HELPER_SECRET_FILE ?? join(anaHome, "autopilot", "state", "helper-secret"),
 		webOrigin: env.ANA_WEB_ORIGIN,
 		anaHome,
 		registry: join(anaHome, "agent-layer", "registry.json"),

@@ -6,6 +6,7 @@ import plistlib
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 LABEL = "com.tjdsneto.autopilot"
@@ -58,6 +59,11 @@ def choose_python(path: str | None = None, check=python_ok) -> str:
                        f"too old: {', '.join(tried) or 'none on PATH'}. Install one with `brew install python`")
 
 
+# How long launchd lets the old daemon stop (it finishes its tick on SIGTERM) before it kills it; the
+# install waits that long, plus a margin, for the old job to be gone (0172).
+EXIT_TIMEOUT = 120
+
+
 def plist_data(interval: int, python: str | None = None, *, helper: bool = False) -> dict:
     """launchd starts jobs with a minimal PATH, so carry the engine's directory explicitly. The chosen
     Python's folder comes first, so a run's `python3` (and the `#!/usr/bin/env python3` of ana and
@@ -82,7 +88,7 @@ def plist_data(interval: int, python: str | None = None, *, helper: bool = False
         "ThrottleInterval": 30,
         # On a stop the daemon finishes its tick before exiting (inbox posts can take 30s each); launchd's
         # default 20s would SIGKILL it mid-tick, the very cut the signal handling avoids.
-        "ExitTimeOut": 120,
+        "ExitTimeOut": EXIT_TIMEOUT,
         "WorkingDirectory": str(HERE),
         "EnvironmentVariables": {"PATH": ":".join(path), "HOME": str(Path.home())},
         "StandardOutPath": str(log),
@@ -117,14 +123,18 @@ def loaded(label: str = LABEL) -> bool:
     return _launchctl("print", f"{domain()}/{label}").returncode == 0
 
 
-def bootstrap(attempts: int = 10, pause: float = 1.0, *, label: str = LABEL, plist: Path = PLIST) -> subprocess.CompletedProcess[str]:
+def bootstrap(attempts: int = 10, pause: float = 1.0, *, label: str = LABEL, plist: Path = PLIST,
+              wait: float = EXIT_TIMEOUT + 10, say: Callable[[str], None] = print) -> subprocess.CompletedProcess[str]:
     """launchctl bootout returns before launchd has let the job go, and a bootstrap in that window
-    fails with "5: Input/output error", leaving no daemon at all (2026-12-09). Wait for the old job
-    to be gone, and retry the bootstrap while it fails."""
-    for _ in range(attempts):
-        if not loaded(label):
-            break
+    fails with "5: Input/output error", leaving no daemon at all (2026-12-09). The old daemon also
+    finishes its tick on SIGTERM, which can take longer than a few seconds (0172). Wait up to `wait`
+    seconds for the old job to be gone, saying so once, and retry the bootstrap while it fails."""
+    waited = 0.0
+    while loaded(label) and waited < wait:
+        if not waited:
+            say(f"waiting up to {wait:.0f}s for the old daemon to finish its tick")
         time.sleep(pause)
+        waited += pause
     result = _launchctl("bootstrap", domain(), str(plist))
     for _ in range(attempts - 1):
         if result.returncode == 0 or loaded(label):

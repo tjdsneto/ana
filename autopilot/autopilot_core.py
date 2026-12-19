@@ -4,14 +4,18 @@ No model runs here. Every judgment happens in an agent this launches.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
@@ -19,6 +23,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+PLUGINS_DIR = HERE.parent / "agent-layer" / "plugins"
 sys.path.insert(0, str(HERE.parent / "agent-layer" / "scripts"))
 import ana_items  # noqa: E402
 import ana_registry  # noqa: E402
@@ -51,14 +56,80 @@ def load_json(path: Path, default: dict) -> dict:
 
 
 def save_json(path: Path, data: dict) -> None:
+    """Write `data` whole: through a temporary file of this save's own in the same folder, moved into place
+    with an atomic replace. A reader sees the old file or the new one, never half of one, and two processes
+    saving the same path at the same moment do not trip over each other's temporary file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n")
-    tmp.replace(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp")
+    # O_EXCL on a unique name; mode 0o666 under the umask, so the file keeps the permissions write_text gave it.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def empty_state() -> dict:
     return {"override": None, "lastFired": {}, "running": []}
+
+
+# How long a writer waits for the state lock before it says it is waiting.
+STATE_LOCK_NOTICE_SECONDS = 1.0
+# State files whose lock this process holds now, so a nested update_state fails instead of deadlocking.
+_HELD_STATE_LOCKS: set[str] = set()
+
+
+def state_lock_path(path: Path) -> Path:
+    return path.with_name(path.name + ".lock")
+
+
+@contextlib.contextmanager
+def update_state(path: Path):
+    """Serialize a read-modify-write of a state file across processes (the daemon and every CLI writer).
+
+    Takes `fcntl.flock(LOCK_EX)` on the sibling `<path>.lock` (created when missing), reads the state fresh
+    from `path` (`empty_state()` when missing) and yields it. A clean exit saves it with `save_json`, then
+    releases the lock; a block that raises saves nothing, releases the lock and re-raises. A writer that
+    waits longer than a second prints one line to stderr and keeps waiting: there is no timeout, because a
+    CLI writer such as `ana run` has already launched its agent when it saves.
+
+    The lock lives on an open file description: the kernel releases it when the process exits, however it
+    exits. The descriptor is not inheritable, so an agent the block launches does not keep the lock."""
+    path = Path(path)
+    key = str(path.resolve())
+    if key in _HELD_STATE_LOCKS:
+        raise AutopilotError(f"update_state({path}) is already held by this process")
+    lock_path = state_lock_path(path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o666)
+    try:
+        _acquire_state_lock(fd, lock_path)
+        _HELD_STATE_LOCKS.add(key)
+        try:
+            state = load_json(path, empty_state())
+            yield state
+            save_json(path, state)
+        finally:
+            _HELD_STATE_LOCKS.discard(key)
+    finally:
+        os.close(fd)  # closing the only descriptor on it releases the flock
+
+
+def _acquire_state_lock(fd: int, lock_path: Path) -> None:
+    deadline = time.monotonic() + STATE_LOCK_NOTICE_SECONDS
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+    print(f"waiting for {lock_path}: another autopilot process holds it", file=sys.stderr, flush=True)
+    fcntl.flock(fd, fcntl.LOCK_EX)
 
 
 # ---------- intensity ----------
@@ -98,6 +169,28 @@ def scheduled_intensity(config: dict, now: datetime) -> tuple[str, str]:
     return config.get("defaultIntensity", "off"), "schedule default"
 
 
+def next_schedule_change(config: dict, now: datetime, horizon: timedelta = timedelta(days=8)) -> tuple[datetime, str] | None:
+    """The first minute after `now` at which the scheduled level differs from the one now, and that level.
+
+    The scheduled level can only change on a minute some rule starts or ends at, so only those minutes are
+    checked, in order. None when it does not change within `horizon`.
+    """
+    current, _ = scheduled_intensity(config, now)
+    marks = sorted({_minutes(rule[key]) for rule in config.get("schedule", []) for key in ("from", "to")})
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    for day in range(horizon.days + 2):
+        for minute in marks:
+            at = midnight + timedelta(days=day, minutes=minute)
+            if at <= now:
+                continue
+            if at - now > horizon:
+                return None
+            level, _ = scheduled_intensity(config, at)
+            if level != current:
+                return at, level
+    return None
+
+
 def current_intensity(config: dict, state: dict, now: datetime) -> tuple[str, str]:
     override = state.get("override")
     if override:
@@ -109,6 +202,20 @@ def current_intensity(config: dict, state: dict, now: datetime) -> tuple[str, st
 
 def max_agents(config: dict, intensity: str) -> int:
     return int(config.get("presets", {}).get(intensity, {}).get("maxAgents", 0))
+
+
+def intensity_now(config: dict, state: dict, now: datetime) -> dict | None:
+    """The level now, why, and its agent slots, as `ana status` prints them: for `ana runs`.
+
+    `levels` gives every preset's slots, so a level picker can say what each one allows.
+    None when the config cannot say, so a bad schedule leaves the level unknown instead of breaking the run list.
+    """
+    try:
+        level, why = current_intensity(config, state, now)
+        levels = {name: max_agents(config, name) for name in config.get("presets", {})}
+        return {"level": level, "reason": why, "slots": max_agents(config, level), "levels": levels}
+    except (AutopilotError, KeyError, TypeError, ValueError):
+        return None
 
 
 # ---------- projects and agents ----------
@@ -344,6 +451,9 @@ def choose_launch(config: dict, state: dict, agent: Agent, settings: dict, now: 
         if allowed and engine not in allowed:
             notes.append(f"{key} engine not allowed")
             continue
+        if problem := guard_wiring_problem(engine):
+            notes.append(f"{key} guard wiring missing: {problem}")
+            continue
         answer, _reset = budget_answer(config, engine, model)
         mark = state.get("exhausted", {}).get(agent.key, {}).get(key)
         if mark:
@@ -392,6 +502,8 @@ def diagnose_launch(config: dict, state: dict, agent: Agent, settings: dict, now
             row["reason"] = f"{key} engine not configured"
         elif allowed and engine not in allowed:
             row["reason"] = f"{key} engine not allowed"
+        elif (problem := guard_wiring_problem(engine)):
+            row["reason"] = f"{key} guard wiring missing: {problem}"
         else:
             answer, _reset = budget_answer(config, engine, model)
             mark = snapshot.get("exhausted", {}).get(agent.key, {}).get(key)
@@ -417,13 +529,8 @@ def diagnose_launch(config: dict, state: dict, agent: Agent, settings: dict, now
 
 
 def _dispatch_after_time(meta: dict) -> datetime | None:
-    raw = meta.get("dispatchAfter")
-    if not raw:
-        return None
-    try:
-        return datetime.fromisoformat(str(raw).strip())
-    except ValueError:
-        return None
+    """`dispatchAfter` as naive local time; an offset is converted, not dropped (ana_items.dispatch_after_local)."""
+    return ana_items.dispatch_after_local(meta.get("dispatchAfter"))
 
 
 def dispatch_deferred(meta: dict, now: datetime | None = None) -> bool:
@@ -431,26 +538,35 @@ def dispatch_deferred(meta: dict, now: datetime | None = None) -> bool:
     when = _dispatch_after_time(meta)
     if when is None:
         return False
-    return when > (now or datetime.now())
+    now = now or datetime.now()
+    if now.tzinfo is not None:
+        now = now.astimezone().replace(tzinfo=None)
+    return when > now
 
 
-def waiting_items(root: Path, agent: str, assigned_only: bool = True, now: datetime | None = None) -> list[Path]:
+def waiting_items(root: Path, agent: str, assigned_only: bool = True, now: datetime | None = None,
+                  readable: list[tuple[Path, dict[str, str]]] | None = None) -> list[Path]:
     """The ready items waiting for `agent`: assigned to it, and unless `assigned_only` the unassigned ones too.
-    An item held back by `dispatchAfter` is left out until then."""
+    An item held back by `dispatchAfter` is left out until then. A caller that already read the folder
+    passes its `readable` snapshot to avoid reading every item file again."""
     issues = root / ".ana" / "issues"
-    if not issues.is_dir():
-        return []
+    if readable is None:
+        if not issues.is_dir():
+            return []
+        readable, _ = ana_items.readable_items(issues)  # an unreadable file is reported, not routed (report_unreadable_items)
     accepted = (agent,) if assigned_only else (None, "", agent)
-    readable, _ = ana_items.readable_items(issues)  # an unreadable file is reported, not routed (report_unreadable_items)
     return [
         path for path, meta in readable
         if meta["state"] == "ready" and meta.get("assignee") in accepted and not dispatch_deferred(meta, now)
     ]
 
 
-def dependency_held(root: Path, paths: list[Path], *, past_review: bool = False) -> dict[Path, str]:
-    """The items among `paths` whose `dependsOn` is not complete yet, each with the reason for the log."""
-    readable, _ = ana_items.readable_items(root / ".ana" / "issues")
+def dependency_held(root: Path, paths: list[Path], *, past_review: bool = False,
+                    readable: list[tuple[Path, dict[str, str]]] | None = None) -> dict[Path, str]:
+    """The items among `paths` whose `dependsOn` is not complete yet, each with the reason for the log.
+    A caller that already read the folder passes its `readable` snapshot to avoid reading it again."""
+    if readable is None:
+        readable, _ = ana_items.readable_items(root / ".ana" / "issues")
     by_id = {meta["id"]: meta for _, meta in readable}
     metas = dict(readable)
     held = {}
@@ -462,16 +578,19 @@ def dependency_held(root: Path, paths: list[Path], *, past_review: bool = False)
     return held
 
 
-def agent_waiting(agent: "Agent", now: datetime | None = None, held: dict | None = None) -> list[Path]:
+def agent_waiting(agent: "Agent", now: datetime | None = None, held: dict | None = None,
+                  readable: list[tuple[Path, dict[str, str]]] | None = None) -> list[Path]:
     """The items an item-triggered agent is started for: the ready ones assigned to it, and with
     `takesUnassigned` the unassigned ones too. No agent is started for an item assigned to `human` or
     `interactive-session`. An item whose `dependsOn` is not complete is left out until it is: for the
     shipper (`shipper` or `mayMerge`), every dependency must be closed as completed; for every other
     agent, every dependency must have passed review (`reviewVerdict: pass`) or closed as completed. The
-    daemon holds that wait with no agent key needed, and adds those left out to `held` with the reason."""
-    waiting = waiting_items(agent.root, agent.name, assigned_only=not agent.flag("takesUnassigned"), now=now)
+    daemon holds that wait with no agent key needed, and adds those left out to `held` with the reason.
+    Passing `readable` (an `ana_items.readable_items` snapshot) reuses it for both checks."""
+    waiting = waiting_items(agent.root, agent.name, assigned_only=not agent.flag("takesUnassigned"), now=now,
+                            readable=readable)
     past_review = agent.name != ana_items.SHIPPER and not agent.flag("mayMerge")
-    blocked = dependency_held(agent.root, waiting, past_review=past_review)
+    blocked = dependency_held(agent.root, waiting, past_review=past_review, readable=readable)
     if held is not None:
         held.update(blocked)
     return [path for path in waiting if path not in blocked]
@@ -601,6 +720,10 @@ def checkout_dirt(root: Path) -> dict[str, str] | None:
 
 def checkout_dirt_reason(paths: list[str]) -> str:
     return "Main checkout changed during worker run: " + ", ".join(paths)
+
+
+def checkout_write_reason(paths: list[str]) -> str:
+    return "Worker run wrote to the main checkout: " + ", ".join(paths)
 
 
 def checkout_dirt_runs(root: Path) -> dict[str, str]:
@@ -838,12 +961,19 @@ def run_post(run: dict, meta: dict) -> dict:
 
     paths = meta.get("dirtiedMainCheckout")
     if paths:
+        writes = meta.get("mainCheckoutWrites") or []
         item_ids = run_taken(run_dir) or _items(run.get("items"))
         if not report.strip():
             detail = summary + "\n\n" + detail
         elif code != "0":
             detail = f"Exit {code}.\n\n" + detail
-        summary = checkout_dirt_reason(paths)
+        summary = checkout_write_reason(writes) if writes else checkout_dirt_reason(paths)
+        if writes:
+            record_line = "Its engine record shows it wrote: " + ", ".join(writes) + ".\n\n"
+        elif engine_write_record(run_dir, meta)[1]:
+            record_line = "Its engine record shows no write to these paths.\n\n"
+        else:
+            record_line = "Its engine keeps no record of file writes.\n\n"
         returned = meta.get("itemsReset") or []
         item_status = f"Issues returned to ready: {', '.join(returned)}\n\n" if returned else ""
         detail = (
@@ -852,11 +982,13 @@ def run_post(run: dict, meta: dict) -> dict:
             + item_status
             + "The tracked changes below appeared or changed during this run. "
             "Another session editing at the same time could have contributed.\n\n"
+            + record_line
             + "\n".join(f"- {json.dumps(path, ensure_ascii=True)}" for path in paths)
             + "\n\n" + detail
         )
         return {
-            "title": f"{run['project']}/{run_dir.name}: main checkout changed",
+            "title": f"{run['project']}/{run_dir.name}: "
+                     + ("wrote to the main checkout" if writes else "main checkout changed"),
             "summary": _one_line(summary),
             "detail": detail,
             "priority": "normal",
@@ -1091,7 +1223,7 @@ def _move_report_line(run_dir_str: str, fallback: str = "") -> str:
 
 
 def _counted_moves(config: dict, project: str, item_id: str, count: int) -> list[dict]:
-    """Read counted hand-over moves for `(project, item_id)` since the last answer/limit reset."""
+    """Read counted hand-over moves for `(project, item_id)` since the last answer, start, or limit reset."""
     log_path = dispatch_log_path(config)
     if log_path is None or not log_path.is_file():
         return []
@@ -1110,7 +1242,7 @@ def _counted_moves(config: dict, project: str, item_id: str, count: int) -> list
         if not isinstance(entry, dict) or entry.get("project") != project or str(entry.get("item") or "") != item_id:
             continue
         ev = entry.get("event")
-        if ev in ("item.answered", "item.limit"):
+        if ev in ("item.answered", "item.limit", "item.start"):
             moves.clear()
             continue
         if ev == "item.reset":
@@ -1495,10 +1627,11 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
 
 def run_outcome(meta: dict, exit_code: str | None, has_report: bool) -> str:
     """Same rule as the web app: no exit is lost once the run ended, otherwise still running;
-    a zero exit finishes a run that wrote a report or answered a question, unless checkout edits were flagged."""
+    a zero exit finishes a run that wrote a report or answered a question, unless its engine record
+    shows it wrote to the main checkout."""
     if exit_code is None:
         return "lost" if meta.get("ended") else "running"
-    if exit_code != "0" or meta.get("dirtiedMainCheckout"):
+    if exit_code != "0" or meta.get("mainCheckoutWrites"):
         return "failed"
     return "finished" if has_report or meta.get("trigger") == "question from Tiago" else "failed"
 
@@ -1514,11 +1647,13 @@ def _items(value) -> list:
     return [str(item) for item in value] if isinstance(value, list) else []
 
 
-def _run_row(project, agent, name, run_dir, started, ended, trigger, outcome, items, taken) -> dict:
+def _run_row(project, agent, name, run_dir, started, ended, trigger, outcome, items, taken,
+             engine=None, model=None) -> dict:
     return {
         "project": project, "agent": agent, "name": name, "runDir": run_dir,
         "started": started, "ended": ended, "trigger": trigger, "outcome": outcome,
         "items": _items(items), "taken": _items(taken),
+        "engine": engine, "model": model,
     }
 
 
@@ -1537,27 +1672,46 @@ def note_taken(run_dir: Path, item_id: str) -> list[str]:
     return taken
 
 
-def _taken_by(root: Path, run_name: str) -> list[str]:
-    """Issue ids whose `takenBy` is still this run. A later take of the same item replaces it."""
+def _taken_index(root: Path) -> dict[str, list[str]]:
+    """Run name -> issue ids whose `takenBy` still names that run, from one read of the issues."""
     issues = root / ".ana" / "issues"
     if not issues.is_dir():
-        return []
+        return {}
     try:
         entries = ana_items.items(issues)
     except ana_items.ItemError:
-        return []
-    return [meta["id"] for _, meta in entries if meta.get("takenBy") == run_name and meta.get("id")]
+        return {}
+    index: dict[str, list[str]] = {}
+    for _, meta in entries:
+        run_name = meta.get("takenBy")
+        if run_name and meta.get("id"):
+            index.setdefault(str(run_name), []).append(meta["id"])
+    return index
 
 
-def run_taken(run_dir: Path) -> list[str]:
+def _taken_by(root: Path, run_name: str, cache: dict | None = None) -> list[str]:
+    """Issue ids whose `takenBy` is still this run. A later take of the same item replaces it.
+
+    Pass the same `cache` across calls to read each project's issues once, not once per run.
+    """
+    if cache is None:
+        return list(_taken_index(root).get(run_name, []))
+    key = str(root)
+    if key not in cache:
+        cache[key] = _taken_index(root)
+    return list(cache[key].get(run_name, []))
+
+
+def run_taken(run_dir: Path, cache: dict | None = None, meta: dict | None = None) -> list[str]:
     """The issues this run took, from its own record, or from an item that still names the run."""
-    meta = load_json(Path(run_dir) / "meta.json", {})
+    if meta is None:
+        meta = load_json(Path(run_dir) / "meta.json", {})
     taken = _items(meta.get("taken")) if isinstance(meta, dict) else []
     if taken:
         return taken
     path = Path(run_dir)
     root = path.parents[2] if len(path.parents) > 2 else None
-    return _taken_by(root, path.name) if root is not None else []
+    return _taken_by(root, path.name, cache) if root is not None else []
 
 
 def mark_looked(run_dir: Path, now: datetime | None = None) -> str:
@@ -1577,16 +1731,22 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
     A run the daemon still lists is not repeated. A folder with no exit and no end stays out until it ends.
     """
     moment = now or datetime.now()
+    taken_cache: dict = {}
     running = []
     running_dirs = set()
     for run in state.get("running") or []:
         run_dir = str(run.get("runDir") or "")
         if run_dir:
             running_dirs.add(_resolved(run_dir))
+        meta = load_json(Path(run_dir) / "meta.json", {}) if run_dir else {}
+        if not isinstance(meta, dict):
+            meta = {}
         running.append(_run_row(
             run.get("project"), run.get("agent"), Path(run_dir).name, run_dir,
             run.get("started"), None, run.get("trigger"), "running", run.get("items"),
-            run_taken(Path(run_dir)) if run_dir else [],
+            run_taken(Path(run_dir), taken_cache, meta=meta) if run_dir else [],
+            engine=meta.get("engine") or run.get("engine") or None,
+            model=meta.get("model") or run.get("model") or None,
         ))
     finished = []
     for _project, root in registry_projects(registry):
@@ -1609,11 +1769,15 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
             finished.append(_run_row(
                 meta.get("project"), meta.get("agent"), run_dir.name, str(run_dir),
                 meta.get("started"), meta.get("ended"), meta.get("trigger"), outcome, meta.get("items"),
-                run_taken(run_dir),
+                run_taken(run_dir, taken_cache, meta=meta),
+                engine=meta.get("engine") or None,
+                model=meta.get("model") or None,
             ))
-            if meta.get("dirtiedMainCheckout"):
+            if meta.get("mainCheckoutWrites"):
+                finished[-1]["cause"] = checkout_write_reason(meta["mainCheckoutWrites"])
+            elif meta.get("dirtiedMainCheckout"):
                 finished[-1]["cause"] = checkout_dirt_reason(meta["dirtiedMainCheckout"])
-    finished.sort(key=lambda row: (row.get("started") or "", row.get("name") or ""), reverse=True)
+    finished.sort(key=lambda row: (row.get("ended") or row.get("started") or "", row.get("name") or ""), reverse=True)
     needs = []
     for row in finished:
         if row["outcome"] not in ("failed", "lost") or not row.get("started"):
@@ -1640,6 +1804,8 @@ def _one_line(text: str, limit: int = 160) -> str:
 def run_cause(run_dir: Path, outcome: str | None = None, exit_code: str | None = None) -> str:
     """One-line cause for a failed or lost run: report.md -> output.json -> stderr.log -> fallback."""
     meta = load_json(run_dir / "meta.json", {})
+    if isinstance(meta, dict) and meta.get("mainCheckoutWrites"):
+        return _one_line(checkout_write_reason(meta["mainCheckoutWrites"]))
     if isinstance(meta, dict) and meta.get("dirtiedMainCheckout"):
         return _one_line(checkout_dirt_reason(meta["dirtiedMainCheckout"]))
     report_path = run_dir / "report.md"
@@ -1914,8 +2080,12 @@ def scheduled_digest(
     return result
 
 
-def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sleep, emit, rounds: int | None = None) -> None:
-    """Emit a snapshot now, then again whenever the list changes. `rounds` stops a test."""
+def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sleep, emit, rounds: int | None = None,
+              config: dict | None = None) -> None:
+    """Emit a snapshot now, then again whenever the list changes. `rounds` stops a test.
+
+    With `config`, each snapshot also carries the intensity, so a change of level alone is emitted too.
+    """
     previous = None
     n = 0
     while rounds is None or n < rounds:
@@ -1923,6 +2093,8 @@ def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sle
         if not isinstance(state, dict):
             state = empty_state()
         snapshot = list_runs(registry, state, limit)
+        if config is not None:
+            snapshot["intensity"] = intensity_now(config, state, datetime.now())
         encoded = json.dumps(snapshot, sort_keys=True)
         if encoded != previous:
             emit(snapshot)
@@ -2686,14 +2858,52 @@ def window_failure(run_dir: Path, now: datetime) -> tuple[bool, datetime | None]
     return True, reset_from(text, now)
 
 
+AUTH_HOLD_MINUTES = 60
+
+
+def _result_objects(text: str) -> list[dict]:
+    """The top-level result objects of a Claude Code output.json: the one `--output-format json` object, or
+    the `type: result` entries of a JSON array or stream-json lines. Nested tool results are never returned."""
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        lines = []
+        for line in text.splitlines():
+            try:
+                lines.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        return [obj for obj in lines if isinstance(obj, dict) and obj.get("type") == "result"]
+    if isinstance(parsed, dict):
+        return [parsed]
+    if isinstance(parsed, list):
+        return [obj for obj in parsed if isinstance(obj, dict) and obj.get("type") == "result"]
+    return []
+
+
+def auth_failure(run_dir: Path) -> bool:
+    """True when Claude Code's own result in output.json says the API refused its credentials
+    (`api_error_status` 401 or `api_error_type` `authentication_error`). No text match: a 401 a tool got,
+    a wrapper's refusal on stderr, or output that is not JSON are all ordinary failures."""
+    path = run_dir / "output.json"
+    if not path.is_file():
+        return False
+    for obj in _result_objects(path.read_text(errors="replace")):
+        status = obj.get("api_error_status")
+        if status == 401 or str(status) == "401" or obj.get("api_error_type") == "authentication_error":
+            return True
+    return False
+
+
 # What a run record in state["running"] carries; meta.json holds the same keys, so a lost run can be rebuilt.
-RUN_KEYS = ("project", "agent", "runDir", "sessionId", "started", "trigger", "essential", "items", "goal", "pid")
+RUN_KEYS = ("project", "agent", "runDir", "sessionId", "started", "trigger", "essential", "engine", "model", "items", "goal", "pid")
 
 
 def adopt_orphans(state: dict, registry: Path, config: dict | None = None) -> list[dict]:
     """Track again a run the state lost: one launched (its meta.json has a pid) and never reaped (no `ended`),
-    with no entry in state["running"]. A daemon stopped between a launch and its save, or a manual run whose
-    save lost a race with the daemon's, leaves one; unadopted, its item stays in progress for good. Reaping
+    with no entry in state["running"]. A daemon or a manual run stopped or crashed between a launch and its
+    save leaves one (every writer holds the state lock from 0175, so a save no longer loses a race with
+    another's); unadopted, its item stays in progress for good. Reaping
     an adopted run then settles it like any other: items put back, inbox post, run.end."""
     known = {r.get("runDir") for r in state.get("running", [])}
     adopted = []
@@ -2715,8 +2925,20 @@ def adopt_orphans(state: dict, registry: Path, config: dict | None = None) -> li
     return adopted
 
 
-# Set by the daemon: saves the state at once, so a run is on disk from its launch, not only at the tick's end.
+# Set by a tick while it holds the state lock (update_state): saves the state at once, under that lock and
+# without taking it again, so a run is on disk from its launch, not only at the tick's end.
 persist_state = None
+
+
+def _ended_at(exit_file: Path, now: datetime) -> datetime:
+    """Exit time from `exit_code`'s mtime when present and not ahead of `now`, else `now`."""
+    if not exit_file.is_file():
+        return now
+    try:
+        mtime = datetime.fromtimestamp(exit_file.stat().st_mtime)
+    except OSError:
+        return now
+    return mtime if mtime <= now else now
 
 
 def reap(state: dict, config: dict | None = None) -> list[dict]:
@@ -2733,7 +2955,8 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
             meta_path = run_dir / "meta.json"
             meta = load_json(meta_path, {})
             code = exit_file.read_text().strip() if exit_file.is_file() else None
-            meta.setdefault("ended", datetime.now().isoformat(timespec="seconds"))
+            ended_at = _ended_at(exit_file, datetime.now())
+            meta.setdefault("ended", ended_at.isoformat(timespec="seconds"))
             meta["exitCode"] = code
             thread_id = codex_thread_id(run_dir)
             if thread_id:
@@ -2750,6 +2973,9 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
                     if changes:
                         meta["dirtiedMainCheckout"] = sorted(changes)
                         meta["mainCheckoutDirtFingerprints"] = changes
+                        writes = main_checkout_writes(run_dir, meta, meta["dirtiedMainCheckout"])
+                        if writes:
+                            meta["mainCheckoutWrites"] = writes
             if config is not None:
                 settle_claims(config, run, meta, state)
             settle_items(config or {}, run, meta)
@@ -2763,10 +2989,24 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
             failures = state.setdefault("failures", {})
             limited = False
             reset_at = None
+            denied = False
             if outcome == "failed":
-                limited, reset_at = window_failure(run_dir, datetime.fromisoformat(meta["ended"]))
+                denied = auth_failure(run_dir)
+                if not denied:
+                    limited, reset_at = window_failure(run_dir, datetime.fromisoformat(meta["ended"]))
             if outcome == "finished":
                 failures.pop(key, None)
+            elif denied:
+                # The engine refused its credentials: hold that pair for this agent so the next dispatch
+                # takes the next fallback, instead of retrying the same broken engine (ana 0178).
+                meta["limit"] = "auth"
+                model_key = f"{meta.get('engine', 'claude')}/{meta.get('model') or ''}"
+                hold = int((config or {}).get("authHoldMinutes", AUTH_HOLD_MINUTES))
+                until = datetime.fromisoformat(meta["ended"]) + timedelta(minutes=hold)
+                state.setdefault("exhausted", {}).setdefault(key, {})[model_key] = {
+                    "at": meta["ended"], "until": until.isoformat(timespec="seconds"), "sawUnavailable": False,
+                }
+                state.get("lastItems", {}).pop(key, None)
             elif limited:
                 meta["limit"] = "window"
                 model_key = f"{meta.get('engine', 'claude')}/{meta.get('model') or ''}"
@@ -2841,6 +3081,115 @@ def claude_transcript(cwd: Path | str, session_id: str) -> Path:
     """The transcript Claude Code writes while a session runs: its project folder is the cwd with every
     character that is not a letter or a digit ("/" and "." in practice) turned into "-"."""
     return claude_projects_dir() / re.sub(r"[^A-Za-z0-9]", "-", str(cwd)) / f"{session_id}.jsonl"
+
+
+WRITE_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+
+
+def _claude_write_paths(transcript: Path) -> list[str]:
+    """Paths named by file-edit tool_use blocks in a Claude-family session transcript."""
+    writes: list[str] = []
+    try:
+        lines = transcript.read_text(errors="replace").splitlines()
+    except OSError:
+        return writes
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        message = row.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                continue
+            name = block.get("name")
+            if name not in WRITE_TOOLS:
+                continue
+            given = block.get("input")
+            if not isinstance(given, dict):
+                continue
+            key = "notebook_path" if name == "NotebookEdit" else "file_path"
+            path = given.get(key)
+            if isinstance(path, str) and path:
+                writes.append(path)
+    return writes
+
+
+def _codex_write_paths(output: Path) -> list[str]:
+    """Paths named by completed `file_change` items in a Codex run's output.json."""
+    writes: list[str] = []
+    try:
+        lines = output.read_text(errors="replace").splitlines()
+    except OSError:
+        return writes
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict) or row.get("type") != "item.completed":
+            continue
+        item = row.get("item")
+        if not isinstance(item, dict) or item.get("type") != "file_change":
+            continue
+        changes = item.get("changes")
+        if not isinstance(changes, list):
+            continue
+        for change in changes:
+            if isinstance(change, dict) and isinstance(change.get("path"), str) and change["path"]:
+                writes.append(change["path"])
+    return writes
+
+
+def engine_write_record(run_dir: Path, meta: dict) -> tuple[list[str], bool]:
+    """The paths the run's own engine record shows it writing, and whether the engine keeps such a record.
+
+    A Claude-family run records file-edit tool calls in its session transcript; a Codex run records
+    `file_change` items in output.json. Every other engine, and a run whose record file is missing,
+    keeps no record of file writes.
+    """
+    run_dir = Path(run_dir)
+    engine = normalize_engine(meta.get("engine") or "claude")
+    if engine in CLAUDE_FAMILY:
+        session_id = meta.get("sessionId")
+        if not session_id or len(run_dir.parents) <= 2:
+            return [], False
+        transcript = claude_transcript(run_dir.parents[2], str(session_id))
+        if not transcript.is_file():
+            return [], False
+        return _claude_write_paths(transcript), True
+    if engine == "codex":
+        output = run_dir / "output.json"
+        if not output.is_file():
+            return [], False
+        return _codex_write_paths(output), True
+    return [], False
+
+
+def _root_relative(recorded: str, root: Path) -> str | None:
+    """A recorded path resolved against the project root, as a root-relative path; None when outside it."""
+    path = Path(recorded)
+    if not path.is_absolute():
+        path = root / path
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return None
+
+
+def main_checkout_writes(run_dir: Path, meta: dict, dirtied: list[str]) -> list[str]:
+    """The dirtied main-checkout paths the run's own engine record shows it writing, sorted."""
+    if not dirtied:
+        return []
+    writes, _ = engine_write_record(run_dir, meta)
+    root = Path(run_dir).parents[2]
+    recorded = {relative for relative in (_root_relative(path, root) for path in writes) if relative is not None}
+    return sorted(path for path in dirtied if path in recorded)
 
 
 def activity_source(run_dir: Path, meta: dict) -> Path | None:
@@ -3101,8 +3450,15 @@ RULES = ana_rules.RULES
 
 def boundaries_in_instructions(root: Path) -> bool:
     """True when the project has no boundaries, or its rules file (`.claude/rules/ana.md`) carries them as
-    they are now. Brings the file up to date first, so an edit to boundaries.md never holds a run back."""
+    they are now. Brings the file up to date first, so an edit to boundaries.md never holds a run back.
+    A project with a compass also gets its file refreshed, since a Claude run is told the compass is
+    there; the compass never holds a run (0173)."""
     if not ana_rules.boundaries_text(root):
+        if ana_rules.compass_text(root):
+            try:
+                ana_rules.ensure(root)
+            except OSError:
+                pass  # the run goes ahead; the next tick's sync tries again
         return True
     try:
         ana_rules.ensure(root)
@@ -3132,13 +3488,26 @@ def boundaries_section(root: Path, paste: bool, unattended: bool = True) -> str:
     return f"{head} They are already in your instructions, from the project's `{RULES}`; obey them before anything here."
 
 
+def compass_section(root: Path, paste: bool) -> str:
+    """The Compass section of a preamble, with its leading blank line, or "" when the project has no compass.
+    Claude gets it from the rules file, so the preamble only says so; another engine gets it pasted in."""
+    text = ana_rules.compass_text(root)
+    if not text:
+        return ""
+    if paste:
+        return f"\n\n## Compass\n\n{ana_rules.COMPASS_INTRO}\n\n<compass>\n{text}\n</compass>"
+    return (f"\n\n## Compass\n\nThe project's compass (`{ana_rules.COMPASS}`), what it is for and what it focuses on "
+            f"now, is already in your instructions, from the project's `{RULES}`.")
+
+
 def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, engine: str | None = None,
                 goal: str | None = None) -> str:
     """The preamble every ana agent runs under (`preamble.md`), filled in for this run.
 
     The daemon owns what holds for all agents (boundaries, where the report goes, how to ask Tiago), so an
-    agent's own file says only what its role is in its project. The boundaries themselves reach a Claude
-    run through .claude/rules/ana.md; mistakes and learnings are read when they bear on a step, not loaded.
+    agent's own file says only what its role is in its project. The boundaries and the compass themselves
+    reach a Claude run through .claude/rules/ana.md and are pasted in for other engines; mistakes and
+    learnings are read when they bear on a step, not loaded.
     """
     from string import Template
 
@@ -3190,8 +3559,96 @@ def run_context(agent: Agent, run_dir: Path, items: list[str] | None = None, eng
         agent=agent.name, project=agent.project, root=agent.root, agent_file=agent.path, run_dir=run_dir,
         report=run_dir / "report.md", documents=agent.root / ".ana" / "agents" / agent.name,
         scratch=agent.root / ".ana" / "tmp" / agent.name,
-        boundaries=boundaries_section(agent.root, paste), handoff=handoff_section(agent.root), extra=extra,
+        boundaries=boundaries_section(agent.root, paste), compass=compass_section(agent.root, paste),
+        handoff=handoff_section(agent.root), extra=extra,
     ).strip()
+
+
+def _guard_home() -> Path:
+    return Path(os.environ.get("HOME") or str(Path.home()))
+
+
+def _agy_wiring_problem() -> str | None:
+    """What is missing from the installed Antigravity agent-guard plugin, or None when it is wired."""
+    adapter = PLUGINS_DIR / "agy" / "agent-guard-agy"
+    if not adapter.is_file():
+        return f"adapter {adapter} is missing"
+    plugin = _guard_home() / ".gemini" / "config" / "plugins" / "agent-guard"
+    hooks = plugin / "hooks.json"
+    if not hooks.is_file():
+        return f"plugin {hooks} is not installed (run agent-layer/scripts/install-plugins)"
+    try:
+        data = json.loads(hooks.read_text())
+    except (OSError, json.JSONDecodeError) as err:
+        return f"plugin {hooks} is unreadable: {err}"
+    commands: list[str] = []
+    if isinstance(data, dict):
+        for value in data.values():
+            if isinstance(value, dict) and isinstance(value.get("PreToolUse"), list):
+                for entry in value["PreToolUse"]:
+                    if not isinstance(entry, dict):
+                        continue
+                    for hook in entry.get("hooks") or []:
+                        if isinstance(hook, dict) and isinstance(hook.get("command"), str):
+                            commands.append(hook["command"])
+    if not commands:
+        return f"plugin {hooks} has no PreToolUse hook command"
+    for command in commands:
+        try:
+            parts = shlex.split(command)
+        except ValueError:
+            parts = []
+        if not parts or not Path(parts[0]).is_file():
+            return f"plugin {hooks} points at a missing adapter: {command}"
+        if len(parts) != 1:
+            return f"plugin {hooks} hook command is not just this agent-guard adapter {adapter}: {command}"
+        if Path(parts[0]).resolve() != adapter.resolve():
+            return f"plugin {hooks} points at {parts[0]}, not this agent-guard adapter {adapter}"
+    config_path = _guard_home() / ".gemini" / "config" / "config.json"
+    if config_path.is_file():
+        try:
+            config = json.loads(config_path.read_text())
+            entry = (config.get("plugins") or {}).get("agent-guard") if isinstance(config, dict) else None
+        except (OSError, json.JSONDecodeError, AttributeError):
+            entry = None
+        if isinstance(entry, dict) and entry.get("enabled") is False:
+            return f"plugin agent-guard is disabled in {config_path}"
+    return None
+
+
+def _dsh_wiring_problem() -> str | None:
+    """What is missing from the DeepSeek Harness guard wiring, or None when it is wired."""
+    adapter = PLUGINS_DIR / "dsh" / "index.js"
+    template = PLUGINS_DIR / "dsh" / "agent-guard.yml"
+    if not adapter.is_file():
+        return f"adapter {adapter} is missing"
+    if not template.is_file():
+        return f"patch template {template} is missing"
+    return None
+
+
+def guard_wiring_problem(engine: str) -> str | None:
+    """Why the agent-guard wiring for this engine cannot be confirmed, or None when it is."""
+    engine = normalize_engine(engine)
+    if engine == "agy":
+        return _agy_wiring_problem()
+    if engine == "dsh":
+        return _dsh_wiring_problem()
+    return None
+
+
+def dsh_guard_patch() -> str:
+    """The per-run Cordis patch that loads ana's dsh agent-guard adapter, from the source in agent-layer."""
+    template = PLUGINS_DIR / "dsh" / "agent-guard.yml"
+    adapter = PLUGINS_DIR / "dsh" / "index.js"
+    return template.read_text().replace("__ADAPTER__", str(adapter))
+
+
+def write_guard_wiring(engine: str, run_dir: Path) -> None:
+    """Write the per-run guard wiring file for an engine, when its wiring is per-run (dsh)."""
+    if normalize_engine(engine) != "dsh":
+        return
+    (Path(run_dir) / "agent-guard.yml").write_text(dsh_guard_patch())
 
 
 def guard_rules(agent: Agent) -> list[str]:
@@ -3624,6 +4081,8 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
     base = [str(part) for part in config.get("engines", {}).get(engine) or []]
     if not base:
         raise AutopilotError(f"{agent.key}: engine {engine!r} is not configured")
+    if problem := guard_wiring_problem(engine):
+        raise AutopilotError(f"{agent.key}: {engine} guard wiring missing: {problem}")
     base[0] = resolve_tool(base[0])
     if engine == "codex":
         # ana 0039: codex's shell_environment_policy inherit="core" (~/.codex/config.toml) strips the
@@ -3661,6 +4120,7 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
     if engine == "dsh":
         # The launcher's own flags (--profile, --patch) must precede the headless app's; `-` reads the task from stdin.
         cmd = [base[0], "--profile", "headless", *base[1:]]
+        cmd += ["--patch", str(Path(run_dir) / "agent-guard.yml")]
         if model:
             cmd += ["--patch", str(Path(run_dir) / "model.yml")]
         cmd += ["--json", "--permission-mode", "danger-full-access", "--approval-policy", "never"]
@@ -3699,6 +4159,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     if items and goal:
         raise AutopilotError("cannot set both items and goal on one run")
     engine, model = choice if choice is not None else (agent.meta.get("engine", "claude"), agent.meta.get("model"))
+    engine = normalize_engine(engine)
     if engine in CLAUDE_FAMILY and not boundaries_in_instructions(agent.root):
         raise AutopilotError(f"{agent.key}: {RULES} does not carry .ana/boundaries.md and could not be updated")
     stamp = now.strftime("%Y%m%d-%H%M%S")
@@ -3709,6 +4170,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
         "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
         "sessionId": session_id, "started": now.isoformat(timespec="seconds"),
         "trigger": trigger, "essential": agent.flag("essential"),
+        "engine": engine, "model": model,
     }
     if items:
         run["items"] = items
@@ -3721,13 +4183,13 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     run_dir.mkdir(parents=True, exist_ok=False)
     if role is None:
         role = agent.prompt if agent.prompt.endswith("\n") else agent.prompt + "\n"
-    engine = normalize_engine(engine)
+    write_guard_wiring(engine, run_dir)
     # Codex, Cursor, Antigravity and DeepSeek Harness have no system-prompt flag, so the preamble goes in
     # front of the role. Claude gets it as a system prompt.
     if engine in ("codex", "cursor", "agy", "dsh"):
         role = f"{run_context(agent, run_dir, items, engine=engine, goal=goal)}\n\n# Your role\n\n{role}"
     (run_dir / "prompt.md").write_text(role)
-    meta = {**run, "engine": engine, "model": model, "command": cmd, **(meta_extra or {})}
+    meta = {**run, "command": cmd, **(meta_extra or {})}
     if agent.name == "worker":
         baseline = checkout_dirt(agent.root)
         if baseline is not None:
@@ -3851,6 +4313,7 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
     # Refuse a missing engine before creating the folder. The last-message path does not need the folder yet.
     cmd = launch_command(config, agent, session_id, run_dir, resume=True, context=ASK_CONTEXT)
     run_dir.mkdir(parents=True, exist_ok=False)
+    write_guard_wiring(engine, run_dir)
     (run_dir / "prompt.md").write_text(question.strip() + "\n")
     meta = {
         "project": agent.project, "agent": agent.name, "runDir": str(run_dir), "sessionId": session_id,
@@ -4081,7 +4544,10 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
                 cand = Candidate(agent, settings, seq, "followup", "", followup=followup)
             elif agent.flag("triggerAssigned"):
                 # Items handed to it fire it at once; its schedule, if it has one, still runs on its own.
-                found = item_candidate(config, state, agent, settings, seq, now, dry_run)
+                try:
+                    found = item_candidate(config, state, agent, settings, seq, now, dry_run)
+                except Exception as err:  # one bad item skips this agent's items, not the whole tick (0163)
+                    found = Decision(agent.key, "skip", f"could not read its waiting items: {type(err).__name__}: {err}")
                 busy = any(r["project"] == project and r["agent"] == agent.name for r in state.get("running", []))
                 if isinstance(found, Candidate):
                     cand = found
@@ -4186,8 +4652,10 @@ def item_candidate(config: dict, state: dict, agent: Agent, settings: dict, seq:
     after `retryAfterMinutes` (config, default 15) and twice as long each time after that. Its
     `triggerSchedule`, if it has one, is its own and is left to the caller.
     """
+    issues = agent.root / ".ana" / "issues"
+    readable, bad = ana_items.readable_items(issues) if issues.is_dir() else ([], [])
     held: dict = {}
-    waiting = agent_waiting(agent, now, held)
+    waiting = agent_waiting(agent, now, held, readable=readable)
     seen = state.setdefault("lastItems", {})
     running = any(r["project"] == agent.project and r["agent"] == agent.name for r in state.get("running", []))
     if not waiting:
@@ -4199,7 +4667,6 @@ def item_candidate(config: dict, state: dict, agent: Agent, settings: dict, seq:
         reason = f"no ready item assigned to it{unassigned}"
         if held:
             reason = f"no ready item it can take: {'; '.join(held[p] for p in sorted(held))}"
-        bad = unreadable_items(agent.root)
         if bad:
             reason += f"; skipped unreadable {', '.join(path.name for path, _ in bad)}"
         return Decision(agent.key, "skip", reason)
@@ -4214,7 +4681,8 @@ def item_candidate(config: dict, state: dict, agent: Agent, settings: dict, seq:
     # A defer that came due since the agent last fired lifts the hold once; a run that leaves it behind
     # falls back to the normal unchanged and failed-run rules.
     seen_at = state.setdefault("lastItemsAt", {}).get(agent.key)
-    due = [when for p in waiting if (when := _dispatch_after_time(ana_items.read(p))) is not None]
+    metas = dict(readable)
+    due = [when for p in waiting if (when := _dispatch_after_time(metas[p])) is not None]
     if due and (seen_at is None or max(due) > datetime.fromisoformat(seen_at)):
         seen.pop(agent.key, None)
     unchanged = seen.get(agent.key) == fingerprint

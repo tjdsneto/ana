@@ -13,7 +13,7 @@ Dependency-free Python, like `agent-layer/`. Item files are read with `agent-lay
 | `autopilot_core.py` | intensity, agent files, due checks, dispatch, run records |
 | `cron.py` | five-field cron expressions |
 | `subagents.py`, `preamble-chat.md` | each agent as a subagent a chat session can dispatch, in every enabled harness whose engine any agent names (Claude, Cursor, Codex, Antigravity, DSH), and as a Claude Code slash entry (`/.claude/skills/<name>/SKILL.md`) that makes the session take the role |
-| `preamble.md` | what every ana agent is told at dispatch, filled in per run: that its boundaries are in its instructions (see Boundaries), where mistakes and learnings are (read when they bear on a step, not loaded), where the report and documents go, and how to ask Tiago (the `agent-inbox` skill's "Unattended agents" rules). An agent's own `agent.md` says only its role in its project. Claude-family runs get no positive tool allow-list; `ana` and `agt inbox` are on PATH |
+| `preamble.md` | what every ana agent is told at dispatch, filled in per run: its boundaries and the project's compass (`.ana/compass.md`), which a Claude run already has from `.claude/rules/ana.md` and other engines get pasted in (see Boundaries), where mistakes and learnings are (read when they bear on a step, not loaded), where the report and documents go, and how to ask Tiago (the `agent-inbox` skill's "Unattended agents" rules). An agent's own `agent.md` says only its role in its project. Claude-family runs get no positive tool allow-list; `ana` and `agt inbox` are on PATH |
 | `config.json` | intensity presets, the schedule, how each engine is launched, and the `inbox` command runs are posted to |
 | `state/` | gitignored: manual override, when each agent and each project last fired, running runs |
 | `test_autopilot.py` | contract tests; the engine is a fake script |
@@ -83,16 +83,19 @@ Each agent is also rendered into the project in every enabled harness whose engi
 
 ### No agent changes an agent
 
-An ana Claude-family run may use the engine's tools freely, except it may not change ana agents, ana skills, or its project's Claude, Codex and Cursor agents and skills. Ana agents are `.ana/agents/<name>/agent.md` and the subagents generated from them. Ana skills are `.ana/agents/<name>/SKILL.md`, links that resolve there, and the ana skill sources. The project's engine agents and skills are the `.claude`, `.codex` and `.cursor` `agents/` and `skills/` folders, and `.agents/skills/`, on the project root or on a git checkout inside it. A nested package's own `.claude` is not those. Plans and notes inside an agent folder stay writable. Two layers enforce the wall:
+An ana Claude-family run may use the engine's tools freely, except it may not change ana agents, ana skills, or its project's Claude, Codex and Cursor agents and skills. An autopilot run on Antigravity (`agy`) or DeepSeek Harness (`dsh`) is guarded the same way. Ana agents are `.ana/agents/<name>/agent.md` and the subagents generated from them. Ana skills are `.ana/agents/<name>/SKILL.md`, links that resolve there, and the ana skill sources. The project's engine agents and skills are the `.claude`, `.codex` and `.cursor` `agents/` and `skills/` folders, and `.agents/skills/`, on the project root or on a git checkout inside it. A nested package's own `.claude` is not those. Plans and notes inside an agent folder stay writable. Layers enforce the wall for every guarded engine:
 
 - **Every Claude session with the ana plugin** runs its `agent-guard` hook (`agent-layer/plugins/claude/hooks/agent-guard`). A protected change is refused in an autopilot run (`ANA_AGENT` set). Any other session without permission prompts (bypass, dontAsk) is Tiago's own, so it is let through. Anywhere else it is asked. Bash is checked by what the command names. A script that builds the path itself is not seen.
 - **Every Claude-family autopilot run and ask** also gets `--disallowedTools` deny rules for those paths (Edit, Write and MultiEdit). They hold in every permission mode. Nothing else is denied. Add a deny when a run shows it is needed. Codex and Cursor stay without an ana allow-list or deny-list.
+- **Every Antigravity (`agy`) run and ask** is covered by the installed Antigravity plugin `agent-guard` (`~/.gemini/config/plugins/agent-guard`, installed by `agent-layer/scripts/install-plugins` from `agent-layer/plugins/agy/`). Its `PreToolUse` hook runs `agent-layer/plugins/agy/agent-guard-agy`, which turns each Antigravity edit tool call (`write_file`, `edit_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `notebook_edit`) and `run_command` call into an event `agent-guard`'s `decide` reads, and prints `{"decision": "deny", "reason": ...}` on a deny. The daemon confirms the installed plugin and adapter before a launch and skips the candidate (or refuses a resume) when they are missing; a run may not edit anything under `~/.gemini` (the plugin wiring in `~/.gemini/config/plugins/agent-guard` or `~/.gemini/config/config.json` included) through a tool call or shell.
+- **Every DeepSeek Harness (`dsh`) run and ask** gets a per-run `--patch <run-dir>/agent-guard.yml`, rendered at launch from `agent-layer/plugins/dsh/agent-guard.yml` and pointing at `agent-layer/plugins/dsh/index.js`. That Cordis plugin's `tools/pre-execute` handler turns its `write`, `edit`, `apply_patch` and `bash` calls into `agent-guard`'s decision and maps a deny to `{ kind: 'deny', reason }`. The daemon confirms the adapter and template before a launch and skips the candidate (or refuses a resume) when they are missing.
+- **Outside an autopilot run** (`ANA_AGENT` unset) the Antigravity and DeepSeek Harness adapters never deny and never ask, so Tiago's own sessions behave as they do without them.
 
 The daemon writes definitions itself (`autopilot agent install|rename`, `subagents sync`); those are not tool calls and are unaffected.
 
 ## Rules
 
-- **Intensity:** a manual override (`autopilot intensity high --for 2h`; `auto` clears it) wins over the schedule in `config.json`. The first matching schedule rule wins, and a window may wrap past midnight. Each preset sets how many non-essential agents may run at once.
+- **Intensity:** a manual override (`autopilot intensity high --for 2h`, or `--until-change` to end it when the scheduled level next changes; `auto` clears it) wins over the schedule in `config.json`. The web app's Now page sets the same override through the `intensity.set` lever. The first matching schedule rule wins, and a window may wrap past midnight. Each preset sets how many non-essential agents may run at once.
 - **Slots are shared across projects.** The intensity preset sets the slots for the whole system. Each tick first collects every agent that is due, then gives out the free slots one at a time: the next slot goes to the waiting project that holds the fewest slots (running ones count), then to the one whose last start by the daemon is oldest (`projectFiredAt` in `state/`; a project with no start yet goes first), then in registry order. Within a project, agents go in the order they are listed. Slots go first to projects under their `maxAgentsWhenContended`; a slot still free after that goes to a project under its `maxAgents`, which happens only when no other project can use it. A held agent's wait names what held it: `intensity <name> has no free agent slot`, `project at its cap of N`, or `project at its cap of N while other projects wait for a slot`. A run already going is never stopped to free a slot. Essential agents start outside the count, as soon as they are due.
 - **A held run fires once later.** A due agent held back by intensity or a cap stays due, and fires once when a slot frees. Missed slots never replay one by one.
 - **First sight starts the clock.** A newly seen agent does not replay its history; its schedule counts from that tick.
@@ -127,13 +130,13 @@ Every agent is also installed wherever a chat session in its project can dispatc
 - `.agents/agents/<name>/agent.md` — Antigravity, which lists it as a custom subagent (`subagent: true`) and lets it start a session as itself (`mainAgent: true`).
 - `.dsh/skills/<name>/SKILL.md` — DeepSeek Harness, which has no project-level agent files: a session takes the role by loading the skill, or hands that text to a subagent it starts.
 
-Each holds the chat preamble (`preamble-chat.md`: boundaries, where mistakes and learnings are, where kept documents go, and that its final message is its report) followed by the agent's prompt under "Your role". Cursor, Codex, Antigravity and DeepSeek Harness have the boundaries pasted in; the Claude subagent and slash entry rely on `.claude/rules/ana.md` (see Boundaries). Claude and Codex were each checked to list all four am-videos agents (2026-11-25); Cursor's native files were added 2026-12-08 and have not been checked in its agent picker yet.
+Each holds the chat preamble (`preamble-chat.md`: boundaries, the compass, where mistakes and learnings are, where kept documents go, and that its final message is its report) followed by the agent's prompt under "Your role". Cursor, Codex, Antigravity and DeepSeek Harness have the boundaries and the compass pasted in; the Claude subagent and slash entry rely on `.claude/rules/ana.md` (see Boundaries). Claude and Codex were each checked to list all four am-videos agents (2026-11-25); Cursor's native files were added 2026-12-08 and have not been checked in its agent picker yet.
 
 - **Antigravity workspaces.** Checked 2026-12-08: in `am-videos`, a project Antigravity has opened, `agy agents` lists all five from the folder itself. A repository the CLI has not opened listed none until its folder was passed with `agy --add-dir <repo> agents`.
 - **Child repos.** Every tool looks for project subagents only where a session starts, so a session started in a wrapper's child repo would not see them. The sync links each generated file into every git repo below the project (up to three folders down; worktrees and `node_modules` are skipped): `repo/.claude/agents/worker.md -> ../../../.claude/agents/worker.md`, and likewise under `.claude/skills/`, `.agents/agents/` and `.dsh/skills/`. The links are relative, kept out of the child's git through its `.git/info/exclude`, and removed when the agent goes; a file the child repo has under an agent's name is its own and is kept. Checked 2026-11-25: from `am-videos/repo`, Claude dispatched the linked shipper and it had the boundaries. Codex, from the same folder, did not list or spawn them, linked or copied; not resolved.
 
 - **Tools.** A subagent's tool list takes bare names, so `Bash(git -C repo log:*)` becomes `Bash`: the finer limits an agent has in an autopilot run come from the dispatching session's own permissions here. Antigravity has its own registry (`read_file`, `edit_file`, `write_file`, `run_command`, `manage_task`, `invoke_subagent`, `search_web`), so the grants are mapped onto it; an unmapped name makes its subagent hang, and an empty list would leave it read-only. The model is written onto the subagent of the engine the agent runs on: a Claude model on the Claude file, an OpenAI model on the Codex file. Antigravity takes only `inherit`/`flash`/`pro`, so its file names no model.
-- **Kept in step.** The daemon syncs every tick, so a new, changed or deleted agent file, or a change to `boundaries.md`, reaches the subagents within a minute; `autopilot subagents sync [PROJECT]` does it by hand, and `scan` does it too. A broken agent file keeps its existing subagents until it is fixed.
+- **Kept in step.** The daemon syncs every tick, so a new, changed or deleted agent file, or a change to `boundaries.md` or `compass.md`, reaches the subagents within a minute; `autopilot subagents sync [PROJECT]` does it by hand, and `scan` does it too. A broken agent file keeps its existing subagents until it is fixed.
 - **Ours only.** A generated file carries a marker line, and anything else under an agent's name (the project's own `video-critic.md`, say) is never overwritten or removed. In a git repo the generated files are added to `.git/info/exclude`; the project's `.gitignore` is untouched.
 - **The relay skills are gone.** Earlier versions installed a skill per agent that relayed questions through `autopilot ask` (`.ana/agents/<name>/SKILL.md`, linked from `.claude/skills/` and `.agents/skills/`); sync removes those. The Claude Code slash entry above is a different, newer skill — it is written in `.claude/skills/` and is not a relay, so the cleanup tells the two apart. `autopilot ask` itself still works from a shell.
 
@@ -171,8 +174,18 @@ LaunchAgent and `ana service uninstall --helper` to remove it. It listens on
 `127.0.0.1:8802`. Set `helperPort` in `autopilot/config.json` or pass `--port`
 when running it in the foreground. There is no browser-facing endpoint here.
 
-Send `POST /levers/<action>` with `Content-Type: application/json`, a registered
-project name in `project`, and these string fields:
+Every request needs the helper's per-install secret as `Authorization: Bearer <token>`.
+The token lives in `autopilot/state/helper-secret`, which the helper creates with mode
+0600 at start when the file is missing (a random `secrets.token_hex(32)`). The helper
+refuses a request with no secret or a wrong one with 401 and a null `exitCode`, before it
+builds any CLI command, whatever the peer and headers. The secret is never put in an
+environment variable, so an autopilot run, which inherits the daemon's environment and
+`.env`, does not get it. To rotate it, delete the file and restart the helper
+(`ana service install --helper`); the server reads the file on every call, so it needs no
+restart.
+
+Send `POST /levers/<action>` with `Content-Type: application/json`, the secret, a
+registered project name in `project`, and these string fields:
 
 | Action | Additional fields |
 | --- | --- |
@@ -187,7 +200,18 @@ by the helper appends a `lever` event to the dispatch log, including the target
 and CLI exit code if available.
 
 The Compose server sends web writes to this helper using `ANA_HELPER_URL`
-(default `http://host.docker.internal:8802` in Compose). Its project mount is
-read-only. Browser writes are accepted from localhost or the configured
-`ANA_WEB_ORIGIN` (the ana tailnet URL by default in Compose). The Log page's
-`lever` filter shows the command target and result.
+(default `http://host.docker.internal:8802` in Compose). It reads the secret from
+the file named by `ANA_HELPER_SECRET_FILE` (in Compose,
+`${PWD}/autopilot/state/helper-secret`, reached through the read-only projects
+mount; only the path is in the environment) and sends it on every helper call. When
+the file is missing or empty it answers 503 and does not call the helper.
+
+The server's lever routes (`POST /api/levers/<action>` and `POST /api/runs/look`)
+accept only a request whose `Origin` is the configured `ANA_WEB_ORIGIN` (the ana
+tailnet URL by default in Compose) or a localhost origin (`http://localhost`,
+`http://127.0.0.1` or `http://[::1]`, any port). A request with no `Origin`, such as
+a plain `curl`, gets 403: browsers send `Origin` on the web app's POSTs, other local
+processes usually do not. These checks stop a confused or well-meaning agent that
+reaches for the HTTP API. A same-user process that forges `Origin` or reads the
+secret file can still pull a lever, as it can already edit item files. The Log
+page's `lever` filter shows the command target and result.

@@ -48,9 +48,9 @@ READ_ONLY = {
     "cat", "head", "tail", "less", "more", "ls", "grep", "rg", "egrep", "fgrep", "wc", "diff", "cmp",
     "stat", "file", "readlink", "realpath", "basename", "dirname", "test", "[", "true", "md5", "shasum",
     "sha256sum", "jq", "yq", "sort", "uniq", "cut", "tr", "column", "tree", "du", "echo", "printf", "pwd",
-    "cd", "pushd", "popd", "sed",
+    "cd", "pushd", "popd", "sed", "date",
 }
-READ_ONLY_GIT = {"log", "show", "diff", "status", "blame", "ls-files", "grep", "rev-parse", "cat-file"}
+READ_ONLY_GIT = {"log", "show", "diff", "status", "blame", "ls-files", "grep", "rev-parse", "cat-file", "check-ignore"}
 FIND_WRITES = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"}
 # The shell's operators, longest first so `>>` is not read as two `>`.
 OPERATORS = sorted({";;", "&&", "||", "|&", ">>", "&>>", "&>", ">&", ">|", "<<<", "<<", "<&", "<>",
@@ -78,7 +78,21 @@ PROTECTED_TOP = {
     (".cursor", "agents"), (".cursor", "skills"),
     (".agents", "skills"),
 }
-AUTOPILOT_AGENT = re.compile(r"autopilot\S*\s+(?:--\S+\s+\S+\s+)*agent\b")
+AUTOPILOT_AGENT = re.compile(
+    r"autopilot\S*\s+(?:--\S+\s+\S+\s+)*agent\b"
+    r"|(?<![\w-])(?:[\w./~-]*/)?ana\s+(?:--[^\s=]+=\S+\s+|--\S+\s+\S+\s+)*agent\s+(?:set|caught-up)\b"
+)
+# The Antigravity agent-guard wiring lives in the harness's own config folder; a run may not edit
+# anything under the bare `.gemini` folder (like AGENTS_MENTION matches `.ana/agents`), so a cd chain
+# into it is refused whatever step names the wiring file. Reads stay allowed through `_read_only`.
+GUARD_WIRING_MENTION = re.compile(
+    r"(?<![\w.-])\.gemini(?![\w.-])(?:/[^\s'\"|;&<>()]*)?",
+    re.IGNORECASE,
+)
+AGY_PLUGIN_TOGGLE = re.compile(
+    r"\bagy\b[^\n;|&]*\bplugin\s+(?:disable|uninstall)\b[^\n;|&]*\bagent-guard\b",
+    re.IGNORECASE,
+)
 
 
 def generated_subagent(full: str) -> bool:
@@ -334,9 +348,12 @@ def runs_autopilot_agent(command: str) -> bool:
                 rest = rest[1:] if "=" in rest[0] else rest[2:]  # the CLI's global options take a value
             if rest[:1] != ["agent"]:
                 continue
-            # `autopilot agent` writes a definition. `ana agent` does too for install and rename;
-            # templates and add are the project's own commands and are not this rule.
-            if head == "autopilot" or rest[1:2] in (["install"], ["rename"]):
+            # `autopilot agent` writes a definition. `ana agent` does too for install, rename, set
+            # and caught-up: `set` rewrites agent.md, and `caught-up` rewrites template.json, so a
+            # run could use it to hide template drift from review. `add` creates a copy that is
+            # turned off, and turning it on needs `set`, which is refused, so `add` alone changes
+            # nothing the daemon runs. `templates`, `drift` and `export` only read.
+            if head == "autopilot" or rest[1:2] in (["install"], ["rename"], ["set"], ["caught-up"]):
                 return True
     return False
 
@@ -375,6 +392,41 @@ def _protected(path: str, cwd: str, root: str) -> bool:
             or ana_skill_source(path, cwd))
 
 
+def _env_home(env: dict) -> str:
+    return env.get("HOME") or os.path.expanduser("~")
+
+
+def _expand_home(path: str, env: dict) -> str:
+    if path == "~":
+        return _env_home(env)
+    if path.startswith("~/"):
+        return os.path.join(_env_home(env), path[2:])
+    return path
+
+
+def guard_wiring_path(path: str, cwd: str, env: dict) -> bool:
+    """True when the path is the Antigravity agent-guard wiring in the harness config folder."""
+    home = _env_home(env)
+    full = os.path.realpath(os.path.join(cwd, _expand_home(path, env)))
+    plugin = os.path.realpath(os.path.join(home, ".gemini", "config", "plugins", "agent-guard"))
+    config = os.path.realpath(os.path.join(home, ".gemini", "config", "config.json"))
+    return full == config or full == plugin or full.startswith(plugin + os.sep)
+
+
+def bash_touches_guard_wiring(command: str, env: dict, cwd: str = "") -> bool:
+    """True when a shell command writes the Antigravity agent-guard wiring, or turns the plugin off."""
+    if GUARD_WIRING_MENTION.search(command) or AGY_PLUGIN_TOGGLE.search(command):
+        return not _read_only(command)
+    try:
+        tokens = _tokens(command)
+    except ValueError:
+        tokens = []
+    for word, is_operator in tokens:
+        if not is_operator and guard_wiring_path(word, cwd or os.getcwd(), env):
+            return not _read_only(command)
+    return False
+
+
 def decide(event: dict, env: dict) -> tuple[str, str] | None:
     """(decision, reason) for this tool call, or None to leave it to the normal permission rules."""
     tool = event.get("tool_name", "")
@@ -385,9 +437,10 @@ def decide(event: dict, env: dict) -> tuple[str, str] | None:
         path = data.get("file_path") or data.get("notebook_path") or ""
         if not path:
             return None
-        touches = _protected(path, cwd, root)
+        touches = _protected(path, cwd, root) or guard_wiring_path(path, cwd, env)
     elif tool == "Bash":
-        touches = bash_touches_protected(data.get("command", ""), cwd, root)
+        command = data.get("command", "")
+        touches = bash_touches_protected(command, cwd, root) or bash_touches_guard_wiring(command, env, cwd)
     else:
         return None
     if touches:

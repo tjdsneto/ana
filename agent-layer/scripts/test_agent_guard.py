@@ -14,6 +14,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 GUARD_PATH = ROOT / "plugins" / "claude" / "hooks" / "agent-guard"
 HOOKS_JSON = ROOT / "plugins" / "claude" / "hooks" / "hooks.json"
+AGY_ADAPTER = ROOT / "plugins" / "agy" / "agent-guard-agy"
+AGY_HOOKS = ROOT / "plugins" / "agy" / "hooks.json"
 # No .py suffix; load by path without load_module (gone on 3.15).
 _loader = SourceFileLoader("agent_guard", str(GUARD_PATH))
 _spec = importlib.util.spec_from_loader(_loader.name, _loader)
@@ -97,6 +99,15 @@ def test_bash(root: Path) -> None:
         "~/projects/ana/autopilot/autopilot agent rename am-videos worker builder",
         "ana agent rename am-videos worker builder",
         "ana --registry r.json agent install proj src.md",
+        "ana agent set worker enabled false",
+        "ana --dir /tmp/x agent set worker model m",
+        "sh -c 'ana agent set worker enabled false'",
+        "ana agent caught-up worker",
+        "ana --dir /tmp/x agent caught-up worker",
+        "sh -c 'ana agent caught-up worker'",
+        # An unparseable line still errs on the side of the rule.
+        "ana agent set worker model \"unclosed",
+        "ana agent caught-up worker \"unclosed",
         "python3 autopilot/autopilot --registry r.json agent install p src.md",
         "bash -c '~/projects/ana/autopilot/autopilot agent rename p a b'",
         "cat .ana/agents/worker/agent.md > /tmp/copy",
@@ -144,6 +155,8 @@ def test_bash(root: Path) -> None:
         "echo x >> .ana/agents/worker/plans/notes.md",
         "~/projects/ana/autopilot/autopilot skills sync am-videos",
         "ana agent templates",
+        "ana agent drift --all",
+        "ana agent add worker --dir /tmp/x",
         "ana skills sync am-videos",
         # Words that only mention the command, inside an argument, change nothing.
         "agt registry intent \"ana: autopilot agent permissions (dev-env claim)\"",
@@ -169,6 +182,28 @@ def test_bash(root: Path) -> None:
     for command in reads:
         check(decision(root, "Bash", {"command": command}, agent) is None, f"harmless Bash refused: {command}")
         check(decision(root, "Bash", {"command": command}, mode="bypassPermissions") is None, f"harmless Bash refused in bypass: {command}")
+    # date and git check-ignore are read-only, so lines that name a protected path pass with them.
+    (root / ".ana" / "settings.json").write_text("{}\n")
+    (root / ".ana" / "agents" / "peer" / "cursor.json").write_text("{}\n")
+    lines = [
+        'cat .ana/agents/peer/cursor.json; echo; date +%Y-%m-%d; ls .ana/agents/peer/; '
+        'grep -o \'"finders"[^}]*}\' .ana/settings.json',
+        f"cd {root}; git check-ignore -v .claude/rules/ana.md .claude/agents/worker.md "
+        ".claude/skills/worker/SKILL.md; git ls-files .claude | head",
+        "date +%Y-%m-%d; cat .ana/agents/peer/cursor.json 2>/dev/null | head -c 3000; echo; "
+        "ls .ana/agents/peer/; cat .ana/settings.json",
+    ]
+    for command in lines:
+        check(decision(root, "Bash", {"command": command}, agent) is None, f"read-only line refused: {command}")
+        for word in ("date +%Y-%m-%d", "git check-ignore"):
+            if word in command:
+                written = command.replace(word, "touch")
+                check(decision(root, "Bash", {"command": written}, agent) == "deny",
+                      f"line with touch not denied: {written}")
+    for command in ("date > .ana/agents/peer/agent.md",
+                    "git check-ignore -v x; rm -r .ana/agents/peer"):
+        check(decision(root, "Bash", {"command": command}, agent) == "deny",
+              f"write beside date/check-ignore not denied: {command}")
 
 
 def test_subagents(root: Path) -> None:
@@ -277,6 +312,120 @@ def test_registered() -> None:
     for event in ("PreToolUse", "PermissionRequest"):
         commands = [h["command"] for entry in hooks.get(event, []) for h in entry["hooks"]]
         check(any("agent-guard" in c for c in commands), f"agent-guard not registered for {event}")
+    agy = json.loads(AGY_HOOKS.read_text())["agent-guard"]["PreToolUse"]
+    commands = [h["command"] for entry in agy for h in entry["hooks"]]
+    check(any("__GUARD__" in c for c in commands), f"agy plugin hook not registered: {agy}")
+    check("write_file" in agy[0]["matcher"] and "run_command" in agy[0]["matcher"],
+          f"agy hook matcher misses tools: {agy[0].get('matcher')}")
+
+
+def _agy_env(env: dict) -> dict:
+    base = {k: v for k, v in os.environ.items() if not k.startswith("ANA_") and k != "CLAUDE_PROJECT_DIR"}
+    return {**base, **env}
+
+
+def agy_verdict(payload: dict, env: dict) -> dict | None:
+    out = subprocess.run([sys.executable, str(AGY_ADAPTER)], input=json.dumps(payload),
+                         capture_output=True, text=True, env=_agy_env(env))
+    check(out.returncode == 0, f"agy adapter exited {out.returncode}: {out.stderr}")
+    return json.loads(out.stdout) if out.stdout.strip() else None
+
+
+def agy_payload(root: Path, name: str, args: dict) -> dict:
+    return {"hookEventName": "PreToolUse", "cwd": str(root),
+            "toolCall": {"id": "call-1", "name": name, "args": args}}
+
+
+def test_agy_adapter(root: Path) -> None:
+    """Antigravity PreToolUse payloads get agent-guard's deny inside a run and stay silent otherwise."""
+    edit_calls = [
+        ("write_file", {"Path": ".ana/agents/worker/agent.md", "Content": "x"}),
+        ("edit_file", {"Path": ".ana/agents/worker/agent.md", "Target": "a", "Replacement": "b"}),
+        ("write_to_file", {"TargetFile": ".ana/agents/worker/agent.md", "CodeContent": "x"}),
+        ("replace_file_content", {"TargetFile": ".ana/agents/worker/agent.md", "ReplacementContent": "b"}),
+        ("multi_replace_file_content", {"TargetFile": ".ana/agents/worker/agent.md", "ReplacementChunks": []}),
+        ("notebook_edit", {"FilePath": ".ana/agents/worker/agent.md"}),
+        ("notebook_edit", {"NotebookPath": ".ana/agents/worker/agent.md"}),
+        ("edit_file", {"Path": ".claude/skills/x/SKILL.md", "Target": "a", "Replacement": "b"}),
+        ("edit_file", {"Path": "agent-layer/skills/x/SKILL.md", "Target": "a", "Replacement": "b"}),
+    ]
+    command_calls = [
+        "ana agent set worker engine=claude",
+        "autopilot agent install x",
+        "sed -i '' s/a/b/ .ana/agents/worker/agent.md",
+    ]
+    prefix = "ana rule: an autopilot agent may not change"
+    for name, args in edit_calls:
+        payload = agy_payload(root, name, args)
+        got = agy_verdict(payload, {"ANA_AGENT": "worker"})
+        check(got is not None and got.get("decision") == "deny" and str(got.get("reason", "")).startswith(prefix),
+              f"agy {name} edit not denied: {got}")
+        got = agy_verdict(payload, {})
+        check(got is None or got.get("decision") not in ("deny", "ask"),
+              f"agy {name} edit refused outside a run: {got}")
+    for command in command_calls:
+        payload = agy_payload(root, "run_command", {"CommandLine": command})
+        got = agy_verdict(payload, {"ANA_AGENT": "worker"})
+        check(got is not None and got.get("decision") == "deny" and str(got.get("reason", "")).startswith(prefix),
+              f"agy run_command not denied: {command}: {got}")
+        got = agy_verdict(payload, {})
+        check(got is None or got.get("decision") not in ("deny", "ask"),
+              f"agy run_command refused outside a run: {command}: {got}")
+    allowed = [
+        agy_payload(root, "run_command", {"CommandLine": "cat .ana/agents/worker/agent.md"}),
+        agy_payload(root, "edit_file", {"Path": ".ana/agents/worker/notes.md", "Target": "a", "Replacement": "b"}),
+        agy_payload(root, "run_command", {"CommandLine": "ana issue list"}),
+    ]
+    for payload in allowed:
+        got = agy_verdict(payload, {"ANA_AGENT": "worker"})
+        check(got is None or got.get("decision") != "deny", f"agy harmless call denied: {payload}: {got}")
+    broken = subprocess.run([sys.executable, str(AGY_ADAPTER)], input="not json", capture_output=True, text=True,
+                            env=_agy_env({"ANA_AGENT": "worker"}))
+    check(broken.returncode == 0 and not broken.stdout.strip(), "a broken agy payload blocked the call")
+
+
+def test_guard_wiring(root: Path) -> None:
+    """A run may not edit or shell-write the Antigravity agent-guard wiring installed in ~/.gemini/config."""
+    with tempfile.TemporaryDirectory() as t:
+        home = Path(t).resolve()
+        wiring = home / ".gemini" / "config" / "plugins" / "agent-guard" / "hooks.json"
+        wiring.parent.mkdir(parents=True)
+        wiring.write_text("{}\n")
+        config = home / ".gemini" / "config" / "config.json"
+        config.write_text("{}\n")
+        agent = {"ANA_AGENT": "worker", "HOME": str(home)}
+        for path in (str(wiring), "~/.gemini/config/plugins/agent-guard/hooks.json", str(config),
+                     "~/.gemini/config/config.json"):
+            check(decision(root, "Edit", {"file_path": path}, agent) == "deny", f"wiring edit not denied: {path}")
+            check(decision(root, "Write", {"file_path": path}, agent) == "deny", f"wiring write not denied: {path}")
+            check(decision(root, "Bash", {"command": f"echo x >> {path}"}, agent) == "deny",
+                  f"wiring Bash write not denied: {path}")
+            check(decision(root, "Bash", {"command": f"rm -f {path}"}, agent) == "deny",
+                  f"wiring Bash removal not denied: {path}")
+        config_dir = home / ".gemini" / "config"
+        for command in (
+            f"cd {config_dir} && echo x > config.json",
+            f"cd {config_dir / 'plugins'} && rm -rf agent-guard",
+            f"echo x > {home}/.gemini//config/plugins/agent-guard/hooks.json",
+            f"cd {home}/.gemini && echo x > config/config.json",
+            f"cd {home}/.gemini && echo x > config/plugins/agent-guard/hooks.json",
+            f"cd {home}/.gemini; cd config; rm -rf plugins/agent-guard",
+            f"cd {home}/.gemini && cd config && echo x > config.json",
+        ):
+            check(decision(root, "Bash", {"command": command}, agent) == "deny",
+                  f"wiring Bash write not denied: {command}")
+        event = {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                 "tool_input": {"command": "echo x > config.json"}, "cwd": str(config_dir)}
+        verdict = guard.decide(event, {"ANA_AGENT": "worker", "HOME": str(home)})
+        check(verdict is not None and verdict[0] == "deny", "cwd-relative wiring write was not denied")
+        check(decision(root, "Bash", {"command": "agy plugin disable agent-guard"}, agent) == "deny",
+              "disabling the agy guard plugin was not denied")
+        check(decision(root, "Bash", {"command": f"cat {wiring}"}, agent) is None, "reading the wiring was denied")
+        check(decision(root, "Edit", {"file_path": str(wiring)}, {"HOME": str(home)}) == "ask",
+              "interactive wiring edit was not asked")
+        # The agy adapter maps run_command to a Bash decision, so it refuses a wiring write too.
+        got = agy_verdict(agy_payload(root, "run_command", {"CommandLine": f"echo x >> {wiring}"}), agent)
+        check(got is not None and got.get("decision") == "deny", f"agy run_command wiring write not denied: {got}")
 
 
 def test_blank_slate(root: Path) -> None:
@@ -313,6 +462,8 @@ def main() -> int:
         test_subagents(root)
         test_hook_output(root)
         test_linked_worktrees(root)
+        test_agy_adapter(root)
+        test_guard_wiring(root)
     test_registered()
     for msg in FAILURES:
         print(f"FAIL: {msg}")

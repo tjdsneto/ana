@@ -68,16 +68,11 @@ def parse_since(spec: str | int | None, today: date) -> tuple[date, int]:
 
 def dispatch_deferred(meta: dict[str, str], now: datetime) -> bool:
     """True when `dispatchAfter` is an ISO datetime after `now`."""
-    raw = (meta.get("dispatchAfter") or "").strip()
-    if not raw:
+    when = ana_items.dispatch_after_local(meta.get("dispatchAfter"))
+    if when is None:
         return False
-    try:
-        when = datetime.fromisoformat(raw)
-    except ValueError:
-        return False
-    if (when.tzinfo is None) != (now.tzinfo is None):
-        when = when.replace(tzinfo=None)
-        now = now.replace(tzinfo=None)
+    if now.tzinfo is not None:
+        now = now.astimezone().replace(tzinfo=None)
     return when > now
 
 
@@ -345,6 +340,11 @@ def collect_status(
                     entry["status"] = "dependencyHeld"
                     entry["blockedBy"] = [dep for dep, _ in deps]
                     entry["reason"] = ana_items.dependency_reason(meta["id"], deps)
+                elif dispatch_deferred(meta, now):
+                    # The daemon leaves it out until then (autopilot_core.dispatch_deferred), so it is not dispatchable.
+                    entry["status"] = "deferred"
+                    entry["dispatchAfter"] = (meta.get("dispatchAfter") or "").strip()
+                    entry["reason"] = (meta.get("dispatchDeferReason") or "").strip() or None
                 else:
                     entry["status"] = "dispatchable"
             for_worker.append(entry)
@@ -359,7 +359,7 @@ def collect_status(
     waiting_human.sort(key=lambda item: (item["_priority"], item["id"]))
     with_shipper.sort(key=lambda item: (0 if item["status"] == "active" else 1, item["_priority"], item["id"]))
     with_reviewer.sort(key=lambda item: (0 if item["status"] == "active" else 1, item["_priority"], item["id"]))
-    worker_rank = {"active": 0, "dispatchable": 1, "dependencyHeld": 2}
+    worker_rank = {"active": 0, "dispatchable": 1, "dependencyHeld": 2, "deferred": 3}
     for_worker.sort(key=lambda item: (worker_rank[item["status"]], item["_priority"], item["id"]))
     rem_rank = {"otherAgent": 0, "split": 1, "backlog": 2}
     remainder.sort(key=lambda item: (rem_rank.get(item["kind"], 3), item["_priority"], item["id"]))
@@ -385,7 +385,8 @@ def collect_status(
     worker_active = sum(1 for item in for_worker if item["status"] == "active")
     worker_dispatchable = sum(1 for item in for_worker if item["status"] == "dispatchable")
     worker_held = sum(1 for item in for_worker if item["status"] == "dependencyHeld")
-    worker_ready = worker_dispatchable + worker_held
+    worker_deferred = sum(1 for item in for_worker if item["status"] == "deferred")
+    worker_ready = worker_dispatchable + worker_held + worker_deferred
     rem_backlog = sum(1 for item in remainder if item["kind"] == "backlog")
     rem_split = sum(1 for item in remainder if item["kind"] == "split")
     rem_other = sum(1 for item in remainder if item["kind"] == "otherAgent")
@@ -442,6 +443,7 @@ def collect_status(
                 "ready": worker_ready,
                 "dispatchable": worker_dispatchable,
                 "dependencyHeld": worker_held,
+                "deferred": worker_deferred,
                 "items": for_worker,
             },
             "remainder": {
@@ -498,6 +500,8 @@ def _fmt_worker(item: dict) -> str:
     base = f"{item['id']} {item['shortTitle']}"
     if item.get("status") == "dependencyHeld" and item.get("blockedBy"):
         return f"{base} (waits on {', '.join(item['blockedBy'])})"
+    if item.get("status") == "deferred" and item.get("dispatchAfter"):
+        return f"{base} (deferred until {item['dispatchAfter']})"
     return base
 
 
@@ -547,7 +551,8 @@ def format_status(report: dict) -> str:
         (
             f"  {b_worker['label']}: {b_worker['count']} "
             f"({b_worker['active']} active, {b_worker['ready']} ready: "
-            f"{b_worker['dispatchable']} dispatchable, {b_worker['dependencyHeld']} dependency-held)"
+            f"{b_worker['dispatchable']} dispatchable, {b_worker['dependencyHeld']} dependency-held, "
+            f"{b_worker['deferred']} deferred)"
             f"{_examples(b_worker['items'], _fmt_worker)}"
         ),
         "",

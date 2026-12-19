@@ -10,6 +10,8 @@ x-env: &env
   ANA_HOME: ${PWD}
   PORT: "8796"
   ANA_HELPER_URL: ${ANA_HELPER_URL:-http://host.docker.internal:8802}
+  # A path, never the token: the helper writes its secret there 0600, and the projects mount below reaches it.
+  ANA_HELPER_SECRET_FILE: ${PWD}/autopilot/state/helper-secret
   ANA_WEB_ORIGIN: ${ANA_WEB_ORIGIN:-https://tjdsneto-macbook.tail6c2cf1.ts.net:8446}
 
 services:

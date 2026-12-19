@@ -2,6 +2,7 @@
 """Contract tests for .ana/issues item files and the issue migration."""
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import os
@@ -9,13 +10,14 @@ import re
 import subprocess
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(SCRIPTS.parent.parent / "autopilot"))
 import ana_items
+import ana_progress
 import ana_rules
 import ana_status
 import harnesses
@@ -258,6 +260,28 @@ def test_round_trip() -> None:
     check(body == "\n# 0007 — body\n", "round trip changed body")
     check(text.index("state:") < text.index("extra:"), "known keys are not written first")
     check('id: "0007"' in text, "digit-only id not quoted")
+
+
+BACKSLASH_VALUES = [
+    "C:\\Users\\x",
+    "regex: \\d+",
+    'say "hi" \\ there',
+    "ends with a backslash: \\",
+    'both: \\\\ and \\"',
+]
+
+
+def test_backslash_round_trip() -> None:
+    for value in BACKSLASH_VALUES:
+        check(ana_items._unquote(ana_items._quote(value)) == value, f"_unquote(_quote(v)) changed {value!r}")
+        text = ana_items.dump({"id": "0001", "title": value, "state": "backlog"}, "\nbody\n")
+        for _ in range(4):
+            back, body = ana_items.parse(text)
+            text = ana_items.dump(back, body)
+        got = ana_items.parse(text)[0]["title"]
+        check(got == value, f"four rewrites changed {value!r} to {got!r}")
+    # An old file whose value already holds doubled backslashes is read once, not repaired.
+    check(ana_items.parse('---\ntitle: "a\\\\\\\\b: c"\n---\n')[0]["title"] == "a\\\\b: c", "an old doubled value was not read as written")
 
 
 def test_tag_list() -> None:
@@ -602,6 +626,157 @@ def test_interactive_start() -> None:
         check(out.returncode == 0 and ana_items.read(d / "0006-y.md")["takenBy"] == "sess-c", f"cli start: {out}")
 
 
+def test_interactive_start_resets_handoffs() -> None:
+    """Starting an item resets handoffs to 0, logs the reset, and keeps a route-only tick from re-asking."""
+    import autopilot_core
+
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        root = t / "proj"
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        (root / ".ana" / "settings.json").write_text(json.dumps({"version": 1, "autopilot": {"enabled": True}}))
+        registry = t / "registry.json"
+        registry.write_text(json.dumps({
+            "protocolVersion": 1,
+            "projects": [{"name": "proj", "path": str(root), "layout": "local", "appliedVersion": 1, "appliedAt": "2026-12-14"}],
+        }))
+        inbox_log = t / "inbox.log"
+        inbox = t / "fake-inbox"
+        inbox.write_text(f"""#!{sys.executable}
+import json, sys
+open({str(inbox_log)!r}, "a").write(json.dumps({{"verb": sys.argv[1], **json.loads(sys.stdin.read())}}) + "\\n")
+print(json.dumps({{"entry": "ib-limit"}}))
+""")
+        inbox.chmod(0o755)
+        config = {
+            "presets": {"off": {"maxAgents": 0}},
+            "schedule": [],
+            "defaultIntensity": "off",
+            "handoffLimit": 3,
+            "inbox": [str(inbox)],
+            "dispatchLog": str(t / "dispatch.jsonl"),
+        }
+
+        (issues / "0001-paused.md").write_text(ana_items.dump(
+            {"id": "0001", "title": "Paused", "state": "ready", "assignee": "human",
+             "handedBy": "worker", "inbox": "ib-9", "handoffs": "3"},
+            "\n# 0001 — Paused\n\n## Changelog\n\nResets the hand-over count when an interactive session starts.\n",
+        ))
+        (issues / "0002-below.md").write_text(ana_items.dump(
+            {"id": "0002", "title": "Below", "state": "ready", "assignee": "worker", "handoffs": "1"},
+            "\n# 0002 — Below\n\n## Changelog\n\nResets the hand-over count when an interactive session starts.\n",
+        ))
+        (issues / "0003-fresh.md").write_text(ana_items.dump(
+            {"id": "0003", "title": "Fresh", "state": "backlog"},
+            "\n# 0003 — Fresh\n",
+        ))
+        (issues / "0004-cli.md").write_text(ana_items.dump(
+            {"id": "0004", "title": "CLI", "state": "ready", "assignee": "human",
+             "handedBy": "worker", "inbox": "ib-10", "handoffs": "3"},
+            "\n# 0004 — CLI\n\n## Changelog\n\nResets the hand-over count when an interactive session starts.\n",
+        ))
+
+        now = datetime(2026, 12, 14, 22, 0)
+        m1 = ana_items.start(issues, "0001", "sess-a", now=now)
+        check(m1.get("handoffs") == "0" and "inbox" not in m1, f"start at limit did not reset handoffs: {m1}")
+        body1 = (issues / "0001-paused.md").read_text()
+        check("- 2026-12-14 22:00 — sess-a — hand-over count reset (3 → 0)" in body1,
+              f"reset not logged for 0001: {body1}")
+        # Starting again in the same session does not write a second reset line.
+        ana_items.start(issues, "0001", "sess-a", now=datetime(2026, 12, 14, 22, 5))
+        check((issues / "0001-paused.md").read_text().count("hand-over count reset") == 1,
+              "repeat start logged duplicate count reset")
+
+        m2 = ana_items.start(issues, "0002", "sess-a", now=now)
+        check(m2.get("handoffs") == "0", f"start below limit did not reset handoffs: {m2}")
+        check("- 2026-12-14 22:00 — sess-a — hand-over count reset (1 → 0)" in (issues / "0002-below.md").read_text(),
+              "reset not logged for 0002")
+
+        m3 = ana_items.start(issues, "0003", "sess-a", now=now)
+        check(m3.get("handoffs") == "0", f"start with no count did not set handoffs=0: {m3}")
+        check("hand-over count reset" not in (issues / "0003-fresh.md").read_text(),
+              "start with zero count logged spurious reset")
+
+        ana_items.to_review(issues, "0001", ana_items.INTERACTIVE)
+        ana_items.to_review(issues, "0002", ana_items.INTERACTIVE)
+
+        base = {k: v for k, v in os.environ.items() if k not in (
+            "ANA_RUN_DIR", "ANA_AGENT", "ANA_DISPATCH_LOG", "CLAUDE_CODE_SESSION_ID", "ANA_SESSION_ID",
+            *(e["session_env"] for e in harnesses.engines().values()),
+        )}
+        cli_env = {**base, "CLAUDE_CODE_SESSION_ID": "sess-cli"}
+        res = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "start", "0004", "--dir", str(root)],
+                             env=cli_env, capture_output=True, text=True)
+        check(res.returncode == 0, f"cli start failed: {res.stderr}")
+        res = subprocess.run(
+            [sys.executable, str(BIN / "ana"), "issue", "review", "0004", "--as", "interactive-session", "--dir", str(root)],
+            env=cli_env, capture_output=True, text=True,
+        )
+        check(res.returncode == 0, f"cli review failed: {res.stderr}")
+
+        autopilot_core.tick(config, {}, registry, datetime(2026, 12, 14, 22, 1), dry_run=False)
+        check(not inbox_log.exists(), f"tick posted a limit question after start: {inbox_log.read_text() if inbox_log.exists() else ''}")
+        for name in ("0001-paused.md", "0002-below.md", "0004-cli.md"):
+            after = ana_items.read(issues / name)
+            check((after["state"], after["assignee"], after.get("handoffs")) == ("ready", "reviewer", "0"),
+                  f"{name} did not stay ready for reviewer at handoffs=0: {after}")
+
+
+def test_no_flag_abbreviations() -> None:
+    """No `ana` flag matches by prefix: `ready --as`, `new --as` and `new --sev` are refused and change nothing."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        d = root / ".ana" / "issues"
+        d.mkdir(parents=True)
+        (d / "0001-t.md").write_text(ana_items.dump({"id": "0001", "title": "T", "state": "backlog"}, "\n"))
+        env = {k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_AGENT")}
+
+        def ana(*argv: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, str(BIN / "ana"), *argv, "--dir", str(root)], env=env, capture_output=True, text=True)
+
+        # `ready` has no --as: argparse used to read it as --assignee and hand the item to the reviewer.
+        out = ana("issue", "ready", "0001", "--as", "reviewer")
+        check(out.returncode == 2 and "unrecognized arguments" in out.stderr, f"ready --as not refused: {out}")
+        meta = ana_items.read(d / "0001-t.md")
+        check(meta["state"] == "backlog" and meta.get("assignee") != "reviewer", f"ready --as changed the item: {meta}")
+
+        # `new` has no --as either, and a shortened --severity is no longer --severity.
+        for slug, flag in (("as-flag", ["--as", "reviewer"]), ("abbrev", ["--sev", "high"])):
+            out = ana("issue", "new", slug, "x", *flag)
+            check(out.returncode == 2 and "unrecognized arguments" in out.stderr, f"new {flag[0]} not refused: {out}")
+            check(not list(d.glob(f"*-{slug}.md")), f"new {flag[0]} wrote an item: {sorted(p.name for p in d.iterdir())}")
+
+    # Every parser the command builds, at every level, refuses prefixes.
+    from importlib.machinery import SourceFileLoader
+    loader = SourceFileLoader("ana_cli", str(SCRIPTS.parent.parent / "cli" / "ana"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    cli = importlib.util.module_from_spec(spec)
+    loader.exec_module(cli)
+
+    class Built(Exception):
+        pass
+
+    def capture(self, *a, **k):
+        raise Built(self)
+
+    cli._Parser.parse_args = capture
+    try:
+        cli.main()
+        fail("main() did not reach parse_args")
+    except Built as built:
+        top = built.args[0]
+    seen, stack = 0, [top]
+    while stack:
+        p = stack.pop()
+        seen += 1
+        check(p.allow_abbrev is False, f"parser {p.prog!r} allows abbreviations")
+        for action in p._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                stack.extend(action.choices.values())
+    check(seen > 50, f"walked only {seen} parsers")
+
+
 def test_validate_accepts_interactive_session() -> None:
     """An item `ana issue start` holds is assigned to interactive-session, which validate must accept."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -613,6 +788,20 @@ def test_validate_accepts_interactive_session() -> None:
         out = subprocess.run([sys.executable, str(BIN / "ana"), "validate", "--json", "--dir", str(root)], capture_output=True, text=True)
         problems = json.loads(out.stdout)["problems"]
         check(not [p for p in problems if "assignee" in p["message"]], f"validate refused the interactive-session assignee: {problems}")
+
+
+def test_validate_names_the_compass() -> None:
+    """The rules file goes stale on a compass edit too, so validate's message names both sources (0173)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / ".ana").mkdir()
+        (root / ".ana" / "boundaries.md").write_text("# Boundaries\n\n## Every session\n\n- Never push.\n\n## Unattended runs\n")
+        (root / ".ana" / "compass.md").write_text("# Compass\n\nOld focus.\n")
+        ana_rules.ensure(root)
+        (root / ".ana" / "compass.md").write_text("# Compass\n\nNew focus.\n")
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "validate", "--json", "--dir", str(root)], capture_output=True, text=True)
+        stale = [p for p in json.loads(out.stdout)["problems"] if p["ref"] == ana_rules.RULES]
+        check(stale and ".ana/compass.md" in stale[0]["message"], f"a stale compass copy was not named: {stale}")
 
 
 def test_coordinate_and_mine() -> None:
@@ -648,7 +837,8 @@ def test_coordinate_and_mine() -> None:
         out = subprocess.run([*ana, "mine", "--session", "s2", "--json", "--dir", str(d)], env=env, capture_output=True, text=True)
         rows = json.loads(out.stdout) if out.returncode == 0 else None
         check(rows and [r["id"] for r in rows] == ["0001"] and rows[0]["state"] == "ready" and rows[0]["assignee"] == "worker"
-              and "adopted" in rows[0]["lastLog"] and set(rows[0]) == {"id", "title", "state", "assignee", "reviewVerdict", "inbox", "lastLog"},
+              and "adopted" in rows[0]["lastLog"]
+              and set(rows[0]) == {"id", "title", "state", "assignee", "reviewVerdict", "inbox", "lastLog", "progress"},
               f"mine --session s2: {out}")
         out = subprocess.run([*ana, "mine", "--session", "s1", "--json", "--dir", str(d)], env=env, capture_output=True, text=True)
         check(out.returncode == 0 and json.loads(out.stdout) == [], f"mine --session s1 not empty: {out}")
@@ -666,6 +856,155 @@ def test_coordinate_and_mine() -> None:
         check(out.returncode != 0 and "--session" in out.stderr, f"coordinate with no session not refused: {out}")
         out = subprocess.run([*ana, "coordinate", "1", "--dir", str(d)], env={**env, "CODEX_THREAD_ID": "codex-1"}, capture_output=True, text=True)
         check(out.returncode == 0 and ana_items.read(d / "0001-x.md")["coordinatedBy"] == "codex-1", f"harness session var not used: {out}")
+
+
+def _run_folder(runs: Path, agent: str, started: datetime, minutes: float | None, items: list[str], exit_code: str | None,
+                report: bool = True) -> Path:
+    """A run folder as the daemon leaves it: meta.json, and exit_code and report.md once it ended."""
+    run_dir = runs / f"{started:%Y%m%d-%H%M%S}-{agent}"
+    run_dir.mkdir(parents=True)
+    meta = {"agent": agent, "started": started.isoformat(timespec="seconds"), "items": items, "taken": items}
+    if minutes is not None:
+        meta["ended"] = (started + timedelta(minutes=minutes)).isoformat(timespec="seconds")
+    (run_dir / "meta.json").write_text(json.dumps(meta))
+    if exit_code is not None:
+        (run_dir / "exit_code").write_text(exit_code + "\n")
+    if report and exit_code == "0":
+        (run_dir / "report.md").write_text("done\n")
+    return run_dir
+
+
+def test_mine_progress() -> None:
+    """mine says where each item stands: its step, the run on it against its agent's usual time, what is
+    left, and whether it looks stuck (0174)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        d = root / ".ana" / "issues"
+        d.mkdir(parents=True)
+        (root / ".ana" / "settings.json").write_text(json.dumps({"version": 1, "shipMode": "human"}))
+        runs = root / ".ana" / "runs"
+        now = datetime.now().replace(microsecond=0)
+        day = now - timedelta(days=1)
+        # Usual (median) and longest: worker 8 and 10; reviewer 4 and 4; shipper 6 and 7; builder 100 and 100;
+        # fixer has only 2 runs, so neither is known.
+        for i, (agent, minutes) in enumerate([("worker", 6), ("worker", 8), ("worker", 10), ("reviewer", 4), ("reviewer", 4),
+                                              ("reviewer", 4), ("shipper", 5), ("shipper", 6), ("shipper", 7),
+                                              ("fixer", 10), ("fixer", 10), ("builder", 100), ("builder", 100), ("builder", 100)]):
+            _run_folder(runs, agent, day + timedelta(minutes=20 * i), minutes, ["0100"], "0")
+        _run_folder(runs, "shipper", now - timedelta(hours=2), 1, ["0006"], "1")  # failed: not a usual time
+        _run_folder(runs, "worker", now - timedelta(hours=3), 1, ["0009"], "1")
+        broken = runs / f"{now - timedelta(hours=4):%Y%m%d-%H%M%S}-worker"
+        broken.mkdir()
+        (broken / "meta.json").write_text("{not json")
+        running = []
+        for agent, item, ago in (("worker", "0002", 5), ("reviewer", "0003", 40), ("fixer", "0007", 60), ("builder", "0010", 61)):
+            started = now - timedelta(minutes=ago)
+            run_dir = _run_folder(runs, agent, started, None, [item], None)
+            running.append({"project": "p", "agent": agent, "runDir": str(run_dir), "started": started.isoformat(timespec="seconds"),
+                            "items": [item]})
+        state = root / "state.json"
+        state.write_text(json.dumps({"running": running}))
+        logged = (now - timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M")
+        log = f"\n## Log\n\n- {logged} — worker — something\n"
+        later = (now + timedelta(days=2)).isoformat(timespec="seconds")
+        for meta, body in (
+            ({"id": "0001", "state": "ready", "assignee": "worker"}, log),
+            ({"id": "0002", "state": "in-progress", "assignee": "worker"}, log),
+            ({"id": "0003", "state": "ready", "assignee": "reviewer"}, log),
+            ({"id": "0004", "state": "ready", "assignee": "human", "reviewVerdict": "pass"}, log),
+            ({"id": "0005", "state": "ready", "assignee": "human", "inbox": "ib-1", "handedBy": "worker"}, log),
+            ({"id": "0006", "state": "ready", "assignee": "shipper", "reviewVerdict": "pass", "approved": "2026-12-01",
+              "approvedBy": "human"}, log),
+            ({"id": "0007", "state": "ready", "assignee": "fixer"}, log),
+            ({"id": "0008", "state": "backlog"}, "\n"),
+            ({"id": "0009", "state": "ready", "assignee": "worker", "dispatchAfter": later}, log),
+            ({"id": "0010", "state": "ready", "assignee": "builder"}, log),
+        ):
+            meta.update(title=f"Item {meta['id']}", coordinatedBy="s1")
+            (d / f"{meta['id']}-x.md").write_text(ana_items.dump(meta, body))
+        env = {k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_AGENT")}
+        ana = [sys.executable, str(BIN / "ana"), "issue", "mine", "--session", "s1", "--dir", str(root), "--state", str(state)]
+        out = subprocess.run([*ana, "--json"], env=env, capture_output=True, text=True)
+        check(out.returncode == 0, f"mine --json failed: {out}")
+        got = {r["id"]: r["progress"] for r in json.loads(out.stdout)}
+        p1 = got["0001"]
+        check(p1["step"] == "worker" and p1["run"] is None and p1["idleMinutes"] in (30, 31)
+              and p1["stepsLeft"] == ["reviewer", "approval", "shipper"] and p1["minutesLeft"] == 8 + 4 + 6
+              and not p1["waitsOnYou"] and p1["stuck"] is None, f"ready for the worker: {p1}")
+        p2 = got["0002"]
+        check(p2["run"] and p2["run"]["agent"] == "worker" and p2["run"]["minutes"] == 5 and p2["run"]["usualMinutes"] == 8
+              and p2["run"]["longestMinutes"] == 10 and p2["run"]["stuckAfterMinutes"] == 20
+              and p2["idleMinutes"] is None and p2["minutesLeft"] == 3 + 4 + 6 and p2["stuck"] is None, f"worker running: {p2}")
+        p3 = got["0003"]
+        check(p3["step"] == "reviewer" and p3["stepsLeft"] == ["approval", "shipper"] and p3["run"]["stuckAfterMinutes"] == 14
+              and p3["stuck"] == "reviewer running 40m; its longest recent run took 4m", f"overrunning review: {p3}")
+        p4 = got["0004"]
+        check(p4["step"] == "approval" and p4["waitsOnYou"] and p4["stepsLeft"] == ["shipper"] and p4["minutesLeft"] == 6,
+              f"waits for approval: {p4}")
+        p5 = got["0005"]
+        check(p5["step"] == "question" and p5["waitsOnYou"] and p5["stepsLeft"] == ["worker", "reviewer", "approval", "shipper"]
+              and p5["minutesLeft"] == 8 + 4 + 6, f"question from the worker: {p5}")
+        p6 = got["0006"]
+        check(p6["step"] == "shipper" and p6["stepsLeft"] == [] and p6["stuck"] and "failed" in p6["stuck"],
+              f"failed last shipper run: {p6}")
+        p7 = got["0007"]
+        # With no history only the 60-minute cap holds, and a run at exactly 60 minutes is not past it.
+        check(p7["step"] == "fixer" and p7["run"]["minutes"] == 60 and p7["run"]["usualMinutes"] is None
+              and p7["run"]["stuckAfterMinutes"] == 60 and p7["stuck"] is None and p7["minutesLeft"] is None,
+              f"an agent with no usual time: {p7}")
+        # An agent whose recent runs were long is still stuck past the cap.
+        p10 = got["0010"]
+        check(p10["run"]["longestMinutes"] == 100 and p10["run"]["stuckAfterMinutes"] == 60
+              and p10["stuck"] == "builder running 61m, past the 60m limit", f"the cap: {p10}")
+        p8 = got["0008"]
+        check(p8["step"] == "backlog" and p8["idleMinutes"] is None and p8["stepsLeft"] == ["worker", "reviewer", "approval", "shipper"],
+              f"backlog: {p8}")
+        p9 = got["0009"]
+        check(p9["deferredUntil"] == later[:16] and p9["stuck"] is None, f"a deferred item is not stuck: {p9}")
+        out = subprocess.run(ana, env=env, capture_output=True, text=True)
+        check(out.returncode == 0 and "STUCK: reviewer running 40m; its longest recent run took 4m" in out.stdout
+              and "waits on you: approval" in out.stdout and "worker running 5m, usually 8m" in out.stdout
+              and "deferred until" in out.stdout, f"mine text output: {out}")
+        lines = out.stdout.splitlines()
+        heads = [i for i, line in enumerate(lines) if re.match(r"^\d{4}  ", line)]
+        check(len(heads) == 10 and all(lines[i + 1].startswith("      ") and not lines[i + 1].lstrip().startswith("- ") for i in heads),
+              f"not every item has a progress line under it: {out.stdout}")
+        # A project with no runs folder has no usual times, so no agent time is estimated.
+        for path in sorted(runs.iterdir(), reverse=True):
+            for f in path.iterdir():
+                f.unlink()
+            path.rmdir()
+        runs.rmdir()
+        state.write_text(json.dumps({"running": []}))
+        out = subprocess.run([*ana, "--json"], env=env, capture_output=True, text=True)
+        check(out.returncode == 0 and all(r["progress"]["minutesLeft"] is None for r in json.loads(out.stdout)),
+              f"no runs folder: {out}")
+
+
+def test_mine_poll() -> None:
+    """The poll prints at once, on a change of step, on a heartbeat, never for minutes alone, and stops once
+    nothing is with an agent (0174)."""
+    def row(step: str, run: str | None, minutes: int) -> list[dict]:
+        return [{"id": "0001", "inbox": None, "progress": {"step": step, "stuck": None,
+                                                          "run": {"name": run, "minutes": minutes} if run else None}}]
+    frames = [row("worker", "r1", 1), row("worker", "r1", 2), row("reviewer", None, 0), row("reviewer", None, 0),
+              row("reviewer", None, 0), row("reviewer", None, 0), row("approval", None, 0)]
+    clock = [0.0]
+    seen: list[str] = []
+    calls = [0]
+
+    def snapshot() -> list[dict]:
+        calls[0] += 1
+        return frames[calls[0] - 1]
+
+    def sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    ana_progress.poll(snapshot, lambda reason, rows: seen.append(reason), sleep, lambda: clock[0], interval=10, beat=25)
+    check(seen == ["start", "change", "beat", "change"] and calls[0] == len(frames), f"poll emitted {seen} after {calls[0]} checks")
+    seen.clear()
+    ana_progress.poll(lambda: row("approval", None, 0), lambda reason, rows: seen.append(reason), sleep, lambda: clock[0], 10, 25)
+    check(seen == ["start"], f"a poll with nothing in flight did not print once and stop: {seen}")
 
 
 def test_migrate_states() -> None:
@@ -727,7 +1066,7 @@ def test_review_and_ship_path() -> None:
         settings = root / ".ana" / "settings.json"
 
         def item(number: str, **meta) -> None:
-            (d / f"{number}-x.md").write_text(ana_items.dump({"id": number, "title": "X", "state": "ready", **meta}, "\nbody\n"))
+            (d / f"{number}-x.md").write_text(ana_items.dump({"id": number, "title": "X", "state": "ready", **meta}, "\n## Changelog\n\nAdds a clearer review handover.\n"))
 
         def refused(fn, *args, **kwargs) -> str:
             try:
@@ -813,10 +1152,78 @@ def test_review_and_ship_path() -> None:
         out = cli("verdict", "6", "pass", "--approve", who="reviewer")
         check(out.returncode == 0 and "waiting for shipper" in out.stdout, f"cli verdict: {out}")
         item("0007", reviewVerdict="pass", assignee="human")
-        out = cli("approve", "7", who="")
+        out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "approve", "7", "--dir", str(root)],
+                             env={k: v for k, v in env.items() if k not in ("ANA_RUN_DIR", "ANA_AGENT")}, capture_output=True, text=True)
         check(out.returncode == 0 and "by human" in out.stdout and "waiting for shipper" in out.stdout, f"cli approve: {out}")
         check("approved (ready for shipper)" in (d / "0007-x.md").read_text(), "cli approve wrote no Log line")
         check("[0007](0007-x.md)" in (d / "index.md").read_text(), "cli approve did not update index.md")
+
+
+def test_defer_after_offset() -> None:
+    """`defer(after=)` converts an offset (or Z) to local time, keeps a naive value as given, and refuses an
+    unreadable one (0163)."""
+    from datetime import timezone
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "0001-x.md").write_text(ana_items.dump({"id": "0001", "title": "X", "state": "ready", "assignee": "worker"}, "\n"))
+        for given in ("2099-01-09T09:00:00-03:00", "2099-01-09T12:00:00Z", "2099-01-09T23:00:00+11:00"):
+            meta = ana_items.defer(d, "0001", after=given, reason="test")
+            expected = datetime.fromisoformat(given).astimezone().replace(tzinfo=None).isoformat(timespec="seconds")
+            check(meta["dispatchAfter"] == expected, f"{given} stored as {meta['dispatchAfter']}, not {expected}")
+            check(ana_items.dispatch_after_local(meta["dispatchAfter"]) == ana_items.dispatch_after_local(given),
+                  f"{given}: the stored value names another instant")
+        meta = ana_items.defer(d, "0001", after=" 2099-01-09T09:00 ", reason="test")
+        check(meta["dispatchAfter"] == "2099-01-09T09:00", f"a naive value was rewritten: {meta['dispatchAfter']}")
+        try:
+            ana_items.defer(d, "0001", after="tomorrow", reason="test")
+            fail("defer accepted an unreadable --after")
+        except ana_items.ItemError as err:
+            check("invalid --after" in err.message, f"unreadable --after refused oddly: {err.message}")
+        check(ana_items.dispatch_after_local("9999-12-31T23:59:59-12:00") is None, "an out-of-range offset was not dropped")
+        check(ana_items.dispatch_after_local(None) is None and ana_items.dispatch_after_local("  ") is None, "empty read as a time")
+        utc = datetime(2027, 1, 9, 12, tzinfo=timezone.utc)
+        check(ana_items.dispatch_after_local("2027-01-09T12:00:00Z") == utc.astimezone().replace(tzinfo=None), "Z not read as UTC")
+
+
+def test_approve_refused_in_run() -> None:
+    """Approval is Tiago's: `ana issue approve` refuses inside a run, while the reviewer's verdict pass --approve still works."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        d = root / ".ana" / "issues"
+        d.mkdir(parents=True)
+        (root / ".ana" / "settings.json").write_text(json.dumps({"shipMode": "ship"}))
+        body = "\n## Changelog\n\nAdds a clearer review handover.\n"
+        (d / "0001-x.md").write_text(ana_items.dump({"id": "0001", "title": "X", "state": "ready", "assignee": "human",
+                                                     "reviewVerdict": "pass"}, body))
+        (d / "0002-y.md").write_text(ana_items.dump({"id": "0002", "title": "Y", "state": "ready", "assignee": "reviewer"}, body))
+        base = {k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_AGENT", "ANA_DISPATCH_LOG")}
+        in_run = {**base, "ANA_RUN_DIR": str(root / ".ana" / "runs" / "20261215-0900-worker")}
+
+        def ana(env: dict, *words: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, str(BIN / "ana"), "issue", *words, "--dir", str(d)],
+                                  env=env, capture_output=True, text=True)
+
+        # Inside a run: refused before any write, and no option names a way around it.
+        before = (d / "0001-x.md").read_bytes()
+        out = ana(in_run, "approve", "1")
+        check(out.returncode != 0 and "Tiago's approval" in out.stderr and "autopilot run" in out.stderr,
+              f"approve inside a run not refused: {out}")
+        check((d / "0001-x.md").read_bytes() == before, "a refused approve changed the item file")
+        out = ana(in_run, "approve", "1", "--inbox", "ib-1")
+        check(out.returncode != 0 and (d / "0001-x.md").read_bytes() == before, f"approve took --inbox: {out}")
+
+        # An empty ANA_RUN_DIR counts as outside a run, as for ana issue start.
+        out = ana({**base, "ANA_RUN_DIR": ""}, "approve", "1")
+        check(out.returncode == 0, f"approve with an empty ANA_RUN_DIR refused: {out}")
+        meta = ana_items.read(d / "0001-x.md")
+        check((meta["approvedBy"], meta["assignee"], meta["state"]) == ("human", "shipper", "ready"), f"approve outside a run: {meta}")
+
+        # Inside a run, the reviewer's verdict pass --approve still approves in ship mode.
+        out = ana({**in_run, "ANA_AGENT": "reviewer"}, "verdict", "2", "pass", "--approve", "--as", "reviewer")
+        check(out.returncode == 0, f"verdict pass --approve inside a run: {out}")
+        meta = ana_items.read(d / "0002-y.md")
+        check((meta["reviewVerdict"], meta["approved"], meta["approvedBy"], meta["state"], meta["assignee"])
+              == ("pass", datetime.now().date().isoformat(), "agent", "ready", "shipper"), f"verdict approve in a run: {meta}")
 
 
 def test_defer() -> None:
@@ -1805,6 +2212,126 @@ def test_label_catalog_validation_and_cli() -> None:
               f"legacy --group tag failed: {leg_group.stdout}{leg_group.stderr}")
 
 
+def test_changelog_review_gate() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        issues = root / ".ana" / "issues"
+        issues.mkdir(parents=True)
+        path = issues / "0001-changelog.md"
+        meta = {"id": "0001", "title": "Check changelog", "state": "in-progress", "assignee": "worker"}
+
+        def run(action: str, *args: str) -> subprocess.CompletedProcess:
+            env = {k: v for k, v in os.environ.items() if k not in ("ANA_ROOT", "ANA_RUN_DIR", "ANA_AGENT")}
+            return subprocess.run(
+                [sys.executable, str(BIN / "ana"), "issue", action, "0001", "--dir", str(root), *args],
+                capture_output=True, text=True, env=env,
+            )
+
+        def write(entry: str | None, **fields: str) -> bytes:
+            body = f"\n## Changelog\n\n{entry}\n\n## Log\n\nTaken by the worker.\n" if entry is not None else "\n"
+            path.write_text(ana_items.dump({**meta, **fields}, body))
+            return path.read_bytes()
+
+        # Refusals: review exits 1, names the rule, quotes the token, and leaves the item byte for byte.
+        refused = [
+            ("E-1", "Adds a linker. It links skills. It keeps a ledger.",
+             ["three or more sentences (3): 'Adds a linker.' 'It links skills.' 'It keeps a ledger.'"]),
+            ("E-1 punctuation", "Adds a linker! Does it link? It keeps a ledger.", ["three or more sentences (3)"]),
+            ("E-1 emphasis", "It shows a clearer label. **It also shows the owner.** It closes after approval.",
+             ["three or more sentences (3)"]),
+            ("E-2", "Validation now runs in `scripts/manifest`.", ["path in backticks: `scripts/manifest`"]),
+            ("E-3 backticked", "`install.sh` now calls the linker.", ["path in backticks: `install.sh`"]),
+            ("E-3 bare", "The linker now reads scripts/check.py.", ["path: `scripts/check.py`"]),
+            ("E-4", "Shipped as a6cb9d7.", ["commit id: `a6cb9d7`"]),
+            ("E-5", "Run pytest to see it.", ["test command: `pytest`"]),
+            ("E-6 absent", None, ["missing entry"]),
+            ("E-6 empty", "", ["missing entry"]),
+            ("E-6 comment only", "<!-- add a changelog -->", ["missing entry"]),
+            ("whole token", "The launcher now reads `build+prod.json`.", ["path in backticks: `build+prod.json`"]),
+            ("home path", "Skills now live in `~/.cursor/skills`.", ["path in backticks: `~/.cursor/skills`"]),
+            ("every test command", "Run python3 tests/check.py or bash tests/check.sh, then `npm test` and go test.",
+             ["test command: `python3 tests/check.py`", "test command: `bash tests/check.sh`",
+              "test command: `npm test`", "test command: `go test`"]),
+            ("refusal with warning", "Shipped as a6cb9d7 for install.sh users.",
+             ["commit id: `a6cb9d7`", "warnings, for the reviewer to judge:\n- file name?: `install.sh`"]),
+        ]
+        for check_id, entry, expected in refused:
+            before = write(entry)
+            review = run("review", "--as", "worker")
+            check(review.returncode == 1 and all(part in review.stderr for part in expected),
+                  f"{check_id}: entry not refused or finding missing: {review}")
+            check(path.read_bytes() == before, f"{check_id}: a refused review changed the item")
+            standalone = run("changelog-check")
+            check(standalone.returncode == 1 and standalone.stderr == review.stderr and standalone.stdout == "",
+                  f"{check_id} (E-9): standalone findings differ from review: {standalone}")
+            check(path.read_bytes() == before, f"{check_id}: the standalone check changed the item")
+            print(f"{check_id}: refused, item unchanged: {review.stderr.strip()!r}")
+
+        def handed(review: subprocess.CompletedProcess) -> bool:
+            after = ana_items.read(path)
+            return (review.returncode == 0 and review.stdout == "0001 in review, waiting for reviewer\n"
+                    and (after["state"], after["assignee"]) == ("ready", "reviewer"))
+
+        # Warnings: printed, quoting the whole token, and the hand-over goes ahead.
+        warned = [
+            ("E-7", "install.sh now calls the linker.", "file name?: `install.sh`"),
+            ("E-7", "Node.js projects get the fix.", "file name?: `Node.js`"),
+            ("E-7", "Agents get read/write access to the inbox.", "folder or path?: `read/write`"),
+            ("whole bare token", "The launcher now reads build+prod.json.", "file name?: `build+prod.json`"),
+            ("slash prose", "The /project-manager command can turn agents on/off.", "folder or path?: `on/off`"),
+        ]
+        for check_id, entry, expected in warned:
+            write(entry)
+            standalone = run("changelog-check")
+            check(standalone.returncode == 0 and standalone.stdout == "" and expected in standalone.stderr,
+                  f"{check_id} (E-9): standalone did not exit 0 with the warning: {standalone}")
+            review = run("review", "--as", "worker")
+            check(handed(review) and review.stderr == standalone.stderr,
+                  f"{check_id}: warned entry not handed to the reviewer with the same warning: {review}")
+            print(f"{check_id}: warned and handed over: {review.stderr.strip()!r}")
+
+        # Clean: review hands over with only its status line, the standalone check prints nothing.
+        clean = [
+            ("E-8 published",
+             "The harness list and skill roots can now come from a per-user config. "
+             "Manifest commands report malformed harness lists and skill-root overrides as config errors, "
+             "and extra skill folders resolve beside the config's real file."),
+            ("E-8 published",
+             "There is now one linker that puts agent-tools' skills and the skill folders you declare into "
+             "each harness you enabled, one folder link per skill. It only ever moves or removes links it made "
+             "itself, and nothing runs it yet."),
+            ("E-8 published",
+             "The models list, the agent registry and the inbox now take the harness list from your per-user "
+             "config, the same list the manifest commands already use, so all of them agree on one machine. "
+             "On this Mac nothing changes yet: there is no user config, so the detected list is the same six "
+             "harnesses `[enabled]` lists today."),
+            ("E-8 slash command", "The `/caveman` command now asks before it compresses a file."),
+            ("E-8 abbreviations", "Readers in the U.K. now see dates day first, e.g. in the status line."),
+            ("E-8 version and link",
+             "The plugin reports version 1.4.0+build.7 in its status line, and the "
+             "[release notes](https://example.com/notes/v1.4.html) link works."),
+            ("and/or", "Labels accept a name and/or a colour, i.e. both. See https://example.com/a6cb9d7/reach.py."),
+            ("versions", "U.K. readers see 1.2 first. Version 1.2.3-beta.1+build.7 ships, etc. as before."),
+            ("URL with brackets", "See https://example.com/releases/(stable)/notes for the guide. Read it."),
+            ("backticked and/or", "Choose `and/or` in the filter."),
+        ]
+        for check_id, entry in clean:
+            before = write(entry)
+            standalone = run("changelog-check")
+            check((standalone.returncode, standalone.stdout, standalone.stderr) == (0, "", ""),
+                  f"{check_id} (E-9): standalone was not silent on a clean entry: {standalone}")
+            check(path.read_bytes() == before, f"{check_id}: the standalone check changed the item")
+            review = run("review", "--as", "worker")
+            check(handed(review) and review.stderr == "", f"{check_id}: clean entry not handed over silently: {review}")
+            print(f"{check_id}: clean; standalone silent, review handed over.")
+
+        before = write("Run pytest to see it.", assignee="interactive-session")
+        interactive = run("review", "--as", "interactive-session")
+        check(interactive.returncode == 1 and "test command: `pytest`" in interactive.stderr
+              and path.read_bytes() == before, f"interactive review bypassed the changelog gate: {interactive}")
+        print("Interactive review: same gate, item unchanged.")
+
+
 def test_changelog_lists_item_matches_server_whitespace() -> None:
     # The server trims and matches with JavaScript's whitespace set; Python's is wider (U+001C, U+0085)
     # and narrower (no BOM). Each case must agree with the server's reading of the same line.
@@ -1924,6 +2451,7 @@ def test_cli_dispatch_log_isolation() -> None:
         (issues / "0002-b.md").write_text(ana_items.dump({"id": "0002", "title": "B", "state": "ready", "assignee": "worker"}, "\n"))
         (bare / "0003-c.md").write_text(ana_items.dump({"id": "0003", "title": "C", "state": "ready", "assignee": "reviewer"}, "\n"))
         (bare / "0004-d.md").write_text(ana_items.dump({"id": "0004", "title": "D", "state": "ready", "assignee": "worker"}, "\n"))
+        (issues / "0005-e.md").write_text(ana_items.dump({"id": "0005", "title": "E", "state": "ready", "assignee": "human", "handoffs": "3"}, "\n"))
 
         inherited_env = {
             **os.environ,
@@ -1943,6 +2471,13 @@ def test_cli_dispatch_log_isolation() -> None:
                 text=True,
             )
             check(res.returncode == 0, f"cli {args} failed: {res.stderr}")
+        res = subprocess.run(
+            [sys.executable, str(BIN / "ana"), "issue", "start", "0005", "--session", "sess-iso", "--dir", str(ana_proj)],
+            env={k: v for k, v in inherited_env.items() if k != "ANA_RUN_DIR"},
+            capture_output=True,
+            text=True,
+        )
+        check(res.returncode == 0, f"cli start failed: {res.stderr}")
         check(not log.exists() or log.read_text() == "", f"temp cli call leaked into inherited ANA_DISPATCH_LOG: {log.read_text() if log.exists() else ''}")
 
 
@@ -2292,6 +2827,89 @@ def test_new_shape_validation() -> None:
         )
         check(proc.returncode == 0 and "warning" not in proc.stderr, f"old item ready warned: {proc.stderr}")
 
+        # Requirements or checks written in a form the parser does not read warn instead of passing silently
+        req_unparsed = '## Requirements names a requirement but has no "- R-n: …" line'
+        eval_unparsed = '## Eval names a check but has no "- E-n (covers R-…) · …" line'
+        bold = (
+            "\n# 0001 — Bold\n\n" + ana_items.NEW_SHAPE_BODY
+            .replace("## Requirements\n", "## Requirements\n\n- **R-1:** the thing works.\n", 1)
+            .replace("**Checks**\n", "**Checks**\n\n- **E-1:** run it; it prints ok.\n", 1)
+        )
+        # (a) bold form as backlog and as ready for the issue writer: both new messages
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, bold))
+        _, got, _ = messages(root, registry)
+        check(got == [req_unparsed, eval_unparsed], f"bold-form backlog warnings: {got}")
+        path.write_text(ana_items.dump({**base, "state": "ready", "assignee": "issue-writer"}, bold))
+        _, got, _ = messages(root, registry)
+        check(got == [req_unparsed, eval_unparsed], f"bold-form issue-writer warnings: {got}")
+        # (b) a done item gives none
+        path.write_text(ana_items.dump({**base, "state": "done"}, bold))
+        _, got, _ = messages(root, registry)
+        check(got == [], f"bold-form done warned: {got}")
+        # (c) only the requirement in bold form, with a parsed check
+        bold_req = bold.replace(
+            "**Checks**\n\n- **E-1:** run it; it prints ok.",
+            "**Checks**\n\n- E-1 (covers R-1) · run it",
+        )
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, bold_req))
+        _, got, _ = messages(root, registry)
+        check(got == ["E-1 covers R-1, which is not a requirement", req_unparsed], f"bold requirement warnings: {got}")
+        # only the check in bold form, with a parsed requirement
+        bold_check = bold.replace(
+            "## Requirements\n\n- **R-1:** the thing works.",
+            "## Requirements\n\n- R-1: the thing works.",
+        )
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, bold_check))
+        _, got, _ = messages(root, registry)
+        check(got == ["R-1 is covered by no check", eval_unparsed], f"bold check warnings: {got}")
+        # (d) parsed requirements and checks give neither new message
+        parsed = bold_req.replace(
+            "## Requirements\n\n- **R-1:** the thing works.",
+            "## Requirements\n\n- R-1: the thing works.",
+        )
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, parsed))
+        _, got, _ = messages(root, registry)
+        check(got == [], f"parsed item warned: {got}")
+        # (e) the empty skeleton gives none
+        skeleton = "\n# 0001 — Skeleton\n\n" + ana_items.NEW_SHAPE_BODY
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, skeleton))
+        _, got, _ = messages(root, registry)
+        check(got == [], f"empty skeleton warned: {got}")
+        # (f) an old-shape item naming R-1 in its done criteria gives none
+        old_named = "\n# 0001 — Old\n\n**Done criteria:**\n- R-1: it works\n"
+        path.write_text(ana_items.dump({**base, "state": "ready", "assignee": ana_items.HUMAN}, old_named))
+        _, got, _ = messages(root, registry)
+        check(got == [], f"old item naming R-1 warned: {got}")
+        # ana issue ready prints both new warnings on stderr and still moves the item
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, bold))
+        proc = subprocess.run(
+            [sys.executable, str(ana_cli), "issue", "ready", "0001", "--dir", str(root)],
+            env={k: v for k, v in os.environ.items() if k not in ("ANA_RUN_DIR", "ANA_DISPATCH_LOG")},
+            capture_output=True, text=True,
+        )
+        check(proc.returncode == 0, f"ready with unparsed form failed: {proc.returncode} {proc.stderr}")
+        for message in (req_unparsed, eval_unparsed):
+            check(f"ana: warning: {message}" in proc.stderr, f"ready stderr missed {message!r}: {proc.stderr}")
+        check(ana_items.read(path)["state"] == "ready", "ready did not move the unparsed-form item")
+
+        # prose naming R-1 with no `- R-n:` line warns, and an E-n only inside a fenced script warns
+        prose_req = "\n# 0001 — Prose\n\n## Requirements\n\nThis covers R-1 above.\n\n## Eval\n\n**Checks**\n\n- E-1 (covers R-1) · run it\n"
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, prose_req))
+        _, got, _ = messages(root, registry)
+        check(got == ["E-1 covers R-1, which is not a requirement", req_unparsed], f"prose requirement warning: {got}")
+        fenced_eval = "\n# 0001 — Fenced\n\n## Requirements\n\n- R-1: one\n\n## Eval\n\n**Checks**\n\n```bash\necho E-2\n```\n"
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, fenced_eval))
+        _, got, _ = messages(root, registry)
+        check(got == ["R-1 is covered by no check", eval_unparsed], f"fenced eval warning: {got}")
+        # a check line with a fenced script under it still parses
+        fenced_check = (
+            "\n# 0001 — Fenced check\n\n## Requirements\n\n- R-1: one\n\n## Eval\n\n**Checks**\n\n"
+            "- E-1 (covers R-1) · run this:\n\n```bash\necho ok\n```\n"
+        )
+        path.write_text(ana_items.dump({**base, "state": "backlog"}, fenced_check))
+        _, got, _ = messages(root, registry)
+        check(got == [], f"fenced check parsed: {got}")
+
 
 def main() -> None:
     test_ship_mode()
@@ -2300,6 +2918,7 @@ def main() -> None:
     test_rewrite_approval_text_boundaries()
     test_migrate_ship_mode_rule_files_opt_in()
     test_round_trip()
+    test_backslash_round_trip()
     test_tag_list()
     test_tags_column()
     test_invalid()
@@ -2308,13 +2927,18 @@ def main() -> None:
     test_new_item_and_duplicates()
     test_take_and_hand_over()
     test_interactive_start()
+    test_interactive_start_resets_handoffs()
+    test_no_flag_abbreviations()
     test_validate_accepts_interactive_session()
+    test_validate_names_the_compass()
     test_new_shape_skeleton()
     test_coordinate_and_mine()
     test_log()
     test_review_and_ship_path()
+    test_approve_refused_in_run()
     test_migrate_states()
     test_defer()
+    test_defer_after_offset()
     test_append_log()
     test_ready_and_backlog()
     test_split_and_close()
@@ -2327,6 +2951,7 @@ def main() -> None:
     test_priority_sorting_and_cli_help()
     test_migrate_priorities()
     test_label_catalog_validation_and_cli()
+    test_changelog_review_gate()
     test_changelog_lists_item_matches_server_whitespace()
     test_close_changelog_reminder()
     test_cli_dispatch_log_isolation()
@@ -2335,6 +2960,8 @@ def main() -> None:
     test_eval_freeze_seam()
     test_new_shape_validation()
     test_origin_stamp()
+    test_mine_progress()
+    test_mine_poll()
     print("ok: ana items")
 
 

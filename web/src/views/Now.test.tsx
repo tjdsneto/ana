@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it, vi } from "vitest"
 import { INBOX_URL, type IssueRow, type Now as NowData, type RunDetail, type RunRow } from "../api"
-import { NowView, formatEngineModel, formatRunTime, groupWaitingIssues, verdictSummary } from "./Now"
+import { IntensityControl, NowView, formatEngineModel, formatRunTime, groupWaitingIssues, verdictSummary } from "./Now"
 import { RunView } from "./Run"
 
 vi.mock("dompurify", () => ({
@@ -14,6 +14,8 @@ function makeNow(overrides: Partial<NowData> = {}): NowData {
 		intensityReason: "schedule mon-fri 08:00-18:00",
 		intensitySince: "2026-12-10T08:00:00Z",
 		override: null,
+		scheduleNext: { at: "2026-12-10T18:00", intensity: "high" },
+		levelSlots: { off: 0, low: 1, medium: 1, high: 4 },
 		slots: 1,
 		slotsUsed: 0,
 		last24h: { runs: 12, costUsd: 3.45 },
@@ -47,6 +49,41 @@ function makeIssue(overrides: Partial<IssueRow> & { id: string; project?: string
 		...rest,
 	}
 }
+
+describe("Now intensity control", () => {
+	it("offers Change beside the scheduled level, and Back to schedule only while an override is on", () => {
+		const scheduled = renderToStaticMarkup(<NowView now={makeNow()} runs={[]} issues={[]} />)
+		expect(scheduled).toContain(">Change</button>")
+		expect(scheduled).not.toContain("Back to schedule")
+		expect(scheduled).not.toContain("<form")
+
+		const manual = renderToStaticMarkup(
+			<NowView now={makeNow({ intensity: "high", intensityReason: "manual until 2026-12-10T18:00", override: { intensity: "high", until: "2026-12-10T18:00" } })} runs={[]} issues={[]} />,
+		)
+		expect(manual).toContain(">Back to schedule</button>")
+		expect(manual).toContain(">Change</button>")
+	})
+
+	it("opens on the current level, defaulting to until the schedule changes, with each level's slots", () => {
+		const html = renderToStaticMarkup(<IntensityControl now={makeNow()} startOpen />)
+		expect(html).toContain('aria-label="Change intensity"')
+		expect(html).toContain('<input type="radio" name="intensity-level" checked="" value="low"/>')
+		expect(html).not.toContain('class="intensity-actions"')
+		expect(html).toContain('<option value="change" selected="">Until ')
+		expect(html).toContain(", when it turns high</option>")
+		for (const label of ["1 hour", "2 hours", "4 hours", "No end"]) expect(html).toContain(`>${label}</option>`)
+		expect(html).toContain('<span class="intensity-choice-name">off</span><span class="chip-count">none run</span>')
+		expect(html).toContain('<span class="intensity-choice-name">high</span><span class="chip-count">4 at a time</span>')
+		expect(html).toContain(">Set low</button>")
+		expect(html).not.toContain(">Change</button>")
+	})
+
+	it("drops the schedule option when the schedule never changes, and defaults to no end", () => {
+		const html = renderToStaticMarkup(<IntensityControl now={makeNow({ scheduleNext: null })} startOpen />)
+		expect(html).not.toContain('value="change"')
+		expect(html).toContain('<option value="" selected="">No end</option>')
+	})
+})
 
 describe("Now waiting-on-you view", () => {
 	it("summarizes both failed runs and waiting issues in the verdict line", () => {

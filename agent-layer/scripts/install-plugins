@@ -11,21 +11,29 @@ each skill in skills/ in every copy those three already have.
 The extract-learnings command is removed from each engine's global hook file
 so the plugin is the only copy that runs.
 
+Codex runs only the hooks in ~/.codex/hooks.json, so the session-start hook that
+gives a Codex session its project's rules and compass (scripts/session-rules,
+ana 0148) is appended there, last under SessionStart: Codex keys the trust it
+asks for on each group's index, so no existing group is moved.
+
   install-plugins [--dry-run]
 """
 from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "extract-learnings"
 SKILLS = ROOT / "skills"
 SCRIPT_NAME = "extract-learnings"
+SESSION_RULES = ROOT / "scripts" / "session-rules"
 MARKETPLACE = "ana"
 CLAUDE_PLUGIN = "ana-learnings@ana"
 CODEX_PLUGIN = "ana-learnings@ana"
@@ -238,6 +246,25 @@ def ensure_codex_hooks(dry: bool) -> None:
         log(f"present codex hooks in {path}", dry)
 
 
+def ensure_codex_session_hook(home: Path, dry: bool) -> None:
+    """Append the session-rules group to SessionStart in ~/.codex/hooks.json, unless one is there."""
+    path = home / ".codex" / "hooks.json"
+    data = load_json(path)
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict) or not isinstance(hooks.setdefault("SessionStart", []), list):
+        raise SystemExit(f"{path}: hooks.SessionStart is not a list")
+    groups = hooks["SessionStart"]
+    for group in groups:
+        for item in (group.get("hooks") if isinstance(group, dict) else None) or []:
+            head = str(item.get("command") or "").split() if isinstance(item, dict) else []
+            if head and Path(head[0]).name == SESSION_RULES.name:
+                log(f"present session-rules SessionStart hook in {path}", dry)
+                return
+    groups.append({"matcher": "*", "hooks": [{"type": "command", "command": f"{SESSION_RULES} codex"}]})
+    log(f"append session-rules to SessionStart in {path}", dry)
+    write_json(path, data, dry)
+
+
 def ensure_cursor(dry: bool) -> None:
     dest = Path.home() / ".cursor" / "plugins" / "local" / "ana-learnings"
     src = ROOT / "plugins" / "cursor"
@@ -257,6 +284,48 @@ def ensure_cursor(dry: bool) -> None:
             log(f"present cursor hooks in {path}", dry)
 
 
+def render_agy_guard(src: Path, dest: Path, adapter: Path) -> None:
+    """Copy the Antigravity agent-guard plugin to dest, pointing its hook at the adapter's absolute path."""
+    shutil.copytree(src, dest)
+    hooks = dest / "hooks.json"
+    data = json.loads(hooks.read_text())
+    quoted = shlex.quote(str(adapter))
+
+    def render(value):
+        if isinstance(value, dict):
+            return {k: render(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [render(v) for v in value]
+        if isinstance(value, str):
+            return value.replace("__GUARD__", quoted)
+        return value
+
+    hooks.write_text(json.dumps(render(data), indent=2) + "\n")
+
+
+def ensure_agy_guard(dry: bool) -> None:
+    """Install or refresh the Antigravity agent-guard plugin (~/.gemini/config/plugins/agent-guard)."""
+    src = ROOT / "plugins" / "agy"
+    adapter = src / "agent-guard-agy"
+    if not (src / "hooks.json").is_file() or not adapter.is_file():
+        raise SystemExit(f"Antigravity agent-guard plugin source missing: {src}")
+    if dry:
+        log("install Antigravity plugin agent-guard", dry)
+        return
+    if shutil.which("agy") is None:
+        log("agy not on PATH; skipped the Antigravity plugin agent-guard", dry)
+        return
+    with tempfile.TemporaryDirectory() as t:
+        stage = Path(t) / "agent-guard"
+        render_agy_guard(src, stage, adapter)
+        proc = subprocess.run(["agy", "plugin", "install", str(stage)], capture_output=True, text=True)
+    if proc.returncode != 0:
+        print("warning: agy plugin install failed; Antigravity runs without agent-guard: "
+              f"{proc.stderr.strip() or proc.stdout.strip()}", file=sys.stderr)
+        return
+    log("install Antigravity plugin agent-guard", dry)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
@@ -267,7 +336,9 @@ def main() -> int:
     ensure_codex_toml(args.dry_run)
     ensure_codex_cache(args.dry_run)
     ensure_codex_hooks(args.dry_run)
+    ensure_codex_session_hook(Path.home(), args.dry_run)
     ensure_cursor(args.dry_run)
+    ensure_agy_guard(args.dry_run)
     refresh_installed_skills(Path.home(), args.dry_run)
     return 0
 
