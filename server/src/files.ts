@@ -195,56 +195,78 @@ function firstParagraph(text: string, limit = 200): string {
 	return ""
 }
 
-// The `final` event's text from a DeepSeek Harness run's newline-delimited output.json.
-function dshFinalText(runDir: string): string {
-	const text = readText(join(runDir, "output.json")) ?? ""
-	for (const line of text.split("\n").reverse()) {
+function ndjsonObjects(text: string): Record<string, unknown>[] {
+	const rows: Record<string, unknown>[] = []
+	for (const line of text.split("\n")) {
+		if (!line.trim()) continue
 		try {
 			const row = JSON.parse(line) as unknown
-			if (isRecord(row) && row.type === "final" && typeof row.text === "string") return row.text.trim()
+			if (isRecord(row)) rows.push(row)
 		} catch {
-			continue
+			// Skip warnings and an incomplete last event.
 		}
 	}
-	return ""
+	return rows
 }
 
-// The engine's final message, the same as the daemon's `engine_result`: Codex's `last_message.md`, or the
-// `result`/`response` field of a JSON output.json, or (for newline-delimited outputs) the dsh `final` event.
+function streamResult(row: Record<string, unknown>): Record<string, unknown> | null {
+	if (row.type === "result") return row
+	if (row.event === "result" && isRecord(row.result)) return row.result
+	return null
+}
+
+function outputResultText(result: Record<string, unknown>): string {
+	const text = result.result ?? result.response
+	return typeof text === "string" ? text.trim() : ""
+}
+
+function streamResultText(rows: Record<string, unknown>[]): string | null {
+	for (const row of rows.reverse()) {
+		const result = streamResult(row)
+		if (result) return outputResultText(result)
+	}
+	return null
+}
+
+// The final message can be in Codex's last_message.md, a legacy JSON object, or a terminal stream event.
 function engineResult(runDir: string): string {
 	const last = readText(join(runDir, "last_message.md"))
 	if (last && last.trim()) return last.trim()
-	const raw = readText(join(runDir, "output.json"))
-	if (raw === null) return dshFinalText(runDir)
+	const raw = readText(join(runDir, "output.json"), Infinity)
+	if (raw === null) return ""
 	try {
 		const parsed = JSON.parse(raw) as unknown
-		if (isRecord(parsed)) {
-			const r = parsed.result ?? parsed.response
-			return typeof r === "string" ? r.trim() : ""
-		}
-		return ""
+		return isRecord(parsed) ? outputResultText(streamResult(parsed) ?? parsed) : ""
 	} catch {
-		return dshFinalText(runDir)
+		const rows = ndjsonObjects(raw)
+		const result = streamResultText(rows)
+		if (result !== null) return result
+		const dsh = rows.find((row) => row.type === "final" && typeof row.text === "string")
+		return typeof dsh?.text === "string" ? dsh.text.trim() : ""
 	}
 }
 
-// The `error` string fields from a JSON doc or its JSONL lines, the same as the daemon's `_json_errors`.
+// The error strings from legacy output and stream events, as in the daemon's _json_errors.
 function jsonErrors(text: string): string[] {
-	const found: string[] = []
-	const take = (obj: unknown): void => {
-		if (isRecord(obj) && typeof obj.error === "string") found.push(obj.error)
-	}
+	let rows: Record<string, unknown>[]
+	let singleObject = true
 	try {
-		take(JSON.parse(text))
-		return found
+		const parsed = JSON.parse(text) as unknown
+		rows = isRecord(parsed) ? [parsed] : []
 	} catch {
-		// fall through to per-line
+		singleObject = false
+		rows = ndjsonObjects(text)
 	}
-	for (const line of text.split("\n")) {
-		try {
-			take(JSON.parse(line))
-		} catch {
-			continue
+	const found: string[] = []
+	for (const row of rows) {
+		if (typeof row.error === "string") found.push(row.error)
+		const result = streamResult(row)
+		if (!result || (singleObject && result === row)) continue
+		if (result !== row && typeof result.error === "string") found.push(result.error)
+		if (Array.isArray(result.errors)) {
+			for (const error of result.errors) {
+				if (typeof error === "string" && error.trim()) found.push(error)
+			}
 		}
 	}
 	return found
@@ -293,7 +315,7 @@ function readRunCause(runDir: string, outcome: Outcome, exitCode: string | null)
 	}
 	const result = oneLine(engineResult(runDir))
 	if (result) return result
-	const raw = readText(join(runDir, "output.json"))
+	const raw = readText(join(runDir, "output.json"), Infinity)
 	if (raw !== null) {
 		let errors = jsonErrors(raw)
 		if (!errors.length && raw.trim()) {
@@ -395,17 +417,7 @@ function usageDict(
 }
 
 function parseNdjsonUsage(text: string): Record<string, unknown> | null {
-	const rows: Record<string, unknown>[] = []
-	for (const line of text.split("\n")) {
-		const trimmed = line.trim()
-		if (!trimmed) continue
-		try {
-			const parsed = JSON.parse(trimmed) as unknown
-			if (isRecord(parsed)) rows.push(parsed)
-		} catch {
-			// skip non-JSON lines
-		}
-	}
+	const rows = ndjsonObjects(text)
 	if (rows.length === 0) return null
 
 	const isDsh = rows.some((r) => r.type === "session" || r.phase === "step_end" || r.phase === "turn_end")
@@ -434,8 +446,9 @@ function parseNdjsonUsage(text: string): Record<string, unknown> | null {
 			codexTurns++
 			lastTurn = row
 		}
-		if (row.type === "result" && (isRecord(row.usage) || extractCost(row, {}) !== null)) {
-			resultRow = row
+		const result = streamResult(row)
+		if (result && (isRecord(result.usage) || extractCost(result, {}) !== null)) {
+			resultRow = result
 		}
 	}
 	if (lastTurn && isRecord(lastTurn.usage)) return usageDict(lastTurn.usage, lastTurn, codexTurns, null)
@@ -483,8 +496,10 @@ function parseOutputUsage(path: string): Record<string, unknown> | null {
 	if (!text.trim()) return null
 	try {
 		const out = JSON.parse(text) as unknown
-		if (isRecord(out) && (isRecord(out.usage) || extractCost(out, {}) !== null)) {
-			return usageDict(isRecord(out.usage) ? out.usage : {}, out, null, null)
+		if (!isRecord(out)) return null
+		const result = streamResult(out) ?? out
+		if (isRecord(result.usage) || extractCost(result, {}) !== null) {
+			return usageDict(isRecord(result.usage) ? result.usage : {}, result, null, null)
 		}
 		return null
 	} catch {
@@ -599,8 +614,20 @@ export function readRunDetail(project: Project, name: string, options?: { pricin
 	if (!run) return null
 	const stderr = readText(join(run.runDir, "stderr.log"))
 	let result: string | null = null
-	const output = readJson<{ result?: unknown } | null>(join(run.runDir, "output.json"), null)
-	if (output && typeof output.result === "string") result = output.result
+	const raw = readText(join(run.runDir, "output.json"), Infinity)
+	if (raw !== null) {
+		try {
+			const output = JSON.parse(raw) as unknown
+			if (isRecord(output)) {
+				if (typeof output.result === "string") result = output.result
+				else if (output.event === "result" && isRecord(output.result)) {
+					result = outputResultText(output.result) || null
+				}
+			}
+		} catch {
+			result = streamResultText(ndjsonObjects(raw)) || null
+		}
+	}
 	return {
 		...run,
 		prompt: readText(join(run.runDir, "prompt.md")),
