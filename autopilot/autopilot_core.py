@@ -3990,13 +3990,38 @@ def resolve_tool(name: str, home: Path | None = None) -> str:
     return name
 
 
+def cursor_create_chat(config: dict) -> str:
+    """Create an empty Cursor chat and return its id.
+
+    An autopilot Cursor run must know its chat id before the engine starts (ana 0205): the registry
+    hook keys the row on that id, and Ana's run `sessionId` must be the same. `agent create-chat`
+    makes the chat; the launch then uses `--resume <id>`. Tests stub this function.
+    """
+    base = [str(part) for part in config.get("engines", {}).get("cursor") or []]
+    if not base:
+        raise AutopilotError("cursor engine is not configured")
+    binary = resolve_tool(base[0])
+    try:
+        proc = subprocess.run([binary, "create-chat"], capture_output=True, text=True, timeout=60)
+    except OSError as err:
+        raise AutopilotError(f"cursor create-chat failed: {err}") from err
+    lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    chat_id = lines[-1] if lines else ""
+    if proc.returncode != 0 or not chat_id or any(ch.isspace() for ch in chat_id):
+        detail = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
+        raise AutopilotError(f"cursor create-chat failed: {detail}")
+    return chat_id
+
+
 def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *, resume: bool, context: str,
                    choice: tuple[str, str | None] | None = None) -> list[str]:
     """The engine argv for a new run or an ask.
 
-    Claude takes a session id we choose, the definition deny list, and the preamble as a system prompt. Codex (`codex exec`)
-    and Cursor (`agent -p`) assign the session themselves, take the model only, and read the prompt on stdin.
-    The preamble is part of that prompt: neither has a system-prompt flag that keeps its own instructions.
+    Claude takes a session id we choose, the definition deny list, and the preamble as a system prompt.
+    Codex (`codex exec`) assigns the session itself. Cursor (`agent -p`) takes a chat id Ana creates
+    first (`create-chat`) and resumes it with `--resume`, so the registry row keys on the run's
+    `sessionId`. Both Codex and Cursor take the model only and read the prompt on stdin; the preamble
+    is part of that prompt (neither has a system-prompt flag that keeps its own instructions).
     Cursor is `--force` and `--trust` so an unattended run does not stop on an approval or a trust prompt.
     """
     if choice is None:
@@ -4028,8 +4053,10 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
         cmd += ["--output-last-message", str(Path(run_dir) / "last_message.md"), "-"]
         return cmd
     if engine == "cursor":
+        # Always `--resume` when Ana has a chat id: a new run's id comes from `cursor_create_chat`,
+        # an ask reuses the previous run's. Never launch Cursor without a known chat id (ana 0205).
         cmd = [*base, "--print", "--output-format", "json", "--force", "--trust"]
-        if resume and session_id:
+        if session_id:
             cmd += ["--resume", session_id]
         if model:
             cmd += ["--model", model]
@@ -4090,7 +4117,15 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
         raise AutopilotError(f"{agent.key}: {RULES} does not carry .ana/boundaries.md and could not be updated")
     stamp = now.strftime("%Y%m%d-%H%M%S")
     run_dir = agent.root / ".ana" / "runs" / f"{stamp}-{agent.name}"
+    # Cursor: create the chat first so sessionId is the Cursor chat id before launch (ana 0205).
+    # A failure is recorded in the run folder, then raised — the engine is never started without an id.
     session_id = str(uuid.uuid4())
+    cursor_chat_error: AutopilotError | None = None
+    if engine == "cursor" and not dry_run:
+        try:
+            session_id = cursor_create_chat(config)
+        except AutopilotError as err:
+            cursor_chat_error = err
     cmd = build_command(config, agent, session_id, run_dir, items, choice=choice, goal=goal)
     run = {
         "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
@@ -4104,7 +4139,6 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
         run["goal"] = goal
     if dry_run:
         return run
-    import subprocess
 
     run_dir.mkdir(parents=True, exist_ok=False)
     if role is None:
@@ -4120,6 +4154,20 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
         baseline = checkout_dirt(agent.root)
         if baseline is not None:
             meta["mainCheckoutDirtBaseline"] = baseline
+    if cursor_chat_error is not None:
+        # Same shape as a failed engine start: the reason is on disk; nothing is spawned.
+        meta["ended"] = datetime.now().isoformat(timespec="seconds")
+        meta["exitCode"] = "1"
+        meta["error"] = str(cursor_chat_error)
+        save_json(run_dir / "meta.json", meta)
+        (run_dir / "stderr.log").write_text(f"{cursor_chat_error}\n")
+        (run_dir / "exit_code").write_text("1\n")
+        log_event(config, {
+            "event": "run.end", "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
+            "sessionId": session_id, "exitCode": "1", "outcome": "failed",
+            "error": str(cursor_chat_error),
+        })
+        raise cursor_chat_error
     save_json(run_dir / "meta.json", meta)
     # The engine starts in the project root, like `ask`: Claude Code resolves relative permission rules
     # (Edit(.ana/**), Bash(git -C repo …)) against its cwd, so starting in the run folder denied every write.

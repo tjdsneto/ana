@@ -1598,12 +1598,15 @@ def test_cursor_engine() -> None:
         check("--print" in cmd and "--output-format" in cmd and cmd[cmd.index("--output-format") + 1] == "json",
               f"cursor is not a scripted run: {cmd}")
         check("--force" in cmd and "--trust" in cmd, f"cursor would stop for approval: {cmd}")
+        check("--resume" in cmd and cmd[cmd.index("--resume") + 1] == "sid",
+              f"cursor launch missing --resume <sessionId>: {cmd}")
         check(cmd[cmd.index("--model") + 1] == "auto", f"cursor model wrong: {cmd}")
         check("--allowedTools" not in cmd and "--append-system-prompt" not in cmd, f"claude flags passed to cursor: {cmd}")
 
         state = core.empty_state()
-        run = core.dispatch(config, state, agent, datetime.now(), "manual", dry_run=False,
-                            choice=("cursor", "auto"))
+        with patch.object(core, "cursor_create_chat", return_value="chat-from-create"):
+            run = core.dispatch(config, state, agent, datetime.now(), "manual", dry_run=False,
+                                choice=("cursor", "auto"))
         run_dir = Path(run["runDir"])
         for _ in range(50):
             if (run_dir / "exit_code").is_file():
@@ -1612,7 +1615,97 @@ def test_cursor_engine() -> None:
         prompt = (run_dir / "prompt.md").read_text()
         meta = json.loads((run_dir / "meta.json").read_text())
         check(meta["engine"] == "cursor" and meta["model"] == "auto", f"cursor run not recorded: {meta}")
+        check(meta["sessionId"] == "chat-from-create", f"cursor sessionId not the created chat: {meta}")
+        check("--resume" in meta["command"] and meta["command"][meta["command"].index("--resume") + 1] == "chat-from-create",
+              f"cursor command did not resume the created chat: {meta['command']}")
         check("ship the item" in prompt and "Boundaries" in prompt, f"preamble missing from the cursor prompt: {prompt[:300]}")
+
+
+def test_cursor_create_chat_before_launch() -> None:
+    """ana 0205: Cursor sessionId is the create-chat id; a create failure does not launch; other engines unchanged."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {
+            "claude-agent": {"engine": "claude", "model": "claude-opus-5-5", "_prompt": "c"},
+            "codex-agent": {"engine": "codex", "model": "gpt-6.2-sol", "_prompt": "x"},
+            "agy-agent": {"engine": "agy", "model": "gemini-4-hydrogen-low", "_prompt": "a"},
+            "cursor-agent": {"engine": "cursor", "model": "auto", "_prompt": "u"},
+        }, settings={"enabled": True, "maxAgents": 1, "engines": ["claude", "codex", "agy", "cursor"]})
+        fake = tmp / "fake-engine"
+        fake.write_text(FAKE_ENGINE)
+        fake.chmod(0o755)
+        config["engines"]["claude"] = [str(fake), "-p", "--output-format", "json"]
+        config["engines"]["codex"] = [str(fake), "exec"]
+        config["engines"]["agy"] = [str(fake)]
+        config["engines"]["cursor"] = [str(fake)]
+        (root / ".ana" / "boundaries.md").write_text("# Boundaries\n\n- Never push.\n")
+
+        claude = core.find_agent(registry, "proj", "claude-agent")
+        codex = core.find_agent(registry, "proj", "codex-agent")
+        agy = core.find_agent(registry, "proj", "agy-agent")
+        cursor = core.find_agent(registry, "proj", "cursor-agent")
+        run_dir = tmp / "run"
+        # Guard wiring is host-global; this test only compares argv shape across engines.
+        with patch.object(core, "guard_wiring_problem", return_value=None):
+            before = {
+                "claude": core.launch_command(config, claude, "sid", run_dir, resume=False, context="ctx"),
+                "codex": core.launch_command(config, codex, "sid", run_dir, resume=False, context="ctx"),
+                "agy": core.launch_command(config, agy, "sid", run_dir, resume=False, context="ctx"),
+            }
+
+            launched: list[list[str]] = []
+            real_popen = subprocess.Popen
+
+            def popen(cmd, *args, **kwargs):
+                if cmd[:1] == ["/bin/sh"]:
+                    launched.append(list(cmd))
+                return real_popen(cmd, *args, **kwargs)
+
+            with patch.object(core, "cursor_create_chat", return_value="stub-chat-id"), \
+                 patch.object(subprocess, "Popen", side_effect=popen):
+                run = core.dispatch(config, core.empty_state(), cursor, datetime.now(), "manual",
+                                    dry_run=False, choice=("cursor", "auto"))
+            meta = json.loads((Path(run["runDir"]) / "meta.json").read_text())
+            check(meta["sessionId"] == "stub-chat-id", f"meta sessionId not stubbed chat: {meta}")
+            check("--resume" in meta["command"] and meta["command"][meta["command"].index("--resume") + 1] == "stub-chat-id",
+                  f"launch missing --resume stub-chat-id: {meta['command']}")
+            check(len(launched) == 1 and "stub-chat-id" in launched[0], f"engine not launched with stub id: {launched}")
+
+            after = {
+                "claude": core.launch_command(config, claude, "sid", run_dir, resume=False, context="ctx"),
+                "codex": core.launch_command(config, codex, "sid", run_dir, resume=False, context="ctx"),
+                "agy": core.launch_command(config, agy, "sid", run_dir, resume=False, context="ctx"),
+            }
+            for name in before:
+                check(before[name] == after[name], f"{name} launch argv changed: {before[name]!r} vs {after[name]!r}")
+
+            launched.clear()
+            create_calls = {"n": 0}
+
+            def boom(_config):
+                create_calls["n"] += 1
+                raise core.AutopilotError("create-chat network down")
+
+            with patch.object(core, "cursor_create_chat", side_effect=boom), \
+                 patch.object(subprocess, "Popen", side_effect=popen):
+                try:
+                    core.dispatch(config, core.empty_state(), cursor, datetime.now() + timedelta(seconds=1),
+                                  "manual", dry_run=False, choice=("cursor", "auto"))
+                    fail("create-chat failure did not raise")
+                except core.AutopilotError as err:
+                    check("create-chat network down" in str(err), f"wrong error: {err}")
+            check(create_calls["n"] == 1, "create-chat was not attempted")
+            check(launched == [], f"engine launched after create-chat failure: {launched}")
+            # Newest run folder holds the reason; no pid means it was never spawned.
+            runs = sorted((root / ".ana" / "runs").iterdir())
+            failed = runs[-1]
+            check((failed / "exit_code").read_text().strip() == "1", f"failed run missing exit 1: {failed}")
+            check("create-chat network down" in (failed / "stderr.log").read_text(),
+                  f"failed run missing reason: {(failed / 'stderr.log').read_text()!r}")
+            failed_meta = json.loads((failed / "meta.json").read_text())
+            check(failed_meta.get("error") and "create-chat network down" in failed_meta["error"],
+                  f"failed meta missing error: {failed_meta}")
+            check("pid" not in failed_meta, f"failed create-chat run was spawned: {failed_meta}")
 
 
 def test_deepseek_engine() -> None:
@@ -7128,6 +7221,7 @@ def main() -> None:
     test_antigravity_and_dsh_engines()
     test_agent_guard_wiring()
     test_cursor_engine()
+    test_cursor_create_chat_before_launch()
     test_deepseek_engine()
     test_archive_agents_window()
     test_dispatch_and_reap()
