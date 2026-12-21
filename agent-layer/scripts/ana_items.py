@@ -265,6 +265,10 @@ def invalid_reason(meta: dict[str, str], old_ok: bool = False) -> str | None:
         value = meta["blockedBy"]
         if not isinstance(value, str) or "\n" in value or "\r" in value:
             return "blockedBy is not one line"
+    if "humanReason" in meta:
+        value = meta["humanReason"]
+        if not isinstance(value, str) or "\n" in value or "\r" in value:
+            return "humanReason is not one line"
     for key, allowed, allow_int in _OPTIONAL_ENUMS:
         if key in meta:
             if old_ok and key == "priority":
@@ -566,7 +570,8 @@ def close_item(issues_dir: Path, item_id: str, closed_as: str = "completed") -> 
         meta, body = parse(path.read_text())
         meta.update(state="done", closedAs=closed_as)
         for key in ("assignee", "takenBy", "dispatchAfter", "dispatchAttempts",
-                    "dispatchDeferReason", "resumeState", "errorSlug", "errorAttempts", "blockedBy"):
+                    "dispatchDeferReason", "resumeState", "errorSlug", "errorAttempts", "blockedBy",
+                    "humanReason"):
             meta.pop(key, None)
         closed = issues_dir / CLOSED_DIR / FILE_PREFIX_RE.sub("", path.name)
         if closed.exists():
@@ -1415,7 +1420,8 @@ def start(issues_dir: Path, item_id: str, session: str, now: datetime | None = N
         prev_handoffs.append(handoffs(meta))
         meta.update(state="in-progress", assignee=INTERACTIVE, takenBy=session, handoffs="0", inbox=None,
                     answered=None, resumeState=None, dispatchAfter=None, dispatchAttempts=None,
-                    dispatchDeferReason=None, errorSlug=None, errorAttempts=None, blockedBy=None)
+                    dispatchDeferReason=None, errorSlug=None, errorAttempts=None, blockedBy=None,
+                    humanReason=None)
 
     freeze = _freeze_on_start(session, now)
 
@@ -1453,35 +1459,60 @@ def default_blocked_by(entry_id: str, title: str | None) -> str | None:
     return f"inbox {entry_id} — {collapsed}"
 
 
+def _kept_human_reason(meta: dict) -> str | None:
+    """The `blockedBy` line to keep as `humanReason` when an item leaves `human`, or None."""
+    if meta.get("assignee") != HUMAN:
+        return None
+    line = (meta.get("blockedBy") or "").strip()
+    return line or None
+
+
 def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | None = None,
               blocked_by: str | None = None) -> dict[str, str]:
-    """`by` hands the item to agent `to`, to `back` (whoever handed it to `by`), or to `human` with the
-    inbox entry that asks him. The item becomes ready, for whoever it went to."""
+    """`by` hands the item to agent `to`, to `back` (whoever handed it to `by`), or to `human` with a
+    reason (`blockedBy`) and, optionally, the inbox entry that asks him. The item becomes ready, for
+    whoever it went to."""
+    kept: list[str] = []
+
     def change(meta: dict) -> None:
         target = meta.get("handedBy") if to == BACK else to
         if not target:
             raise ItemError(f"item {meta.get('id')} has no handedBy to go back to")
         if target == by:
             raise ItemError(f"item {meta.get('id')}: {by} cannot hand an item to itself")
-        if target == HUMAN and not inbox:
-            raise ItemError("a hand-over to human needs --inbox <entry id>, the question that asks him")
         if target == HUMAN:
             line = checked_blocked_by(blocked_by)
-            meta.update(
+            update_human = dict(
                 assignee=target, handedBy=by, handoffs=str(handoffs(meta) + 1),
-                state="ready", takenBy=None, answered=None, inbox=inbox,
-                inboxFollowup=meta.get("inboxFollowup") if meta.get("inbox") == inbox else None,
+                state="ready", takenBy=None, answered=None, inbox=inbox or None,
+                inboxFollowup=meta.get("inboxFollowup") if inbox and meta.get("inbox") == inbox else None,
                 resumeState=None, dispatchAfter=None, blockedBy=line,
                 # The error-registry attempt count served its purpose: it brought Tiago in. His answer
                 # starts a fresh count (ana_errors).
                 errorSlug=None, errorAttempts=None,
             )
+            # A hand-over to human with no inbox is "keep it his": the kept reason becomes blockedBy again.
+            if not inbox:
+                update_human["humanReason"] = None
+            meta.update(update_human)
         else:
+            reason = _kept_human_reason(meta)
+            if reason:
+                kept.append(reason)
             meta.update(
                 assignee=target, handedBy=by, handoffs=str(handoffs(meta) + 1),
                 state="ready", takenBy=None, answered=None, inbox=None, blockedBy=None,
+                **({"humanReason": reason} if reason else {}),
             )
-    return update(issues_dir, item_id, change)
+
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    def body_change(body: str, _meta: dict) -> str:
+        if not kept:
+            return body
+        return with_log_line(body, f"- {stamp} — {by} — kept humanReason: {kept[0]}")
+
+    return update(issues_dir, item_id, change, body_change=body_change)
 
 
 def blocked_by(issues_dir: Path, item_id: str, by: str, line: str | None = None, *,
@@ -1503,6 +1534,29 @@ def blocked_by(issues_dir: Path, item_id: str, by: str, line: str | None = None,
     stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M")
     text = "blockedBy cleared" if clear else f"blocked by: {line}"
     log_line = f"- {stamp} — {by} — {text}"
+
+    def body_change(body: str, _meta: dict) -> str:
+        return with_log_line(body, log_line)
+
+    return update(issues_dir, item_id, change, body_change=body_change, reindex=True)
+
+
+def human_reason(issues_dir: Path, item_id: str, by: str, *,
+                 clear: bool = False, now: datetime | None = None) -> dict[str, str]:
+    """Clear the kept `humanReason` line. There is no setter: only a move away from `human` writes it."""
+    by = (by or "").strip()
+    if not by:
+        raise ItemError("say who is acting with --as <who>")
+    if not clear:
+        raise ItemError("humanReason is cleared with --clear; there is no command to set it")
+
+    def change(meta: dict) -> None:
+        if meta.get("state") in ("done", "split"):
+            raise ItemError(f"item {meta.get('id')} is {meta.get('state')}; humanReason is for an open item")
+        meta["humanReason"] = None
+
+    stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M")
+    log_line = f"- {stamp} — {by} — humanReason cleared"
 
     def body_change(body: str, _meta: dict) -> str:
         return with_log_line(body, log_line)
@@ -1626,11 +1680,21 @@ def ready(
     assignee: str = WORKER,
     by: str = HUMAN,
     today: str | None = None,
+    blocked_by: str | None = None,
 ) -> dict[str, str]:
-    """Move a `backlog` item to `ready` for `assignee`, clear stale run/defer fields, log, and reindex."""
+    """Move a `backlog` item to `ready` for `assignee`, clear stale run/defer fields, log, and reindex.
+    Assigning to `human` needs `--blocked-by`; that flag is refused for anyone else."""
     target = (assignee or "").strip()
     if not target:
         raise ItemError("ready needs a non-empty assignee")
+    if blocked_by is not None and target != HUMAN:
+        raise ItemError("ana issue ready --blocked-by is only for --assignee human")
+    if target == HUMAN:
+        if blocked_by is None:
+            raise ItemError("assigning to human needs a reason; pass --blocked-by \"<line>\"")
+        line = checked_blocked_by(blocked_by)
+    else:
+        line = None
     today = today or date.today().isoformat()
 
     def change(meta: dict) -> None:
@@ -1638,6 +1702,11 @@ def ready(
         if state != "backlog":
             raise ItemError(f"item {meta.get('id')} is {state}, not backlog")
         meta.update(state="ready", assignee=target, **{key: None for key in STALE_TRANSITION_KEYS})
+        if target == HUMAN:
+            meta["blockedBy"] = line
+            meta["humanReason"] = None
+        else:
+            meta["blockedBy"] = None
 
     return update(
         issues_dir,
@@ -1658,6 +1727,7 @@ def backlog(
     """Move a `ready` (or stale `in-progress`) item to `backlog`, clear assignment/run fields and the hand-over
     count, log, and reindex. The live run that holds the item (`run` equals `takenBy`) may move it itself."""
     today = today or date.today().isoformat()
+    kept: list[str] = []
 
     def change(meta: dict) -> None:
         state = meta.get("state")
@@ -1668,19 +1738,31 @@ def backlog(
             own_run = bool(run) and meta.get("assignee") != INTERACTIVE and (meta.get("takenBy") or "").strip() == run
             if holder and not own_run:
                 raise ItemError(f"item {meta.get('id')} is in-progress, held by {holder}")
+        reason = _kept_human_reason(meta)
+        if reason:
+            kept.append(reason)
         meta.update(
             state="backlog",
             assignee=None,
             handedBy=None,
             handoffs=None,
+            blockedBy=None,
             **{key: None for key in STALE_TRANSITION_KEYS},
+            **({"humanReason": reason} if reason else {}),
         )
+
+    def body_change(body: str, _meta: dict) -> str:
+        body = append_log(body, by, "moved to backlog", today=today)
+        if kept:
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+            body = with_log_line(body, f"- {stamp} — {by} — kept humanReason: {kept[0]}")
+        return body
 
     return update(
         issues_dir,
         item_id,
         change,
-        body_change=lambda body, _meta: append_log(body, by, "moved to backlog", today=today),
+        body_change=body_change,
         reindex=True,
     )
 

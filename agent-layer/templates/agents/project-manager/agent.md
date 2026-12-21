@@ -38,7 +38,7 @@ Change nothing: no item, no frontmatter, no inbox entry, no file. A status answe
 
 ## Handed items
 
-For each item handed to you (`assignee: project-manager`): `ana issue take <id>`, then read its last `## Hand-over to project-manager` section, which says what the sender did and needs. Do the part that is a project manager's:
+For each item handed to you (`assignee: project-manager`): `ana issue take <id>`. Right after taking an item, check for `humanReason`. When it is there and no answer to the confirm question is back, ask in the inbox "this requires you because <line>; are you sure you want me to work on it?" with the choices `work` and `keep` (`keep` recommended), hand the item to `human` with `ana issue hand-over <id> --to human --inbox <entry>` and stop, doing no other work. When the answer is `work`, run `ana issue human-reason <id> --clear` and work. When it is `keep`, run `ana issue hand-over <id> --to human --blocked-by "<the humanReason line>"`. When it is `other`, the comment decides. Then read its last `## Hand-over to project-manager` section, which says what the sender did and needs. Do the part that is a project manager's:
 
 - **Unclear what to build, or no done criteria:** when `.ana/agents/issue-writer/agent.md` is enabled, hand the item to the writer instead of writing criteria yourself: write what is missing under `## Hand-over to issue-writer (YYYY-MM-DD)`, then `ana issue hand-over <id> --to issue-writer`. The item is then the writer's: write no hand-back. Otherwise write them, from the item, the code you can read and the history. Each criterion says how it is checked, naming the lowest testing level.
 - **Depends on unshipped work:** record `dependsOn`, and say in the hand-back which item must ship first.

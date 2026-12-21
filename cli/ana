@@ -18,12 +18,13 @@
   ana agent set <name> <key> <value>                          set one frontmatter key on that agent's file
   ana issue take <id>                                         start on a ready item (in-progress, yours)
   ana issue start <id>                                        interactive session: start on any open item now
-  ana issue ready <id> [--assignee worker]                    move a backlog item to ready, waiting for assignee
+  ana issue ready <id> [--assignee worker] [--blocked-by LINE] move a backlog item to ready; human needs --blocked-by
   ana issue ready|start <id> --milestone <id> | --deviate "<reason>"   link it to a milestone, or record a one-time thing off the plan
   ana issue backlog <id>                                      move a ready (or stale in-progress) item to backlog
   ana issue working <id>                                      record the issue this run is on, without taking it
-  ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…] [--blocked-by LINE]   hand it on; human needs the question's id
+  ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…] [--blocked-by LINE]   hand it on; human needs a blockedBy line
   ana issue blocked-by <id> "<line>" | --clear               set or clear what an open item waits on
+  ana issue human-reason <id> --clear                        clear the kept humanReason line
   ana issue review <id>                                       check the Changelog and send an item you hold to review
   ana issue changelog-check <id>                              check the Changelog format: exit 1 on a refusal, warnings only print
   ana issue verdict <id> pass|fail [--approve]                fail: to the worker; pass: waits on Tiago, or approved, to the shipper
@@ -645,6 +646,16 @@ def cmd_blocked_by(args) -> int:
     return 0
 
 
+def cmd_human_reason(args) -> int:
+    folder = issues_dir(args.dir)
+    by = _as(args)
+    if not args.clear:
+        raise ana_items.ItemError("humanReason is cleared with --clear; there is no command to set it")
+    meta = ana_items.human_reason(folder, args.id, by, clear=True)
+    print(f"{meta['id']} humanReason cleared")
+    return 0
+
+
 def cmd_review(args) -> int:
     warnings: list[str] = []
     meta = ana_items.to_review(issues_dir(args.dir), args.id, _as(args), warnings)
@@ -708,7 +719,8 @@ def cmd_ready(args) -> int:
     already = (current.get("state") == "ready" and current.get("assignee") in (None, "", args.assignee)
                and (args.milestone or args.deviate is not None))
     # On an item already ready, linking it or recording the one-time thing is all that is left.
-    meta = current if already else ana_items.ready(folder, args.id, assignee=args.assignee)
+    meta = current if already else ana_items.ready(
+        folder, args.id, assignee=args.assignee, blocked_by=args.blocked_by)
     found = ana_origin.session(os.environ, harnesses.engines(), None)
     _record_plan(folder, meta["id"], plan, found[1] if found else None)
     print(f"{meta['id']} {'already ' if already else ''}ready, waiting for {meta.get('assignee') or args.assignee}")
@@ -2432,7 +2444,7 @@ def main() -> int:
     p = issue.add_parser("hand-over", help="hand an item to another agent, back to whoever handed it to you, or to human")
     p.add_argument("id")
     p.add_argument("--to", required=True, help="an agent name, `back`, or `human`")
-    p.add_argument("--inbox", help="with --to human: the inbox entry id that asks him")
+    p.add_argument("--inbox", help="with --to human: optional inbox entry id that asks him")
     p.add_argument("--blocked-by", dest="blocked_by",
                    help="with --to human: what the item waits on (default: inbox <entry> — the entry's title)")
     p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
@@ -2445,6 +2457,12 @@ def main() -> int:
     p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_blocked_by)
+    p = issue.add_parser("human-reason", help="clear the kept humanReason line")
+    p.add_argument("id")
+    p.add_argument("--clear", action="store_true", help="remove humanReason")
+    p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_human_reason)
     p = issue.add_parser("review", help="check the Changelog and send an item you hold to the reviewer")
     p.add_argument("id")
     p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
@@ -2464,6 +2482,8 @@ def main() -> int:
     p = issue.add_parser("ready", help="move a backlog item to ready, waiting for assignee (default: worker)")
     p.add_argument("id")
     p.add_argument("--assignee", default=ana_items.WORKER, help="who it waits for (default: worker)")
+    p.add_argument("--blocked-by", dest="blocked_by",
+                   help="with --assignee human: why Tiago is needed")
     p.add_argument("--milestone", help="link it to the milestone it serves")
     p.add_argument("--deviate", metavar="REASON", help="Tiago called it a one-time thing off the plan: record it in .ana/roadmap/deviations.md")
     p.add_argument("--dir", type=Path)

@@ -114,6 +114,15 @@ def test_worker_finishes_a_shipper_conflict_back_in_review() -> None:
 	check("ana issue review <id>" in step, "worker conflict hand-over does not return via ana issue review")
 
 
+def test_item_triggered_templates_confirm_human_reason() -> None:
+	"""Each item-triggered template names humanReason and the clear command."""
+	for name in ("worker", "reviewer", "shipper", "project-manager", "issue-writer"):
+		text = (TEMPLATES / name / "agent.md").read_text()
+		check("humanReason" in text, f"template {name} does not name humanReason")
+		check("human-reason <id> --clear" in text, f"template {name} does not name human-reason <id> --clear")
+		check("this requires you because" in text, f"template {name} does not ask him to confirm")
+
+
 def test_temporary_blocker_rule_shared() -> None:
 	"""Shipper, worker and reviewer each carry one temporary-blocker rule: a refused claim is listed, and
 	it defers 15/30/60 by attempt, then hands to Tiago at the cap."""
@@ -615,6 +624,7 @@ def main() -> int:
 	test_finder_performance_lens()
 	test_finder_filing_gives_parsed_check_format()
 	test_worker_finishes_a_shipper_conflict_back_in_review()
+	test_item_triggered_templates_confirm_human_reason()
 	test_temporary_blocker_rule_shared()
 	test_project_manager_error_backstop()
 	test_templates_dependency_rule()

@@ -336,6 +336,10 @@ def test_invalid() -> None:
     check(carriage is not None and "blockedBy" in carriage, f"carriage-return blockedBy accepted: {carriage}")
     check(ana_items.invalid_reason({"id": "0007", "title": "t", "state": "ready", "blockedBy": "inbox ib-x — wait"}) is None,
           "one-line blockedBy refused")
+    newline_hr = ana_items.invalid_reason({"id": "0007", "title": "t", "state": "ready", "humanReason": "one\ntwo"})
+    check(newline_hr is not None and "humanReason" in newline_hr, f"newline humanReason accepted: {newline_hr}")
+    check(ana_items.invalid_reason({"id": "0007", "title": "t", "state": "ready", "humanReason": "grade the cuts"}) is None,
+          "one-line humanReason refused")
 
 
 def test_index_keeps_hand_text() -> None:
@@ -455,7 +459,7 @@ def test_take_and_hand_over() -> None:
         check("takenBy" not in meta, "takenBy left after a hand-over")
         check("assigned to project-manager" in refused(ana_items.take, "0001", "worker", "r2"), "the worker took the manager's item")
         check("itself" in refused(ana_items.hand_over, "0001", "project-manager", "project-manager"), "handed to itself")
-        check("--inbox" in refused(ana_items.hand_over, "0001", "project-manager", "human"), "human without a question accepted")
+        check("blockedBy" in refused(ana_items.hand_over, "0001", "project-manager", "human"), "human without a reason accepted")
 
         ana_items.take(d, "0001", "project-manager", "r3")
         meta = ana_items.hand_over(d, "0001", "project-manager", "back")
@@ -603,6 +607,160 @@ raise SystemExit(2)
         warnings: list[str] = []
         ana_items.to_review(d, "0001", "worker", warnings)
         check("blockedBy" not in ana_items.read(path), f"review left blockedBy: {ana_items.read(path)}")
+
+
+def test_human_reason() -> None:
+    """Handing to human needs a reason; moving away keeps it as humanReason."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        path = d / "0001-demo.md"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ANA_")}
+        env.pop("CLAUDE_CODE_SESSION_ID", None)
+        cli = [sys.executable, str(BIN / "ana")]
+
+        def run(*args: str):
+            return subprocess.run([*cli, *args, "--dir", str(d)], env=env, capture_output=True, text=True)
+
+        def fresh() -> None:
+            path.write_text(ana_items.dump(
+                {"id": "0001", "title": "Demo", "state": "ready", "assignee": "worker"}, "\n"))
+
+        def last_log() -> str:
+            return path.read_text().split("## Log", 1)[-1].strip().splitlines()[-1]
+
+        fresh()
+        out = run("issue", "hand-over", "0001", "--to", "human",
+                  "--blocked-by", "grade the cuts in Evaluate", "--as", "worker")
+        check(out.returncode == 0, f"hand-over with blocked-by and no inbox failed: {out.stderr}")
+        meta = ana_items.read(path)
+        check(meta.get("state") == "ready" and meta.get("assignee") == "human"
+              and meta.get("blockedBy") == "grade the cuts in Evaluate" and "inbox" not in meta,
+              f"hand-over to human without inbox wrong: {meta}")
+
+        fresh()
+        before = path.read_bytes()
+        out = run("issue", "hand-over", "0001", "--to", "human", "--as", "worker")
+        check(out.returncode != 0 and "--blocked-by" in out.stderr, f"hand-over without reason not refused: {out.stderr}")
+        check(path.read_bytes() == before, "hand-over without reason changed the file")
+
+        fresh()
+        out = run("issue", "take", "0001", "--as", "worker", "--run", "r1")
+        check(out.returncode == 0, f"take failed: {out.stderr}")
+        out = run("issue", "hand-over", "0001", "--to", "human", "--blocked-by", "supervised run", "--as", "worker")
+        meta = ana_items.read(path)
+        check(out.returncode == 0 and meta.get("state") == "ready" and meta.get("assignee") == "human"
+              and meta.get("blockedBy") == "supervised run" and "takenBy" not in meta,
+              f"hand-over from in-progress wrong: {out.stderr} {meta}")
+
+        fresh()
+        out = run("issue", "backlog", "0001")
+        check(out.returncode == 0, f"backlog failed: {out.stderr}")
+        out = run("issue", "hand-over", "0001", "--to", "human", "--blocked-by", "supervised run", "--as", "worker")
+        meta = ana_items.read(path)
+        check(out.returncode == 0 and meta.get("state") == "ready" and meta.get("assignee") == "human"
+              and meta.get("blockedBy") == "supervised run",
+              f"hand-over from backlog wrong: {out.stderr} {meta}")
+
+        fresh()
+        run("issue", "backlog", "0001")
+        before = path.read_bytes()
+        out = run("issue", "ready", "0001", "--assignee", "human")
+        check(out.returncode != 0 and "--blocked-by" in out.stderr, f"ready human without reason not refused: {out.stderr}")
+        check(path.read_bytes() == before, "ready human without reason changed the file")
+        out = run("issue", "ready", "0001", "--assignee", "worker", "--blocked-by", "x")
+        check(out.returncode != 0, f"ready worker with blocked-by not refused: {out.stderr}")
+        check(path.read_bytes() == before, "ready worker with blocked-by changed the file")
+        out = run("issue", "ready", "0001", "--assignee", "human", "--blocked-by", "grade the cuts in Evaluate")
+        meta = ana_items.read(path)
+        check(out.returncode == 0 and meta.get("state") == "ready" and meta.get("assignee") == "human"
+              and meta.get("blockedBy") == "grade the cuts in Evaluate",
+              f"ready human with reason wrong: {out.stderr} {meta}")
+
+        fresh()
+        run("issue", "hand-over", "0001", "--to", "human", "--blocked-by", "grade the cuts in Evaluate", "--as", "worker")
+        out = run("issue", "hand-over", "0001", "--to", "worker", "--as", "human")
+        meta = ana_items.read(path)
+        check(out.returncode == 0 and meta.get("assignee") == "worker" and "blockedBy" not in meta
+              and meta.get("humanReason") == "grade the cuts in Evaluate",
+              f"hand-over away from human did not keep the reason: {out.stderr} {meta}")
+        check("kept humanReason: grade the cuts in Evaluate" in last_log() and " — human — " in last_log(),
+              f"kept log missing: {last_log()}")
+
+        fresh()
+        run("issue", "hand-over", "0001", "--to", "human", "--blocked-by", "grade the cuts in Evaluate", "--as", "worker")
+        run("issue", "backlog", "0001")
+        out = run("issue", "ready", "0001", "--assignee", "worker")
+        meta = ana_items.read(path)
+        check(out.returncode == 0 and meta.get("assignee") == "worker" and "blockedBy" not in meta
+              and meta.get("humanReason") == "grade the cuts in Evaluate",
+              f"backlog-then-ready lost humanReason: {out.stderr} {meta}")
+        kept = [line for line in path.read_text().splitlines() if "kept humanReason: grade the cuts in Evaluate" in line]
+        check(len(kept) == 1 and " — human — " in kept[0], f"kept log on backlog path: {kept}")
+
+        quoted = 'say "yes": now'
+        fresh()
+        run("issue", "hand-over", "0001", "--to", "human", "--blocked-by", quoted, "--as", "worker")
+        run("issue", "hand-over", "0001", "--to", "worker", "--as", "human")
+        check(ana_items.read(path).get("humanReason") == quoted, f"quoted humanReason not read back: {ana_items.read(path)}")
+
+        # No blockedBy on the human item: no humanReason, no kept log.
+        path.write_text(ana_items.dump(
+            {"id": "0001", "title": "Demo", "state": "ready", "assignee": "human", "handedBy": "worker"}, "\n"))
+        out = run("issue", "hand-over", "0001", "--to", "worker", "--as", "human")
+        meta = ana_items.read(path)
+        check(out.returncode == 0 and "humanReason" not in meta and "kept humanReason" not in path.read_text(),
+              f"empty blockedBy wrote humanReason: {out.stderr} {meta}")
+
+        # Second move away replaces the older humanReason.
+        fresh()
+        run("issue", "hand-over", "0001", "--to", "human", "--blocked-by", "old reason", "--as", "worker")
+        run("issue", "hand-over", "0001", "--to", "worker", "--as", "human")
+        run("issue", "take", "0001", "--as", "worker", "--run", "r1")
+        run("issue", "hand-over", "0001", "--to", "human", "--blocked-by", "new reason", "--as", "worker")
+        run("issue", "hand-over", "0001", "--to", "reviewer", "--as", "human")
+        check(ana_items.read(path).get("humanReason") == "new reason",
+              f"second move did not replace humanReason: {ana_items.read(path)}")
+
+        def to_e6() -> None:
+            fresh()
+            run("issue", "hand-over", "0001", "--to", "human",
+                "--blocked-by", "grade the cuts in Evaluate", "--as", "worker")
+            run("issue", "hand-over", "0001", "--to", "worker", "--as", "human")
+
+        to_e6()
+        out = run("issue", "take", "0001", "--as", "worker", "--run", "r1")
+        check(out.returncode == 0 and "humanReason" in ana_items.read(path), f"take cleared humanReason: {ana_items.read(path)}")
+        out = run("issue", "hand-over", "0001", "--to", "human", "--inbox", "ib-svug",
+                  "--blocked-by", "inbox ib-svug — confirm", "--as", "worker")
+        check(out.returncode == 0 and ana_items.read(path).get("humanReason") == "grade the cuts in Evaluate",
+              f"confirm hand-over dropped humanReason: {out.stderr} {ana_items.read(path)}")
+
+        to_e6()
+        run("issue", "take", "0001", "--as", "worker", "--run", "r1")
+        out = run("issue", "human-reason", "0001", "--clear", "--as", "worker")
+        check(out.returncode == 0 and "humanReason" not in ana_items.read(path), f"clear failed: {out.stderr}")
+        check(last_log().endswith("humanReason cleared") and " — worker — " in last_log(), f"clear log: {last_log()}")
+        out = run("issue", "human-reason", "0001", "--as", "worker")
+        check(out.returncode != 0, "human-reason without --clear was accepted")
+
+        to_e6()
+        run("issue", "take", "0001", "--as", "worker", "--run", "r1")
+        out = run("issue", "hand-over", "0001", "--to", "human",
+                  "--blocked-by", "grade the cuts in Evaluate", "--as", "worker")
+        meta = ana_items.read(path)
+        check(out.returncode == 0 and "humanReason" not in meta
+              and meta.get("blockedBy") == "grade the cuts in Evaluate",
+              f"keep hand-over did not restore blockedBy: {out.stderr} {meta}")
+
+        to_e6()
+        out = run("issue", "start", "0001", "--session", "s1")
+        check(out.returncode == 0 and "humanReason" not in ana_items.read(path), f"start left humanReason: {ana_items.read(path)}")
+
+        to_e6()
+        out = run("issue", "close", "0001")
+        closed = d / "closed" / "0001-demo.md"
+        check(out.returncode == 0 and closed.is_file() and "humanReason" not in ana_items.read(closed),
+              f"close left humanReason: {out.stderr}")
 
 
 def test_log() -> None:
@@ -3068,6 +3226,7 @@ def main() -> None:
     test_new_item_and_duplicates()
     test_take_and_hand_over()
     test_blocked_by()
+    test_human_reason()
     test_interactive_start()
     test_interactive_start_resets_handoffs()
     test_no_flag_abbreviations()
