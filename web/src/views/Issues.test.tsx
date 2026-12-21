@@ -120,6 +120,16 @@ describe("Issues list logic and rendering", () => {
 		expect(parseIssueFilters(projectHash, true, "ana")).toEqual(emptyFilters({ quick: "blocked" }))
 	})
 
+	it("shows blockedBy under the title and leaves a row without it unchanged", () => {
+		const html = renderToStaticMarkup(<IssueList issues={[
+			row({ id: "0211", meta: { title: "Waiting item", blockedBy: "inbox ib-x1 — which source" } }),
+			row({ id: "0212", meta: { title: "Plain item" } }),
+		]} initialFilters={emptyFilters()} />)
+		expect(html).toContain("inbox ib-x1 — which source")
+		expect(html).toContain("Plain item")
+		expect(html).not.toContain("Plain item</a><div className=\"muted small\">")
+	})
+
 	it("preserves old scope links and combines Open only with a real state", () => {
 		expect(parseIssueFilters("#/issues?state=open", false)).toMatchObject({ openOnly: true, state: "" })
 		expect(parseIssueFilters("#/issues?state=all", true)).toMatchObject({ openOnly: false, state: "" })

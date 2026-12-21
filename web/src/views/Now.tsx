@@ -64,6 +64,8 @@ function waitingSubtitle(item: IssueRow, groupId: WaitingGroup["id"], sharedWith
 		const blocking = item.dependencies.filter((d) => !d.complete).map((d) => d.id)
 		if (blocking.length > 0) parts.push(`blocked on ${blocking.join(", ")}`)
 	}
+	const waitingOn = item.meta.blockedBy?.trim()
+	if (waitingOn) parts.push(waitingOn)
 	return parts.join(" · ")
 }
 

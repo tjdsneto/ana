@@ -588,6 +588,9 @@ export function IssueList({
 										<a className="row-title row-title-wrap issue-title-link" href={href("issues", item.project, item.id)}>
 											<span className="mono muted">{item.id}</span> {item.meta.title ?? item.file}
 										</a>
+										{item.meta.blockedBy?.trim() && (
+											<div className="muted small">{item.meta.blockedBy.trim()}</div>
+										)}
 										<div className="row-sub issue-sub">
 											{!fixedProject && (
 												<a className="issue-project" href={href("projects", item.project, "issues")}>{item.project}</a>
