@@ -213,7 +213,8 @@ def test_transitions_reset_the_count() -> None:
     with tempfile.TemporaryDirectory() as t:
         issues = Path(t) / ".ana" / "issues"
         path = make_item(issues, errorSlug="unknown", errorAttempts="2", takenBy="run-1", assignee="worker")
-        ana_items.hand_over(issues, "0001", by="worker", to="human", inbox="ib-0001")
+        ana_items.hand_over(issues, "0001", by="worker", to="human", inbox="ib-0001",
+                            blocked_by="inbox ib-0001 — which source")
         meta = ana_items.read(path)
         check("errorAttempts" not in meta and "errorSlug" not in meta, f"hand-over to human kept the count: {meta}")
         path.write_text(ana_items.dump({**ana_items.read(path), "errorSlug": "unknown", "errorAttempts": "1"}, "\n"))

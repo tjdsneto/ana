@@ -330,6 +330,12 @@ def test_invalid() -> None:
         pass
     else:
         fail("malformed frontmatter accepted")
+    newline = ana_items.invalid_reason({"id": "0007", "title": "t", "state": "ready", "blockedBy": "one\ntwo"})
+    check(newline is not None and "blockedBy" in newline, f"newline blockedBy accepted: {newline}")
+    carriage = ana_items.invalid_reason({"id": "0007", "title": "t", "state": "ready", "blockedBy": "one\rtwo"})
+    check(carriage is not None and "blockedBy" in carriage, f"carriage-return blockedBy accepted: {carriage}")
+    check(ana_items.invalid_reason({"id": "0007", "title": "t", "state": "ready", "blockedBy": "inbox ib-x — wait"}) is None,
+          "one-line blockedBy refused")
 
 
 def test_index_keeps_hand_text() -> None:
@@ -455,7 +461,8 @@ def test_take_and_hand_over() -> None:
         meta = ana_items.hand_over(d, "0001", "project-manager", "back")
         check((meta["state"], meta["assignee"], meta["handedBy"], meta["handoffs"]) == ("ready", "worker", "project-manager", "2"),
               f"hand back wrong: {meta}")
-        meta = ana_items.hand_over(d, "0001", "worker", "human", inbox="ib-abcd")
+        meta = ana_items.hand_over(d, "0001", "worker", "human", inbox="ib-abcd",
+                                   blocked_by="inbox ib-abcd — which source")
         check((meta["state"], meta["assignee"], meta["inbox"], meta["handoffs"]) == ("ready", "human", "ib-abcd", "3"),
               f"hand to human wrong: {meta}")
         check("resumeState" not in meta, f"resumeState written: {meta}")
@@ -471,6 +478,131 @@ def test_take_and_hand_over() -> None:
         bare = {k: v for k, v in env.items() if k != "ANA_AGENT"}
         out = subprocess.run([sys.executable, str(BIN / "ana"), "issue", "hand-over", "2", "--to", "back", "--dir", str(d)], env=bare, capture_output=True, text=True)
         check(out.returncode == 1 and "--as" in out.stderr, f"no actor not refused: {out}")
+
+
+def test_blocked_by() -> None:
+    """blockedBy is one line, written by hand-over to human and by `ana issue blocked-by`, and cleared when work moves."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        path = d / "0001-demo.md"
+        path.write_text(ana_items.dump({"id": "0001", "title": "Demo", "state": "ready", "assignee": "worker"}, "\n"))
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ANA_")}
+        cli = [sys.executable, str(BIN / "ana")]
+
+        def run(*args: str, extra_env: dict | None = None):
+            return subprocess.run([*cli, *args, "--dir", str(d)], env={**env, **(extra_env or {})},
+                                  capture_output=True, text=True)
+
+        check(ana_items.default_blocked_by("ib-svug", "  How should   the rates  get in? ")
+              == "inbox ib-svug — How should the rates get in?", "title whitespace not collapsed")
+
+        quoted = 'inbox ib-x — say "yes": now'
+        ana_items.blocked_by(d, "0001", "worker", quoted)
+        check(ana_items.read(path)["blockedBy"] == quoted, f"quoted blockedBy not read back: {ana_items.read(path)}")
+        ana_items.blocked_by(d, "0001", "worker", clear=True)
+
+        out = run("issue", "take", "0001", "--as", "worker", "--run", "r1")
+        check(out.returncode == 0, f"take failed: {out.stderr}")
+        out = run("issue", "blocked-by", "0001", "Cursor usage limit — resets 2026-12-19", "--as", "worker")
+        check(out.returncode == 0, f"blocked-by set failed: {out.stderr}")
+        meta = ana_items.read(path)
+        check(meta["blockedBy"] == "Cursor usage limit — resets 2026-12-19" and meta["state"] == "in-progress",
+              f"blocked-by changed more than the line: {meta}")
+        out = run("issue", "blocked-by", "0001", "--clear", "--as", "worker")
+        check(out.returncode == 0 and "blockedBy" not in ana_items.read(path), f"clear failed: {out.stderr} {ana_items.read(path)}")
+        log = path.read_text().split("## Log", 1)[-1]
+        check("blocked by: Cursor usage limit — resets 2026-12-19" in log and "blockedBy cleared" in log,
+              f"blocked-by log lines missing: {log}")
+
+        before = path.read_bytes()
+        for args in (
+            ["issue", "blocked-by", "0001", "line one\nline two", "--as", "worker"],
+            ["issue", "blocked-by", "0001", "", "--as", "worker"],
+        ):
+            out = run(*args)
+            check(out.returncode != 0, f"{args} was accepted")
+            check(path.read_bytes() == before, f"{args} changed the file")
+
+        # Hand-over to human without a readable inbox refuses and leaves the file.
+        path.write_text(ana_items.dump({"id": "0001", "title": "Demo", "state": "in-progress", "assignee": "worker",
+                                        "takenBy": "r1"}, "\n"))
+        before = path.read_bytes()
+        out = run("issue", "hand-over", "0001", "--to", "human", "--inbox", "ib-zzzz00", "--as", "worker")
+        check(out.returncode != 0 and "--blocked-by" in out.stderr, f"unread inbox not refused: {out.stderr}")
+        check(path.read_bytes() == before, "unread inbox changed the file")
+        out = run("issue", "hand-over", "0001", "--to", "human", "--inbox", "ib-zzzz00",
+                  "--blocked-by", "inbox ib-zzzz00 — which source the cost table's prices come from", "--as", "worker")
+        check(out.returncode == 0, f"blocked-by flag failed: {out.stderr}")
+        meta = ana_items.read(path)
+        check(meta.get("blockedBy") == "inbox ib-zzzz00 — which source the cost table's prices come from"
+              and meta.get("inbox") == "ib-zzzz00" and meta.get("assignee") == "human",
+              f"hand-over with --blocked-by wrong: {meta}")
+
+        fake = Path(tmp) / "fake-inbox"
+        fake.mkdir()
+        script = fake / "agt"
+        script.write_text(f"""#!{sys.executable}
+import json, sys
+if sys.argv[1:3] == ["inbox", "get"] and sys.argv[3] == "ib-title":
+    print(json.dumps({{"id": "ib-title", "title": "  How should   the rates get in? "}}))
+    raise SystemExit(0)
+raise SystemExit(2)
+""")
+        script.chmod(0o755)
+        path.write_text(ana_items.dump({"id": "0001", "title": "Demo", "state": "ready", "assignee": "worker"}, "\n"))
+        out = run("issue", "hand-over", "0001", "--to", "human", "--inbox", "ib-title", "--as", "worker",
+                  extra_env={"PATH": f"{fake}{os.pathsep}{env.get('PATH', '')}"})
+        check(out.returncode == 0, f"default blockedBy from title failed: {out.stderr}")
+        check(ana_items.read(path).get("blockedBy") == "inbox ib-title — How should the rates get in?",
+              f"default line wrong: {ana_items.read(path)}")
+
+        movers = (
+            (["issue", "take", "0001", "--as", "worker", "--run", "r2"], path),
+        )
+        for args, item_path in movers:
+            path.write_text(ana_items.dump({"id": "0001", "title": "Demo", "state": "ready", "assignee": "worker",
+                                            "blockedBy": "x — y"}, "\n"))
+            out = run(*args)
+            check(out.returncode == 0 and "blockedBy" not in ana_items.read(item_path), f"{args} left blockedBy: {out.stderr}")
+
+        path.write_text(ana_items.dump({"id": "0001", "title": "Demo", "state": "ready", "assignee": "worker",
+                                        "blockedBy": "x — y"}, "\n"))
+        out = run("issue", "start", "0001", "--session", "s1")
+        check(out.returncode == 0 and "blockedBy" not in ana_items.read(path), f"start left blockedBy: {out.stderr}")
+
+        path.write_text(ana_items.dump({"id": "0001", "title": "Demo", "state": "in-progress", "assignee": "worker",
+                                        "takenBy": "r1", "blockedBy": "x — y"}, "\n"))
+        out = run("issue", "hand-over", "0001", "--to", "reviewer", "--as", "worker")
+        check(out.returncode == 0 and "blockedBy" not in ana_items.read(path), f"hand-over to reviewer left blockedBy: {out.stderr}")
+
+        path.write_text(ana_items.dump({"id": "0001", "title": "Demo", "state": "ready", "assignee": "worker",
+                                        "blockedBy": "x — y"}, "\n"))
+        out = run("issue", "close", "0001")
+        closed = d / "closed" / "0001-demo.md"
+        check(out.returncode == 0 and closed.is_file() and "blockedBy" not in ana_items.read(closed),
+              f"close left blockedBy: {out.stderr}")
+
+        # After close the setter refuses.
+        out = run("issue", "blocked-by", "0001", "late", "--as", "worker")
+        check(out.returncode != 0, "blocked-by on a closed item was accepted")
+        check("blockedBy" not in closed.read_text(), "closed file grew blockedBy")
+
+        closed.unlink()
+        path.write_text(ana_items.dump({"id": "0001", "title": "Demo", "state": "ready", "assignee": "worker"}, "\n"))
+        out = run("issue", "blocked-by", "0001", "Cursor usage limit — resets 2026-12-19", "--as", "worker")
+        check(out.returncode == 0, out.stderr)
+        out = run("issue", "index")
+        check(out.returncode == 0, out.stderr)
+        row = next(line for line in (d / "index.md").read_text().splitlines() if line.startswith("| [0001]"))
+        check("waits on: Cursor usage limit — resets 2026-12-19" in row, f"index Runs cell missing waits on: {row}")
+
+        path.write_text(ana_items.dump({
+            "id": "0001", "title": "Demo", "state": "in-progress", "assignee": "worker", "takenBy": "r1",
+            "blockedBy": "x — y",
+        }, "## Changelog\n\nShows what an item waits on.\n"))
+        warnings: list[str] = []
+        ana_items.to_review(d, "0001", "worker", warnings)
+        check("blockedBy" not in ana_items.read(path), f"review left blockedBy: {ana_items.read(path)}")
 
 
 def test_log() -> None:
@@ -2926,6 +3058,7 @@ def main() -> None:
     test_index_dependency_reasons()
     test_new_item_and_duplicates()
     test_take_and_hand_over()
+    test_blocked_by()
     test_interactive_start()
     test_interactive_start_resets_handoffs()
     test_no_flag_abbreviations()

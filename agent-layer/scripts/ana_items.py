@@ -261,6 +261,10 @@ def invalid_reason(meta: dict[str, str], old_ok: bool = False) -> str | None:
                 "run update-ana-projects --apply to migrate it")
     if meta["state"] not in STATES + (OLD_STATES if old_ok else ()):
         return f"state {meta['state']!r} is not one of {', '.join(STATES)}"
+    if "blockedBy" in meta:
+        value = meta["blockedBy"]
+        if not isinstance(value, str) or "\n" in value or "\r" in value:
+            return "blockedBy is not one line"
     for key, allowed, allow_int in _OPTIONAL_ENUMS:
         if key in meta:
             if old_ok and key == "priority":
@@ -403,6 +407,9 @@ def _runs_cell(meta: dict[str, str], by_id: dict[str, dict[str, str]]) -> str:
             waits.append(f"{dep} has no file")
         else:
             waits.append(f"{dep} will not ship (closed as {status})")
+    blocked = (meta.get("blockedBy") or "").strip()
+    if blocked:
+        waits.append(f"waits on: {blocked}")
     return _cell("; ".join(waits)) if waits else "alongside"
 
 
@@ -559,7 +566,7 @@ def close_item(issues_dir: Path, item_id: str, closed_as: str = "completed") -> 
         meta, body = parse(path.read_text())
         meta.update(state="done", closedAs=closed_as)
         for key in ("assignee", "takenBy", "dispatchAfter", "dispatchAttempts",
-                    "dispatchDeferReason", "resumeState", "errorSlug", "errorAttempts"):
+                    "dispatchDeferReason", "resumeState", "errorSlug", "errorAttempts", "blockedBy"):
             meta.pop(key, None)
         closed = issues_dir / CLOSED_DIR / FILE_PREFIX_RE.sub("", path.name)
         if closed.exists():
@@ -1382,7 +1389,7 @@ def take(issues_dir: Path, item_id: str, agent: str, run: str, now: datetime | N
             raise ItemError(f"item {meta.get('id')} is {meta.get('state')}{by}, not ready")
         if meta.get("assignee") not in (None, "", agent):
             raise ItemError(f"item {meta['id']} is assigned to {meta['assignee']}, not {agent}")
-        meta.update(state="in-progress", assignee=agent, takenBy=run)
+        meta.update(state="in-progress", assignee=agent, takenBy=run, blockedBy=None)
     freeze = _freeze_on_start(agent, now) if agent == WORKER else None
     return update(issues_dir, item_id, change, body_change=freeze)
 
@@ -1408,7 +1415,7 @@ def start(issues_dir: Path, item_id: str, session: str, now: datetime | None = N
         prev_handoffs.append(handoffs(meta))
         meta.update(state="in-progress", assignee=INTERACTIVE, takenBy=session, handoffs="0", inbox=None,
                     answered=None, resumeState=None, dispatchAfter=None, dispatchAttempts=None,
-                    dispatchDeferReason=None, errorSlug=None, errorAttempts=None)
+                    dispatchDeferReason=None, errorSlug=None, errorAttempts=None, blockedBy=None)
 
     freeze = _freeze_on_start(session, now)
 
@@ -1421,7 +1428,33 @@ def start(issues_dir: Path, item_id: str, session: str, now: datetime | None = N
     return update(issues_dir, item_id, change, body_change=body_change)
 
 
-def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | None = None) -> dict[str, str]:
+def collapse_ws(text: str | None) -> str:
+    """One line: every run of whitespace becomes a single space, ends trimmed."""
+    return " ".join((text or "").split())
+
+
+def checked_blocked_by(line: str | None) -> str:
+    """A `blockedBy` value, or ItemError when it is empty or not one line."""
+    if line is None:
+        raise ItemError("blockedBy is empty; pass a line, or --clear to remove it")
+    text = str(line)
+    if "\n" in text or "\r" in text:
+        raise ItemError("blockedBy is one line; leave newlines out")
+    if not text.strip():
+        raise ItemError("blockedBy is empty; pass a line, or --clear to remove it")
+    return text
+
+
+def default_blocked_by(entry_id: str, title: str | None) -> str | None:
+    """`inbox <entry> — <title>` with the title's whitespace collapsed, or None when the title is empty."""
+    collapsed = collapse_ws(title)
+    if not collapsed:
+        return None
+    return f"inbox {entry_id} — {collapsed}"
+
+
+def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | None = None,
+              blocked_by: str | None = None) -> dict[str, str]:
     """`by` hands the item to agent `to`, to `back` (whoever handed it to `by`), or to `human` with the
     inbox entry that asks him. The item becomes ready, for whoever it went to."""
     def change(meta: dict) -> None:
@@ -1433,11 +1466,12 @@ def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | Non
         if target == HUMAN and not inbox:
             raise ItemError("a hand-over to human needs --inbox <entry id>, the question that asks him")
         if target == HUMAN:
+            line = checked_blocked_by(blocked_by)
             meta.update(
                 assignee=target, handedBy=by, handoffs=str(handoffs(meta) + 1),
                 state="ready", takenBy=None, answered=None, inbox=inbox,
                 inboxFollowup=meta.get("inboxFollowup") if meta.get("inbox") == inbox else None,
-                resumeState=None, dispatchAfter=None,
+                resumeState=None, dispatchAfter=None, blockedBy=line,
                 # The error-registry attempt count served its purpose: it brought Tiago in. His answer
                 # starts a fresh count (ana_errors).
                 errorSlug=None, errorAttempts=None,
@@ -1445,9 +1479,35 @@ def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | Non
         else:
             meta.update(
                 assignee=target, handedBy=by, handoffs=str(handoffs(meta) + 1),
-                state="ready", takenBy=None, answered=None, inbox=None,
+                state="ready", takenBy=None, answered=None, inbox=None, blockedBy=None,
             )
     return update(issues_dir, item_id, change)
+
+
+def blocked_by(issues_dir: Path, item_id: str, by: str, line: str | None = None, *,
+               clear: bool = False, now: datetime | None = None) -> dict[str, str]:
+    """Set or clear `blockedBy` on an open item in any state. Logs `blocked by: <line>` or `blockedBy cleared`."""
+    by = (by or "").strip()
+    if not by:
+        raise ItemError("say who is acting with --as <who>")
+    if clear and line:
+        raise ItemError("pass a line or --clear, not both")
+    if not clear:
+        line = checked_blocked_by(line)
+
+    def change(meta: dict) -> None:
+        if meta.get("state") in ("done", "split"):
+            raise ItemError(f"item {meta.get('id')} is {meta.get('state')}; blockedBy is for an open item")
+        meta["blockedBy"] = None if clear else line
+
+    stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M")
+    text = "blockedBy cleared" if clear else f"blocked by: {line}"
+    log_line = f"- {stamp} — {by} — {text}"
+
+    def body_change(body: str, _meta: dict) -> str:
+        return with_log_line(body, log_line)
+
+    return update(issues_dir, item_id, change, body_change=body_change, reindex=True)
 
 
 # ---------- the review and ship path ----------
@@ -1485,7 +1545,7 @@ def to_review(issues_dir: Path, item_id: str, by: str, warnings: list[str] | Non
         if meta.get("assignee") not in (None, "", by):
             raise ItemError(f"item {meta['id']} is held by {meta['assignee']}, not {by}")
         meta.update(state="ready", assignee=REVIEWER, handedBy=by, takenBy=None, reviewVerdict=None,
-                    **{key: None for key in APPROVAL_KEYS})
+                    blockedBy=None, **{key: None for key in APPROVAL_KEYS})
 
     def validate_changelog(body: str, _meta: dict) -> str:
         found = check_changelog(body)
@@ -1535,13 +1595,15 @@ def verdict(issues_dir: Path, item_id: str, by: str, value: str, approve: bool =
         meta["reviewVerdict"] = value
         if value == "fail":
             meta.update(state="ready", assignee=WORKER, handedBy=by, handoffs=str(handoffs(meta) + 1),
-                        takenBy=None, **{key: None for key in APPROVAL_KEYS})
+                        takenBy=None, blockedBy=None, **{key: None for key in APPROVAL_KEYS})
         elif approve:
             if effective_ship_mode(project_mode, meta.get("shipMode")) != "ship":
                 raise ItemError(f"item {meta['id']} ships in human mode; Tiago approves it (`ana issue approve`)")
             _to_shipper(meta, by, "agent", today)
+            meta["blockedBy"] = None
         else:
-            meta.update(state="ready", assignee=HUMAN, handedBy=by, takenBy=None, **{key: None for key in APPROVAL_KEYS})
+            meta.update(state="ready", assignee=HUMAN, handedBy=by, takenBy=None, blockedBy=None,
+                        **{key: None for key in APPROVAL_KEYS})
     return update(issues_dir, item_id, change)
 
 
@@ -1621,6 +1683,7 @@ def approve(issues_dir: Path, item_id: str, by: str = HUMAN, today: str | None =
             raise ItemError(f"item {meta.get('id')} is {meta.get('state')} for {meta.get('assignee') or 'the worker'} "
                             f"with {verdict_text}; only a passed review waiting for Tiago is approved")
         _to_shipper(meta, by, HUMAN, today)
+        meta["blockedBy"] = None
     return update(
         issues_dir,
         item_id,
