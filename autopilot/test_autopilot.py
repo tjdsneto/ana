@@ -1110,7 +1110,7 @@ def test_dispatch_uses_fallback() -> None:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"worker": {
             "triggerAssigned": "true", "takesUnassigned": "true", "engine": "claude", "model": "claude-opus-5-5",
-            "fallbacks": "codex/gpt-6-astra",
+            "fallbacks": "deepseek/deepseek-flash",
         }})
         (root / ".ana" / "issues" / "0001-one.md").write_text(
             "---\nid: \"0001\"\ntitle: One\nstate: ready\npriority: \"1\"\n---\n\n# 0001 \u2014 One\n")
@@ -1124,11 +1124,11 @@ def test_dispatch_uses_fallback() -> None:
         )
         script.chmod(0o755)
         config["budget"] = [str(script)]
-        config["engines"]["codex"] = [config["engines"]["claude"][0], "exec"]
+        config["engines"]["deepseek"] = [config["engines"]["claude"][0], "-p", "--output-format", "json"]
         state = core.empty_state()
         got = core.tick(config, state, registry, at(0, "21:00"), dry_run=False)
         fires = [d for d in got if d.agent == "proj/worker" and d.action == "fire"]
-        check(len(fires) == 1 and "codex/gpt-6-astra" in fires[0].reason, f"did not fire the fallback: {got}")
+        check(len(fires) == 1 and "deepseek/deepseek-flash" in fires[0].reason, f"did not fire the fallback: {got}")
         run_dir = Path(state["running"][0]["runDir"])
         for _ in range(50):
             if (run_dir / "exit_code").is_file():
@@ -1136,8 +1136,8 @@ def test_dispatch_uses_fallback() -> None:
             time.sleep(0.1)
         meta = json.loads((run_dir / "meta.json").read_text())
         out = json.loads((run_dir / "output.json").read_text())
-        check(meta["engine"] == "codex" and meta["model"] == "gpt-6-astra", f"meta kept the primary: {meta}")
-        check("--model gpt-6-astra" in out["args"] and out["args"].rstrip().endswith("-"), f"argv wrong: {out['args']}")
+        check(meta["engine"] == "deepseek" and meta["model"] == "deepseek-flash", f"meta kept the primary: {meta}")
+        check("--model deepseek-flash" in out["args"] and "--session-id" in out["args"], f"argv wrong: {out['args']}")
         text = (root / ".ana" / "agents" / "worker" / "agent.md").read_text()
         check("model: claude-opus-5-5" in text, "the agent file was rewritten")
 
@@ -1147,16 +1147,16 @@ def test_codex_fallback_pastes_boundaries() -> None:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"worker": {
             "engine": "claude", "model": "claude-opus-5-5",
-            "fallbacks": "codex/gpt-6-astra",
+            "fallbacks": "cursor/auto",
         }})
         (root / ".ana" / "boundaries.md").write_text("# Boundaries\n\n- Never push.\n")
-        config["engines"]["codex"] = [config["engines"]["claude"][0], "exec"]
+        config["engines"]["cursor"] = [config["engines"]["claude"][0]]
         agent = core.find_agent(registry, "proj", "worker")
         state = core.empty_state()
-        core.dispatch(config, state, agent, at(0, "21:00"), "manual", dry_run=False, choice=("codex", "gpt-6-astra"))
+        core.dispatch(config, state, agent, at(0, "21:00"), "manual", dry_run=False, choice=("cursor", "auto"))
         prompt = (Path(state["running"][0]["runDir"]) / "prompt.md").read_text()
-        check("- Never push." in prompt, "a Codex fallback was not given the boundaries")
-        check("already in your instructions" not in prompt, "a Codex fallback was told Claude had loaded the boundaries")
+        check("- Never push." in prompt, "a non-Claude fallback was not given the boundaries")
+        check("already in your instructions" not in prompt, "a non-Claude fallback was told Claude had loaded the boundaries")
 
         earlier = root / ".ana" / "runs" / "20261123-200000-worker"
         earlier.mkdir()
@@ -1581,6 +1581,125 @@ def test_antigravity_and_dsh_engines() -> None:
         else:
             os.environ["HOME"] = old_home
 
+def test_cursor_codex_guard_wiring() -> None:
+    """Cursor launches carry the guard plugin; missing wiring and an unguarded codex are skipped or refused."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {
+            "cursor-worker": {"engine": "cursor", "model": "auto", "fallbacks": "claude/claude-opus-5-5"},
+            "codex-worker": {"engine": "codex", "model": "gpt-6.2-sol", "fallbacks": "claude/claude-opus-5-5"},
+            "claude-worker": {"engine": "claude", "model": "claude-opus-5-5"},
+            "deepseek-worker": {"engine": "deepseek", "model": "deepseek-flash"},
+        }, settings={"enabled": True, "maxAgents": 1, "engines": ["cursor", "codex", "claude"]})
+        marker = tmp / "invoked"
+        fake = tmp / "fake-guard-engine"
+        fake.write_text("#!" + sys.executable + "\n"
+                        "import json, os, sys\n"
+                        "open(" + repr(str(marker)) + ", 'w').write(json.dumps(sys.argv[1:]))\n"
+                        "print(json.dumps({'type': 'result', 'result': 'OK', 'is_error': False}))\n")
+        fake.chmod(0o755)
+        config["engines"]["cursor"] = [str(fake)]
+        config["engines"]["codex"] = [str(fake), "exec"]
+        config["engines"]["deepseek"] = [str(fake), "-p", "--output-format", "json"]
+        cursor_agent = core.find_agent(registry, "proj", "cursor-worker")
+        codex_agent = core.find_agent(registry, "proj", "codex-worker")
+        claude_agent = core.find_agent(registry, "proj", "claude-worker")
+        deepseek_agent = core.find_agent(registry, "proj", "deepseek-worker")
+        for name, engine in (("cursor-worker", "cursor"), ("codex-worker", "codex")):
+            earlier = root / ".ana" / "runs" / f"20260101-000000-{name}"
+            earlier.mkdir(parents=True)
+            (earlier / "exit_code").write_text("0\n")
+            (earlier / "meta.json").write_text(json.dumps(
+                {"agent": name, "sessionId": f"old-{name}", "engine": engine, "exitCode": "0"}))
+        plugin = core.PLUGINS_DIR / "cursor-guard"
+
+        check(core.guard_wiring_problem("cursor") is None, "cursor guard wiring not confirmed")
+        check("guard" in (core.guard_wiring_problem("codex") or ""), "codex was confirmed as guarded")
+
+        # build_command for cursor: own engine, a fallback choice, and resume as ask calls it.
+        for label, ag, choice in (("own", cursor_agent, None),
+                                  ("fallback", claude_agent, ("cursor", "auto"))):
+            cmd = core.build_command(config, ag, "sid", tmp / f"run-cursor-{label}", choice=choice)
+            check("--plugin-dir" in cmd, f"cursor {label} command lost --plugin-dir: {cmd}")
+            plugin_arg = Path(cmd[cmd.index("--plugin-dir") + 1])
+            check(plugin_arg == plugin.resolve() or plugin_arg == plugin,
+                  f"cursor {label} plugin-dir is not ana's guard plugin: {plugin_arg}")
+            check("agent-layer" in plugin_arg.parts and "plugins" in plugin_arg.parts,
+                  f"cursor {label} plugin-dir is not under agent-layer/plugins: {plugin_arg}")
+            check(plugin_arg.is_dir() and (plugin_arg / "hooks" / "hooks.json").is_file(),
+                  f"cursor {label} plugin-dir has no hooks.json: {plugin_arg}")
+            hooks = json.loads((plugin_arg / "hooks" / "hooks.json").read_text())["hooks"]["preToolUse"]
+            guard_entries = [e for e in hooks if "agent-guard" in str(e.get("command", ""))]
+            check(any(e.get("failClosed") is True for e in guard_entries),
+                  f"cursor {label} guard plugin preToolUse is not failClosed: {hooks}")
+        resumed = core.launch_command(config, cursor_agent, "sess-1", tmp / "resume-cursor", resume=True,
+                                       context=core.ASK_CONTEXT)
+        check("--plugin-dir" in resumed and "--resume" in resumed, f"cursor resume lost the guard plugin: {resumed}")
+
+        now = at(0, "12:00")
+        choice, reason = core.choose_launch(config, core.empty_state(), cursor_agent, {}, now)
+        check(choice == ("cursor", "auto"), f"cursor with wiring was not picked: {choice} {reason}")
+
+        # With the plugin folder removed: cursor is skipped, diagnose shows the reason, ask refuses.
+        with patch.object(core, "PLUGINS_DIR", tmp / "missing-plugins"):
+            choice, reason = core.choose_launch(config, core.empty_state(), cursor_agent, {}, now)
+            check(choice == ("claude", "claude-opus-5-5") and "cursor" in reason and "guard" in reason,
+                  f"cursor without wiring did not fall back: {choice} {reason}")
+            rows = core.diagnose_launch(config, core.empty_state(), cursor_agent, {}, now)
+            check(rows[0]["pickable"] is False
+                  and rows[0]["reason"].startswith("cursor/auto guard wiring missing:")
+                  and "guard" in rows[0]["reason"],
+                  f"diagnose_launch hid the missing cursor wiring: {rows[0]}")
+            marker.unlink(missing_ok=True)
+            runs = root / ".ana" / "runs"
+            before = {p.name for p in runs.iterdir()} if runs.is_dir() else set()
+            try:
+                core.ask(config, cursor_agent, "why?", now)
+            except core.AutopilotError as err:
+                check("cursor" in err.message and "guard" in err.message,
+                      f"cursor ask refusal message wrong: {err.message}")
+            else:
+                fail("cursor ask did not refuse an unconfirmable guard")
+            after = {p.name for p in runs.iterdir()} if runs.is_dir() else set()
+            check(after == before, f"cursor ask created a run folder while refusing: {after - before}")
+            check(not marker.exists(), "cursor ask invoked the fake engine despite missing wiring")
+
+        # codex counts as unguarded: skipped, diagnosed, and refused by ask.
+        choice, reason = core.choose_launch(config, core.empty_state(), codex_agent,
+                                            {"engines": ["cursor", "codex", "claude"]}, now)
+        check(choice == ("claude", "claude-opus-5-5") and "codex" in reason and "guard" in reason,
+              f"codex was not skipped for its missing guard: {choice} {reason}")
+        rows = core.diagnose_launch(config, core.empty_state(), codex_agent,
+                                    {"engines": ["cursor", "codex", "claude"]}, now)
+        check(rows[0]["pickable"] is False and rows[0]["reason"].startswith("codex/gpt-6.2-sol")
+              and "guard" in rows[0]["reason"],
+              f"diagnose_launch hid the missing codex guard: {rows[0]}")
+        marker.unlink(missing_ok=True)
+        runs = root / ".ana" / "runs"
+        before = {p.name for p in runs.iterdir()} if runs.is_dir() else set()
+        try:
+            core.ask(config, codex_agent, "why?", now + timedelta(seconds=5))
+        except core.AutopilotError as err:
+            check("codex" in err.message and "guard" in err.message,
+                  f"codex ask refusal message wrong: {err.message}")
+        else:
+            fail("codex ask did not refuse an unguarded engine")
+        after = {p.name for p in runs.iterdir()} if runs.is_dir() else set()
+        check(after == before, f"codex ask created a run folder while refusing: {after - before}")
+        check(not marker.exists(), "codex ask invoked the fake engine despite missing guard")
+
+        # Claude-family argv still carries exactly guard_rules(agent) as --disallowedTools.
+        rules = core.guard_rules(claude_agent)
+        for name, ag, choice in (("claude", claude_agent, ("claude", "claude-opus-5-5")),
+                                  ("deepseek", deepseek_agent, ("deepseek", "deepseek-flash"))):
+            cmd = core.build_command(config, ag, "sid", tmp / f"run-{name}", choice=choice)
+            check("--disallowedTools" in cmd, f"{name} lost --disallowedTools: {cmd}")
+            i = cmd.index("--disallowedTools")
+            check(cmd[i + 1:i + 1 + len(rules)] == rules, f"{name} disallowedTools changed: {cmd[i:i + len(rules) + 2]}")
+            if i + 1 + len(rules) < len(cmd):
+                check(cmd[i + 1 + len(rules)].startswith("--"), f"{name} rules not exact: {cmd[i:i + len(rules) + 3]}")
+
+
 def test_cursor_engine() -> None:
     """Cursor is `agent -p`: the model, no approval prompt, and the preamble on stdin with the role."""
     with tempfile.TemporaryDirectory() as t:
@@ -1656,11 +1775,14 @@ def test_deepseek_engine() -> None:
         # Not configured, or not allowed by the project: the walk goes on and never picks it.
         unconfigured = {**config, "engines": {k: v for k, v in config["engines"].items() if k != "deepseek"}}
         choice, reason = core.choose_launch(unconfigured, state, worker, {}, now)
-        check(choice == ("codex", "gpt-6.2-sol") and "deepseek/deepseek-v4-pro[1m] engine not configured" in reason,
+        check(choice == ("claude", "claude-opus-5-5")
+              and "deepseek/deepseek-v4-pro[1m] engine not configured" in reason
+              and "codex/gpt-6.2-sol guard wiring missing" in reason,
               f"an unconfigured deepseek was not skipped: {choice} {reason}")
         allowed = {"engines": ["codex", "cursor", "claude"]}
         choice, reason = core.choose_launch(config, state, worker, allowed, now)
-        check(choice == ("codex", "gpt-6.2-sol") and "not allowed" in reason, f"a disallowed deepseek was chosen: {choice} {reason}")
+        check(choice == ("claude", "claude-opus-5-5") and "not allowed" in reason and "guard wiring" in reason,
+              f"a disallowed deepseek was chosen: {choice} {reason}")
         # An agent that does not name it keeps Claude, and a fallback deepseek is only reached past the others.
         check(core.choose_launch(config, state, plain, allowed, now)[0] == ("claude", "claude-opus-5-5"),
               "an agent without deepseek left claude")
@@ -1997,49 +2119,18 @@ def check_worker_main_checkout_dirt(layout: str) -> None:
 
             # A Codex run's output.json file_change items attribute its writes the same way.
             target = edited
-            codex_engine = tmp / "codex-engine"
-            codex_engine.write_text(
-                f"#!{sys.executable}\nimport json, os\nfrom pathlib import Path\n"
-                f"target = Path({str(target)!r})\n"
-                "run = Path(os.environ['ANA_RUN_DIR'])\n"
-                "print(json.dumps({'type': 'thread.started', 'thread_id': 'thread-codex-fixture'}))\n"
-                "print(json.dumps({'type': 'item.completed', 'item': {'id': 'item_1', 'type': 'file_change', "
-                "'changes': [{'path': str(target)}]}}))\n"
-                "target.write_text('changed by codex\\n')\n"
-                "(run / 'report.md').write_text('Worker report.')\n"
-            )
-            codex_engine.chmod(0o755)
-            config["engines"]["codex"] = [str(codex_engine), "exec"]
-            codex_agent = core.find_agent(registry, "proj", "worker")
-            codex_agent.meta["engine"] = "codex"
-            codex_agent.meta["model"] = "gpt-6-astra"
-            state = core.empty_state()
-            run = core.dispatch(config, state, codex_agent, start + timedelta(seconds=4),
-                                "manual", dry_run=False, items=["0042"])
-            codex_dir = Path(run["runDir"])
-            for _ in range(100):
-                exit_file = codex_dir / "exit_code"
-                if exit_file.is_file() and exit_file.read_text().strip():
-                    break
-                time.sleep(0.05)
-            check(exit_file.is_file() and exit_file.read_text().strip() == "0",
-                  f"fake codex failed: {(codex_dir / 'stderr.log').read_text()}")
-            with patch.object(core, "post_entry", return_value="ib-test") as inbox:
-                core.reap(state, config)
-                core.reap({**state, "running": [run]}, config)
-            check(inbox.call_count == 1, f"expected one inbox report, got {inbox.call_args_list}")
-            meta = core.load_json(codex_dir / "meta.json", {})
-            report = inbox.call_args.args[2]
-            check(meta.get("dirtiedMainCheckout") == [target.name], f"codex dirt wrong: {meta}")
-            check(meta.get("mainCheckoutWrites") == [target.name], f"codex write attribution wrong: {meta}")
-            check(core.run_outcome(meta, "0", True) == "failed", f"codex run not failed: {meta}")
-            needs = {row["name"]: row for row in core.list_runs(registry, core.empty_state())["needsLook"]}
-            check(codex_dir.name in needs
-                  and needs[codex_dir.name]["cause"] == core.checkout_write_reason([target.name]),
-                  f"codex needsLook wrong: {needs}")
-            check(report["title"].endswith(": wrote to the main checkout")
-                  and "Its engine record shows it wrote:" in report["detail"],
-                  f"codex report wrong: {report}")
+            codex_dir = root / ".ana" / "runs" / "20260101-000000-codex"
+            codex_dir.mkdir(parents=True)
+            (codex_dir / "output.json").write_text("\n".join([
+                json.dumps({"type": "thread.started", "thread_id": "thread-codex-fixture"}),
+                json.dumps({"type": "item.completed", "item": {"id": "item_1", "type": "file_change",
+                                                               "changes": [{"path": str(target)}]}}),
+            ]) + "\n")
+            meta = {"engine": "codex"}
+            writes, recorded = core.engine_write_record(codex_dir, meta)
+            check(recorded and writes == [str(target)], f"codex write record wrong: {writes} {recorded}")
+            check(core.main_checkout_writes(codex_dir, meta, [target.name, "other.txt"]) == [target.name],
+                  "codex file_change item did not attribute the main-checkout write")
 
         shipper = core.find_agent(registry, "proj", "shipper")
         context = core.run_context(shipper, tmp / "shipper-run")
@@ -2127,10 +2218,7 @@ def test_main_checkout_dirt_without_a_write_is_a_note() -> None:
 
 
 def test_codex_engine() -> None:
-    """A Codex agent is launched with `codex exec`, the OpenAI model, and the preamble on stdin.
-
-    Claude's allow-list and session id are not passed. Codex prints the session id it assigned; reap keeps that.
-    """
+    """Codex has no agent guard yet, so it is never launched; its run-record helpers still work."""
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"project-manager": {
@@ -2138,7 +2226,14 @@ def test_codex_engine() -> None:
             "fallbacks": "claude/claude-opus-5-5", "_prompt": "assess the backlog"}})
         config["engines"]["codex"] = [str(tmp / "fake-engine"), "exec"]
         agent = core.find_agent(registry, "proj", "project-manager")
-        cmd = core.build_command(config, agent, "sid-we-chose", tmp / "run")
+        try:
+            core.build_command(config, agent, "sid-we-chose", tmp / "run")
+        except core.AutopilotError as err:
+            check("codex" in err.message and "guard" in err.message, f"codex build refusal wrong: {err.message}")
+        else:
+            fail("codex build_command did not refuse an unguarded engine")
+        # The argv itself stays as it was, for the day Codex gets a guard: launch_command does not check the guard.
+        cmd = core.launch_command(config, agent, "sid-we-chose", tmp / "run", resume=False, context="ctx")
         check(cmd[0] == str(tmp / "fake-engine") and cmd[1] == "-c" and cmd[3] == "exec",
               f"codex base wrong: {cmd}")
         check("--allowedTools" not in cmd and "--session-id" not in cmd and "--disallowedTools" not in cmd
@@ -2148,42 +2243,36 @@ def test_codex_engine() -> None:
         check(cmd[cmd.index("--model") + 1] == "gpt-6-astra", f"model not passed: {cmd}")
         check(cmd[-1] == "-" and cmd[cmd.index("--output-last-message") + 1] == str(tmp / "run" / "last_message.md"),
               f"stdin or last-message path wrong: {cmd}")
-
         state = core.empty_state()
-        run = core.dispatch(config, state, agent, datetime.now(), "manual", dry_run=False)
-        run_dir = Path(run["runDir"])
-        for _ in range(50):
-            if (run_dir / "exit_code").is_file():
-                break
-            time.sleep(0.1)
-        out = json.loads((run_dir / "output.json").read_text())
-        check("assess the backlog" in out["prompt"] and str(run_dir) in out["prompt"], f"preamble or role missing: {out['prompt'][:400]}")
-        check("--model gpt-6-astra" in out["args"] and out["args"].rstrip().endswith("-"), f"launch args wrong: {out['args']}")
-        check('-c shell_environment_policy.inherit="all"' in out["args"],
-              f"dispatched codex lost the shell env inherit override: {out['args']}")
+        try:
+            core.dispatch(config, state, agent, datetime.now(), "manual", dry_run=True)
+        except core.AutopilotError as err:
+            check("codex" in err.message and "guard" in err.message, f"codex dispatch refusal wrong: {err.message}")
+        else:
+            fail("codex dispatch did not refuse an unguarded engine")
+
+        run_dir = root / ".ana" / "runs" / "20260101-000000-project-manager"
+        run_dir.mkdir(parents=True)
         (run_dir / "output.json").write_text("\n".join([
             json.dumps({"type": "thread.started", "thread_id": "thread-1"}),
             json.dumps({"type": "turn.completed", "usage": {"input_tokens": 3, "cached_input_tokens": 1, "cache_write_input_tokens": 4, "output_tokens": 2}}),
         ]) + "\n")
         (run_dir / "last_message.md").write_text("the plan\n")
+        (run_dir / "exit_code").write_text("0\n")
+        (run_dir / "meta.json").write_text(json.dumps({
+            "agent": "project-manager", "sessionId": "thread-1", "engine": "codex", "exitCode": "0"}))
         check(core.engine_result(run_dir) == "the plan", "last message not preferred")
         check(core.run_usage(run_dir) == {
             "inputTokens": 3, "cacheCreationTokens": 4, "cacheReadTokens": 1, "outputTokens": 2,
             "costUsd": None, "turns": 1, "durationMs": None,
         }, f"codex usage wrong: {core.run_usage(run_dir)}")
-        core.reap(state)
-        meta = json.loads((run_dir / "meta.json").read_text())
-        check(meta["sessionId"] == "thread-1", f"codex thread id not kept: {meta.get('sessionId')}")
-
-        code, answer, asked = core.ask(config, agent, "why this order?", datetime.now() + timedelta(seconds=1))
-        asked_out = json.loads((asked / "output.json").read_text())
-        check(code == 0 and "why this order?" in asked_out["prompt"] and "Tiago is asking" in asked_out["prompt"],
-              f"ask prompt wrong: {asked_out['prompt'][:300]}")
-        check("resume thread-1" in asked_out["args"] and "--model gpt-6-astra" in asked_out["args"] and "--color" not in asked_out["args"],
-              f"ask did not resume the codex thread: {asked_out['args']}")
-        check('-c shell_environment_policy.inherit="all"' in asked_out["args"],
-              f"codex ask/resume lost the shell env inherit override: {asked_out['args']}")
-        check(answer, "ask returned no answer")
+        check(core.codex_thread_id(run_dir) == "thread-1", "codex thread id not read")
+        try:
+            core.ask(config, agent, "why this order?", datetime.now() + timedelta(seconds=1))
+        except core.AutopilotError as err:
+            check("codex" in err.message and "guard" in err.message, f"codex ask refusal wrong: {err.message}")
+        else:
+            fail("codex ask did not refuse an unguarded engine")
 
         subprocess.run(["git", "init", "-q", str(root)], check=True)
         subagents.sync("proj", root)
@@ -2244,9 +2333,11 @@ def test_edit_claude_folders_opt_in() -> None:
         finally:
             del os.environ["ANA_EDIT_CLAUDE_FOLDERS"]
         # A non-Claude engine has no use for Claude deny rules.
-        config["engines"]["codex"] = config["engines"]["claude"]
-        reviewer.meta["engine"] = "codex"
-        check("--disallowedTools" not in core.build_command(config, reviewer, "sid", Path(t)), "Claude deny rules passed to another engine")
+        config["engines"]["cursor"] = config["engines"]["claude"]
+        reviewer.meta["engine"] = "cursor"
+        cmd = core.build_command(config, reviewer, "sid", Path(t))
+        check("--disallowedTools" not in cmd, "Claude deny rules passed to another engine")
+        check("--plugin-dir" in cmd, "cursor command lost the guard plugin")
 
 
 def held(run_dir: Path) -> list[str]:
@@ -5747,7 +5838,7 @@ def test_run_goal() -> None:
         root, registry, config = make_world(tmp, {
             "worker": {"triggerAssigned": "true", "takesUnassigned": "true"},
             "planner": {"triggerSchedule": "0 9 * * 1"},
-            "codexer": {"engine": "codex", "model": "gpt-6.2-sol", "triggerSchedule": "0 9 * * 1"},
+            "cursorer": {"engine": "cursor", "model": "auto", "triggerSchedule": "0 9 * * 1"},
         })
         budget = tmp / "budget"
         budget.write_text("#!/bin/sh\necho available\n")
@@ -5756,7 +5847,7 @@ def test_run_goal() -> None:
         config["defaultIntensity"] = "off"
         config["schedule"] = []
         config["budget"] = [str(budget)]
-        config["engines"]["codex"] = [config["engines"]["claude"][0], "exec"]
+        config["engines"]["cursor"] = [config["engines"]["claude"][0]]
         cfg = tmp / "config.json"
         cfg.write_text(json.dumps(config))
         state = tmp / "state.json"
@@ -5825,8 +5916,8 @@ def test_run_goal() -> None:
         check("audit the login flow" in output["env"].get("AGENT_REGISTRY_TITLE", ""),
               f"AGENT_REGISTRY_TITLE missing goal: {output['env']}")
 
-        codex_launch = run_cli(cli, "run", "proj", "codexer", "--goal", "check codex goal")
-        check(codex_launch.returncode == 0, f"codex goal run failed: {codex_launch.stdout}{codex_launch.stderr}")
+        codex_launch = run_cli(cli, "run", "proj", "cursorer", "--goal", "check cursor goal")
+        check(codex_launch.returncode == 0, f"cursor goal run failed: {codex_launch.stdout}{codex_launch.stderr}")
         codex_dir = Path([line.split("run dir: ")[1] for line in codex_launch.stdout.splitlines() if "run dir: " in line][0])
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline and not (codex_dir / "exit_code").is_file():
@@ -5834,10 +5925,10 @@ def test_run_goal() -> None:
         check((codex_dir / "exit_code").is_file(), "fake engine did not finish codexer goal run")
         codex_meta = json.loads((codex_dir / "meta.json").read_text())
         codex_prompt = (codex_dir / "prompt.md").read_text()
-        check(codex_meta.get("goal") == "check codex goal" and "items" not in codex_meta,
-              f"codex meta.json wrong: {codex_meta}")
-        check("check codex goal" in codex_prompt and "sole focus" in codex_prompt,
-              f"codex prompt.md missing goal preamble: {codex_prompt}")
+        check(codex_meta.get("goal") == "check cursor goal" and "items" not in codex_meta,
+              f"cursor meta.json wrong: {codex_meta}")
+        check("check cursor goal" in codex_prompt and "sole focus" in codex_prompt,
+              f"cursor prompt.md missing goal preamble: {codex_prompt}")
 
         # Ready items stay untouched.
         check((issues / "0001-one.md").read_text() == one_before and (issues / "0002-two.md").read_text() == two_before,
@@ -5966,9 +6057,9 @@ def test_diagnose_launch() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         root, registry, config = make_world(tmp, {"worker": {
-            "engine": "claude", "model": "claude-opus-5-5", "fallbacks": "codex/gpt-6.2-sol",
+            "engine": "claude", "model": "claude-opus-5-5", "fallbacks": "deepseek/deepseek-v4-pro",
         }})
-        config["engines"]["codex"] = [config["engines"]["claude"][0], "exec"]
+        config["engines"]["deepseek"] = [config["engines"]["claude"][0], "-p", "--output-format", "json"]
         agent = core.find_agent(registry, "proj", "worker")
 
         def budget(words: dict) -> None:
@@ -5988,11 +6079,11 @@ def test_diagnose_launch() -> None:
         rows = core.diagnose_launch(config, core.empty_state(), agent, {}, at(0, "12:00"))
         check(rows[0]["pickable"] is True and rows[0]["reason"] == "", f"unknown did not pick the primary: {rows[0]}")
 
-        del config["engines"]["codex"]
+        del config["engines"]["deepseek"]
         rows = core.diagnose_launch(config, core.empty_state(), agent, {}, at(0, "12:00"))
         check(rows[1]["reason"].endswith("engine not configured"), f"missing engine not reported: {rows[1]}")
 
-        config["engines"]["codex"] = [config["engines"]["claude"][0], "exec"]
+        config["engines"]["deepseek"] = [config["engines"]["claude"][0], "-p", "--output-format", "json"]
         state = core.empty_state()
         state["exhausted"] = {"proj/worker": {"claude/claude-opus-5-5": {
             "at": "2026-11-20T00:00:00", "until": at(0, "18:00").isoformat(), "sawUnavailable": False}}}
@@ -7298,6 +7389,7 @@ def main() -> None:
     test_try_again_reset()
     test_antigravity_and_dsh_engines()
     test_agent_guard_wiring()
+    test_cursor_codex_guard_wiring()
     test_cursor_engine()
     test_deepseek_engine()
     test_archive_agents_window()
