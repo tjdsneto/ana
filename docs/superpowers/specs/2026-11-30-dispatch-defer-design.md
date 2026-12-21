@@ -15,7 +15,7 @@ What we need: the **agent** decides it must be tried again, leaves a durable sig
 1. **The agent arms the retry.** The daemon does not treat “items unchanged” as a reason to retry. Unchanged-items hold stays for true no-ops.
 2. **The item stays in its trigger state while deferring.** A shipper item stays `review` with pass/approval; a property delays the next fire.
 3. **Log is for people.** A Log line does not schedule the retry. Scheduling is frontmatter the daemon reads.
-4. **Hard ship failures stay `shipBlocked`.** A re-test failure after the merge still sets `shipBlocked: tests failed`. A merge conflict does not: the shipper resolves compatible sides or hands the item to the worker with origin notes (see the shipper template and `docs/autonomous-backlog-design.md`). Soft “not yet” uses defer; they are different paths.
+4. **Hard ship failures stay `shipBlocked`.** A re-test failure after the merge is no longer a hard stop by itself (ana 0213, 2026-12-21): the shipper diagnoses and tries to fix it, and sets `shipBlocked: tests failed` only when it asks Tiago under the three conditions in the shipper template. A merge conflict does not: the shipper resolves compatible sides or hands the item to the worker with origin notes (see the shipper template and `docs/autonomous-backlog-design.md`). Soft “not yet” uses defer; they are different paths.
 5. **The project owns the signal** on the issue file. Daemon state is not the source of truth for the clock.
 
 ## Frontmatter
@@ -52,7 +52,7 @@ When the shipper cannot ship and the cause is soft (dirty or wrong-branch checko
 4. If `attempts + 1 >= cap`: ask through the inbox, then `ana issue hand-over <id> --to human --inbox <entry>`, which sets `state: blocked`, `assignee: human`. Also set `resumeState` to the state before the hand-over (`review` for the shipper). Clear `dispatchAfter` (no timer while blocked). Keep `dispatchAttempts` and `dispatchDeferReason` for the record until answer or explicit clear.
 5. Report in five lines or fewer what stopped it and what it armed.
 
-Hard stops (re-test failure only) still set `shipBlocked: tests failed` and undo merges as today. They do not set `dispatchAfter`.
+A hard stop still sets `shipBlocked` and undoes the merge. A plain re-test failure is not one until the shipper has diagnosed it and the three ask-Tiago conditions hold (ana 0213). Hard stops do not set `dispatchAfter`.
 
 ### Helper
 

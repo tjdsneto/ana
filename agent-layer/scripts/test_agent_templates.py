@@ -29,8 +29,10 @@ def test_shipper_conflict_is_origin_analysis_not_ship_blocked() -> None:
 	check("shipBlocked: merge conflict" not in text, "shipper template still sets shipBlocked: merge conflict")
 	check(not re.search(r"[Oo]n a conflict, undo it", text), "shipper template still undoes a conflict first")
 	hard = next((line for line in text.splitlines() if line.startswith("- **Hard stop:**")), "")
-	check(hard and "baseline failure" in hard and "re-test failure" in hard,
-		  f"hard stop must cover baseline and post-merge re-test: {hard!r}")
+	check(hard and "baseline failure" in hard,
+		  f"hard stop must cover a baseline failure: {hard!r}")
+	check("not a hard stop by itself" in hard and "2 fix attempts" in hard,
+		  f"hard stop must not treat a plain re-test failure as a stop: {hard!r}")
 	check("merge conflict is never a hard stop" in hard, f"hard stop does not rule a conflict out: {hard!r}")
 	soft = next((line for line in text.splitlines() if line.startswith("- **Soft stop")), "")
 	check("conflict" not in soft, f"soft stop lists a conflict: {soft!r}")
@@ -45,7 +47,14 @@ def test_shipper_conflict_is_origin_analysis_not_ship_blocked() -> None:
 				   "Do not set `shipBlocked` for a merge conflict"):
 		check(needle in ship, f"shipper conflict path lost {needle!r}")
 	check("shipBlocked: tests failed (introduced by this branch)" in text,
-		  "a failed post-merge re-test no longer sets shipBlocked: tests failed (introduced by this branch)")
+		  "asking Tiago after a failed re-test no longer sets shipBlocked: tests failed (introduced by this branch)")
+	retest_fix = text[text.index("5. **Re-test**"):text.index("6. **Reload")]
+	for needle in ("diagnose", "## Ship fix (YYYY-MM-DD)", "item's branch", "never on the default branch",
+				   "2 fix attempts", "the cause needs information only Tiago has",
+				   "would conflict with the approved change or the item's intent"):
+		check(needle in retest_fix, f"shipper re-test lost diagnose-and-fix detail {needle!r}")
+	check("If it fails, undo the merge" not in retest_fix or "set `shipBlocked: tests failed" not in retest_fix.split("Once the re-test commands pass")[0],
+		  "a plain re-test failure still asks Tiago at once")
 	record = text[text.index("8. **Record it:**"):]
 	check("resolved conflicts in" in record and "origins you used" in record, "ship record does not name the origins it used")
 
@@ -89,9 +98,11 @@ def test_shipper_checks_eval_before_finishing_the_ship() -> None:
 		"With no `## Eval` or no check lines, continue as today",
 		"cannot run counts as failing", "shipBlocked: eval check E-<n> failed on the merged tree",
 		"restore anything the page check setup changed", "## Ship blocked (YYYY-MM-DD)",
+		"Handle it as a re-test failure",
 	):
 		check(phrase in retest, f"shipper re-test lost eval detail {phrase!r}")
-	check("failing eval check" in hard_stop, "a failing eval check is not listed as a hard stop")
+	check("failing eval check" in hard_stop, "a failing eval check is not named in the hard-stop rule")
+	check("not a hard stop by itself" in hard_stop, "a failing eval check is still a hard stop by itself")
 	check("list each eval check you ran with its result and each `manual` check you skipped" in record,
 		  "the Shipped record omits eval results or skipped manual checks")
 
