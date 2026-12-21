@@ -77,6 +77,25 @@ describe("Issue actions", () => {
 })
 
 describe("Issue detail view", () => {
+	it("appends blockedBy to the status line and leaves an item without it unchanged", () => {
+		const withLine = makeDetail({
+			id: "0211",
+			meta: { id: "0211", title: "Waiting item", state: "ready", assignee: "human", handedBy: "worker", inbox: "ib-x1", blockedBy: "inbox ib-x1 — which source" },
+			waitsOnTiago: true,
+			inbox: "ib-x1",
+		})
+		const without = makeDetail({
+			id: "0212",
+			meta: { id: "0212", title: "Plain wait", state: "ready", assignee: "human", handedBy: "worker", inbox: "ib-x2" },
+			waitsOnTiago: true,
+			inbox: "ib-x2",
+		})
+		expect(issueTurnSummary(withLine)).toBe("Waiting on you: question ib-x1 · inbox ib-x1 — which source")
+		expect(issueTurnSummary(without)).toBe("Waiting on you: question ib-x2")
+		expect(renderToStaticMarkup(<IssueDetailView item={withLine} />)).toContain("inbox ib-x1 — which source")
+		expect(renderToStaticMarkup(<IssueDetailView item={without} />)).not.toContain("which source")
+	})
+
 	it("links 0070 to 0069 with 0069 state and wait reason, and lists 0070 under blocks on 0069", () => {
 		const issue0070 = makeDetail({
 			id: "0070",
