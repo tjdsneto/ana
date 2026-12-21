@@ -548,10 +548,49 @@ def test_dispatch_after_offset_agrees_with_daemon() -> None:
         check(bad.returncode != 0 and "invalid --after" in bad.stderr, f"defer accepted an unreadable --after: {bad}")
 
 
+def test_worker_items_deferred_by_dispatch_after() -> None:
+    """A ready worker item whose `dispatchAfter` is still ahead is deferred, not dispatchable: the daemon skips it
+    until then. A past `dispatchAfter` is dispatchable again, and an unshipped dependency still wins."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        issues = root / ".ana" / "issues"
+        write_issue(issues, "0001", "deferred", {
+            "title": "Waits for the Cursor limit", "state": "ready", "assignee": "worker",
+            "dispatchAfter": "2026-12-11T09:00:00", "dispatchDeferReason": "Cursor limit resets 12/11",
+        })
+        write_issue(issues, "0002", "defer-passed", {
+            "title": "Its deferral has passed", "state": "ready",
+            "dispatchAfter": "2026-12-09T09:00:00",
+        })
+        write_issue(issues, "0003", "dep-and-deferred", {
+            "title": "Held and deferred", "state": "ready", "assignee": "worker",
+            "dependsOn": "0004", "dispatchAfter": "2026-12-11T09:00:00",
+        })
+        write_issue(issues, "0004", "dep", {"title": "Not yet reviewed", "state": "ready", "assignee": "reviewer"})
+
+        res = run_cli("issue", "status", "--dir", str(root), "--today", "2026-12-10", "--json")
+        check(res.returncode == 0, f"issue status --json failed: {res.stderr}")
+        worker = json.loads(res.stdout)["buckets"]["forWorker"]
+        by_id = {item["id"]: item for item in worker["items"]}
+        check({k: by_id[k]["status"] for k in by_id} == {"0001": "deferred", "0002": "dispatchable", "0003": "dependencyHeld"},
+              f"worker statuses: {by_id}")
+        check((worker["ready"], worker["dispatchable"], worker["dependencyHeld"], worker.get("deferred"))
+              == (3, 1, 1, 1), f"worker counts: {worker}")
+        check([item["id"] for item in worker["items"]] == ["0002", "0003", "0001"], f"worker order: {worker['items']}")
+        check(by_id["0001"].get("dispatchAfter") == "2026-12-11T09:00:00"
+              and by_id["0001"].get("reason") == "Cursor limit resets 12/11", f"deferred item: {by_id['0001']}")
+
+        txt = run_cli("issue", "status", "--dir", str(root), "--today", "2026-12-10").stdout
+        line = next((row for row in txt.splitlines() if "For the worker:" in row), "")
+        check("3 ready: 1 dispatchable, 1 dependency-held, 1 deferred)" in line, f"worker line counts:\n{line}")
+        check("0001 Waits for the Cursor limit (deferred until 2026-12-11T09:00:00)" in line, f"worker line deferral:\n{line}")
+
+
 def main() -> None:
     test_precedence_buckets_inbox_and_text_cap()
     test_recent_ships_window_and_dates()
     test_dispatch_after_offset_agrees_with_daemon()
+    test_worker_items_deferred_by_dispatch_after()
     if FAILURES:
         for msg in FAILURES:
             print(f"FAIL: {msg}", file=sys.stderr)

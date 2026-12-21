@@ -77,6 +77,13 @@
       "layout": "local",
       "appliedVersion": 1,
       "appliedAt": "2026-12-11"
+    },
+    {
+      "path": "/Users/tjdsneto/projects/entre-nos",
+      "name": "entre-nos",
+      "layout": "local",
+      "appliedVersion": 1,
+      "appliedAt": "2026-12-17"
     }
   ]
 }

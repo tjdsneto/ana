@@ -133,6 +133,43 @@ def test_intensity() -> None:
     check(core.current_intensity(CONFIG, state, at(0, "11:00"))[0] == "high", "override ignored")
     check(core.current_intensity(CONFIG, state, at(0, "12:30"))[0] == "low", "expired override still applied")
 
+    # `ana runs` carries the level now, why, and its agent slots, for the herdr Ana Runs panel.
+    until = at(0, "12:00").isoformat()
+    # It also carries every level's slots, so the panel's level menu can say what each one allows.
+    levels = {"off": 0, "low": 0, "medium": 1, "high": 2}
+    now_manual = core.intensity_now(CONFIG, state, at(0, "11:00"))
+    check(now_manual == {"level": "high", "reason": f"manual until {until}", "slots": 2, "levels": levels},
+          f"manual level: {now_manual}")
+    now_night = core.intensity_now(CONFIG, {}, at(0, "04:00"))
+    check(now_night == {"level": "off", "reason": "schedule * 03:00-08:00", "slots": 0, "levels": levels},
+          f"scheduled level: {now_night}")
+    broken = {"schedule": [{"days": "someday", "from": "08:00", "to": "18:00", "intensity": "low"}]}
+    check(core.intensity_now(broken, {}, at(0, "10:00")) is None, "a bad schedule raised instead of leaving the level unknown")
+
+    # 0199: when the scheduled level next changes, for `ana intensity --until-change`.
+    nxt = core.next_schedule_change
+    for when, expected, label in (
+        (at(0, "10:00"), (at(0, "18:00"), "high"), "weekday work hours"),
+        (at(0, "02:00"), (at(0, "03:00"), "off"), "before the night window"),
+        (at(0, "07:59") + timedelta(seconds=30), (at(0, "08:00"), "low"), "inside the night window, seconds in"),
+        (at(0, "18:00"), (at(1, "03:00"), "off"), "on the minute a window ends"),
+        (at(0, "08:00"), (at(0, "18:00"), "high"), "on the minute a window starts"),
+        (at(4, "18:00"), (at(5, "03:00"), "off"), "Friday evening"),
+        (at(5, "12:00"), (at(6, "03:00"), "off"), "Saturday noon"),
+        (at(6, "08:00"), (at(7, "03:00"), "off"), "Sunday after the night window"),
+    ):
+        check(nxt(CONFIG, when) == expected, f"next change from {label}: {nxt(CONFIG, when)} != {expected}")
+    check(nxt({"defaultIntensity": "high"}, at(0, "10:00")) is None, "a schedule with no rules changed")
+    same = {"schedule": [{"days": "*", "from": "00:00", "to": "12:00", "intensity": "low"},
+                         {"days": "*", "from": "12:00", "to": "23:00", "intensity": "low"}], "defaultIntensity": "high"}
+    check(nxt(same, at(0, "01:00")) == (at(0, "23:00"), "high"), f"a boundary with the same level counted: {nxt(same, at(0, '01:00'))}")
+    check(nxt(same, at(0, "23:30")) == (at(1, "00:00"), "low"), f"a window starting at midnight missed: {nxt(same, at(0, '23:30'))}")
+    check(nxt(wrap, at(4, "21:00")) == (at(4, "22:00"), "medium") and nxt(wrap, at(5, "01:00")) == (at(5, "02:00"), "off"),
+          f"a window wrapping past midnight: {nxt(wrap, at(4, '21:00'))}, {nxt(wrap, at(5, '01:00'))}")
+    saturday = {"schedule": [{"days": "sat", "from": "10:00", "to": "11:00", "intensity": "high"}], "defaultIntensity": "off"}
+    check(nxt(saturday, at(5, "11:00")) == (at(12, "10:00"), "high"), f"a change a week out missed: {nxt(saturday, at(5, '11:00'))}")
+    check(nxt(CONFIG, at(0, "10:00"), timedelta(hours=1)) is None, "a change past the horizon returned")
+
 
 FAKE_ENGINE = f"""#!{sys.executable}
 import json, os, sys
@@ -1198,6 +1235,106 @@ def test_compass_refreshed_before_a_claude_run() -> None:
         check("New focus, ação já." in rules and "Old focus." not in rules, f"the rules file kept the old compass: {rules}")
 
 
+def _auth_world(tmp: Path, output: str) -> tuple[dict, dict, Path, Path]:
+    """A worker on deepseek/deepseek-flash with a claude fallback, whose deepseek run prints `output` and exits 1."""
+    root, registry, config = make_world(tmp, {"worker": {
+        "triggerAssigned": "true", "takesUnassigned": "true", "engine": "deepseek", "model": "deepseek-flash",
+        "fallbacks": "claude/claude-opus-5-5",
+    }})
+    (root / ".ana" / "issues" / "0001-one.md").write_text(
+        "---\nid: \"0001\"\ntitle: One\nstate: ready\npriority: \"1\"\n---\n\n# 0001 \u2014 One\n")
+    script = tmp / "budget"
+    script.write_text("#!" + sys.executable + "\nprint('available')\n")
+    script.chmod(0o755)
+    config["budget"] = [str(script)]
+    deepseek = tmp / "fake-deepseek"
+    deepseek.write_text(
+        "#!" + sys.executable + "\n"
+        "import sys\n"
+        "sys.stdin.read()\n"
+        f"sys.stdout.write({output!r})\n"
+        "raise SystemExit(1)\n"
+    )
+    deepseek.chmod(0o755)
+    config["engines"]["deepseek"] = [str(deepseek), "-p", "--output-format", "json"]
+    state = core.empty_state()
+    core.tick(config, state, registry, at(0, "21:00"), dry_run=False)
+    check(len(state["running"]) == 1, f"the deepseek run did not launch: {state}")
+    run_dir = Path(state["running"][0]["runDir"])
+    check(json.loads((run_dir / "meta.json").read_text()).get("engine") == "deepseek", "first launch was not deepseek")
+    for _ in range(50):
+        if (run_dir / "exit_code").is_file():
+            break
+        time.sleep(0.1)
+    core.reap(state, config)
+    return config, state, registry, run_dir
+
+
+def test_auth_failure_holds_the_pair() -> None:
+    """A run whose engine refused its credentials holds that pair for the agent for an hour (ana 0178)."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        output = json.dumps({"type": "result", "is_error": True, "api_error_status": 401,
+                             "api_error_type": "authentication_error", "terminal_reason": "api_error",
+                             "result": "Failed to authenticate. API Error: 401"})
+        config, state, registry, run_dir = _auth_world(tmp, output)
+        meta = json.loads((run_dir / "meta.json").read_text())
+        check(meta.get("limit") == "auth", f"run record did not say auth: {meta}")
+        mark = state.get("exhausted", {}).get("proj/worker", {}).get("deepseek/deepseek-flash")
+        check(mark is not None, f"no hold on the pair: {state.get('exhausted')}")
+        ended = datetime.fromisoformat(meta["ended"])
+        check(datetime.fromisoformat(mark["until"]) == ended + timedelta(hours=1), f"hold not one hour: {mark} ended {ended}")
+        check(state.get("failures", {}).get("proj/worker") is None, f"an auth failure counted as a retry: {state.get('failures')}")
+        worker = core.find_agent(registry, "proj", "worker")
+        choice, reason = core.choose_launch(config, state, worker, {}, ended + timedelta(minutes=5))
+        check(choice == ("claude", "claude-opus-5-5"), f"the next fallback was not chosen: {choice} {reason}")
+        check("deepseek/deepseek-flash out until" in reason, f"reason does not name the hold: {reason}")
+
+        # The hold length comes from authHoldMinutes.
+        state["exhausted"] = {}
+        meta.pop("ended", None)
+        state["running"] = [{"project": "proj", "agent": "worker", "runDir": str(run_dir), "pid": 999999}]
+        (run_dir / "meta.json").write_text(json.dumps(meta))
+        core.reap(state, {**config, "authHoldMinutes": 15})
+        meta = json.loads((run_dir / "meta.json").read_text())
+        mark = state["exhausted"]["proj/worker"]["deepseek/deepseek-flash"]
+        check(datetime.fromisoformat(mark["until"]) == datetime.fromisoformat(meta["ended"]) + timedelta(minutes=15),
+              f"authHoldMinutes ignored: {mark}")
+
+    # api_error_type alone is enough, and stream-json's result line counts too.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        lines = "\n".join([json.dumps({"type": "system", "subtype": "init"}),
+                           json.dumps({"type": "result", "is_error": True, "api_error_type": "authentication_error"})])
+        _config, state, _registry, run_dir = _auth_world(tmp, lines + "\n")
+        check(json.loads((run_dir / "meta.json").read_text()).get("limit") == "auth", "stream-json auth error missed")
+        check("deepseek/deepseek-flash" in state.get("exhausted", {}).get("proj/worker", {}), "stream-json auth error not held")
+
+
+def test_non_auth_failure_is_an_ordinary_retry() -> None:
+    """A failed run without Claude Code's own auth error counts as one failure and sets no hold (ana 0178)."""
+    cases = {
+        "plain error": json.dumps({"type": "result", "is_error": True, "result": "something broke"}),
+        "not json": "Failed to authenticate. API Error: 401 Authentication Fails\n",
+        "no output": "",
+        # A 401 a tool got is nested in a message, not Claude Code's own result.
+        "tool 401": "\n".join([
+            json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "api_error_status": 401,
+                                                                 "content": "WebFetch: 401 Unauthorized"}]}}),
+            json.dumps({"type": "result", "is_error": True, "result": "gave up"}),
+        ]) + "\n",
+    }
+    for name, output in cases.items():
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            _config, state, _registry, run_dir = _auth_world(tmp, output)
+            meta = json.loads((run_dir / "meta.json").read_text())
+            check(state.get("failures", {}).get("proj/worker", {}).get("count") == 1,
+                  f"{name}: not one ordinary failure: {state.get('failures')}")
+            check(not state.get("exhausted", {}).get("proj/worker"), f"{name}: a hold was set: {state.get('exhausted')}")
+            check("limit" not in meta, f"{name}: meta has a limit: {meta}")
+
+
 def test_window_failure_tries_the_next_model() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -1577,7 +1714,7 @@ def test_cursor_engine() -> None:
         agent = core.find_agent(registry, "proj", "worker")
         cmd = core.build_command(config, agent, "sid", tmp / "run", choice=("cursor", "auto"))
         check(cmd[0] == str(tmp / "fake-engine"), f"cursor binary wrong: {cmd}")
-        check("--print" in cmd and "--output-format" in cmd and cmd[cmd.index("--output-format") + 1] == "json",
+        check("--print" in cmd and "--output-format" in cmd and cmd[cmd.index("--output-format") + 1] == "stream-json",
               f"cursor is not a scripted run: {cmd}")
         check("--force" in cmd and "--trust" in cmd, f"cursor would stop for approval: {cmd}")
         check(cmd[cmd.index("--model") + 1] == "auto", f"cursor model wrong: {cmd}")
@@ -1750,6 +1887,107 @@ def test_dispatch_and_reap() -> None:
         meta = json.loads((run_dir / "meta.json").read_text())
         check(meta["exitCode"] == "0" and meta["ended"] and meta["sessionId"] == run["sessionId"], f"meta not stamped: {meta}")
         check("inboxPost" not in meta, "posted to the inbox without an inbox command configured")
+
+
+def test_reap_ended_from_exit_mtime() -> None:
+    """reap() uses exit_code's mtime for ended and holds, falling back to now when missing or skewed (ana 0204)."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, _registry, config = make_world(tmp, {"worker": {"model": "claude-opus-5-5"}})
+        runs = root / ".ana" / "runs"
+
+        def make_run(name: str, meta_extra: dict | None = None) -> Path:
+            run_dir = runs / name
+            run_dir.mkdir(parents=True)
+            meta = {"project": "proj", "agent": "worker", "engine": "claude", "model": "claude-opus-5-5",
+                    "started": (datetime.now() - timedelta(minutes=95)).isoformat(timespec="seconds"), "pid": 999999}
+            if meta_extra:
+                meta.update(meta_extra)
+            (run_dir / "meta.json").write_text(json.dumps(meta))
+            return run_dir
+
+        past = (datetime.now() - timedelta(minutes=80)).replace(microsecond=0)
+        past_iso = past.isoformat(timespec="seconds")
+
+        # (a1) exit_code mtime 80 min ago: ended and auth hold count from exit_code mtime.
+        auth_dir = make_run("20261218-140001-worker")
+        (auth_dir / "output.json").write_text(json.dumps({
+            "type": "result", "is_error": True, "api_error_status": 401,
+            "api_error_type": "authentication_error", "result": "API Error: 401",
+        }))
+        auth_exit = auth_dir / "exit_code"
+        auth_exit.write_text("1\n")
+        os.utime(auth_exit, (past.timestamp(), past.timestamp()))
+        state = {**core.empty_state(), "running": [
+            {"project": "proj", "agent": "worker", "runDir": str(auth_dir), "pid": 999999},
+        ]}
+        core.reap(state, config)
+        auth_meta = json.loads((auth_dir / "meta.json").read_text())
+        check(auth_meta["ended"] == past_iso, f"auth ended did not match exit_code mtime: {auth_meta}")
+        auth_mark = state["exhausted"]["proj/worker"]["claude/claude-opus-5-5"]
+        check(auth_mark["at"] == past_iso
+              and auth_mark["until"] == (past + timedelta(minutes=core.AUTH_HOLD_MINUTES)).isoformat(timespec="seconds"),
+              f"auth hold did not count from exit_code mtime: {auth_mark} vs {past_iso}")
+
+        # (a2) exit_code mtime 80 min ago: rate-limit window hold also counts from exit_code mtime.
+        win_dir = make_run("20261218-140002-worker")
+        (win_dir / "stderr.log").write_text("rate limit reached\n")
+        win_exit = win_dir / "exit_code"
+        win_exit.write_text("1\n")
+        os.utime(win_exit, (past.timestamp(), past.timestamp()))
+        state = {**core.empty_state(), "running": [
+            {"project": "proj", "agent": "worker", "runDir": str(win_dir), "pid": 999999},
+        ]}
+        core.reap(state, config)
+        win_meta = json.loads((win_dir / "meta.json").read_text())
+        check(win_meta["ended"] == past_iso, f"window ended did not match exit_code mtime: {win_meta}")
+        win_mark = state["exhausted"]["proj/worker"]["claude/claude-opus-5-5"]
+        check(win_mark["at"] == past_iso
+              and win_mark["until"] == (past + timedelta(hours=5)).isoformat(timespec="seconds"),
+              f"window hold did not count from exit_code mtime: {win_mark} vs {past_iso}")
+
+        # (b) No exit_code and a dead pid: ended stays the reap time.
+        lost_dir = make_run("20261218-140003-worker")
+        state = {**core.empty_state(), "running": [
+            {"project": "proj", "agent": "worker", "runDir": str(lost_dir), "pid": 999999},
+        ]}
+        before = datetime.now().replace(microsecond=0)
+        core.reap(state, config)
+        after = datetime.now().replace(microsecond=0)
+        lost_meta = json.loads((lost_dir / "meta.json").read_text())
+        lost_ended = datetime.fromisoformat(lost_meta["ended"])
+        check(lost_meta["exitCode"] is None and before <= lost_ended <= after,
+              f"lost run did not use reap time: {lost_meta} not in [{before}, {after}]")
+
+        # (c) meta.json already has ended: existing ended is kept.
+        preset = "2026-12-18T11:22:33"
+        kept_dir = make_run("20261218-140004-worker", {"ended": preset})
+        kept_exit = kept_dir / "exit_code"
+        kept_exit.write_text("0\n")
+        os.utime(kept_exit, (past.timestamp(), past.timestamp()))
+        state = {**core.empty_state(), "running": [
+            {"project": "proj", "agent": "worker", "runDir": str(kept_dir), "pid": 999999},
+        ]}
+        core.reap(state, config)
+        kept_meta = json.loads((kept_dir / "meta.json").read_text())
+        check(kept_meta["ended"] == preset, f"preset ended was overwritten: {kept_meta}")
+
+        # Edge case: exit_code mtime in the future (clock skew) falls back to reap time.
+        skew_dir = make_run("20261218-140005-worker")
+        skew_exit = skew_dir / "exit_code"
+        skew_exit.write_text("0\n")
+        future = (datetime.now() + timedelta(minutes=30)).replace(microsecond=0)
+        os.utime(skew_exit, (future.timestamp(), future.timestamp()))
+        state = {**core.empty_state(), "running": [
+            {"project": "proj", "agent": "worker", "runDir": str(skew_dir), "pid": 999999},
+        ]}
+        before = datetime.now().replace(microsecond=0)
+        core.reap(state, config)
+        after = datetime.now().replace(microsecond=0)
+        skew_meta = json.loads((skew_dir / "meta.json").read_text())
+        skew_ended = datetime.fromisoformat(skew_meta["ended"])
+        check(before <= skew_ended <= after,
+              f"future exit_code mtime did not fall back to now: {skew_meta} not in [{before}, {after}]")
 
 
 def check_worker_main_checkout_dirt(layout: str) -> None:
@@ -3673,6 +3911,14 @@ def test_run_list() -> None:
         check(seen["latest"][0]["taken"] == ["0001"], f"a run that recorded its take omitted it: {seen['latest'][0]}")
         by_taken = {r["name"]: r["taken"] for r in seen["latest"]}
         check(by_taken["20261126-140000-worker"] == ["0004"], f"a take still on the item was not shown: {by_taken}")
+        scans = []
+        real_items = core.ana_items.items
+        core.ana_items.items = lambda path: scans.append(path) or real_items(path)
+        try:
+            core.list_runs(registry, state, limit=8, now=when)
+        finally:
+            core.ana_items.items = real_items
+        check(len(scans) == 1, f"listing runs read the issues once per run, not once per project: {len(scans)} reads")
         check(seen["running"][0]["taken"] == ["0009"], f"a running run omitted the issue it took: {seen['running'][0]}")
         names = [r["name"] for r in got["latest"]]
         check(names == ["20261126-150000-worker", "20261126-140000-worker"], f"latest not newest-first or over the limit: {names}")
@@ -3698,6 +3944,148 @@ def test_run_list() -> None:
         slept: list[float] = []
         core.poll_runs(registry, state_path, limit=8, interval=2, sleep=slept.append, emit=emitted.append, rounds=2)
         check(len(emitted) == 1 and slept == [2], f"an unchanged list was streamed again: {len(emitted)} sleeps {slept}")
+        check("intensity" not in emitted[0], f"a poll with no config reported an intensity: {emitted[0]}")
+
+        emitted.clear()
+
+        def override_after_sleep(_seconds: float) -> None:
+            state_path.write_text(json.dumps({**state, "override": {"intensity": "medium", "until": None}}))
+
+        # CONFIG's schedule never says medium, so only the override can change the level here.
+        core.poll_runs(registry, state_path, limit=8, interval=2, sleep=override_after_sleep, emit=emitted.append, rounds=2, config=CONFIG)
+        levels = [e.get("intensity", {}).get("level") for e in emitted]
+        check(len(emitted) == 2 and levels[0] in ("off", "low", "high") and levels[1] == "medium",
+              f"a change of intensity alone was not streamed: {levels}")
+        check(emitted[1]["intensity"] == {"level": "medium", "reason": "manual", "slots": 1,
+                                          "levels": {"off": 0, "low": 0, "medium": 1, "high": 2}},
+              f"polled intensity: {emitted[1]['intensity']}")
+
+
+def test_run_list_engine_and_model() -> None:
+    """E-2: running, needsLook, and latest rows carry engine and model from meta.json / running state."""
+    expected_keys = {
+        "project", "agent", "name", "runDir", "started", "ended",
+        "trigger", "outcome", "items", "taken", "engine", "model",
+    }
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {"engine": "claude", "model": "claude-opus-5-5"}})
+        # Finished manual run with engine and model in meta.json.
+        write_run(root, "20261126-150000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T15:00:00",
+            "ended": "2026-11-26T15:05:00", "trigger": "manual",
+            "engine": "claude", "model": "claude-opus-5-5",
+        }, exit_code="0", report="done\n")
+        # Failed run in needsLook with engine and no model.
+        write_run(root, "20261126-140000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T14:00:00",
+            "ended": "2026-11-26T14:01:00", "trigger": "1 ready item",
+            "engine": "cursor", "model": None,
+        }, exit_code="1")
+        # Legacy run without engine or model keys.
+        write_run(root, "20261126-130000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T13:00:00",
+            "ended": "2026-11-26T13:01:00", "trigger": "1 ready item",
+        }, exit_code="0", report="done\n")
+        # Running run whose state entry lacks engine/model (looks them up in meta.json)
+        # plus a dispatched-like running entry carrying engine/model directly.
+        running_meta = write_run(root, "20261126-160000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T16:00:00",
+            "trigger": "manual", "engine": "claude", "model": "claude-opus-5-5",
+        })
+        agent = core.find_agent(registry, "proj", "worker")
+        dry = core.dispatch(config, core.empty_state(), agent, datetime(2026, 11, 26, 16, 5, 0),
+                            "1 ready item", dry_run=True)
+        check(dry["engine"] == "claude" and dry["model"] == "claude-opus-5-5",
+              f"dispatch dry_run record omitted engine/model: {dry}")
+        state = {"running": [
+            {
+                "project": "proj", "agent": "worker", "runDir": str(running_meta),
+                "started": "2026-11-26T16:00:00", "trigger": "manual",
+            },
+            dry,
+        ]}
+        got = core.list_runs(registry, state, limit=8, now=datetime(2026, 11, 26, 18, 0, 0))
+        check(len(got["running"]) == 2, f"running count wrong: {got['running']}")
+        for row in got["running"]:
+            check(set(row.keys()) == expected_keys, f"running row keys changed: {row}")
+            check(row["engine"] == "claude" and row["model"] == "claude-opus-5-5",
+                  f"running row engine/model wrong: {row}")
+        by_name = {r["name"]: r for r in got["latest"]}
+        check(set(by_name["20261126-150000-worker"].keys()) == expected_keys,
+              f"finished row keys changed: {by_name['20261126-150000-worker']}")
+        check(by_name["20261126-150000-worker"]["engine"] == "claude"
+              and by_name["20261126-150000-worker"]["model"] == "claude-opus-5-5",
+              f"finished manual row engine/model wrong: {by_name['20261126-150000-worker']}")
+        check(by_name["20261126-130000-worker"]["engine"] is None
+              and by_name["20261126-130000-worker"]["model"] is None,
+              f"legacy row engine/model not None: {by_name['20261126-130000-worker']}")
+        check(len(got["needsLook"]) == 1
+              and got["needsLook"][0]["engine"] == "cursor"
+              and got["needsLook"][0]["model"] is None,
+              f"needsLook row engine/model wrong: {got['needsLook']}")
+
+
+def test_run_list_orders_by_end() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, _ = make_world(tmp, {"worker": {}, "reviewer": {}})
+        write_run(root, "20261126-100000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T10:00:00",
+            "ended": "2026-11-26T12:00:00", "trigger": "1 ready item",
+        }, exit_code="0", report="done\n")
+        write_run(root, "20261126-110000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T11:00:00",
+            "ended": "2026-11-26T11:05:00", "trigger": "1 ready item",
+        }, exit_code="0", report="done\n")
+        write_run(root, "20261126-113000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T11:30:00",
+            "ended": "2026-11-26T11:35:00", "trigger": "1 ready item",
+        }, exit_code="0", report="done\n")
+        state = {"running": []}
+        when = datetime(2026, 11, 26, 18, 0, 0)
+        got = core.list_runs(registry, state, limit=2, now=when)
+        check([r["name"] for r in got["latest"]] == ["20261126-100000-worker", "20261126-113000-worker"],
+              f"latest did not order by end time: {got['latest']}")
+
+        # Same end second ties on name (reverse), and a run with no `ended` falls back to `started`
+        # across both `latest` and `needsLook`.
+        write_run(root, "20261126-090000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T09:00:00",
+            "ended": "2026-11-26T11:50:00", "trigger": "1 ready item",
+        }, exit_code="1")
+        write_run(root, "20261126-103000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T10:30:00",
+            "ended": "2026-11-26T10:32:00", "trigger": "1 ready item",
+        }, exit_code="1")
+        write_run(root, "20261126-111000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T11:10:00",
+            "trigger": "1 ready item",
+        }, exit_code="1")
+        write_run(root, "20261126-112000-reviewer", {
+            "project": "proj", "agent": "reviewer", "started": "2026-11-26T11:20:00",
+            "ended": "2026-11-26T11:45:00", "trigger": "1 ready item",
+        }, exit_code="0", report="done\n")
+        write_run(root, "20261126-112000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T11:20:00",
+            "ended": "2026-11-26T11:45:00", "trigger": "1 ready item",
+        }, exit_code="0", report="done\n")
+        full = core.list_runs(registry, state, limit=10, now=when)
+        check([r["name"] for r in full["latest"]] == [
+            "20261126-100000-worker",
+            "20261126-090000-worker",
+            "20261126-112000-worker",
+            "20261126-112000-reviewer",
+            "20261126-113000-worker",
+            "20261126-111000-worker",
+            "20261126-110000-worker",
+            "20261126-103000-worker",
+        ], f"latest edge-case order wrong: {[r['name'] for r in full['latest']]}")
+        check([r["name"] for r in full["needsLook"]] == [
+            "20261126-090000-worker",
+            "20261126-111000-worker",
+            "20261126-103000-worker",
+        ], f"needsLook order wrong: {[r['name'] for r in full['needsLook']]}")
 
 
 def test_dispatch_log_names_items() -> None:
@@ -3723,6 +4111,67 @@ def test_dispatch_log_names_items() -> None:
         core.reap(state, config)
         ends = [e for e in (json.loads(line) for line in log.read_text().splitlines()) if e.get("event") == "run.end"]
         check(len(ends) == 1 and ends[0].get("items") == ["0007"], f"run.end omitted the issue: {ends}")
+
+
+def test_projects_counts_open_issues() -> None:
+    """`ana project list --json`: each registered project's open issues by state, for the herdr Issues panel."""
+    cli = HERE.parent / "cli" / "ana"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, _ = make_world(tmp, {"worker": {}}, {"enabled": True, "maxAgents": 3, "maxAgentsWhenContended": 5})
+        issues = root / ".ana" / "issues"
+        for item_id, state in (("0001", "ready"), ("0002", "ready"), ("0003", "in-progress"), ("0004", "backlog"),
+                               ("0005", "split"), ("0006", "done")):
+            (issues / f"{item_id}-x.md").write_text(core.ana_items.dump({"id": item_id, "title": "x", "state": state}, "\n"))
+        for item_id, state, assignee in (("0009", "ready", "worker"), ("0010", "ready", "human"),
+                                         ("0011", "ready", "reviewer"), ("0012", "in-progress", "reviewer"),
+                                         ("0013", "ready", "shipper"), ("0014", "ready", "project-manager"),
+                                         ("0015", "backlog", "human")):
+            (issues / f"{item_id}-x.md").write_text(
+                core.ana_items.dump({"id": item_id, "title": "x", "state": state, "assignee": assignee}, "\n"))
+        (issues / "closed").mkdir()
+        (issues / "closed" / "0007-y.md").write_text(core.ana_items.dump({"id": "0007", "title": "y", "state": "done"}, "\n"))
+        (issues / "0008-broken.md").write_text("no front matter\n")
+        bare = tmp / "bare"
+        bare.mkdir()
+        data = json.loads(registry.read_text())
+        data["projects"].append({**data["projects"][0], "path": str(bare), "name": "bare"})
+        odd = tmp / "odd"
+        (odd / ".ana").mkdir(parents=True)
+        (odd / ".ana" / "settings.json").write_text(json.dumps({"version": 1, "autopilot": {"enabled": True, "maxAgents": "lots"}}))
+        data["projects"].append({**data["projects"][0], "path": str(odd), "name": "odd"})
+        registry.write_text(json.dumps(data))
+
+        out = subprocess.run([sys.executable, str(cli), "project", "list", "--json", "--registry", str(registry)],
+                             capture_output=True, text=True, timeout=20)
+        check(out.returncode == 0, f"ana project list --json failed: {out.stdout}{out.stderr}")
+        rows = {row["name"]: row for row in json.loads(out.stdout)["projects"]}
+        check(set(rows) == {"proj", "bare", "odd"}, f"projects listed: {sorted(rows)}")
+        proj = rows["proj"]
+        check(proj["root"] == str(root), f"root: {proj}")
+        check(proj["counts"] == {"backlog": 2, "ready": 7, "in-progress": 2, "split": 1}, f"counts: {proj['counts']}")
+        check(proj["open"] == 12 and proj["unreadable"] == 1, f"open/unreadable: {proj}")
+        # The Issues panel's columns: a ready item assigned to human waits on Tiago; one assigned to the reviewer or
+        # the shipper, taken or not, is in review or shipping; any other ready one waits on an agent. Split is in none.
+        check(proj["lanes"] == {"ready": 4, "human": 1, "in-progress": 1, "review": 2, "shipping": 1, "backlog": 2},
+              f"lanes: {proj.get('lanes')}")
+        check(rows["bare"]["counts"] == {"backlog": 0, "ready": 0, "in-progress": 0, "split": 0} and rows["bare"]["open"] == 0,
+              f"a project with no issues folder: {rows['bare']}")
+        check(rows["bare"]["lanes"] == {"ready": 0, "human": 0, "in-progress": 0, "review": 0, "shipping": 0, "backlog": 0},
+              f"lanes with no issues folder: {rows['bare'].get('lanes')}")
+        # Each project's own agent cap, as the daemon reads it, for the herdr project caps panel: the contended
+        # cap never above maxAgents, and a project with no settings has autopilot off at the default cap of 1.
+        check(proj["autopilot"] == {"enabled": True, "maxAgents": 3, "maxAgentsWhenContended": 3},
+              f"caps: {proj.get('autopilot')}")
+        check(rows["bare"]["autopilot"] == {"enabled": False, "maxAgents": 1, "maxAgentsWhenContended": 1},
+              f"caps with no settings: {rows['bare'].get('autopilot')}")
+        check(rows["odd"]["autopilot"] == {"enabled": True, "maxAgents": None, "maxAgentsWhenContended": None},
+              f"a cap that is not a number: {rows['odd'].get('autopilot')}")
+
+        text = subprocess.run([sys.executable, str(cli), "project", "list", "--registry", str(registry)],
+                              capture_output=True, text=True, timeout=20)
+        check(text.returncode == 0 and "proj  7 ready, 2 in-progress, 2 backlog, 1 split" in text.stdout,
+              f"ana project list text: {text.stdout}{text.stderr}")
 
 
 def test_take_records_the_issue() -> None:
@@ -3757,6 +4206,16 @@ def test_take_records_the_issue() -> None:
         check(listed.returncode == 0, f"ana runs failed: {listed.stdout}{listed.stderr}")
         data = json.loads(listed.stdout)
         check(data["running"][0]["taken"] == ["0008", "0003"], f"the running line omitted the issues: {data['running']}")
+        config_path = tmp / "config.json"
+        config_path.write_text(json.dumps({"presets": {"high": {"maxAgents": 3}}, "defaultIntensity": "high"}))
+        shown = ana("runs", "--json", "--registry", str(registry), "--state", str(state_path), "--config", str(config_path))
+        check(shown.returncode == 0, f"ana runs --config failed: {shown.stdout}{shown.stderr}")
+        check(json.loads(shown.stdout).get("intensity") == {"level": "high", "reason": "schedule default", "slots": 3,
+                                                            "levels": {"high": 3}},
+              f"ana runs --json omitted the intensity: {shown.stdout}")
+        text = ana("runs", "--registry", str(registry), "--state", str(state_path), "--config", str(config_path))
+        check(text.stdout.splitlines()[:1] == ["intensity: high (schedule default); agent slots 3"],
+              f"ana runs did not lead with the intensity: {text.stdout}")
         text = ana("runs", "--registry", str(registry), "--state", str(state_path), "--limit", "8")
         check("issue 0008, 0003" in text.stdout or "issues 0008, 0003" in text.stdout, f"the list did not name the issues: {text.stdout}")
 
@@ -4143,7 +4602,8 @@ def test_ana_runs_command() -> None:
         root, registry, _ = make_world(tmp, {"worker": {}})
         write_run(root, "20261126-150000-worker", {
             "project": "proj", "agent": "worker", "started": "2026-11-26T15:00:00",
-            "ended": "2026-11-26T15:05:00", "trigger": "2 ready items",
+            "ended": "2026-11-26T15:05:00", "trigger": "manual",
+            "engine": "claude", "model": "claude-opus-5-5",
         }, exit_code="0", report="done\n")
         state_path = tmp / "state.json"
         state_path.write_text(json.dumps({"running": []}))
@@ -4154,6 +4614,8 @@ def test_ana_runs_command() -> None:
         check(out.returncode == 0, f"ana runs failed: {out.stdout}{out.stderr}")
         data = json.loads(out.stdout)
         check(data["latest"][0]["outcome"] == "finished" and data["latest"][0]["name"] == "20261126-150000-worker", f"ana runs json wrong: {data}")
+        check(data["latest"][0]["engine"] == "claude" and data["latest"][0]["model"] == "claude-opus-5-5",
+              f"ana runs json omitted engine/model: {data['latest'][0]}")
         check(data["needsLook"] == [] and data["running"] == [], f"a finished run was filed under needs a look or running: {data}")
         created = subprocess.run(
             [sys.executable, str(cli), "issue", "new", "thing", "A title", "--dir", str(root / ".ana" / "issues")],
@@ -4184,6 +4646,17 @@ def test_ana_daemon_verbs() -> None:
         check(out.returncode == 0 and "DRY RUN" in out.stdout, f"ana run --dry-run failed: {out.stdout}{out.stderr}")
         out = run("intensity", "off", "--for", "2h")
         check(out.returncode == 0 and "intensity: off (manual" in out.stdout, f"ana intensity failed: {out.stdout}{out.stderr}")
+        before = core.next_schedule_change(config, datetime.now())
+        out = run("intensity", "high", "--until-change")
+        after = core.next_schedule_change(config, datetime.now())
+        override = json.loads(state.read_text())["override"]
+        ends = {change[0].isoformat(timespec="minutes") if change else None for change in (before, after)}
+        check(out.returncode == 0 and override["intensity"] == "high" and override["until"] in ends,
+              f"ana intensity --until-change: {override} not in {ends}: {out.stdout}{out.stderr}")
+        saved = state.read_bytes()
+        for bad in (("high", "--until-change", "--for", "2h"), ("auto", "--until-change")):
+            out = run("intensity", *bad)
+            check(out.returncode != 0 and state.read_bytes() == saved, f"ana intensity {bad} accepted: {out.stdout}{out.stderr}")
         out = subprocess.run([sys.executable, str(cli), "agent"], capture_output=True, text=True, timeout=20)
         check(out.returncode != 0 and "install" in out.stdout + out.stderr and "rename" in out.stdout + out.stderr, f"ana agent lost install/rename: {out.stdout}{out.stderr}")
         _, shipper_registry, _ = make_world(tmp / "ship", {"shipper": {"devEnv": "true"}})
@@ -4949,6 +5422,92 @@ def test_lever_helper() -> None:
         check(entries[0]["project"] == "proj" and entries[0]["id"] == "0001"
               and entries[3]["agent"] == "worker" and entries[4]["run"] == run_name,
               f"missing lever target details: {entries}")
+
+
+def test_lever_helper_intensity() -> None:
+    """0199: intensity.set writes the same override `ana intensity` writes, into the helper's own state
+    file, and refuses a bad payload before the CLI runs."""
+    import http.client
+    import threading
+    from unittest.mock import patch
+
+    import helper
+
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        _, registry, config = make_world(tmp, {"worker": {}})
+        cfg = tmp / "config.json"
+        cfg.write_text(json.dumps(config))
+        state = tmp / "state.json"
+        log = tmp / "dispatch.jsonl"
+
+        def direct(*args):
+            return subprocess.run([sys.executable, str(helper.CLI), "intensity", *args, "--config", str(cfg), "--state", str(state)],
+                                  capture_output=True, text=True, timeout=10)
+
+        with helper.LeverServer(0, registry, {"dispatchLog": str(log)}, secret_file=tmp / "helper-secret",
+                                config_path=cfg, state_path=state) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+
+            def post(body):
+                conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+                try:
+                    conn.request("POST", "/levers/intensity.set", json.dumps(body),
+                                 {"Content-Type": "application/json", "Authorization": f"Bearer {server.secret}"})
+                    response = conn.getresponse()
+                    return response.status, json.loads(response.read())
+                finally:
+                    conn.close()
+
+            outside_run = patch.dict(os.environ)
+            outside_run.start()
+            os.environ.pop("ANA_RUN_DIR", None)
+            try:
+                for level, until, cli_args in (
+                    ("high", "change", ("high", "--until-change")),
+                    ("low", "2h", ("low", "--for", "2h")),
+                    ("medium", "", ("medium",)),
+                    ("auto", "", ("auto",)),
+                ):
+                    expected = direct(*cli_args)
+                    want = json.loads(state.read_text())["override"]
+                    state.write_text(json.dumps({"override": {"intensity": "off", "until": None}}))
+                    status, actual = post({"level": level, "for": until})
+                    got = json.loads(state.read_text())["override"]
+                    # A duration ends relative to the call's clock: allow the minute to tick over between them.
+                    same = got == want or (until == "2h" and got["intensity"] == want["intensity"]
+                                           and abs(datetime.fromisoformat(got["until"]) - datetime.fromisoformat(want["until"])) <= timedelta(minutes=1))
+                    check(status == 200 and expected.returncode == 0 and actual["exitCode"] == 0 and same,
+                          f"intensity.set {level} {until!r}: {status} {actual} wrote {got}, the CLI wrote {want}")
+
+                state.write_text(json.dumps({"override": {"intensity": "off", "until": None}}))
+                saved = state.read_bytes()
+                for body in (
+                    {"level": "max", "for": ""},
+                    {"level": "high", "for": "forever"},
+                    {"level": "high", "for": "0h"},
+                    {"level": "high", "for": "2h --help"},
+                    {"level": "auto", "for": "2h"},
+                    {"level": "auto", "for": "change"},
+                    {"level": "high", "for": "", "project": "proj"},
+                    {"level": "high"},
+                    {"level": ["high"], "for": ""},
+                ):
+                    status, actual = post(body)
+                    check(status == 400 and actual["exitCode"] is None and state.read_bytes() == saved,
+                          f"intensity.set accepted {body}: {status} {actual}")
+            finally:
+                outside_run.stop()
+                server.shutdown()
+                thread.join()
+
+        entries = [json.loads(line) for line in log.read_text().splitlines()]
+        check(len(entries) == 13 and all(e["event"] == "lever" and e["action"] == "intensity.set" and e["project"] is None for e in entries),
+              f"expected one intensity lever event per POST: {entries}")
+        check([(e["level"], e["for"], e["exitCode"]) for e in entries[:4]]
+              == [("high", "change", 0), ("low", "2h", 0), ("medium", "", 0), ("auto", "", 0)]
+              and all(e["exitCode"] is None for e in entries[4:]), f"intensity lever events: {entries}")
 
 
 def test_lever_helper_secret() -> None:
@@ -6057,9 +6616,170 @@ def test_watchdog_quiet() -> None:
             proc.wait()
 
 
+def _agy_guard_home(tmp: Path) -> Path:
+    """A HOME whose Antigravity plugin points at this checkout's adapter, so launch_command can build agy argv."""
+    home = tmp / "home"
+    hooks = home / ".gemini" / "config" / "plugins" / "agent-guard" / "hooks.json"
+    hooks.parent.mkdir(parents=True)
+    hooks.write_text(json.dumps({"agent-guard": {"PreToolUse": [{"matcher": "run_command", "hooks": [
+        {"type": "command", "command": str(core.PLUGINS_DIR / "agy" / "agent-guard-agy"), "timeout": 10}]}]}}))
+    return home
+
+
+def test_cursor_and_agy_streams() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        run_dir = Path(t)
+        output = run_dir / "output.json"
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(_agy_guard_home(run_dir))
+        try:
+            for engine, sid, tokens, duration in (
+                ("cursor", "b04c1ccb-eb34-495a-a7f3-637d6852bf34", (19656, 125, 20480), 7395),
+                ("agy", "5a1a5054-91d3-49ae-8711-dfa28a370f85", (26797, 101, 22262), 8676),
+            ):
+                agent = core.Agent("proj", run_dir, "worker", run_dir / "agent.md", {"engine": engine}, "work")
+                config = {"engines": {engine: ["/usr/bin/true"]}}
+                for resume in (False, True):
+                    cmd = core.launch_command(config, agent, sid, run_dir, resume=resume, context="")
+                    check(cmd[cmd.index("--output-format") + 1] == "stream-json", f"{engine}: {cmd}")
+                    check("--output-format" in cmd and "json" not in cmd, f"{engine}: old format in {cmd}")
+
+                fixture = (HERE / "fixtures" / f"{engine}-stream.jsonl").read_text()
+                output.write_text("stdout warning\n" + fixture + '{"cut off":')
+                usage = core.run_usage(run_dir) or {}
+                check(tuple(usage.get(k) for k in ("inputTokens", "outputTokens", "cacheReadTokens")) == tokens,
+                      f"{engine}: unexpected stream tokens {usage}")
+                check(usage.get("durationMs") == duration, f"{engine}: unexpected stream duration {usage}")
+                session = core.cursor_session_id(run_dir) if engine == "cursor" else core.engine_session_id(run_dir, engine)
+                check(session == sid, f"{engine}: unexpected session {session}")
+                final = ("AMBER-1. Running `ls` next.AMBER-1\n\nPermission denied: Command blocked by permissions configuration"
+                         if engine == "cursor" else "STREAM_PROBE_OK")
+                check(core.engine_result(run_dir) == final, f"{engine}: final result missing")
+                check(core.run_cause(run_dir) == " ".join(final.split()), f"{engine}: final result missing from cause")
+
+                output.write_text("\n".join(fixture.splitlines()[:-1]) + '\n{"cut off":')
+                check(core.run_usage(run_dir) is None and not core.engine_result(run_dir),
+                      f"{engine}: a partial stream had a final result or usage")
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+
+        for error in (
+            {"type": "result", "subtype": "error", "error": "rate_limit"},
+            {"event": "result", "result": {"status": "ERROR", "errors": ["rate_limit"]}},
+        ):
+            output.write_text('{"event":"init"}\n' + json.dumps(error) + '\n{"cut off":')
+            check(core.run_cause(run_dir) == "rate_limit", f"stream error not reported: {error}")
+            check(core.window_failure(run_dir, WATCH_NOW)[0], f"stream quota error not detected: {error}")
+
+        # Prompts and tool text can mention quotas in an otherwise unrelated failed run.
+        for engine in ("cursor", "agy"):
+            (run_dir / "meta.json").write_text(json.dumps({"engine": engine, "command": ["--output-format", "stream-json"]}))
+            output.write_text('{"type":"user","message":"Investigate a rate limit"}\n{"cut off":')
+            check(not core.window_failure(run_dir, WATCH_NOW)[0], f"{engine}: prompt text triggered a quota hold")
+            (run_dir / "stderr.log").write_text("You hit your usage limit")
+            check(core.window_failure(run_dir, WATCH_NOW)[0], f"{engine}: stderr quota error was missed")
+            (run_dir / "stderr.log").unlink()
+
+
+def test_cursor_and_agy_ask_from_legacy_result() -> None:
+    with tempfile.TemporaryDirectory() as t, patch.object(core, "archive_cursor_session", return_value="skipped"):
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"cursor": {"engine": "cursor"}, "agy": {"engine": "agy"}})
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(_agy_guard_home(tmp))
+        try:
+            for engine, resume_flag in (("cursor", "--resume"), ("agy", "--conversation")):
+                agent = core.find_agent(registry, "proj", engine)
+                previous_dir = root / ".ana" / "runs" / f"20261213-100000-{engine}"
+                previous_dir.mkdir(parents=True)
+                (previous_dir / "meta.json").write_text(json.dumps({
+                    "agent": engine, "engine": engine, "sessionId": "launch-id", "engineSessionId": "old-session",
+                }))
+                (previous_dir / "output.json").write_text(json.dumps({"total_cost_usd": 1.25, "usage": {}}))
+                (previous_dir / "exit_code").write_text("0\n")
+                result = {"result": "asked", "session_id": "old-session",
+                          "total_cost_usd": 1.5, "usage": {"inputTokens": 5}}
+                finish = ({"type": "result", **result} if engine == "cursor"
+                          else {"event": "result", "result": {**result, "conversation_id": "old-session"}})
+                executable = tmp / f"fake-{engine}"
+                executable.write_text(
+                    f"#!{sys.executable}\nimport json, sys\n"
+                    f"assert sys.argv[sys.argv.index({resume_flag!r}) + 1] == 'old-session'\n"
+                    "assert sys.argv[sys.argv.index('--output-format') + 1] == 'stream-json'\n"
+                    f"prompt = {'sys.stdin.read()' if engine == 'cursor' else 'sys.argv[-1]'}\n"
+                    "assert 'Follow up on the item' in prompt\n"
+                    "print(json.dumps({'type': 'system'}))\n"
+                    f"print(json.dumps({finish!r}))\n"
+                )
+                executable.chmod(0o755)
+                config["engines"][engine] = [str(executable)]
+                code, answer, run_dir = core.ask(config, agent, "Follow up on the item", WATCH_NOW)
+                check((code, answer) == (0, "asked"), f"{engine}: ask returned {code}, {answer}")
+                usage = json.loads((run_dir / "meta.json").read_text())["usage"]
+                check(usage["costUsd"] == 0.25 and usage["sessionCostUsd"] == 1.5,
+                      f"{engine}: mixed-format resume cost wrong: {usage}")
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+
+
+
+def test_watchdog_cursor_and_agy() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        root, _, _ = make_world(Path(t), {})
+        proc = _sleeper()
+        try:
+            for engine in ("cursor", "agy"):
+                run = _watch_run(root, f"20261213-115500-{engine}", engine, WATCH_NOW - timedelta(minutes=22), proc)
+                source = Path(run["runDir"]) / "output.json"
+                fixture = (HERE / "fixtures" / f"{engine}-stream.jsonl").read_text()
+                _touch(source, WATCH_NOW - timedelta(minutes=21), fixture)
+                check(_signals(run, WATCH_NOW) == {"quiet"}, f"{engine}: not quiet at 21 minutes")
+                _touch(source, WATCH_NOW - timedelta(minutes=19))
+                check(not _signals(run, WATCH_NOW), f"{engine}: quiet at 19 minutes")
+
+                rows = [json.loads(line) for line in fixture.splitlines()]
+                started, completed = (rows[1], rows[2])
+
+                def tool_events(index: int, command: str) -> str:
+                    events = []
+                    for template in (started, completed):
+                        row = json.loads(json.dumps(template))
+                        if engine == "cursor":
+                            row["call_id"] = f"call-{index}"
+                            args = row["tool_call"]["shellToolCall"].get("args")
+                            if args is not None:
+                                args.update(command=command, toolCallId=f"call-{index}", requestId=f"request-{index}")
+                        else:
+                            row["step_update"]["step_index"] = index
+                            row["step_update"]["tool_info"]["parameters"]["CommandLine"] = command
+                        events.append(json.dumps(row))
+                    return "\n".join(events)
+
+                def repeats(count: int) -> set[str]:
+                    events = [tool_events(i, "ls" if i < count else f"ls {i}") for i in range(20)]
+                    _touch(source, WATCH_NOW, "\n".join(events) + '\n{"cut off":')
+                    return _signals(run, WATCH_NOW)
+
+                check(repeats(5) == {"repeat"}, f"{engine}: 5 calls did not flag repeat")
+                check(not repeats(4), f"{engine}: 4 calls flagged repeat (or updates were counted twice)")
+                unique_tail = "\n".join(tool_events(i, f"ls {i}") for i in range(20, 40))
+                head = "\n".join(tool_events(i, "ls") for i in range(5))
+                _touch(source, WATCH_NOW, head + "\n" + ("x" * core.WATCHDOG_TAIL_BYTES) + "\n" + unique_tail)
+                check(not _signals(run, WATCH_NOW), f"{engine}: calls outside the 256 KB tail counted")
+        finally:
+            proc.kill()
+            proc.wait()
+
+
 def test_watchdog_long() -> None:
     """E-2: long is 3 times the median of the agent's last 10 finished runs, at least 30 minutes, with 5 or more
-    of them, else 120 minutes. A Cursor run has no activity source: only long can fire."""
+    of them, else 120 minutes."""
     with tempfile.TemporaryDirectory() as t, patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(Path(t) / "claude")}):
         tmp = Path(t)
         root, _, _ = make_world(tmp, {})
@@ -6078,19 +6798,17 @@ def test_watchdog_long() -> None:
                                                           "ended": "2026-12-02T18:00:00", "exitCode": "1"}))
             _finished(root, "other-worker", [600] * 10)
             run = _watch_run(root, "20261213-113000-worker", "cursor", WATCH_NOW - timedelta(minutes=31), proc)
-            check(core.activity_source(Path(run["runDir"]), {"engine": "cursor"}) is None, "cursor has an activity source")
+            _touch(Path(run["runDir"]) / "output.json", WATCH_NOW - timedelta(minutes=3), "")
             check(_signals(run, WATCH_NOW) == {"long"}, f"not long at 31 minutes (median 10): {_signals(run, WATCH_NOW)}")
             check(not _signals(run, WATCH_NOW - timedelta(minutes=2)), "long at 29 minutes")
-            # Never quiet or repeat for Cursor, however long it is silent.
-            check(_signals(run, WATCH_NOW + timedelta(hours=5)) == {"long"}, "cursor run flagged quiet or repeat")
 
             # Only four finished runs: the 120-minute fallback.
             few = tmp / "few"
             few_root, _, _ = make_world(few, {})
             _finished(few_root, "worker", [10, 10, 10, 10])
             lone = _watch_run(few_root, "20261213-100000-worker", "cursor", WATCH_NOW - timedelta(minutes=119), proc)
-            check(not _signals(lone, WATCH_NOW), "long at 119 minutes with four finished runs")
-            check(_signals(lone, WATCH_NOW + timedelta(minutes=2)) == {"long"}, "not long at 121 minutes with four finished runs")
+            check("long" not in _signals(lone, WATCH_NOW), "long at 119 minutes with four finished runs")
+            check("long" in _signals(lone, WATCH_NOW + timedelta(minutes=2)), "not long at 121 minutes with four finished runs")
         finally:
             proc.kill()
             proc.wait()
@@ -6665,6 +7383,8 @@ def main() -> None:
     test_compass_in_preambles()
     test_compass_refreshed_before_a_claude_run()
     test_window_failure_tries_the_next_model()
+    test_auth_failure_holds_the_pair()
+    test_non_auth_failure_is_an_ordinary_retry()
     test_exhausted_mark()
     test_try_again_reset()
     test_antigravity_and_dsh_engines()
@@ -6674,6 +7394,7 @@ def main() -> None:
     test_deepseek_engine()
     test_archive_agents_window()
     test_dispatch_and_reap()
+    test_reap_ended_from_exit_mtime()
     test_worker_main_checkout_dirt()
     test_main_checkout_dirt_without_a_write_is_a_note()
     test_codex_engine()
@@ -6701,8 +7422,11 @@ def main() -> None:
     test_install_rename()
     test_cli()
     test_run_list()
+    test_run_list_engine_and_model()
+    test_run_list_orders_by_end()
     test_dispatch_log_names_items()
     test_take_records_the_issue()
+    test_projects_counts_open_issues()
     test_nearest_ana_dir()
     test_project_set()
     test_agent_set()
@@ -6737,6 +7461,7 @@ def main() -> None:
     test_tick_launch_under_lock()
     test_service_python()
     test_lever_helper()
+    test_lever_helper_intensity()
     test_lever_helper_secret()
     test_run_env_dotenv()
     test_digest_needs_a_look_idempotency_and_retry()
@@ -6744,6 +7469,9 @@ def main() -> None:
     test_drift_on_tick()
     test_handoff_limit_question_reasons()
     test_watchdog_quiet()
+    test_cursor_and_agy_streams()
+    test_cursor_and_agy_ask_from_legacy_result()
+    test_watchdog_cursor_and_agy()
     test_watchdog_long()
     test_watchdog_repeat()
     test_watchdog_records_once_and_stops_nothing()

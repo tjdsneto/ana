@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -169,6 +169,28 @@ def scheduled_intensity(config: dict, now: datetime) -> tuple[str, str]:
     return config.get("defaultIntensity", "off"), "schedule default"
 
 
+def next_schedule_change(config: dict, now: datetime, horizon: timedelta = timedelta(days=8)) -> tuple[datetime, str] | None:
+    """The first minute after `now` at which the scheduled level differs from the one now, and that level.
+
+    The scheduled level can only change on a minute some rule starts or ends at, so only those minutes are
+    checked, in order. None when it does not change within `horizon`.
+    """
+    current, _ = scheduled_intensity(config, now)
+    marks = sorted({_minutes(rule[key]) for rule in config.get("schedule", []) for key in ("from", "to")})
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    for day in range(horizon.days + 2):
+        for minute in marks:
+            at = midnight + timedelta(days=day, minutes=minute)
+            if at <= now:
+                continue
+            if at - now > horizon:
+                return None
+            level, _ = scheduled_intensity(config, at)
+            if level != current:
+                return at, level
+    return None
+
+
 def current_intensity(config: dict, state: dict, now: datetime) -> tuple[str, str]:
     override = state.get("override")
     if override:
@@ -180,6 +202,20 @@ def current_intensity(config: dict, state: dict, now: datetime) -> tuple[str, st
 
 def max_agents(config: dict, intensity: str) -> int:
     return int(config.get("presets", {}).get(intensity, {}).get("maxAgents", 0))
+
+
+def intensity_now(config: dict, state: dict, now: datetime) -> dict | None:
+    """The level now, why, and its agent slots, as `ana status` prints them: for `ana runs`.
+
+    `levels` gives every preset's slots, so a level picker can say what each one allows.
+    None when the config cannot say, so a bad schedule leaves the level unknown instead of breaking the run list.
+    """
+    try:
+        level, why = current_intensity(config, state, now)
+        levels = {name: max_agents(config, name) for name in config.get("presets", {})}
+        return {"level": level, "reason": why, "slots": max_agents(config, level), "levels": levels}
+    except (AutopilotError, KeyError, TypeError, ValueError):
+        return None
 
 
 # ---------- projects and agents ----------
@@ -1611,11 +1647,13 @@ def _items(value) -> list:
     return [str(item) for item in value] if isinstance(value, list) else []
 
 
-def _run_row(project, agent, name, run_dir, started, ended, trigger, outcome, items, taken) -> dict:
+def _run_row(project, agent, name, run_dir, started, ended, trigger, outcome, items, taken,
+             engine=None, model=None) -> dict:
     return {
         "project": project, "agent": agent, "name": name, "runDir": run_dir,
         "started": started, "ended": ended, "trigger": trigger, "outcome": outcome,
         "items": _items(items), "taken": _items(taken),
+        "engine": engine, "model": model,
     }
 
 
@@ -1634,27 +1672,46 @@ def note_taken(run_dir: Path, item_id: str) -> list[str]:
     return taken
 
 
-def _taken_by(root: Path, run_name: str) -> list[str]:
-    """Issue ids whose `takenBy` is still this run. A later take of the same item replaces it."""
+def _taken_index(root: Path) -> dict[str, list[str]]:
+    """Run name -> issue ids whose `takenBy` still names that run, from one read of the issues."""
     issues = root / ".ana" / "issues"
     if not issues.is_dir():
-        return []
+        return {}
     try:
         entries = ana_items.items(issues)
     except ana_items.ItemError:
-        return []
-    return [meta["id"] for _, meta in entries if meta.get("takenBy") == run_name and meta.get("id")]
+        return {}
+    index: dict[str, list[str]] = {}
+    for _, meta in entries:
+        run_name = meta.get("takenBy")
+        if run_name and meta.get("id"):
+            index.setdefault(str(run_name), []).append(meta["id"])
+    return index
 
 
-def run_taken(run_dir: Path) -> list[str]:
+def _taken_by(root: Path, run_name: str, cache: dict | None = None) -> list[str]:
+    """Issue ids whose `takenBy` is still this run. A later take of the same item replaces it.
+
+    Pass the same `cache` across calls to read each project's issues once, not once per run.
+    """
+    if cache is None:
+        return list(_taken_index(root).get(run_name, []))
+    key = str(root)
+    if key not in cache:
+        cache[key] = _taken_index(root)
+    return list(cache[key].get(run_name, []))
+
+
+def run_taken(run_dir: Path, cache: dict | None = None, meta: dict | None = None) -> list[str]:
     """The issues this run took, from its own record, or from an item that still names the run."""
-    meta = load_json(Path(run_dir) / "meta.json", {})
+    if meta is None:
+        meta = load_json(Path(run_dir) / "meta.json", {})
     taken = _items(meta.get("taken")) if isinstance(meta, dict) else []
     if taken:
         return taken
     path = Path(run_dir)
     root = path.parents[2] if len(path.parents) > 2 else None
-    return _taken_by(root, path.name) if root is not None else []
+    return _taken_by(root, path.name, cache) if root is not None else []
 
 
 def mark_looked(run_dir: Path, now: datetime | None = None) -> str:
@@ -1674,16 +1731,22 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
     A run the daemon still lists is not repeated. A folder with no exit and no end stays out until it ends.
     """
     moment = now or datetime.now()
+    taken_cache: dict = {}
     running = []
     running_dirs = set()
     for run in state.get("running") or []:
         run_dir = str(run.get("runDir") or "")
         if run_dir:
             running_dirs.add(_resolved(run_dir))
+        meta = load_json(Path(run_dir) / "meta.json", {}) if run_dir else {}
+        if not isinstance(meta, dict):
+            meta = {}
         running.append(_run_row(
             run.get("project"), run.get("agent"), Path(run_dir).name, run_dir,
             run.get("started"), None, run.get("trigger"), "running", run.get("items"),
-            run_taken(Path(run_dir)) if run_dir else [],
+            run_taken(Path(run_dir), taken_cache, meta=meta) if run_dir else [],
+            engine=meta.get("engine") or run.get("engine") or None,
+            model=meta.get("model") or run.get("model") or None,
         ))
     finished = []
     for _project, root in registry_projects(registry):
@@ -1706,13 +1769,15 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
             finished.append(_run_row(
                 meta.get("project"), meta.get("agent"), run_dir.name, str(run_dir),
                 meta.get("started"), meta.get("ended"), meta.get("trigger"), outcome, meta.get("items"),
-                run_taken(run_dir),
+                run_taken(run_dir, taken_cache, meta=meta),
+                engine=meta.get("engine") or None,
+                model=meta.get("model") or None,
             ))
             if meta.get("mainCheckoutWrites"):
                 finished[-1]["cause"] = checkout_write_reason(meta["mainCheckoutWrites"])
             elif meta.get("dirtiedMainCheckout"):
                 finished[-1]["cause"] = checkout_dirt_reason(meta["dirtiedMainCheckout"])
-    finished.sort(key=lambda row: (row.get("started") or "", row.get("name") or ""), reverse=True)
+    finished.sort(key=lambda row: (row.get("ended") or row.get("started") or "", row.get("name") or ""), reverse=True)
     needs = []
     for row in finished:
         if row["outcome"] not in ("failed", "lost") or not row.get("started"):
@@ -2015,8 +2080,12 @@ def scheduled_digest(
     return result
 
 
-def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sleep, emit, rounds: int | None = None) -> None:
-    """Emit a snapshot now, then again whenever the list changes. `rounds` stops a test."""
+def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sleep, emit, rounds: int | None = None,
+              config: dict | None = None) -> None:
+    """Emit a snapshot now, then again whenever the list changes. `rounds` stops a test.
+
+    With `config`, each snapshot also carries the intensity, so a change of level alone is emitted too.
+    """
     previous = None
     n = 0
     while rounds is None or n < rounds:
@@ -2024,6 +2093,8 @@ def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sle
         if not isinstance(state, dict):
             state = empty_state()
         snapshot = list_runs(registry, state, limit)
+        if config is not None:
+            snapshot["intensity"] = intensity_now(config, state, datetime.now())
         encoded = json.dumps(snapshot, sort_keys=True)
         if encoded != previous:
             emit(snapshot)
@@ -2032,6 +2103,25 @@ def poll_runs(registry: Path, state_path: Path, limit: int, interval: float, sle
         if rounds is not None and n >= rounds:
             return
         sleep(interval)
+
+
+def _ndjson_objects(lines: Iterable[str]) -> Iterator[dict]:
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict):
+            yield row
+
+
+def _stream_result(row: dict) -> dict | None:
+    """Cursor writes the result fields on the event, Antigravity nests them."""
+    if row.get("type") == "result":
+        return row
+    if row.get("event") == "result" and isinstance(row.get("result"), dict):
+        return row["result"]
+    return None
 
 
 def _num(value):
@@ -2122,7 +2212,7 @@ def _dsh_usage(text: str) -> dict | None:
 def run_usage(run_dir: Path) -> dict | None:
     """Tokens, cost, turns and duration from the engine's JSON result, when it wrote one.
 
-    Claude, Cursor and Antigravity write one JSON object. Codex and DeepSeek Harness write one JSON object per line.
+    Claude and older Cursor and Antigravity runs write one object. The other runs write newline-delimited events.
     """
     try:
         text = (run_dir / "output.json").read_text()
@@ -2140,17 +2230,21 @@ def run_usage(run_dir: Path) -> dict | None:
         dsh = _dsh_usage(text)
         if dsh is not None:
             return dsh
-    last, turns = None, 0
-    for line in text.splitlines():
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(row, dict) and row.get("type") == "turn.completed" and isinstance(row.get("usage"), dict):
+    last, turns, result = None, 0, None
+    rows = (out,) if isinstance(out, dict) else _ndjson_objects(text.splitlines())
+    for row in rows:
+        if row.get("type") == "turn.completed" and isinstance(row.get("usage"), dict):
             last, turns = row, turns + 1
-    if last is None:
-        return None
-    return _usage_dict(last["usage"], last, turns, None)
+        final = _stream_result(row)
+        if final is not None:
+            result = final
+    if last is not None:
+        return _usage_dict(last["usage"], last, turns, None)
+    if result is not None:
+        usage = result.get("usage")
+        if isinstance(usage, dict) or _extract_cost(result, {}) is not None:
+            return _usage_dict(usage if isinstance(usage, dict) else {}, result, None, None)
+    return None
 
 
 # Finished ana dispatches are archived per engine so they leave the session lists Tiago browses.
@@ -2391,19 +2485,11 @@ def cursor_session_id(run_dir: Path) -> str | None:
         return None
     if not text:
         return None
-    candidates: list[dict] = []
     try:
         parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            candidates.append(parsed)
+        candidates = [parsed] if isinstance(parsed, dict) else []
     except json.JSONDecodeError:
-        for line in text.splitlines():
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(row, dict):
-                candidates.append(row)
+        candidates = list(_ndjson_objects(text.splitlines()))
     for row in reversed(candidates):
         sid = row.get("session_id") or row.get("sessionId")
         if sid:
@@ -2421,11 +2507,22 @@ def engine_result(run_dir: Path) -> str:
     if text:
         return text
     try:
-        parsed = json.loads((run_dir / "output.json").read_text())
-    except (OSError, json.JSONDecodeError, AttributeError):
+        raw = (run_dir / "output.json").read_text()
+    except OSError:
+        return ""
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        for row in _ndjson_objects(reversed(raw.splitlines())):
+            result = _stream_result(row)
+            if result is not None:
+                return str(result.get("result") or result.get("response") or "").strip()
         return dsh_final_text(run_dir)
     if isinstance(parsed, dict):
-        return str(parsed.get("result") or parsed.get("response") or "").strip()
+        result = _stream_result(parsed)
+        if result is None:
+            result = parsed
+        return str(result.get("result") or result.get("response") or "").strip()
     return ""
 
 
@@ -2456,9 +2553,17 @@ def engine_session_id(run_dir: Path, engine: str) -> str | None:
         return None
     if engine == "agy":
         try:
-            return str(json.loads(text).get("conversation_id") or "") or None
-        except (json.JSONDecodeError, AttributeError):
-            return None
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            rows = _ndjson_objects(reversed(text.splitlines()))
+        else:
+            rows = iter((parsed,)) if isinstance(parsed, dict) else iter(())
+        for row in rows:
+            result = _stream_result(row) or row
+            sid = result.get("conversation_id") or row.get("conversation_id")
+            if sid:
+                return str(sid)
+        return None
     for line in text.splitlines():
         try:
             row = json.loads(line)
@@ -2678,20 +2783,25 @@ _TRY_AGAIN = re.compile(
 
 
 def _json_errors(text: str) -> list[str]:
-    found: list[str] = []
-    def take(obj: object) -> None:
-        if isinstance(obj, dict) and isinstance(obj.get("error"), str):
-            found.append(obj["error"])
+    single_object = True
     try:
-        take(json.loads(text))
-        return found
+        parsed = json.loads(text)
     except json.JSONDecodeError:
-        pass
-    for line in text.splitlines():
-        try:
-            take(json.loads(line))
-        except json.JSONDecodeError:
+        single_object = False
+        rows = _ndjson_objects(text.splitlines())
+    else:
+        rows = iter((parsed,)) if isinstance(parsed, dict) else iter(())
+    found: list[str] = []
+    for row in rows:
+        if isinstance(row.get("error"), str):
+            found.append(row["error"])
+        result = _stream_result(row)
+        if result is None or (single_object and result is row):
             continue
+        if result is not row and isinstance(result.get("error"), str):
+            found.append(result["error"])
+        if isinstance(result.get("errors"), list):
+            found.extend(error for error in result["errors"] if isinstance(error, str) and error.strip())
     return found
 
 
@@ -2724,11 +2834,21 @@ def reset_from(text: str, now: datetime) -> datetime | None:
 
 def window_failure(run_dir: Path, now: datetime) -> tuple[bool, datetime | None]:
     """True when the run's output says the account window is used up. Too-long prompts are False."""
+    meta = load_json(run_dir / "meta.json", {})
+    command = meta.get("command") if isinstance(meta, dict) else None
+    streamed = isinstance(command, list) and "stream-json" in command
     chunks = []
     for name in ("output.json", "stderr.log"):
         path = run_dir / name
-        if path.is_file():
-            chunks.append(path.read_text(errors="replace"))
+        if not path.is_file():
+            continue
+        text = path.read_text(errors="replace")
+        if name == "output.json" and streamed:
+            # User prompts and tool output can themselves mention limits. Inspect terminal and error events.
+            chunks.extend(json.dumps(row) for row in _ndjson_objects(text.splitlines())
+                          if _stream_result(row) is not None or isinstance(row.get("error"), str))
+        else:
+            chunks.append(text)
     text = "\n".join(chunks)
     low = text.lower()
     window = any(err.lower() in _WINDOW_ERRORS for err in _json_errors(text))
@@ -2738,8 +2858,45 @@ def window_failure(run_dir: Path, now: datetime) -> tuple[bool, datetime | None]
     return True, reset_from(text, now)
 
 
+AUTH_HOLD_MINUTES = 60
+
+
+def _result_objects(text: str) -> list[dict]:
+    """The top-level result objects of a Claude Code output.json: the one `--output-format json` object, or
+    the `type: result` entries of a JSON array or stream-json lines. Nested tool results are never returned."""
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        lines = []
+        for line in text.splitlines():
+            try:
+                lines.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        return [obj for obj in lines if isinstance(obj, dict) and obj.get("type") == "result"]
+    if isinstance(parsed, dict):
+        return [parsed]
+    if isinstance(parsed, list):
+        return [obj for obj in parsed if isinstance(obj, dict) and obj.get("type") == "result"]
+    return []
+
+
+def auth_failure(run_dir: Path) -> bool:
+    """True when Claude Code's own result in output.json says the API refused its credentials
+    (`api_error_status` 401 or `api_error_type` `authentication_error`). No text match: a 401 a tool got,
+    a wrapper's refusal on stderr, or output that is not JSON are all ordinary failures."""
+    path = run_dir / "output.json"
+    if not path.is_file():
+        return False
+    for obj in _result_objects(path.read_text(errors="replace")):
+        status = obj.get("api_error_status")
+        if status == 401 or str(status) == "401" or obj.get("api_error_type") == "authentication_error":
+            return True
+    return False
+
+
 # What a run record in state["running"] carries; meta.json holds the same keys, so a lost run can be rebuilt.
-RUN_KEYS = ("project", "agent", "runDir", "sessionId", "started", "trigger", "essential", "items", "goal", "pid")
+RUN_KEYS = ("project", "agent", "runDir", "sessionId", "started", "trigger", "essential", "engine", "model", "items", "goal", "pid")
 
 
 def adopt_orphans(state: dict, registry: Path, config: dict | None = None) -> list[dict]:
@@ -2773,6 +2930,17 @@ def adopt_orphans(state: dict, registry: Path, config: dict | None = None) -> li
 persist_state = None
 
 
+def _ended_at(exit_file: Path, now: datetime) -> datetime:
+    """Exit time from `exit_code`'s mtime when present and not ahead of `now`, else `now`."""
+    if not exit_file.is_file():
+        return now
+    try:
+        mtime = datetime.fromtimestamp(exit_file.stat().st_mtime)
+    except OSError:
+        return now
+    return mtime if mtime <= now else now
+
+
 def reap(state: dict, config: dict | None = None) -> list[dict]:
     """Drop finished runs from state and stamp their meta.json. Returns the finished ones.
 
@@ -2787,7 +2955,8 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
             meta_path = run_dir / "meta.json"
             meta = load_json(meta_path, {})
             code = exit_file.read_text().strip() if exit_file.is_file() else None
-            meta.setdefault("ended", datetime.now().isoformat(timespec="seconds"))
+            ended_at = _ended_at(exit_file, datetime.now())
+            meta.setdefault("ended", ended_at.isoformat(timespec="seconds"))
             meta["exitCode"] = code
             thread_id = codex_thread_id(run_dir)
             if thread_id:
@@ -2820,10 +2989,24 @@ def reap(state: dict, config: dict | None = None) -> list[dict]:
             failures = state.setdefault("failures", {})
             limited = False
             reset_at = None
+            denied = False
             if outcome == "failed":
-                limited, reset_at = window_failure(run_dir, datetime.fromisoformat(meta["ended"]))
+                denied = auth_failure(run_dir)
+                if not denied:
+                    limited, reset_at = window_failure(run_dir, datetime.fromisoformat(meta["ended"]))
             if outcome == "finished":
                 failures.pop(key, None)
+            elif denied:
+                # The engine refused its credentials: hold that pair for this agent so the next dispatch
+                # takes the next fallback, instead of retrying the same broken engine (ana 0178).
+                meta["limit"] = "auth"
+                model_key = f"{meta.get('engine', 'claude')}/{meta.get('model') or ''}"
+                hold = int((config or {}).get("authHoldMinutes", AUTH_HOLD_MINUTES))
+                until = datetime.fromisoformat(meta["ended"]) + timedelta(minutes=hold)
+                state.setdefault("exhausted", {}).setdefault(key, {})[model_key] = {
+                    "at": meta["ended"], "until": until.isoformat(timespec="seconds"), "sawUnavailable": False,
+                }
+                state.get("lastItems", {}).pop(key, None)
             elif limited:
                 meta["limit"] = "window"
                 model_key = f"{meta.get('engine', 'claude')}/{meta.get('model') or ''}"
@@ -2872,8 +3055,8 @@ WATCHDOG_LONG_FLOOR_MINUTES = 30
 WATCHDOG_HISTORY = 10
 WATCHDOG_MIN_HISTORY = 5
 WATCHDOG_TAIL_BYTES = 256 * 1024
-# Engines that stream their activity while they run; Cursor and Antigravity write output.json only at exit.
-STREAMED_ENGINES = frozenset({"codex", "dsh"})
+STREAMED_ENGINES = frozenset({"codex", "dsh", "cursor", "agy"})
+STREAMED_TOOL_ENGINES = frozenset({"codex", "cursor", "agy"})
 
 
 def watchdog_config(config: dict | None) -> dict:
@@ -3038,18 +3221,12 @@ def _tail_lines(path: Path, limit: int = WATCHDOG_TAIL_BYTES) -> list[str]:
 
 def tool_calls(source: Path, engine: str) -> list[str]:
     """The run's tool calls in order, each as its tool name and exact input, from the source's last 256 KB:
-    Claude `tool_use` blocks, or Codex `command_execution` items (each counted once, though Codex logs it
-    when it starts and again when it completes). Malformed lines are skipped."""
+    Claude tool-use blocks or streamed calls from Codex, Cursor and Antigravity. Repeated updates
+    for a single call are counted once."""
     engine = normalize_engine(engine)
     calls: list[str] = []
     seen_items: set[str] = set()
-    for line in _tail_lines(source):
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(row, dict):
-            continue
+    for row in _ndjson_objects(_tail_lines(source)):
         if engine in CLAUDE_FAMILY:
             message = row.get("message")
             content = message.get("content") if isinstance(message, dict) else None
@@ -3068,6 +3245,37 @@ def tool_calls(source: Path, engine: str) -> list[str]:
             if item_key:
                 seen_items.add(item_key)
             calls.append(json.dumps(["command_execution", item.get("command")], sort_keys=True))
+        elif engine == "cursor":
+            tool = row.get("tool_call")
+            if row.get("type") != "tool_call" or not isinstance(tool, dict):
+                continue
+            for name, payload in tool.items():
+                args = payload.get("args") if isinstance(payload, dict) else None
+                if not isinstance(args, dict):
+                    continue
+                call_id = row.get("call_id") or tool.get("toolCallId")
+                if call_id and str(call_id) in seen_items:
+                    break
+                if call_id:
+                    seen_items.add(str(call_id))
+                # The CLI attaches new request and call identifiers to the same tool inputs.
+                given = {key: value for key, value in args.items()
+                         if key not in {"toolCallId", "requestId", "conversationId"}}
+                calls.append(json.dumps([name, given], sort_keys=True))
+                break
+        elif engine == "agy":
+            step = row.get("step_update")
+            if row.get("event") != "step_update" or not isinstance(step, dict) or step.get("step_type") != "tool":
+                continue
+            tool = step.get("tool_info")
+            if not isinstance(tool, dict) or not tool.get("name") or not isinstance(tool.get("parameters"), dict):
+                continue
+            step_index = step.get("step_index")
+            if step_index is not None and str(step_index) in seen_items:
+                continue
+            if step_index is not None:
+                seen_items.add(str(step_index))
+            calls.append(json.dumps([tool["name"], tool["parameters"]], sort_keys=True))
     return calls
 
 
@@ -3140,7 +3348,7 @@ def watchdog_signals(run: dict, meta: dict, now: datetime, settings: dict) -> li
     if elapsed >= limit:
         tripped.append(("long", f"Running for {_minutes_text(elapsed)}; the threshold is {_minutes_text(limit)}, {how}."))
 
-    if source is not None and (engine in CLAUDE_FAMILY or engine == "codex"):
+    if source is not None and (engine in CLAUDE_FAMILY or engine in STREAMED_TOOL_ENGINES):
         window = tool_calls(source, engine)[-int(settings["repeatWindow"]):]
         counts: dict[str, int] = {}
         for call in window:
@@ -3964,7 +4172,7 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
         cmd += ["--output-last-message", str(Path(run_dir) / "last_message.md"), "-"]
         return cmd
     if engine == "cursor":
-        cmd = [*base, "--print", "--output-format", "json", "--force", "--trust",
+        cmd = [*base, "--print", "--output-format", "stream-json", "--force", "--trust",
                "--plugin-dir", str(PLUGINS_DIR / "cursor-guard")]
         if resume and session_id:
             cmd += ["--resume", session_id]
@@ -3973,7 +4181,7 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
         return cmd
     if engine == "agy":
         # Antigravity takes the prompt as the value of --print, so dispatch's shell appends it as an argument.
-        cmd = [*base, "--output-format", "json", "--dangerously-skip-permissions"]
+        cmd = [*base, "--output-format", "stream-json", "--dangerously-skip-permissions"]
         if resume and session_id:
             cmd += ["--conversation", session_id]
         if model:
@@ -4025,6 +4233,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     if items and goal:
         raise AutopilotError("cannot set both items and goal on one run")
     engine, model = choice if choice is not None else (agent.meta.get("engine", "claude"), agent.meta.get("model"))
+    engine = normalize_engine(engine)
     if engine in CLAUDE_FAMILY and not boundaries_in_instructions(agent.root):
         raise AutopilotError(f"{agent.key}: {RULES} does not carry .ana/boundaries.md and could not be updated")
     stamp = now.strftime("%Y%m%d-%H%M%S")
@@ -4035,6 +4244,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
         "project": agent.project, "agent": agent.name, "runDir": str(run_dir),
         "sessionId": session_id, "started": now.isoformat(timespec="seconds"),
         "trigger": trigger, "essential": agent.flag("essential"),
+        "engine": engine, "model": model,
     }
     if items:
         run["items"] = items
@@ -4047,14 +4257,13 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     run_dir.mkdir(parents=True, exist_ok=False)
     if role is None:
         role = agent.prompt if agent.prompt.endswith("\n") else agent.prompt + "\n"
-    engine = normalize_engine(engine)
     write_guard_wiring(engine, run_dir)
     # Codex, Cursor, Antigravity and DeepSeek Harness have no system-prompt flag, so the preamble goes in
     # front of the role. Claude gets it as a system prompt.
     if engine in ("codex", "cursor", "agy", "dsh"):
         role = f"{run_context(agent, run_dir, items, engine=engine, goal=goal)}\n\n# Your role\n\n{role}"
     (run_dir / "prompt.md").write_text(role)
-    meta = {**run, "engine": engine, "model": model, "command": cmd, **(meta_extra or {})}
+    meta = {**run, "command": cmd, **(meta_extra or {})}
     if agent.name == "worker":
         baseline = checkout_dirt(agent.root)
         if baseline is not None:
@@ -4203,12 +4412,19 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
     # Codex, Cursor, Antigravity and DeepSeek Harness have no system-prompt flag, so the ask context rides in
     # front of the question. Antigravity takes the whole prompt as the value of --print, as an argument.
     prompt = f"{ASK_CONTEXT}\n\n{question}" if engine in ("codex", "cursor", "agy", "dsh") else question
-    if engine == "agy":
-        proc = subprocess.run([*cmd, prompt], cwd=agent.root, env=env, capture_output=True, text=True)
+    streams_output = engine in {"cursor", "agy"}
+    if streams_output:
+        with (run_dir / "output.json").open("w") as stdout, (run_dir / "stderr.log").open("w") as stderr:
+            if engine == "agy":
+                proc = subprocess.run([*cmd, prompt], cwd=agent.root, env=env, stdin=subprocess.DEVNULL,
+                                      stdout=stdout, stderr=stderr, text=True)
+            else:
+                proc = subprocess.run(cmd, cwd=agent.root, env=env, input=prompt,
+                                      stdout=stdout, stderr=stderr, text=True)
     else:
         proc = subprocess.run(cmd, cwd=agent.root, env=env, input=prompt, capture_output=True, text=True)
-    (run_dir / "output.json").write_text(proc.stdout)
-    (run_dir / "stderr.log").write_text(proc.stderr)
+        (run_dir / "output.json").write_text(proc.stdout)
+        (run_dir / "stderr.log").write_text(proc.stderr)
     (run_dir / "exit_code").write_text(f"{proc.returncode}\n")
     thread_id = codex_thread_id(run_dir)
     if thread_id:
@@ -4230,6 +4446,11 @@ def ask(config: dict, agent: Agent, question: str, now: datetime) -> tuple[int, 
         "sessionId": session_id, "exitCode": str(proc.returncode),
         "outcome": "finished" if proc.returncode == 0 else "failed", "usage": usage,
     })
+    if streams_output:
+        answer = engine_result(run_dir)
+        if not answer and proc.returncode != 0:
+            answer = run_cause(run_dir, exit_code=str(proc.returncode))
+        return proc.returncode, answer, run_dir
     answer = engine_result(run_dir) or proc.stdout.strip()
     return proc.returncode, answer or proc.stderr.strip(), run_dir
 

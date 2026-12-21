@@ -2,7 +2,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, sym
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, expect, it, vi } from "vitest"
-import { compareIssues, enrichIssues, hasRules, issueMetadata, parseChangelog, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readChangelog, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, readValidateFile, renderTemplate, resolveRunDir, runOutcome } from "./files.js"
+import { compareIssues, enrichIssues, hasRules, issueMetadata, parseChangelog, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readChangelog, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, readValidateFile, renderTemplate, resolveRunDir, runOutcome, usageFromOutput } from "./files.js"
 import { readPricing } from "./pricing.js"
 
 // readFileSync stays the real one; the spy only lets a test count which files a read opened.
@@ -69,6 +69,42 @@ describe("runOutcome", () => {
 		expect(runOutcome({ trigger: "question from Tiago" }, "0", false)).toBe("finished")
 		expect(runOutcome({ dirtiedMainCheckout: ["a.txt"] }, "0", true)).toBe("finished")
 		expect(runOutcome({ dirtiedMainCheckout: ["a.txt"], mainCheckoutWrites: ["a.txt"] }, "0", true)).toBe("failed")
+	})
+})
+
+describe("Cursor and Antigravity stream output", () => {
+	it.each([
+		{ engine: "cursor", inputTokens: 19656, outputTokens: 125, cacheReadTokens: 20480, durationMs: 7395 },
+		{ engine: "agy", inputTokens: 26797, outputTokens: 101, cacheReadTokens: 22262, durationMs: 8676 },
+	])("reads $engine usage, final result and cause across malformed lines", ({ engine, ...usage }) => {
+		const p = project()
+		const name = "20261214-133000-worker"
+		const fixture = readFileSync(new URL(`../../autopilot/fixtures/${engine}-stream.jsonl`, import.meta.url), "utf8")
+		const dir = runDir(p, name, {
+			"meta.json": JSON.stringify({ agent: "worker", engine }),
+			exit_code: "1\n",
+			"output.json": "stdout warning\n" + fixture + '{"cut off":',
+		})
+		expect(usageFromOutput(dir)).toMatchObject(usage)
+		const result = engine === "cursor"
+			? "AMBER-1. Running `ls` next.AMBER-1\n\nPermission denied: Command blocked by permissions configuration"
+			: "STREAM_PROBE_OK"
+		expect(readRunDetail(p, name)).toMatchObject({ result, cause: result.replace(/\s+/g, " ") })
+
+		writeFileSync(join(dir, "output.json"), fixture.trimEnd().split("\n").slice(0, -1).join("\n") + '\n{"cut off":')
+		expect(usageFromOutput(dir)).toBeNull()
+		expect(readRunDetail(p, name)?.result).toBeNull()
+	})
+
+	it("reports a nested Antigravity stream error", () => {
+		const p = project()
+		const name = "20261214-133000-worker"
+		runDir(p, name, {
+			"meta.json": JSON.stringify({ agent: "worker", engine: "agy" }),
+			exit_code: "1\n",
+			"output.json": '{"event":"init"}\n{"event":"result","result":{"status":"ERROR","errors":["rate_limit"]}}\n',
+		})
+		expect(readRunDetail(p, name)).toMatchObject({ result: null, cause: "rate_limit" })
 	})
 })
 

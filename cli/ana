@@ -31,6 +31,7 @@
   ana issue defer <id> --minutes <n>|--after <ISO> --reason <text>  arm a later re-dispatch (soft stop)
   ana issue report-post <id> --commit <sha> [--attach …]      publish the latest ## Work as an inbox info post
   ana project set <key> <value>                               write one value in .ana/settings.json (dotted key)
+  ana project list [--json]                                   every registered project's open issues by state (--json: and by lane)
   ana note add "<line>"                                       append a bullet to today's note
   ana memory                                                  print .ana/memory/MEMORY.md
   ana mistake add --slug <slug> --text "<sentence>"           count a mistake and append its learning
@@ -784,6 +785,79 @@ def cmd_project_set(args) -> int:
     temp.write_text(json.dumps(settings, indent=2) + "\n")
     temp.replace(path)
     print(f"{path}: {args.key} = {json.dumps(value)}")
+    return 0
+
+
+OPEN_COUNTED = ("backlog", "ready", "in-progress", "split")
+LANES = ("ready", "human", "in-progress", "review", "shipping", "backlog")
+
+
+def issue_lane(meta: dict) -> str | None:
+    """The herdr Issues panel's column for an open item. One assigned to the reviewer or the shipper, taken or not,
+    is in review or shipping; a ready one assigned to human waits on Tiago; any other ready one waits on an agent.
+    A split item is in no lane."""
+    state = meta.get("state")
+    if state == "backlog":
+        return "backlog"
+    if state not in ("ready", "in-progress"):
+        return None
+    assignee = (meta.get("assignee") or "").strip()
+    if assignee == ana_items.REVIEWER:
+        return "review"
+    if assignee == ana_items.SHIPPER:
+        return "shipping"
+    if state == "ready" and assignee == ana_items.HUMAN:
+        return "human"
+    return state
+
+
+def project_issue_counts(root: Path) -> dict:
+    """A project's open items (the issue folder, not `closed/`) by state and by lane; a file that does not parse is
+    unreadable."""
+    counts = {state: 0 for state in OPEN_COUNTED}
+    lanes = {lane: 0 for lane in LANES}
+    unreadable = 0
+    issues = root / ".ana" / "issues"
+    for path in sorted(issues.glob("*.md")) if issues.is_dir() else []:
+        if not ana_items.FILE_RE.match(path.name):
+            continue
+        try:
+            meta = ana_items.read(path, old_ok=True)
+        except (ana_items.ItemError, OSError, ValueError):
+            unreadable += 1
+            continue
+        state = meta.get("state")
+        if state in counts:
+            counts[state] += 1
+        lane = issue_lane(meta)
+        if lane:
+            lanes[lane] += 1
+    return {"counts": counts, "lanes": lanes, "open": sum(counts.values()), "unreadable": unreadable}
+
+
+def project_autopilot(root: Path) -> dict:
+    """Whether the autopilot runs a project and its own agent caps, as the daemon reads them; a cap that is not a
+    number is None, so one bad settings file leaves its caps unknown instead of breaking the list."""
+    settings = autopilot_core.project_settings(root)
+    try:
+        cap, contended = autopilot_core.project_caps(settings)
+    except (TypeError, ValueError):
+        cap = contended = None
+    return {"enabled": bool(settings.get("enabled")), "maxAgents": cap, "maxAgentsWhenContended": contended}
+
+
+def cmd_project_list(args) -> int:
+    """Every registered project's open issues by state and its agent caps: for `ana project list` and the herdr
+    Issues and project caps panels."""
+    rows = [{"name": name, "root": str(root), **project_issue_counts(root), "autopilot": project_autopilot(root)}
+            for name, root in autopilot_core.registry_projects(args.registry or DEFAULT_REGISTRY)]
+    if args.json:
+        print(json.dumps({"projects": rows}))
+        return 0
+    for row in rows:
+        counts = ", ".join(f"{row['counts'][state]} {state}" for state in ("ready", "in-progress", "backlog", "split"))
+        broken = f", {row['unreadable']} unreadable" if row["unreadable"] else ""
+        print(f"{row['name']}  {counts}{broken}")
     return 0
 
 
@@ -1666,7 +1740,11 @@ def _issue_suffix(run: dict) -> str:
 
 
 def format_runs(snapshot: dict) -> str:
-    lines = ["needs a look"]
+    lines = []
+    intensity = snapshot.get("intensity")
+    if intensity:
+        lines.append(f"intensity: {intensity['level']} ({intensity['reason']}); agent slots {intensity['slots']}")
+    lines.append("needs a look")
     if not snapshot.get("needsLook"):
         lines.append("  none")
     for run in snapshot.get("needsLook") or []:
@@ -1695,6 +1773,9 @@ def format_runs(snapshot: dict) -> str:
 def cmd_runs(args) -> int:
     registry = args.registry or DEFAULT_REGISTRY
     state_path = args.state or DEFAULT_STATE
+    config = autopilot_core.load_json(args.config, {})
+    if not isinstance(config, dict):
+        config = {}
     first = True
 
     def emit(snapshot: dict) -> None:
@@ -1709,14 +1790,16 @@ def cmd_runs(args) -> int:
 
     if args.poll:
         try:
-            autopilot_core.poll_runs(registry, state_path, args.limit, args.interval, time.sleep, emit)
+            autopilot_core.poll_runs(registry, state_path, args.limit, args.interval, time.sleep, emit, config=config)
         except KeyboardInterrupt:
             return 0
         return 0
     state = autopilot_core.load_json(state_path, autopilot_core.empty_state())
     if not isinstance(state, dict):
         state = autopilot_core.empty_state()
-    emit(autopilot_core.list_runs(registry, state, args.limit))
+    snapshot = autopilot_core.list_runs(registry, state, args.limit)
+    snapshot["intensity"] = autopilot_core.intensity_now(config, state, datetime.now())
+    emit(snapshot)
     return 0
 
 
@@ -2391,6 +2474,11 @@ def main() -> int:
     p.add_argument("value", help="JSON when it parses (2, true, [\"codex\"]), else a string")
     p.add_argument("--dir", type=Path, help="the project root (default: the nearest folder with .ana)")
     p.set_defaults(handler=cmd_project_set)
+    p = project.add_parser("list", help="every registered project's open issues by state")
+    p.add_argument("--json", action="store_true",
+                   help="one JSON object: {projects: [{name, root, counts, open, unreadable, autopilot}]}")
+    p.add_argument("--registry", type=Path, help="project registry (default: this repo's)")
+    p.set_defaults(handler=cmd_project_list)
     agent = sub.add_parser("agent", help="the project's standing agents (.ana/agents)").add_subparsers(dest="action", required=True)
     p = agent.add_parser("templates", help="list the agent templates")
     p.set_defaults(handler=cmd_agent_templates)
@@ -2503,6 +2591,7 @@ def main() -> int:
     p.add_argument("--json", action="store_true", help="one JSON object; with --poll, one per line when the list changes")
     p.add_argument("--registry", type=Path, help="project registry (default: this repo's)")
     p.add_argument("--state", type=Path, help="daemon state (default: this repo's)")
+    p.add_argument("--config", type=Path, default=ROOT / "autopilot" / "config.json", help="autopilot config, for the intensity")
     p.set_defaults(handler=cmd_runs)
     runs_sub = p.add_subparsers(dest="runs_cmd")
     checkout_dirt = runs_sub.add_parser("checkout-dirt", help="match tracked edits to recorded worker runs")
@@ -2571,7 +2660,9 @@ def main() -> int:
     p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_subagents")
     p = sub.add_parser("intensity", help="manual lever; auto returns to the schedule")
     p.add_argument("level", choices=[*autopilot_core.INTENSITIES, "auto"])
-    p.add_argument("--for", dest="for_", default=None)
+    until = p.add_mutually_exclusive_group()
+    until.add_argument("--for", dest="for_", default=None, help="how long it lasts, e.g. 30m, 2h, 1d")
+    until.add_argument("--until-change", action="store_true", help="until the scheduled level next changes")
     add_daemon_paths(p)
     p.set_defaults(handler=cmd_daemon_verb, daemon_fn="cmd_intensity")
     p = sub.add_parser("scan", help="discover .ana projects into the registry")
