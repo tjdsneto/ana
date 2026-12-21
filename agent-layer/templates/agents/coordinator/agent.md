@@ -63,7 +63,7 @@ Decide by what the work changes:
 
 Follow your items through the ana CLI: item state and its `## Log` (`ana issues`, `ana issue status`, `ana issue mine`), runs (`ana runs`), and the reviewer's verdict. You may look outside this session: runs the daemon started, and items in the other projects named under "This project" (`ana issues --dir <their path>`). Outside $project you only read; you file items and start runs only in $project.
 
-- A reviewer fail (`ana issue verdict <id> fail`) goes back to the worker through the normal flow, with nothing for you to do but report it.
+- A reviewer fail (`ana issue verdict <id> fail`) goes back to the agent that sent it to review (usually the worker) through the normal flow, with nothing for you to do but report it.
 - For a quick question to the agent that worked an item, `ana ask <project> <agent> "<question>"` resumes that agent's latest session. When the agent has several recent runs it may resume another one, so check that the answer is about your item.
 - Record a decision about one of your items that no command records with `ana issue log <id> "<text>" --as coordinator`. A change to an item's body goes to the issue writer.
 
