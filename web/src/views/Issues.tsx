@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react"
 import { INBOX_URL, type IssueRow } from "../api"
 import { ago, clock, duration, formatHashWithQuery, href, Problem, readHashQuery, replaceHashQuery, Skeleton, useData } from "../lib"
 
-export type QuickFilter = "" | "for-me" | "blocked" | "parked" | "in-review"
+export type QuickFilter = "" | "for-me" | "blocked" | "parked" | "ready" | "in-review"
 
 export interface IssueFilters {
 	quick: QuickFilter
@@ -36,6 +36,7 @@ const QUICK_OPTIONS: { id: Exclude<QuickFilter, "">; label: string }[] = [
 	{ id: "for-me", label: "For me" },
 	{ id: "blocked", label: "Blocked" },
 	{ id: "parked", label: "Parked" },
+	{ id: "ready", label: "Ready" },
 	{ id: "in-review", label: "In review" },
 ]
 
@@ -97,6 +98,14 @@ export function isInReview(item: IssueRow): boolean {
 	return !item.closed && (state === "ready" || state === "in-progress") && item.meta.assignee === "reviewer"
 }
 
+// The herdr Issues panel's Ready lane (`issue_lane` in cli/ana): a ready item waiting on an agent to pick it up,
+// so not one waiting on human, the reviewer or the shipper.
+const NOT_READY_LANE = new Set(["human", "reviewer", "shipper"])
+
+export function isReadyLane(item: IssueRow): boolean {
+	return !item.closed && item.meta.state === "ready" && !NOT_READY_LANE.has((item.meta.assignee ?? "").trim())
+}
+
 export function matchesQuickFilter(item: IssueRow, quick: QuickFilter): boolean {
 	switch (quick) {
 		case "for-me":
@@ -105,6 +114,8 @@ export function matchesQuickFilter(item: IssueRow, quick: QuickFilter): boolean 
 			return item.blocked
 		case "parked":
 			return item.parked
+		case "ready":
+			return isReadyLane(item)
 		case "in-review":
 			return isInReview(item)
 		default:
@@ -385,12 +396,14 @@ export function IssueList({
 			"for-me": 0,
 			blocked: 0,
 			parked: 0,
+			ready: 0,
 			"in-review": 0,
 		}
 		for (const item of quickScope) {
 			if (item.waitsOnTiago) counts["for-me"] += 1
 			if (item.blocked) counts.blocked += 1
 			if (item.parked) counts.parked += 1
+			if (isReadyLane(item)) counts.ready += 1
 			if (isInReview(item)) counts["in-review"] += 1
 		}
 		return counts
