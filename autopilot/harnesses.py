@@ -1,15 +1,24 @@
-"""Read the canonical enabled-harness registry from agent-tools/manifest.toml.
+"""Read the enabled-harness registry agent-tools keeps.
+
+agent-tools' manifest.toml defines every harness ([harness.*]: engines, project-agent
+targets); which ones this machine uses is the agent-tools user config's `harnesses`
+(~/.config/agent-tools/config.toml), read through agent-tools' lib/user_config.py the
+way agent-tools' own modules read it. With no user config, that reader detects the
+harnesses, as `agt harnesses` does.
 
 Ana uses it to answer three questions:
   * which engines may an agent be set to (harness enabled, engine defined);
   * which harness owns a project-agent target (folder, filename, renderer);
   * which harness dirs does a project need for the engines its agents name.
 
-When agent-tools is not checked out, the fallback is the five-harness set this
-daemon shipped before the registry existed.
+When agent-tools is not checked out, or names no enabled harness, the fallback is the
+five-harness set this daemon shipped before the registry existed. An agent-tools copy
+without lib/user_config.py falls back to its manifest's old [enabled] table, else to
+every harness the manifest defines.
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import tomllib
 from pathlib import Path
@@ -56,14 +65,37 @@ def manifest_path() -> Path:
     return Path(os.environ.get("AGENT_TOOLS_HOME", Path.home() / "projects" / "agent-tools")) / "manifest.toml"
 
 
+def _user_config_enabled(manifest: dict) -> list[str] | None:
+    """The enabled harnesses from agent-tools' user config, or None when it cannot say."""
+    lib = manifest_path().parent / "lib" / "user_config.py"
+    if not lib.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("agent_tools_user_config", lib)
+        user_config = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(user_config)
+    except (OSError, ImportError, SyntaxError):
+        return None
+    try:
+        cfg = user_config.load(user_config.config_path())
+        return list(user_config.enabled_harnesses(manifest, cfg, Path.home()))
+    except (user_config.ConfigError, OSError, RuntimeError):
+        return None
+
+
 def registry() -> dict:
     global _CACHE
     if _CACHE is None:
         try:
             data = tomllib.loads(manifest_path().read_text(encoding="utf-8"))
-            if not data.get("enabled", {}).get("harnesses"):
-                raise ValueError("manifest has no enabled harnesses")
-            _CACHE = data
+            if not data.get("harness"):
+                raise ValueError("manifest defines no harness")
+            enabled = _user_config_enabled(data)
+            if enabled is None:
+                enabled = data.get("enabled", {}).get("harnesses") or list(data["harness"])
+            if not enabled:
+                raise ValueError("no enabled harness")
+            _CACHE = {**data, "enabled": {"harnesses": enabled}}
         except (OSError, ValueError):
             _CACHE = FALLBACK
     return _CACHE
