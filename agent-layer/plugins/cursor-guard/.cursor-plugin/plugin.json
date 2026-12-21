@@ -1,0 +1,6 @@
+{
+  "name": "cursor-guard",
+  "version": "0.1.0",
+  "description": "Refuses an autopilot run's change to ana agents, ana skills, or its project's engine agents and skills. Loaded only at launch with --plugin-dir.",
+  "hooks": "hooks/hooks.json"
+}

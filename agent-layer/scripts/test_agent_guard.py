@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,9 @@ GUARD_PATH = ROOT / "plugins" / "claude" / "hooks" / "agent-guard"
 HOOKS_JSON = ROOT / "plugins" / "claude" / "hooks" / "hooks.json"
 AGY_ADAPTER = ROOT / "plugins" / "agy" / "agent-guard-agy"
 AGY_HOOKS = ROOT / "plugins" / "agy" / "hooks.json"
+CURSOR_ADAPTER = ROOT / "plugins" / "cursor-guard" / "hooks" / "agent-guard-cursor"
+CURSOR_HOOKS = ROOT / "plugins" / "cursor-guard" / "hooks" / "hooks.json"
+CURSOR_MANIFEST = ROOT / "plugins" / "cursor-guard" / ".cursor-plugin" / "plugin.json"
 # No .py suffix; load by path without load_module (gone on 3.15).
 _loader = SourceFileLoader("agent_guard", str(GUARD_PATH))
 _spec = importlib.util.spec_from_loader(_loader.name, _loader)
@@ -317,6 +321,19 @@ def test_registered() -> None:
     check(any("__GUARD__" in c for c in commands), f"agy plugin hook not registered: {agy}")
     check("write_file" in agy[0]["matcher"] and "run_command" in agy[0]["matcher"],
           f"agy hook matcher misses tools: {agy[0].get('matcher')}")
+    cursor = json.loads(CURSOR_HOOKS.read_text())["hooks"]["preToolUse"]
+    guard_entry = next((e for e in cursor if "agent-guard-cursor" in str(e.get("command", ""))), None)
+    check(guard_entry is not None, f"cursor guard preToolUse entry missing: {cursor}")
+    if guard_entry is not None:
+        check(guard_entry.get("failClosed") is True, f"cursor guard entry is not failClosed: {guard_entry}")
+        check("${CURSOR_PLUGIN_ROOT}" in guard_entry.get("command", ""),
+              f"cursor guard command is not rooted at the plugin dir: {guard_entry}")
+        matcher = guard_entry.get("matcher", "")
+        for tool in ("Shell", "Write", "Delete", "Edit", "MultiEdit", "NotebookEdit"):
+            check(bool(re.search(matcher, tool)), f"cursor guard matcher misses {tool}: {matcher}")
+    manifest = json.loads(CURSOR_MANIFEST.read_text())
+    check(manifest.get("hooks") == "hooks/hooks.json", f"cursor guard manifest hooks wrong: {manifest}")
+    check(manifest.get("name") == "cursor-guard", f"cursor guard manifest name wrong: {manifest}")
 
 
 def _agy_env(env: dict) -> dict:
@@ -382,6 +399,121 @@ def test_agy_adapter(root: Path) -> None:
     broken = subprocess.run([sys.executable, str(AGY_ADAPTER)], input="not json", capture_output=True, text=True,
                             env=_agy_env({"ANA_AGENT": "worker"}))
     check(broken.returncode == 0 and not broken.stdout.strip(), "a broken agy payload blocked the call")
+
+
+def _cursor_env(env: dict) -> dict:
+    base = {k: v for k, v in os.environ.items() if not k.startswith("ANA_") and k != "CLAUDE_PROJECT_DIR"}
+    return {**base, **env}
+
+
+def cursor_verdict(payload: dict, env: dict) -> dict | None:
+    out = subprocess.run([sys.executable, str(CURSOR_ADAPTER)], input=json.dumps(payload),
+                         capture_output=True, text=True, env=_cursor_env(env))
+    check(out.returncode == 0, f"cursor adapter exited {out.returncode}: {out.stderr}")
+    # The hook is failClosed: Cursor refuses a call whose hook prints nothing, so every answer is one JSON object.
+    check(bool(out.stdout.strip()), f"cursor adapter printed nothing (Cursor would refuse the call): {payload}")
+    if not out.stdout.strip():
+        return None
+    got = json.loads(out.stdout)
+    check(isinstance(got, dict), f"cursor adapter answer is not a JSON object: {out.stdout}")
+    return got
+
+
+def cursor_payload(root: Path, tool_name: str, tool_input: dict, cwd: Path | None = None) -> dict:
+    return {"hook_event_name": "preToolUse", "cwd": str(cwd or root),
+            "tool_name": tool_name, "tool_input": tool_input}
+
+
+def test_cursor_adapter(root: Path) -> None:
+    """Cursor preToolUse payloads get agent-guard's deny inside a run and stay silent otherwise."""
+    denied = [
+        cursor_payload(root, "Write", {"file_path": ".ana/agents/worker/agent.md", "content": "x"}),
+        cursor_payload(root, "Write", {"path": ".claude/skills/x/SKILL.md", "content": "x"}),
+        cursor_payload(root, "Write", {"file_path": "agent-layer/skills/x/SKILL.md", "content": "x"}),
+        cursor_payload(root, "Edit", {"file_path": ".ana/agents/worker/agent.md", "old_string": "a", "new_string": "b"}),
+        cursor_payload(root, "Delete", {"file_path": ".ana/agents/worker/agent.md"}),
+        cursor_payload(root, "Shell", {"command": "ana agent set worker engine=claude", "working_directory": str(root)}),
+        cursor_payload(root, "Shell", {"command": "autopilot agent install x", "cwd": str(root)}),
+        cursor_payload(root, "Shell", {"command": "sed -i '' s/a/b/ .ana/agents/worker/agent.md",
+                                       "working_directory": str(root)}),
+    ]
+    prefix = "ana rule: an autopilot agent may not change"
+    for payload in denied:
+        got = cursor_verdict(payload, {"ANA_AGENT": "worker"})
+        check(got is not None and got.get("permission") == "deny"
+              and str(got.get("agent_message", "")).startswith(prefix),
+              f"cursor {payload['tool_name']} not denied: {payload}: {got}")
+        got = cursor_verdict(payload, {})
+        check(got is None or got.get("permission") not in ("deny", "ask"),
+              f"cursor {payload['tool_name']} refused outside a run: {payload}: {got}")
+    # A relative path is resolved against the payload cwd, and against Shell's working_directory.
+    relative = cursor_payload(root, "Shell", {"command": "sed -i '' s/a/b/ .ana/agents/worker/agent.md"},
+                              cwd=Path("/"))
+    got = cursor_verdict(relative, {"ANA_AGENT": "worker"})
+    check(got is not None and got.get("permission") == "deny", f"cursor Shell relative path not denied: {got}")
+    relative = cursor_payload(root, "Shell", {"command": "sed -i '' s/a/b/ .ana/agents/worker/agent.md",
+                                              "working_directory": str(root)}, cwd=Path("/"))
+    got = cursor_verdict(relative, {"ANA_AGENT": "worker"})
+    check(got is not None and got.get("permission") == "deny",
+          f"cursor Shell working_directory relative path not denied: {got}")
+    relative = cursor_payload(root, "Write", {"file_path": ".ana/agents/worker/notes.md"}, cwd=Path("/"))
+    got = cursor_verdict(relative, {"ANA_AGENT": "worker"})
+    check(got is None or got.get("permission") != "deny", f"cursor harmless relative Write denied: {got}")
+    allowed = [
+        cursor_payload(root, "Shell", {"command": "cat .ana/agents/worker/agent.md", "cwd": str(root)}),
+        cursor_payload(root, "Write", {"file_path": ".ana/agents/worker/notes.md", "content": "x"}),
+        cursor_payload(root, "Shell", {"command": "ana issue list", "cwd": str(root)}),
+    ]
+    for payload in allowed:
+        got = cursor_verdict(payload, {"ANA_AGENT": "worker"})
+        check(got is None or got.get("permission") != "deny", f"cursor harmless call denied: {payload}: {got}")
+    for payload in allowed + denied:
+        got = cursor_verdict(payload, {})
+        check(got == {}, f"cursor adapter gave a verdict outside a run: {payload}: {got}")
+    # Cursor's own shapes: Write/Delete carry only file_path plus workspace_roots; Shell's cwd may be empty.
+    target = ".ana/agents/worker/agent.md"
+    for payload in (
+        {"hook_event_name": "preToolUse", "workspace_roots": [str(root)], "tool_name": "Write",
+         "tool_input": {"file_path": target, "content": "x"}},
+        {"hook_event_name": "preToolUse", "workspace_roots": [str(root)], "tool_name": "Delete",
+         "tool_input": {"file_path": str(root / target)}},
+        {"hook_event_name": "preToolUse", "cwd": "", "workspace_roots": [str(root)], "tool_name": "Shell",
+         "tool_input": {"command": f"sed -i '' s/a/b/ {target}", "cwd": ""}},
+    ):
+        got = cursor_verdict(payload, {"ANA_AGENT": "worker"})
+        check(got is not None and got.get("permission") == "deny", f"cursor-shaped payload not denied: {payload}: {got}")
+    got = cursor_verdict({"hook_event_name": "preToolUse", "cwd": "", "workspace_roots": [str(root)],
+                          "tool_name": "Shell", "tool_input": {"command": "ls", "cwd": ""}}, {"ANA_AGENT": "worker"})
+    check(got == {}, f"cursor harmless Shell with empty cwd got a verdict: {got}")
+    # A tool the guard does not look at, inside a run, is answered with no verdict (not silence).
+    got = cursor_verdict(cursor_payload(root, "Read", {"file_path": target}), {"ANA_AGENT": "worker"})
+    check(got == {}, f"cursor Read got a verdict: {got}")
+    # A payload the guard cannot read is refused inside a run, and left alone outside one.
+    for raw, env, want in (("not json", {"ANA_AGENT": "worker"}, "deny"), ("[1]", {"ANA_AGENT": "worker"}, "deny"),
+                           ("not json", {}, None)):
+        broken = subprocess.run([sys.executable, str(CURSOR_ADAPTER)], input=raw, capture_output=True, text=True,
+                                env=_cursor_env(env))
+        got = json.loads(broken.stdout) if broken.stdout.strip() else None
+        check(broken.returncode == 0 and isinstance(got, dict) and got.get("permission") == want,
+              f"cursor adapter on unreadable payload {raw!r} env={env}: {broken.stdout!r} {broken.stderr}")
+    # An adapter that cannot load agent-guard refuses every call it would check.
+    with tempfile.TemporaryDirectory() as t:
+        lone = Path(t) / "plugins" / "cursor-guard" / "hooks" / "agent-guard-cursor"
+        lone.parent.mkdir(parents=True)
+        lone.write_text(CURSOR_ADAPTER.read_text())
+        out = subprocess.run([sys.executable, str(lone)], input=json.dumps(allowed[0]), capture_output=True, text=True,
+                             env=_cursor_env({"ANA_AGENT": "worker"}))
+        got = json.loads(out.stdout) if out.stdout.strip() else None
+        check(isinstance(got, dict) and got.get("permission") == "deny",
+              f"cursor adapter without agent-guard did not refuse: {out.stdout!r} {out.stderr}")
+    # The command Cursor runs from hooks.json, with ${CURSOR_PLUGIN_ROOT} expanded from its env.
+    entries = json.loads(CURSOR_HOOKS.read_text())["hooks"]["preToolUse"]
+    command = next(e["command"] for e in entries if "agent-guard-cursor" in e["command"])
+    hook_env = {**_cursor_env({"ANA_AGENT": "worker"}), "CURSOR_PLUGIN_ROOT": str(CURSOR_ADAPTER.parents[1])}
+    out = subprocess.run(command, shell=True, input=json.dumps(denied[0]), capture_output=True, text=True, env=hook_env)
+    got = json.loads(out.stdout) if out.stdout.strip() else None
+    check(got is not None and got.get("permission") == "deny",
+          f"cursor hooks.json command did not deny: {out.stderr} {got}")
 
 
 def test_guard_wiring(root: Path) -> None:
@@ -463,6 +595,7 @@ def main() -> int:
         test_hook_output(root)
         test_linked_worktrees(root)
         test_agy_adapter(root)
+        test_cursor_adapter(root)
         test_guard_wiring(root)
     test_registered()
     for msg in FAILURES:

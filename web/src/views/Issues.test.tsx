@@ -90,11 +90,22 @@ describe("Issues list logic and rendering", () => {
 		])
 	})
 
-	it("filters For me, Blocked, Parked, In review, dropdowns, and search", () => {
+	it("filters For me, Blocked, Parked, Ready, In review, dropdowns, and search", () => {
 		expect(filterIssues(fixture, emptyFilters({ quick: "for-me" })).map((i) => i.id)).toEqual(["0002"])
 		expect(filterIssues(fixture, emptyFilters({ quick: "blocked" })).map((i) => i.id)).toEqual(["0001"])
 		expect(filterIssues(fixture, emptyFilters({ quick: "parked" })).map((i) => i.id)).toEqual(["0003"])
 		expect(filterIssues(fixture, emptyFilters({ quick: "in-review" })).map((i) => i.id)).toEqual(["0004"])
+		// Ready is the herdr Issues panel's Ready lane: ready, and not waiting on human, the reviewer or the shipper.
+		expect(filterIssues(fixture, emptyFilters({ quick: "ready" })).map((i) => i.id)).toEqual(["0001", "0003"])
+		const lane = [
+			row({ id: "0010", meta: { state: "ready", assignee: "" } }),
+			row({ id: "0011", meta: { state: "ready", assignee: "project-manager" } }),
+			row({ id: "0012", meta: { state: "ready", assignee: "shipper" } }),
+			row({ id: "0013", meta: { state: "in-progress", assignee: "worker" } }),
+			row({ id: "0014", meta: { state: "ready", assignee: "worker" }, closed: true }),
+		]
+		expect(filterIssues(lane, emptyFilters({ quick: "ready" })).map((i) => i.id)).toEqual(["0010", "0011"])
+		expect(parseIssueFilters("#/projects/ana/issues?quick=ready", true, "ana")).toMatchObject({ quick: "ready" })
 		expect(filterIssues(fixture, emptyFilters({ project: "ana", severity: "medium" })).map((i) => i.id)).toEqual(["0004"])
 		expect(filterIssues(fixture, emptyFilters({ q: "tiago" })).map((i) => i.id)).toEqual(["0002"])
 	})

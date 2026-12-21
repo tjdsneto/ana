@@ -1453,7 +1453,8 @@ def hand_over(issues_dir: Path, item_id: str, by: str, to: str, inbox: str | Non
 # ---------- the review and ship path ----------
 #
 # The forward path moves `assignee` with the state, so the list says who acts next: the worker sends a
-# finished item to review (`reviewer`); a fail goes back to the worker; a pass waits in review on Tiago
+# finished item to review (`reviewer`); a fail goes back to the agent that sent it (the worker unless
+# another maker did, `fail_returns_to`); a pass waits in review on Tiago
 # (`human`) when the effective ship mode needs his approval, and otherwise, approved, becomes `ready` for
 # the shipper. Tiago's approval sends a waiting item the same way. The forward moves do not count as
 # hand-overs: the limit is for items that bounce, and a pass ends a bounce.
@@ -1513,11 +1514,23 @@ def _to_shipper(meta: dict, by: str, approved_by: str, today: str) -> None:
                 takenBy=None, answered=None, inbox=None)
 
 
+def fail_returns_to(meta: dict) -> str:
+    """Who a failed review goes back to: the agent that sent the item to review (`handedBy`), so a project
+    with more than one maker (a worker and a producer) gets its own work back. The worker when no agent
+    sent it: no `handedBy`, or one that does not make the work (the reviewer, the shipper, Tiago, or a
+    session he drives, which may be gone by the time the verdict lands)."""
+    sender = (meta.get("handedBy") or "").strip()
+    if not sender or sender in (REVIEWER, SHIPPER, HUMAN, INTERACTIVE):
+        return WORKER
+    return sender
+
+
 def verdict(issues_dir: Path, item_id: str, by: str, value: str, approve: bool = False,
             today: str | None = None) -> dict[str, str]:
     """`by` records a review verdict on an item in review.
 
-    `fail` clears any approval and hands the item to the worker. `pass` without `approve` makes it ready
+    `fail` clears any approval and hands the item back to the agent that sent it to review
+    (`fail_returns_to`: the worker unless another agent did). `pass` without `approve` makes it ready
     for Tiago (`assignee: human`), to approve. `pass` with `approve` stamps the agent approval and makes
     it ready for the shipper; it is refused when the effective ship mode is `human`. Whether the project's
     boundaries let the reviewer approve is the reviewer's to read."""
@@ -1534,7 +1547,7 @@ def verdict(issues_dir: Path, item_id: str, by: str, value: str, approve: bool =
                             f"not waiting for review")
         meta["reviewVerdict"] = value
         if value == "fail":
-            meta.update(state="ready", assignee=WORKER, handedBy=by, handoffs=str(handoffs(meta) + 1),
+            meta.update(state="ready", assignee=fail_returns_to(meta), handedBy=by, handoffs=str(handoffs(meta) + 1),
                         takenBy=None, **{key: None for key in APPROVAL_KEYS})
         elif approve:
             if effective_ship_mode(project_mode, meta.get("shipMode")) != "ship":

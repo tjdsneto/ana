@@ -1115,6 +1115,15 @@ def test_review_and_ship_path() -> None:
         item("0005", assignee="reviewer")
         ana_items.take(d, "0005", "reviewer", "r5")
         check(ana_items.verdict(d, "0005", "reviewer", "fail")["assignee"] == "worker", "verdict on a taken review item")
+        # A fail goes back to the maker that sent the item to review, not always to the worker.
+        item("0007", assignee="producer")
+        ana_items.take(d, "0007", "producer", "r7")
+        ana_items.to_review(d, "0007", "producer")
+        meta = ana_items.verdict(d, "0007", "reviewer", "fail")
+        check((meta["assignee"], meta["handedBy"]) == ("producer", "reviewer"), f"fail to its maker: {meta}")
+        # A session Tiago drives sent it: the worker takes the fail, since the session may be gone.
+        item("0008", assignee="reviewer", handedBy="interactive-session")
+        check(ana_items.verdict(d, "0008", "reviewer", "fail")["assignee"] == "worker", "fail from a session went to it")
         # A ready item for Tiago that did not pass review is a question, not an approval.
         item("0006", assignee="human", inbox="ib-1")
         check("only a passed review" in refused(ana_items.approve, "0006"), "approved a question")
