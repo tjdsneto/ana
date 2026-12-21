@@ -214,6 +214,25 @@ describe("Now waiting-on-you view", () => {
 		expect(html).toContain('href="#/issues/tray/0099"')
 	})
 
+	it("shows blockedBy on a waiting question row and leaves a row without it unchanged", () => {
+		const withLine = makeIssue({
+			id: "0211",
+			project: "ana",
+			inbox: "ib-x1",
+			meta: { id: "0211", title: "Waiting item", state: "ready", assignee: "human", handedBy: "worker", blockedBy: "inbox ib-x1 — which source" },
+		})
+		const without = makeIssue({
+			id: "0212",
+			project: "ana",
+			inbox: "ib-x2",
+			meta: { id: "0212", title: "Plain wait", state: "ready", assignee: "human", handedBy: "worker" },
+		})
+		const html = renderToStaticMarkup(<NowView now={makeNow()} runs={[]} issues={[withLine, without]} />)
+		expect(html).toContain("asked by worker · inbox ib-x1 — which source")
+		expect(html).toContain("ana · asked by worker")
+		expect(html).not.toContain("Plain wait · inbox")
+	})
+
 	it("renders empty state and All clear when nothing waits and no runs need a look", () => {
 		const html = renderToStaticMarkup(<NowView now={makeNow()} runs={[]} issues={[]} />)
 		expect(html).toContain("verdict-ok")

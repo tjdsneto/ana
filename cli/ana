@@ -22,7 +22,8 @@
   ana issue ready|start <id> --milestone <id> | --deviate "<reason>"   link it to a milestone, or record a one-time thing off the plan
   ana issue backlog <id>                                      move a ready (or stale in-progress) item to backlog
   ana issue working <id>                                      record the issue this run is on, without taking it
-  ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…]   hand it on; human needs the question's id
+  ana issue hand-over <id> --to <agent|back|human> [--inbox ib-…] [--blocked-by LINE]   hand it on; human needs the question's id
+  ana issue blocked-by <id> "<line>" | --clear               set or clear what an open item waits on
   ana issue review <id>                                       check the Changelog and send an item you hold to review
   ana issue changelog-check <id>                              check the Changelog format: exit 1 on a refusal, warnings only print
   ana issue verdict <id> pass|fail [--approve]                fail: to the worker; pass: waits on Tiago, or approved, to the shipper
@@ -596,10 +597,28 @@ def _log_item_event(folder: Path, event: dict) -> None:
         pass
 
 
+def _inbox_title(entry_id: str) -> str | None:
+    """The inbox entry's title, or None when the inbox cannot be read."""
+    entry = autopilot_core.inbox_entry({"inbox": _inbox_command(None)}, entry_id)
+    title = entry.get("title") if isinstance(entry, dict) else None
+    return title if isinstance(title, str) else None
+
+
 def cmd_hand_over(args) -> int:
     folder = issues_dir(args.dir)
     by = _as(args)
-    meta = ana_items.hand_over(folder, args.id, by, args.to, args.inbox)
+    blocked_by = args.blocked_by
+    if args.to == "human":
+        if blocked_by is None:
+            title = _inbox_title(args.inbox) if args.inbox else None
+            blocked_by = ana_items.default_blocked_by(args.inbox, title) if args.inbox else None
+            if not blocked_by:
+                raise ana_items.ItemError(
+                    "a hand-over to human needs a blockedBy line; pass --blocked-by \"<line>\""
+                )
+        else:
+            blocked_by = ana_items.checked_blocked_by(blocked_by)
+    meta = ana_items.hand_over(folder, args.id, by, args.to, args.inbox, blocked_by=blocked_by)
     _log_item_event(folder, {
         "event": "item.hand_over",
         "agent": by,
@@ -607,6 +626,22 @@ def cmd_hand_over(args) -> int:
         "item": meta["id"],
     })
     print(f"{meta['id']} handed to {meta['assignee']} by {meta['handedBy']}; state {meta['state']}, hand-over {meta['handoffs']}")
+    return 0
+
+
+def cmd_blocked_by(args) -> int:
+    folder = issues_dir(args.dir)
+    by = _as(args)
+    if args.clear:
+        if args.line:
+            raise ana_items.ItemError("pass a line or --clear, not both")
+        meta = ana_items.blocked_by(folder, args.id, by, clear=True)
+        print(f"{meta['id']} blockedBy cleared")
+        return 0
+    if args.line is None:
+        raise ana_items.ItemError("pass the blockedBy line, or --clear")
+    meta = ana_items.blocked_by(folder, args.id, by, args.line)
+    print(f"{meta['id']} blocked by: {meta['blockedBy']}")
     return 0
 
 
@@ -2398,9 +2433,18 @@ def main() -> int:
     p.add_argument("id")
     p.add_argument("--to", required=True, help="an agent name, `back`, or `human`")
     p.add_argument("--inbox", help="with --to human: the inbox entry id that asks him")
+    p.add_argument("--blocked-by", dest="blocked_by",
+                   help="with --to human: what the item waits on (default: inbox <entry> — the entry's title)")
     p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_hand_over)
+    p = issue.add_parser("blocked-by", help="set or clear what an open item waits on")
+    p.add_argument("id")
+    p.add_argument("line", nargs="?", help="one line saying what the item waits on")
+    p.add_argument("--clear", action="store_true", help="remove blockedBy")
+    p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_blocked_by)
     p = issue.add_parser("review", help="check the Changelog and send an item you hold to the reviewer")
     p.add_argument("id")
     p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")

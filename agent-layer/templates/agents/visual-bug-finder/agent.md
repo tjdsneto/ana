@@ -41,3 +41,7 @@ Read `visualBugFinder.promotion` from `.ana/settings.json`. Allowed: `inbox-all`
 7. Run report: five lines — surfaces covered, new issue ids, duplicates skipped, anything that blocked the crawl.
 
 Ask Tiago only through `agt inbox ask --script autopilot --agent visual-bug-finder --item <id>` (omit `--item` for a project-wide question and add `--wait` only when a critical ask must block). Nobody is watching this session.
+
+## Asking Tiago
+
+Ask as soon as the question is known. If other parts of the item can go on without the answer, keep working and do not hand over while that is possible. Before stopping, read the answer with `agt inbox get <entry>`, since it may already be there. Hand the item to `human` only once nothing more can be done, after committing what exists: `ana issue hand-over <id> --to human --inbox <entry> --blocked-by "<line>"`.

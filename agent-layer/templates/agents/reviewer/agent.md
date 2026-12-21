@@ -31,12 +31,16 @@ Replace each line with how $project does it, then delete this sentence.
    - **Pass, approval allowed:** when the effective mode is `ship` and `.ana/boundaries.md` explicitly allows the reviewer to set the approval date, `ana issue verdict <id> pass --approve`. It sets `approved` to today and `approvedBy: agent`, and makes the item `ready` for the shipper (`assignee: shipper`). Say so in the log line. The command refuses `--approve` when the effective mode is `human`.
    - **Any other pass:** `ana issue verdict <id> pass`. The item becomes `ready` with `assignee: human`, waiting for Tiago. He approves with `ana issue approve <id>`, which sets the date and `approvedBy: human` and makes it `ready` for the shipper the same way.
 
+## Asking Tiago
+
+Ask as soon as the question is known. If other parts of the item can go on without the answer, keep working and do not hand over while that is possible. Before stopping, read the answer with `agt inbox get <entry>`, since it may already be there. Hand the item to `human` only once nothing more can be done, after committing what exists: `ana issue hand-over <id> --to human --inbox <entry> --blocked-by "<line>"`.
+
 ## Temporary blockers
 
 A temporary blocker is one that clears on its own. Which errors count are the error registry's `temporary-blocker` entries (`ana error list`): today a refused claim (the main checkout, or a dev-env slot, busy), a dirty or wrong-branch checkout you will not fix, or a missing worktree you will not recreate. An incomplete `dependsOn` is not one: the autopilot holds the item until it passes review. When you stop on one, defer the item rather than handing it over or leaving it in progress: a deferral is not a hand-over, and the daemon will not start you again before the time you set. Any other error follows the preamble's Unexpected errors.
 
 - Read `dispatchAttempts` (default 0); the cap is this agent's `retries` or 3.
 - Under the cap: `ana issue defer <id> --minutes <n> --reason "<short>"` with minutes `15`, `30`, then `60` by attempt. If a human must act (a dirty tree only Tiago can fix), also `agt inbox ask --script autopilot --agent reviewer --item <id>`, but leave the item as it is.
-- At the cap: `agt inbox ask --script autopilot --agent reviewer --item <id>`, then `ana issue hand-over <id> --to human --inbox <entry>` (his answer makes it `ready` for you again).
+- At the cap: `agt inbox ask --script autopilot --agent reviewer --item <id>`, then `ana issue hand-over <id> --to human --inbox <entry> --blocked-by "<line>"` (his answer makes it `ready` for you again).
 
 Your run report is the verdict and the top three findings, in Tiago's terms: what it costs him, not the mechanism.

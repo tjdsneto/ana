@@ -4,7 +4,7 @@ import { ago, clock, duration, href, Markdown, OutcomeBadge, Problem, RunCost, S
 import { severityClass, stateBadge, stateLabel } from "./Issues"
 import { shortTrigger } from "./Runs"
 
-const FLOW_KEYS = ["state", "assignee", "handedBy", "handoffs", "takenBy", "dispatchAfter", "dispatchAttempts", "dispatchDeferReason"] as const
+const FLOW_KEYS = ["state", "assignee", "handedBy", "handoffs", "takenBy", "dispatchAfter", "dispatchAttempts", "dispatchDeferReason", "blockedBy"] as const
 const REVIEW_KEYS = ["reviewVerdict", "approved", "approvedBy", "shipMode", "shipBlocked", "shippedAs", "closedAs"] as const
 const CODE_KEYS = ["branch", "baseBranch", "worktree"] as const
 const LINK_KEYS = ["inbox", "answered", "reportInbox", "reportCommit", "github"] as const
@@ -60,44 +60,43 @@ function tiagoReason(item: IssueDetail): string {
 export function issueTurnSummary(item: IssueDetail): string {
 	const state = item.meta.state ?? ""
 	const assignee = item.meta.assignee ?? ""
+	let summary: string
 	if (item.closed || state === "done") {
 		const closedAs = item.meta.closedAs?.trim() || "completed"
-		if (closedAs !== "completed") return `Closed as ${closedAs}`
-		return item.meta.shippedAs ? `Closed · shipped as ${item.meta.shippedAs.slice(0, 7)}` : "Closed as completed"
-	}
-	if (state === "split") {
-		if (item.children.length === 0) return "Split parent · no child items"
-		const doneCount = item.children.filter((c) => c.closed).length
-		if (doneCount === item.children.length) return "Split parent · all parts done"
-		return `Split parent · ${doneCount} of ${item.children.length} parts done`
-	}
-	if (item.waitsOnTiago) {
+		if (closedAs !== "completed") summary = `Closed as ${closedAs}`
+		else summary = item.meta.shippedAs ? `Closed · shipped as ${item.meta.shippedAs.slice(0, 7)}` : "Closed as completed"
+	} else if (state === "split") {
+		if (item.children.length === 0) summary = "Split parent · no child items"
+		else {
+			const doneCount = item.children.filter((c) => c.closed).length
+			summary = doneCount === item.children.length
+				? "Split parent · all parts done"
+				: `Split parent · ${doneCount} of ${item.children.length} parts done`
+		}
+	} else if (item.waitsOnTiago) {
 		const base = tiagoReason(item)
-		return item.blocked ? `${base} · ${dependencyHoldText(item)}` : base
-	}
-	if (item.meta.shipBlocked) {
-		return `Ship blocked: ${item.meta.shipBlocked}`
-	}
-	if (item.blocked) {
-		return `Held: ${dependencyHoldText(item)}`
-	}
-	if (item.parked && item.dispatchAfter) {
-		return `Parked until ${clock(item.dispatchAfter)}${item.meta.dispatchDeferReason ? ` (${item.meta.dispatchDeferReason})` : ""}`
-	}
-	if (state === "backlog") {
-		return item.oddAssignee ? "Backlog · assigned to human (odd pairing)" : "Backlog · waiting for prioritization"
-	}
-	if (state === "in-progress") {
+		summary = item.blocked ? `${base} · ${dependencyHoldText(item)}` : base
+	} else if (item.meta.shipBlocked) {
+		summary = `Ship blocked: ${item.meta.shipBlocked}`
+	} else if (item.blocked) {
+		summary = `Held: ${dependencyHoldText(item)}`
+	} else if (item.parked && item.dispatchAfter) {
+		summary = `Parked until ${clock(item.dispatchAfter)}${item.meta.dispatchDeferReason ? ` (${item.meta.dispatchDeferReason})` : ""}`
+	} else if (state === "backlog") {
+		summary = item.oddAssignee ? "Backlog · assigned to human (odd pairing)" : "Backlog · waiting for prioritization"
+	} else if (state === "in-progress") {
 		const who = assignee || "worker"
-		return item.meta.takenBy ? `In progress · ${who} (${item.meta.takenBy})` : `In progress · ${who}`
-	}
-	if (state === "ready") {
+		summary = item.meta.takenBy ? `In progress · ${who} (${item.meta.takenBy})` : `In progress · ${who}`
+	} else if (state === "ready") {
 		const who = assignee || "worker"
-		if (who === "reviewer") return "Ready · waiting on reviewer"
-		if (who === "shipper") return "Ready · approved, waiting on shipper"
-		return item.meta.handedBy ? `Ready · waiting on ${who} (from ${item.meta.handedBy})` : `Ready · waiting on ${who}`
+		if (who === "reviewer") summary = "Ready · waiting on reviewer"
+		else if (who === "shipper") summary = "Ready · approved, waiting on shipper"
+		else summary = item.meta.handedBy ? `Ready · waiting on ${who} (from ${item.meta.handedBy})` : `Ready · waiting on ${who}`
+	} else {
+		summary = state || "Open"
 	}
-	return state || "Open"
+	const waitingOn = item.meta.blockedBy?.trim()
+	return waitingOn ? `${summary} · ${waitingOn}` : summary
 }
 
 function relatedMeta(rel: { state: string | null; assignee: string | null; closed: boolean; closedAs: string | null }): Record<string, string> {

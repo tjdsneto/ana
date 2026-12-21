@@ -1022,6 +1022,9 @@ select:hover {
 .issue-row {
 	align-items: flex-start;
 }
+.issue-blocked {
+	margin-top: 2px;
+}
 .issue-title-link {
 	color: var(--text);
 }
@@ -1669,6 +1672,18 @@ details[open] > summary {
 	.issue-row .row-main > .issue-sub {
 		grid-row: 3;
 		white-space: normal;
+	}
+	/* The waiting line is a new child of .row-main, which is display:contents here, so it needs its own grid row. */
+	.issue-row .row-main > .issue-blocked {
+		grid-column: 1 / -1;
+		grid-row: 2;
+		min-width: 0;
+	}
+	.issue-row:has(.issue-blocked) .issue-side {
+		grid-row: 3;
+	}
+	.issue-row:has(.issue-blocked) .row-main > .issue-sub {
+		grid-row: 4;
 	}
 }
 
