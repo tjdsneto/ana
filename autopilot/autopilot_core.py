@@ -1554,13 +1554,18 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
         if (not dry_run and item["state"] == "ready" and who and who != ana_items.HUMAN
                 and ana_items.handoffs(item) >= limit):
             asked = None
+            question = _handoff_limit_entry(config, project, path, item)
             if config.get("inbox"):
-                asked = post_entry(config, root, _handoff_limit_entry(config, project, path, item), verb="ask")
+                asked = post_entry(config, root, question, verb="ask")
             asked = asked if asked and not asked.startswith("error:") else None
+            if asked:
+                blocked = ana_items.default_blocked_by(asked, question.get("title")) or "hand-over limit reached"
+            else:
+                blocked = "hand-over limit reached"
 
-            def to_human(m: dict, who=who, asked=asked) -> None:
+            def to_human(m: dict, who=who, asked=asked, blocked=blocked) -> None:
                 m.update(state="ready", assignee=ana_items.HUMAN, handedBy=who, inbox=asked, takenBy=None,
-                         inboxFollowup=None, errorSlug=None, errorAttempts=None)
+                         inboxFollowup=None, errorSlug=None, errorAttempts=None, blockedBy=blocked)
             _item_change(config, root, item["id"], to_human, {**event, "event": "item.limit", "inbox": asked})
         elif (item["state"] == "ready" and who == ana_items.HUMAN and item.get("inbox")
               and config.get("inbox")):
@@ -1593,6 +1598,7 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
                     answered=m["inbox"],
                     inbox=None,
                     inboxFollowup=None,
+                    blockedBy=None,
                 )
                 for key in ("resumeState", "dispatchAfter", "dispatchDeferReason", "dispatchAttempts"):
                     m.pop(key, None)

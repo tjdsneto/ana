@@ -557,7 +557,8 @@ def test_answer_restores_ship_queue() -> None:
             "id": "0012", "title": "x", "state": "ready", "assignee": "shipper", "handedBy": "reviewer",
             "reviewVerdict": "pass", "approved": "2026-11-30", "approvedBy": "agent",
         }, "\n"))
-        core.ana_items.hand_over(issues, "0012", "shipper", "human", inbox="ib-7")
+        core.ana_items.hand_over(issues, "0012", "shipper", "human", inbox="ib-7",
+                                 blocked_by="inbox ib-7 — which source")
         state = core.empty_state()
         state["lastItems"] = {"proj/shipper": "stale-fingerprint"}
         core.route_items(config, "proj", root, state=state)
@@ -3192,7 +3193,8 @@ else:
             "dispatchAttempts": "3", "dispatchDeferReason": "dirty master",
             "dispatchAfter": "2099-01-01T00:00:00",
         }, "\n"))
-        core.ana_items.hand_over(issues, "0012", "shipper", "human", inbox="ib-9")
+        core.ana_items.hand_over(issues, "0012", "shipper", "human", inbox="ib-9",
+                                 blocked_by="inbox ib-9 — which source")
         meta = core.ana_items.read(issues / "0012-x.md")
         check(
             (meta["state"], meta["assignee"]) == ("ready", "human") and "resumeState" not in meta and "dispatchAfter" not in meta,
@@ -3210,6 +3212,51 @@ else:
         check("dispatchAfter" not in meta and "dispatchAttempts" not in meta, f"defer not cleared: {meta}")
         check("resumeState" not in meta, f"resumeState left: {meta}")
         check("proj/shipper" not in state.get("lastItems", {}), f"lastItems not cleared: {state.get('lastItems')}")
+        check("blockedBy" not in meta, f"the answered route left blockedBy: {meta}")
+
+
+def test_handoff_limit_writes_blocked_by() -> None:
+    """Past the hand-over limit, blockedBy names the posted question, or the limit when the post fails."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {"triggerAssigned": "true"}})
+        issues = root / ".ana" / "issues"
+        inbox_log = tmp / "inbox.log"
+        inbox = tmp / "fake-inbox"
+        inbox.write_text(f"""#!{sys.executable}
+import json, sys
+verb = sys.argv[1]
+if verb == "get":
+    print(json.dumps({{"id": sys.argv[2], "answer": None}}))
+else:
+    open({str(inbox_log)!r}, "a").write(json.dumps({{"verb": verb, **json.loads(sys.stdin.read())}}) + "\\n")
+    print(json.dumps({{"entry": "ib-x1"}}))
+""")
+        inbox.chmod(0o755)
+        config = {**config, "inbox": [str(inbox)], "engines": {}}
+        (issues / "0003-bouncing.md").write_text(core.ana_items.dump({
+            "id": "0003", "title": "Bouncing item", "state": "ready", "assignee": "worker", "handoffs": "3",
+        }, "\n# 0003 — Bouncing item\n"))
+        core.route_items(config, "proj", root)
+        meta = core.ana_items.read(issues / "0003-bouncing.md")
+        asks = [json.loads(line) for line in inbox_log.read_text().splitlines()]
+        title = " ".join(asks[-1]["title"].split())
+        check(meta.get("inbox") == "ib-x1" and meta.get("blockedBy") == f"inbox ib-x1 — {title}",
+              f"limit route blockedBy wrong: {meta} title={title!r}")
+
+        fail_inbox = tmp / "fail-inbox"
+        fail_inbox.write_text(f"""#!{sys.executable}
+import sys
+sys.exit(1)
+""")
+        fail_inbox.chmod(0o755)
+        (issues / "0004-stuck.md").write_text(core.ana_items.dump({
+            "id": "0004", "title": "Stuck item", "state": "ready", "assignee": "worker", "handoffs": "3",
+        }, "\n"))
+        core.route_items({**config, "inbox": [str(fail_inbox)]}, "proj", root)
+        meta = core.ana_items.read(issues / "0004-stuck.md")
+        check(meta.get("assignee") == "human" and meta.get("blockedBy") == "hand-over limit reached",
+              f"failed post did not write the limit line: {meta}")
 
 
 def test_agent_templates() -> None:
@@ -7408,6 +7455,7 @@ def main() -> None:
     test_inbox_followup_dispatch()
     test_inbox_followup_launch_failure()
     test_answer_returns_item_to_asker()
+    test_handoff_limit_writes_blocked_by()
     test_agent_templates()
     test_coordinator_template()
     test_agent_drift()
