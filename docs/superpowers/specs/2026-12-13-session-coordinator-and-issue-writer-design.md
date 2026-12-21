@@ -63,7 +63,7 @@ Handing work off only works when the work is written down well enough that the a
 
 A standard ana agent, `coordinator`, with a template in `agent-layer/templates/agents/coordinator/agent.md` (Tiago: an ana agent file; proposal: a template every ana project can add with `ana agent add coordinator`, like the others). It has no `triggerSchedule` and no `triggerAssigned`, so the daemon never starts it; the loader already accepts an agent with neither (it only fires on a schedule or an assignment). It also needs no `engine` key: the loader reads a missing one as `claude`, and nothing launches this agent through it. It exists only while a session plays it. When the session ends there is no coordinator; work it started keeps going through items, runs and the inbox, and the next session's coordinator picks up by reading the items, since the state lives there and not in its context.
 
-A session takes the role the way it takes any ana role today: `/coordinator` in Claude Code (the generated slash entry), the generated skill in DeepSeek Harness. Cursor, Codex and Antigravity get ana agents only as subagents a session can start, not as a role the main session takes; section 9, C1.
+A session takes the role the way it takes any ana role today: `/coordinator` in Claude Code or Cursor (the generated slash entry), the generated skill in DeepSeek Harness. Codex and Antigravity get ana agents only as subagents a session can start, not as a role the main session takes; section 9, C1.
 
 ### 5.2 What it does
 
@@ -196,7 +196,7 @@ These are template changes. Each project's copy picks them up through `ana agent
 
 ## 9. Open points
 
-- **C1. Taking the role on Cursor, Codex and Antigravity.** ana installs agents there only as subagents. The coordinator needs the main session to take the role: a generated skill, a rules file, or a one-line "load this role" prompt, per harness. Which mechanism each one supports is unverified.
+- **C1. Taking the role on Codex and Antigravity.** Cursor takes an ana role the same way Claude Code does: a generated slash skill (0214). Codex and Antigravity still install agents only as subagents. The coordinator needs the main session to take the role: a generated skill, a rules file, or a one-line "load this role" prompt, per harness. Which mechanism each of those two supports is unverified.
 - **C2. Runs the coordinator starts and the budget.** `ana run` launches "now, ignoring schedule and intensity". Whether those runs should still pass the budget check, and whether they count as autonomous spend or as Tiago's own use, ties into O2 and O4 of the main design.
 - **C3. `ana ask` and the right session.** It resumes an agent's latest session; with several recent runs of one agent, it may resume the wrong one.
 - **C4. The coordinator's `engine` key.** Resolved by the builder check: a missing `engine` is read as `claude`, so the coordinator's file leaves it out.
