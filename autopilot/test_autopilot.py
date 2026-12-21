@@ -3217,6 +3217,71 @@ else:
         check("blockedBy" not in meta, f"the answered route left blockedBy: {meta}")
 
 
+def test_human_assignee_without_inbox_is_not_routed() -> None:
+    """A ready item for human with a blockedBy line and no inbox stays put; no assigned agent is launched."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {
+            "worker": {"triggerAssigned": "true", "takesUnassigned": "true"},
+            "reviewer": {"triggerAssigned": "true"},
+            "shipper": {"triggerAssigned": "true"},
+        }, settings={"enabled": True, "maxAgents": 3})
+        issues = root / ".ana" / "issues"
+        path = issues / "0001-task.md"
+        path.write_text(core.ana_items.dump({
+            "id": "0001", "title": "Task", "state": "ready", "assignee": "human",
+            "blockedBy": "grade the cuts in Evaluate", "handedBy": "worker",
+        }, "\nnotes\n"))
+        before = path.read_bytes()
+        inbox = tmp / "fake-inbox"
+        inbox.write_text(f"""#!{sys.executable}
+import json, sys
+print(json.dumps({{"id": sys.argv[2] if len(sys.argv) > 2 else "ib-0", "answer": None}}))
+""")
+        inbox.chmod(0o755)
+        config = {**config, "inbox": [str(inbox)]}
+        core.route_items(config, "proj", root)
+        check(path.read_bytes() == before, f"route_items changed a human task with no inbox: {path.read_text()}")
+        decisions = core.tick(config, core.empty_state(), registry, at(-1, "21:00"), dry_run=True)
+        launched = [d for d in decisions if d.action == "fire"]
+        check(not launched, f"a human task with no inbox launched an agent: {[(d.agent, d.reason) for d in launched]}")
+        check(path.read_bytes() == before, f"the dispatch decision changed the item: {path.read_text()}")
+
+
+def test_answered_route_writes_no_human_reason() -> None:
+    """An answered question going back to the asker clears blockedBy and does not write humanReason."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {"triggerAssigned": "true"}})
+        issues = root / ".ana" / "issues"
+        answer = tmp / "answer.json"
+        inbox = tmp / "fake-inbox"
+        inbox.write_text(f"""#!{sys.executable}
+import json, sys
+verb = sys.argv[1]
+if verb == "get":
+    print(open({str(answer)!r}).read() if __import__("os").path.exists({str(answer)!r}) else json.dumps({{"id": sys.argv[2], "answer": None}}))
+else:
+    print(json.dumps({{"entry": "ib-9"}}))
+""")
+        inbox.chmod(0o755)
+        config["inbox"] = [str(inbox)]
+        config["engines"] = {}
+        path = issues / "0001-ask.md"
+        path.write_text(core.ana_items.dump({
+            "id": "0001", "title": "Ask", "state": "ready", "assignee": "human",
+            "handedBy": "worker", "inbox": "ib-9",
+            "blockedBy": "inbox ib-9 — which source",
+        }, "\nnotes\n"))
+        answer.write_text(json.dumps({"id": "ib-9", "answer": {"value": "work", "via": "web"}}))
+        core.route_items(config, "proj", root)
+        meta = core.ana_items.read(path)
+        check(meta.get("assignee") == "worker" and meta.get("answered") == "ib-9",
+              f"answered route did not return the item: {meta}")
+        check("blockedBy" not in meta, f"answered route left blockedBy: {meta}")
+        check("humanReason" not in meta, f"answered route wrote humanReason: {meta}")
+
+
 def test_handoff_limit_writes_blocked_by() -> None:
     """Past the hand-over limit, blockedBy names the posted question, or the limit when the post fails."""
     with tempfile.TemporaryDirectory() as t:
@@ -7515,6 +7580,8 @@ def main() -> None:
     test_inbox_followup_dispatch()
     test_inbox_followup_launch_failure()
     test_answer_returns_item_to_asker()
+    test_human_assignee_without_inbox_is_not_routed()
+    test_answered_route_writes_no_human_reason()
     test_handoff_limit_writes_blocked_by()
     test_agent_templates()
     test_coordinator_template()
