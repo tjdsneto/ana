@@ -80,3 +80,7 @@ Tag: `performance`. Start with recently shipped work, then use the shared cursor
 Measure an elapsed time or work count where higher is worse. Use the median of 3 runs with the same input and conditions. Compare against the same measurement on the commit before the ship that changed the code, or a documented limit for that measurement. For code found by the cursor walk outside the 7-day window, use only a documented limit. File only when the median is at least 20% above the baseline. If the highest and lowest of the 3 runs differ by more than 20% of the baseline in either measured set, or if no baseline is available, mention the candidate and reason in the run report and skip filing.
 
 Write E-1 as a `command` check that takes the measurement, including the inputs, the baseline and its source, and the measured value in Steps. Set Expected to a value at or under the baseline. Keep measurement scripts and data in scratch.
+
+## Asking Tiago
+
+Ask as soon as the question is known. If other parts of the item can go on without the answer, keep working and do not hand over while that is possible. Before stopping, read the answer with `agt inbox get <entry>`, since it may already be there. Hand the item to `human` only once nothing more can be done, after committing what exists: `ana issue hand-over <id> --to human --inbox <entry> --blocked-by "<line>"`.

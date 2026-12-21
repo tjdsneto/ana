@@ -125,6 +125,8 @@ def test_temporary_blocker_rule_shared() -> None:
 		for minutes in ("15", "30", "60"):
 			check(f"`{minutes}`" in text, f"template {name} lacks the {minutes}-minute backoff")
 		check("ana issue hand-over <id> --to human --inbox" in text, f"template {name} lacks the cap hand-over to Tiago")
+		check("--blocked-by" in text, f"template {name} does not pass --blocked-by when handing to Tiago")
+		check("agt inbox get" in text, f"template {name} does not read the inbox answer before stopping")
 		check("`temporary-blocker` entries" in text and "ana error list" in text,
 			  f"template {name} does not read which errors are temporary blockers from the error registry")
 		check("Unexpected errors" in text, f"template {name} does not point other errors at the preamble's Unexpected errors")
