@@ -127,7 +127,7 @@ describe("Issues list logic and rendering", () => {
 		]} initialFilters={emptyFilters()} />)
 		expect(html).toContain("inbox ib-x1 — which source")
 		expect(html).toContain("Plain item")
-		expect(html).not.toContain("Plain item</a><div className=\"muted small\">")
+		expect(html).not.toContain("Plain item</a><div className=\"muted small issue-blocked\">")
 	})
 
 	it("preserves old scope links and combines Open only with a real state", () => {

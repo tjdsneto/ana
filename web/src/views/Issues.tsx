@@ -589,7 +589,7 @@ export function IssueList({
 											<span className="mono muted">{item.id}</span> {item.meta.title ?? item.file}
 										</a>
 										{item.meta.blockedBy?.trim() && (
-											<div className="muted small">{item.meta.blockedBy.trim()}</div>
+											<div className="muted small issue-blocked">{item.meta.blockedBy.trim()}</div>
 										)}
 										<div className="row-sub issue-sub">
 											{!fixedProject && (
