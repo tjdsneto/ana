@@ -31,7 +31,7 @@
   ana issue defer <id> --minutes <n>|--after <ISO> --reason <text>  arm a later re-dispatch (soft stop)
   ana issue report-post <id> --commit <sha> [--attach …]      publish the latest ## Work as an inbox info post
   ana project set <key> <value>                               write one value in .ana/settings.json (dotted key)
-  ana project list [--json]                                   every registered project's open issues by state
+  ana project list [--json]                                   every registered project's open issues by state (--json: and by lane)
   ana note add "<line>"                                       append a bullet to today's note
   ana memory                                                  print .ana/memory/MEMORY.md
   ana mistake add --slug <slug> --text "<sentence>"           count a mistake and append its learning
@@ -789,24 +789,50 @@ def cmd_project_set(args) -> int:
 
 
 OPEN_COUNTED = ("backlog", "ready", "in-progress", "split")
+LANES = ("ready", "human", "in-progress", "review", "shipping", "backlog")
+
+
+def issue_lane(meta: dict) -> str | None:
+    """The herdr Issues panel's column for an open item. One assigned to the reviewer or the shipper, taken or not,
+    is in review or shipping; a ready one assigned to human waits on Tiago; any other ready one waits on an agent.
+    A split item is in no lane."""
+    state = meta.get("state")
+    if state == "backlog":
+        return "backlog"
+    if state not in ("ready", "in-progress"):
+        return None
+    assignee = (meta.get("assignee") or "").strip()
+    if assignee == ana_items.REVIEWER:
+        return "review"
+    if assignee == ana_items.SHIPPER:
+        return "shipping"
+    if state == "ready" and assignee == ana_items.HUMAN:
+        return "human"
+    return state
 
 
 def project_issue_counts(root: Path) -> dict:
-    """A project's open items (the issue folder, not `closed/`) by state; a file that does not parse is unreadable."""
+    """A project's open items (the issue folder, not `closed/`) by state and by lane; a file that does not parse is
+    unreadable."""
     counts = {state: 0 for state in OPEN_COUNTED}
+    lanes = {lane: 0 for lane in LANES}
     unreadable = 0
     issues = root / ".ana" / "issues"
     for path in sorted(issues.glob("*.md")) if issues.is_dir() else []:
         if not ana_items.FILE_RE.match(path.name):
             continue
         try:
-            state = ana_items.read(path, old_ok=True).get("state")
+            meta = ana_items.read(path, old_ok=True)
         except (ana_items.ItemError, OSError, ValueError):
             unreadable += 1
             continue
+        state = meta.get("state")
         if state in counts:
             counts[state] += 1
-    return {"counts": counts, "open": sum(counts.values()), "unreadable": unreadable}
+        lane = issue_lane(meta)
+        if lane:
+            lanes[lane] += 1
+    return {"counts": counts, "lanes": lanes, "open": sum(counts.values()), "unreadable": unreadable}
 
 
 def project_autopilot(root: Path) -> dict:
