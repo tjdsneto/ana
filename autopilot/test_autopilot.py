@@ -993,12 +993,14 @@ def test_child_repo_links() -> None:
         check((root / "repo" / ".dsh" / "skills" / "worker" / "SKILL.md").is_symlink(), "dsh skill not linked into a child repo")
         check((root / "repo" / ".cursor" / "agents" / "worker.md").is_symlink(), "cursor agent not linked into a child repo")
         check((root / "repo" / ".claude" / "skills" / "worker" / "SKILL.md").is_symlink(), "slash skill not linked into a child repo")
+        check((root / "repo" / ".cursor" / "skills" / "worker" / "SKILL.md").is_symlink(), "cursor slash skill not linked into a child repo")
         check(own.read_text().endswith("the repo's own\n") and not own.is_symlink(), "the child repo's own subagent was replaced")
         check(not (worktree / ".claude").exists() and not (deps / ".claude").exists(), "linked into a worktree or a dependency")
         exclude = (root / "repo" / ".git" / "info" / "exclude").read_text().splitlines()
         check("/.claude/agents/worker.md" in exclude and "/.cursor/agents/worker.md" in exclude
               and "/.agents/agents/worker/agent.md" in exclude
               and "/.claude/skills/worker/SKILL.md" in exclude
+              and "/.cursor/skills/worker/SKILL.md" in exclude
               and "/.dsh/skills/worker/SKILL.md" in exclude, f"child link not kept out of git: {exclude}")
         check(subagents.sync("proj", root) == [f"kept {own} (the repo's own; rename the agent or that subagent)"], "second sync was not a no-op")
         # A deleted agent's links go with it.
@@ -3216,6 +3218,17 @@ def test_coordinator_template() -> None:
         meta, body = core.ana_items.parse(skill.read_text())
         check(meta["name"] == "coordinator" and "Run /coordinator" in meta["description"], f"slash frontmatter wrong: {meta}")
         check("You are the coordinator for proj" in body and "`/coordinator`" in body, "slash entry lacks the role or the $ARGUMENTS line")
+        # Coordinator has no engine of its own; a cursor fallback is how a cursor-only chat still gets the role.
+        meta, body = core.ana_items.parse(path.read_text())
+        meta["fallbacks"] = "cursor/auto"
+        path.write_text(core.ana_items.dump(meta, body))
+        subagents.sync("proj", root)
+        cursor_skill = root / ".cursor" / "skills" / "coordinator" / "SKILL.md"
+        check(cursor_skill.is_file(), "sync wrote no cursor slash entry for the coordinator")
+        meta, body = core.ana_items.parse(cursor_skill.read_text())
+        check(meta["name"] == "coordinator" and "Run /coordinator" in meta["description"], f"cursor slash frontmatter wrong: {meta}")
+        check("You are the coordinator for proj" in body and "`/coordinator`" in body,
+              "cursor slash entry lacks the role or the $ARGUMENTS line")
 
 
 def test_agent_drift() -> None:
@@ -3595,6 +3608,7 @@ def test_subagents() -> None:
         exclude = (root / ".git" / "info" / "exclude").read_text().splitlines()
         check("/.claude/agents/project-manager.md" in exclude and "/.codex/agents/worker.toml" in exclude
               and "/.cursor/agents/project-manager.md" in exclude
+              and "/.cursor/skills/project-manager/SKILL.md" in exclude
               and "/.agents/agents/project-manager/agent.md" in exclude and "/.dsh/skills/worker/SKILL.md" in exclude
               and "/.claude/agents/worker.md" not in exclude,
               f"generated subagents not kept out of git, or the project's own excluded: {exclude}")
@@ -3617,7 +3631,8 @@ def test_subagents() -> None:
         changes = subagents.sync("proj", root)
         check(not (root / ".claude" / "agents" / "project-manager.md").exists() and not (root / ".codex" / "agents" / "project-manager.toml").exists()
               and not (root / ".agents" / "agents" / "project-manager").exists() and not (root / ".dsh" / "skills" / "project-manager").exists()
-              and not (root / ".cursor" / "agents" / "project-manager.md").exists(),
+              and not (root / ".cursor" / "agents" / "project-manager.md").exists()
+              and not (root / ".cursor" / "skills" / "project-manager").exists(),
               f"subagents of a deleted agent kept: {changes}")
         check(own.is_file(), "hand-written subagent removed")
 
@@ -3664,6 +3679,8 @@ def test_claude_slash_skills() -> None:
         check("Never push" not in body and ".claude/rules/ana.md" in body, "slash entry pasted the boundaries")
         check(own.read_text().endswith("mine\n"), "a hand-written slash skill was touched")
         check((root / ".claude" / "agents" / "project-manager.md").is_file(), "the subagent disappeared alongside its slash entry")
+        check(not (root / ".cursor" / "skills" / "project-manager").exists(),
+              "a claude-only agent got a cursor slash entry")
 
         # The old-relay cleanup runs on every sync; a later sync must not remove or rewrite the new slash entry,
         # while a non-symlink old relay directory (without the slash marker) is removed on migration.
@@ -3687,6 +3704,40 @@ def test_claude_slash_skills() -> None:
         check(own.is_file(), "hand-written slash skill removed with an agent")
 
 
+def test_cursor_slash_skills() -> None:
+    """Sync writes a `.cursor/skills/<name>/SKILL.md` slash entry when an agent uses Cursor, pastes the
+    boundaries, keeps a project's own skill, and drops the entry when Cursor is no longer used."""
+    with tempfile.TemporaryDirectory() as t:
+        root, registry, _ = make_world(Path(t), {
+            "project-manager": {"description": "Argues a ranked weekly plan", "triggerSchedule": "0 9 * * 1",
+                                "engine": "cursor", "model": "auto"},
+            "worker": {"_prompt": "You take the next ready item.", "engine": "cursor", "model": "auto"},
+        })
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        (root / ".ana" / "boundaries.md").write_text("# Boundaries\n\n- Never push.\n")
+        own = root / ".cursor" / "skills" / "worker" / "SKILL.md"
+        own.parent.mkdir(parents=True)
+        own.write_text("---\nname: worker\n---\nmine\n")
+
+        subagents.sync("proj", root)
+
+        pm = root / ".cursor" / "skills" / "project-manager" / "SKILL.md"
+        meta, body = core.ana_items.parse(pm.read_text())
+        check(meta["name"] == "project-manager" and "Argues a ranked weekly plan" in meta["description"],
+              f"cursor slash frontmatter wrong: {meta}")
+        check("tools:" not in meta and "model:" not in meta, f"cursor slash entry carried a subagent frontmatter field: {meta}")
+        check(subagents.SKILL_MARKER.format(name="project-manager") in pm.read_text(), "cursor slash entry lacks the marker line")
+        check("do the project-manager job" in body and "$ARGUMENTS" in body, "cursor slash entry lacks the agent prompt or the $ARGUMENTS line")
+        check("- Never push." in body, "cursor slash entry did not paste the boundaries")
+        check(own.read_text().endswith("mine\n"), "a hand-written cursor slash skill was touched")
+        check((root / ".cursor" / "agents" / "project-manager.md").is_file(), "the cursor subagent disappeared alongside its slash entry")
+
+        core.agent_file(root, "project-manager").unlink()
+        subagents.sync("proj", root)
+        check(not (root / ".cursor" / "skills" / "project-manager").exists(), "cursor slash entry of a deleted agent kept")
+        check(own.is_file(), "hand-written cursor slash skill removed with an agent")
+
+
 def test_subagent_targets_follow_engines() -> None:
     """Only the harnesses an agent names get a project dir; changing fallbacks adds and removes copies."""
     with tempfile.TemporaryDirectory() as t:
@@ -3694,7 +3745,7 @@ def test_subagent_targets_follow_engines() -> None:
         subagents.sync("proj", root)
         check((root / ".codex" / "agents" / "worker.toml").is_file(), "codex target missing for a codex-only agent")
         for unwanted in (root / ".claude" / "agents" / "worker.md", root / ".claude" / "skills" / "worker",
-                         root / ".cursor" / "agents" / "worker.md",
+                         root / ".cursor" / "agents" / "worker.md", root / ".cursor" / "skills" / "worker",
                          root / ".agents" / "agents" / "worker", root / ".dsh" / "skills" / "worker"):
             check(not unwanted.exists(), f"unused harness target written: {unwanted}")
 
@@ -3707,11 +3758,20 @@ def test_subagent_targets_follow_engines() -> None:
         check((root / ".claude" / "skills" / "worker" / "SKILL.md").is_file(), "claude slash entry missing after adding a claude fallback")
         check((root / ".codex" / "agents" / "worker.toml").is_file(), "codex target disappeared after adding a claude fallback")
 
+        meta["fallbacks"] = "cursor/auto"
+        path.write_text(core.ana_items.dump(meta, body))
+        subagents.sync("proj", root)
+        check((root / ".cursor" / "agents" / "worker.md").is_file(), "cursor target missing after adding a cursor fallback")
+        check((root / ".cursor" / "skills" / "worker" / "SKILL.md").is_file(), "cursor slash entry missing after adding a cursor fallback")
+        check(not (root / ".claude" / "skills" / "worker").exists(), "claude slash entry stayed after the claude fallback was replaced")
+
         meta.pop("fallbacks", None)
         path.write_text(core.ana_items.dump(meta, body))
         subagents.sync("proj", root)
         check(not (root / ".claude" / "agents" / "worker.md").exists(), "claude target stayed after its fallback was removed")
         check(not (root / ".claude" / "skills" / "worker").exists(), "claude slash entry stayed after its fallback was removed")
+        check(not (root / ".cursor" / "agents" / "worker.md").exists(), "cursor target stayed after its fallback was removed")
+        check(not (root / ".cursor" / "skills" / "worker").exists(), "cursor slash entry stayed after its fallback was removed")
         check((root / ".codex" / "agents" / "worker.toml").is_file(), "codex target was removed with the claude fallback")
 
 
@@ -7314,6 +7374,7 @@ def main() -> None:
     test_dispatch_log()
     test_subagents()
     test_claude_slash_skills()
+    test_cursor_slash_skills()
     test_subagent_targets_follow_engines()
     test_install_rename()
     test_cli()

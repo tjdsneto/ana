@@ -7,8 +7,9 @@ one of its engines in `engine` or `fallbacks`; the agent files are rendered in t
 `.claude/agents/<name>.md` (Claude Code), `.cursor/agents/<name>.md` (Cursor's native subagent format),
 `.codex/agents/<name>.toml` (Codex), `.agents/agents/<name>/agent.md` (Antigravity, which dispatches it as a
 custom subagent) and `.dsh/skills/<name>/SKILL.md` (DeepSeek Harness, which has no project-level agent files:
-a session takes a role by loading a skill). Claude Code also gets a slash entry, `.claude/skills/<name>/SKILL.md`,
-so typing `/<name>` makes the current session work as that role (the subagent stays, for dispatching). Each holds the chat
+a session takes a role by loading a skill). Claude Code and Cursor also get a slash entry,
+`.claude/skills/<name>/SKILL.md` and `.cursor/skills/<name>/SKILL.md`, so typing `/<name>` makes the
+current session work as that role (the subagent stays, for dispatching). Each holds the chat
 preamble (`preamble-chat.md`: boundaries, where mistakes and learnings are, where things go) and then the agent's
 own prompt, so the agent file stays plain. Claude gets the boundaries through `.claude/rules/ana.md`, where this
 module keeps a copy of `.ana/boundaries.md`; Cursor, Codex, Antigravity and DeepSeek Harness have the boundaries
@@ -106,6 +107,25 @@ def render_claude_skill(agent: core.Agent) -> str:
         f"<!-- {SKILL_MARKER.format(name=agent.name)} -->",
         "",
         instructions(agent, paste_boundaries=False),
+        "",
+        f"When Tiago runs `/{agent.name}`, this session now works as the {agent.name}. Treat the text typed after "
+        f"the command (`$ARGUMENTS`) as your task, within your role and these boundaries.",
+    ])
+
+
+def render_cursor_skill(agent: core.Agent) -> str:
+    """The slash entry: a Cursor skill (`.cursor/skills/<name>/SKILL.md`) that makes the current session
+    take the agent's role. Cursor reads no `.claude/rules`, so the boundaries are pasted in, as on the
+    Cursor subagent. No `model` in the frontmatter: a skill inherits the session's own."""
+    return "\n".join([
+        "---",
+        f"name: {agent.name}",
+        f"description: {slash_description(agent)}",
+        "---",
+        "",
+        f"<!-- {SKILL_MARKER.format(name=agent.name)} -->",
+        "",
+        instructions(agent, paste_boundaries=True),
         "",
         f"When Tiago runs `/{agent.name}`, this session now works as the {agent.name}. Treat the text typed after "
         f"the command (`$ARGUMENTS`) as your task, within your role and these boundaries.",
@@ -244,10 +264,23 @@ def claude_skill_target() -> Target:
     return Target(".claude/skills", "{name}/SKILL.md", per_dir=True, render=render_claude_skill)
 
 
+def cursor_skill_target() -> Target:
+    """The Cursor slash entry. A second artifact of the Cursor harness, beside the `.cursor/agents` subagent:
+    a skill in `.cursor/skills/<name>/SKILL.md` that makes a session take the role when Tiago types `/<name>`."""
+    return Target(".cursor/skills", "{name}/SKILL.md", per_dir=True, render=render_cursor_skill)
+
+
+def _append_slash_targets(targets: list[Target], used_harnesses: set[str | None]) -> None:
+    if "claude" in used_harnesses:
+        targets.append(claude_skill_target())
+    if "cursor" in used_harnesses:
+        targets.append(cursor_skill_target())
+
+
 def all_targets() -> tuple[Target, ...]:
-    """Every enabled harness that has a project-agent target, plus the Claude slash entry."""
+    """Every enabled harness that has a project-agent target, plus the Claude and Cursor slash entries."""
     targets = [t for t in (target_for(spec) for spec in harnesses.agent_targets()) if t is not None]
-    targets.append(claude_skill_target())
+    _append_slash_targets(targets, set(harnesses.enabled_names()))
     return tuple(targets)
 
 
@@ -257,8 +290,7 @@ def targets_for(agents: list[core.Agent]) -> tuple[Target, ...]:
     for agent in agents:
         used.update(engine for engine, _model in core.agent_candidates(agent))
     targets = [t for t in (target_for(spec) for spec in harnesses.agent_targets(used)) if t is not None]
-    if "claude" in {harnesses.harness_for_engine(e) for e in used}:
-        targets.append(claude_skill_target())
+    _append_slash_targets(targets, {harnesses.harness_for_engine(e) for e in used})
     return tuple(targets)
 
 
