@@ -1,13 +1,13 @@
 ---
 name: needs-a-look
-description: Use when Tiago asks what needs a look, to review the failed or lost autopilot runs, to summarize them, or to mark those runs as looked. Needs a look is the pile of failed or lost runs from the last day that have not been marked looked.
+description: Use when the human asks what needs a look, to review the failed or lost autopilot runs, to summarize them, or to mark those runs as looked. Needs a look is the pile of failed or lost runs from the last day that have not been marked looked.
 ---
 
 # needs-a-look
 
-Review the autopilot runs that need a look, tell Tiago what happened, then mark the ones the summary covered.
+Review the autopilot runs that need a look, tell the human what happened, then mark the ones the summary covered.
 
-An autopilot run does not review this pile or mark runs looked. This is for a session Tiago is reading.
+An autopilot run does not review this pile or mark runs looked. This is for a session the human is reading.
 
 ## List
 
@@ -35,7 +35,7 @@ One short paragraph per distinct cause. Name the project, the agent, how many ru
 
 ## Mark looked
 
-A mark means Tiago has been told. The run stays in the history as failed or lost, and it leaves needs a look. It does not fix the failure.
+A mark means the human has been told. The run stays in the history as failed or lost, and it leaves needs a look. It does not fix the failure.
 
 Mark only runs the summary covered, after the summary:
 
