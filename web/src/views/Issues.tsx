@@ -2,8 +2,6 @@ import { useEffect, useMemo, useState } from "react"
 import { INBOX_URL, type IssueLane, type IssueRow } from "../api"
 import { ago, clock, formatHashWithQuery, href, Problem, readHashQuery, replaceHashQuery, Skeleton, useData } from "../lib"
 
-export type QuickFilter = "" | IssueLane | "blocked" | "parked"
-
 // "" is the default order. Every other sort keeps the default order among items that tie on its key.
 export type IssueSort = "" | "severity" | "priority" | "size" | "newest" | "last-run"
 
@@ -19,7 +17,12 @@ export const SORT_OPTIONS: { id: IssueSort; label: string }[] = [
 const VALID_SORT = new Set<string>(SORT_OPTIONS.map((o) => o.id).filter(Boolean))
 
 export interface IssueFilters {
-	quick: QuickFilter
+	// The herdr panel's lane. The lane chips and the Lane select are this one filter, so either shows what the
+	// other set.
+	lane: IssueLane | ""
+	// Each cuts across the lanes and combines with one; the Blocked and Parked chips and checkboxes toggle them.
+	blocked: boolean
+	parked: boolean
 	project: string
 	openOnly: boolean
 	state: string
@@ -36,7 +39,9 @@ export interface IssueFilters {
 }
 
 export const EMPTY_FILTERS: Omit<IssueFilters, "openOnly"> = {
-	quick: "",
+	lane: "",
+	blocked: false,
+	parked: false,
 	project: "",
 	state: "",
 	assignee: "",
@@ -50,7 +55,7 @@ export const EMPTY_FILTERS: Omit<IssueFilters, "openOnly"> = {
 }
 
 // The herdr Issues panel's columns, in its order and with its labels (server/src/files.ts `ISSUE_LANES`): each
-// lists the open items the server put in that lane. Blocked and Parked follow; they cut across the lanes.
+// lists the open items the server put in that lane. Blocked and Parked follow as chips of their own.
 const LANE_OPTIONS: { id: IssueLane; label: string }[] = [
 	{ id: "ready", label: "Ready" },
 	{ id: "human", label: "Human" },
@@ -61,16 +66,11 @@ const LANE_OPTIONS: { id: IssueLane; label: string }[] = [
 	{ id: "backlog", label: "Backlog" },
 ]
 
-const QUICK_OPTIONS: { id: Exclude<QuickFilter, "">; label: string }[] = [
-	...LANE_OPTIONS,
-	{ id: "blocked", label: "Blocked" },
-	{ id: "parked", label: "Parked" },
-]
+const VALID_LANE = new Set<string>(LANE_OPTIONS.map((o) => o.id))
 
-// Older links, the Now page's among them: for-me is the Human lane, in-review the In review one.
-const QUICK_ALIASES: Record<string, Exclude<QuickFilter, "">> = { "for-me": "human", "in-review": "review" }
-
-const VALID_QUICK = new Set<string>(QUICK_OPTIONS.map((o) => o.id))
+// Older links used quick= for one filter at a time: a lane (for-me was Human, in-review In review), Blocked or
+// Parked. The herdr panel and the Now page linked that way; such a link still opens the same list.
+const LEGACY_QUICK_LANE: Record<string, IssueLane> = { "for-me": "human", "in-review": "review" }
 
 const SEVERITY_RANK: Record<string, number> = {
 	critical: 0,
@@ -121,13 +121,6 @@ export function stateLabel(meta: Record<string, string>): string {
 	if (state === "in-progress" && meta.assignee) return `in progress · ${meta.assignee}`
 	if (state === "done" && meta.closedAs && meta.closedAs !== "completed") return `done · ${meta.closedAs}`
 	return state
-}
-
-export function matchesQuickFilter(item: IssueRow, quick: QuickFilter): boolean {
-	if (!quick) return true
-	if (quick === "blocked") return item.blocked
-	if (quick === "parked") return item.parked
-	return item.lane === quick
 }
 
 function severityRank(item: IssueRow): number {
@@ -186,7 +179,9 @@ function isOpenIssue(item: IssueRow): boolean {
 export function filterIssues(issues: IssueRow[], filters: IssueFilters): IssueRow[] {
 	const needle = filters.q.trim().toLowerCase()
 	return issues.filter((item) => {
-		if (filters.quick && !matchesQuickFilter(item, filters.quick)) return false
+		if (filters.lane && item.lane !== filters.lane) return false
+		if (filters.blocked && !item.blocked) return false
+		if (filters.parked && !item.parked) return false
 		if (filters.project && item.project !== filters.project) return false
 		if (filters.openOnly && !isOpenIssue(item)) return false
 		if (filters.state && (item.meta.state ?? "") !== filters.state) return false
@@ -204,12 +199,13 @@ export function filterIssues(issues: IssueRow[], filters: IssueFilters): IssueRo
 
 export function parseIssueFilters(hash: string, defaultOpenOnly: boolean, fixedProject?: string): IssueFilters {
 	const params = readHashQuery(hash)
-	const rawQuick = params.get("quick") ?? ""
-	const named = QUICK_ALIASES[rawQuick] ?? rawQuick
-	const quick: QuickFilter = VALID_QUICK.has(named) ? (named as QuickFilter) : ""
+	const quick = params.get("quick") ?? ""
+	const rawLane = params.get("lane") ?? LEGACY_QUICK_LANE[quick] ?? quick
 	const legacyState = params.get("state")
 	return {
-		quick,
+		lane: VALID_LANE.has(rawLane) ? (rawLane as IssueLane) : "",
+		blocked: params.get("blocked") === "1" || quick === "blocked",
+		parked: params.get("parked") === "1" || quick === "parked",
 		project: fixedProject ? "" : (params.get("project") ?? ""),
 		// Older links encoded the scope in State. Explicit open= wins on new links.
 		openOnly: params.has("open") ? params.get("open") === "1" : legacyState === "open" || (legacyState === null && defaultOpenOnly),
@@ -227,7 +223,9 @@ export function parseIssueFilters(hash: string, defaultOpenOnly: boolean, fixedP
 
 export function buildFilterParams(filters: IssueFilters, defaultOpenOnly: boolean, fixedProject?: string): URLSearchParams {
 	const params = new URLSearchParams()
-	if (filters.quick) params.set("quick", filters.quick)
+	if (filters.lane) params.set("lane", filters.lane)
+	if (filters.blocked) params.set("blocked", "1")
+	if (filters.parked) params.set("parked", "1")
 	if (!fixedProject && filters.project) params.set("project", filters.project)
 	if (filters.state) params.set("state", filters.state)
 	if (filters.openOnly !== (filters.state ? false : defaultOpenOnly)) {
@@ -324,18 +322,22 @@ export function IssueList({
 		[sorted],
 	)
 	const quickCounts = useMemo(() => {
-		const counts = Object.fromEntries(QUICK_OPTIONS.map(({ id }) => [id, 0])) as Record<Exclude<QuickFilter, "">, number>
+		const lanes = Object.fromEntries(LANE_OPTIONS.map(({ id }) => [id, 0])) as Record<IssueLane, number>
+		let blocked = 0
+		let parked = 0
 		for (const item of quickScope) {
-			if (item.lane) counts[item.lane] += 1
-			if (item.blocked) counts.blocked += 1
-			if (item.parked) counts.parked += 1
+			if (item.lane) lanes[item.lane] += 1
+			if (item.blocked) blocked += 1
+			if (item.parked) parked += 1
 		}
-		return counts
+		return { lanes, blocked, parked }
 	}, [quickScope])
 
 	const filtered = useMemo(() => filterIssues(sorted, filters), [sorted, filters])
 	const hasActiveFilters = Boolean(
-		filters.quick ||
+		filters.lane ||
+			filters.blocked ||
+			filters.parked ||
 			(!fixedProject && filters.project) ||
 			filters.openOnly !== hasClosed ||
 			filters.state ||
@@ -364,25 +366,54 @@ export function IssueList({
 		<div className="stack">
 			<div className="issue-controls">
 				<div className="quick-filters" role="group" aria-label="Quick filters">
-					{QUICK_OPTIONS.map((opt) => {
-						const active = filters.quick === opt.id
-						const count = quickCounts[opt.id]
+					{LANE_OPTIONS.map((opt) => {
+						const active = filters.lane === opt.id
 						return (
 							<button
 								key={opt.id}
 								type="button"
 								className={`chip${active ? " chip-active" : ""}`}
 								aria-pressed={active}
-								onClick={() => updateFilters({ quick: active ? "" : opt.id })}
+								onClick={() => updateFilters({ lane: active ? "" : opt.id })}
 							>
 								<span>{opt.label}</span>
-								<span className="chip-count num">{count}</span>
+								<span className="chip-count num">{quickCounts.lanes[opt.id]}</span>
+							</button>
+						)
+					})}
+					{(["blocked", "parked"] as const).map((flag) => {
+						const active = filters[flag]
+						return (
+							<button
+								key={flag}
+								type="button"
+								className={`chip${active ? " chip-active" : ""}`}
+								aria-pressed={active}
+								onClick={() => updateFilters({ [flag]: !active })}
+							>
+								<span>{flag === "blocked" ? "Blocked" : "Parked"}</span>
+								<span className="chip-count num">{quickCounts[flag]}</span>
 							</button>
 						)
 					})}
 				</div>
 
 				<div className="filters" role="group" aria-label="Filter and sort issues">
+					<label>
+						<span className="muted small">Lane</span>
+						<select value={filters.lane} onChange={(e) => updateFilters({ lane: e.target.value as IssueLane | "" })}>
+							<option value="">All</option>
+							{LANE_OPTIONS.map((opt) => (
+								<option key={opt.id} value={opt.id}>{opt.label} ({quickCounts.lanes[opt.id]})</option>
+							))}
+						</select>
+					</label>
+					{(["blocked", "parked"] as const).map((flag) => (
+						<label key={flag} className="filter-check">
+							<input type="checkbox" checked={filters[flag]} onChange={(e) => updateFilters({ [flag]: e.target.checked })} />
+							<span>{flag === "blocked" ? "Blocked" : "Parked"}</span>
+						</label>
+					))}
 					{!fixedProject && (
 						<label>
 							<span className="muted small">Project</span>
