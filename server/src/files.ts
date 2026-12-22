@@ -1075,18 +1075,31 @@ export interface IssueMetadata {
 
 export type IssueLane = "ready" | "human" | "in-progress" | "waiting" | "review" | "shipping" | "backlog"
 
-// The filters a lane is made of, the same ones the web Issues page offers under its lane pills: the item's state
-// is one of `states` (any when empty); its assignee is one of `assignee.values`, or with `assignee.not` is none of
-// them (any when empty); and `waiting` asks for a `blockedBy` line ("yes"), none ("no"), or either ("").
+// A filter on one field: the value is one of `values`, or with `not` none of them. No values means any. The web
+// Issues page draws every value filter this way.
+export interface ValuePick {
+	not: boolean
+	values: string[]
+}
+
+// The filters a lane is made of, the same ones the web Issues page offers under its lane pills: a pick on the
+// item's state and one on its assignee, and `waiting`, which asks for a `blockedBy` line ("yes"), none ("no"), or
+// either ("").
 export interface IssueLaneFilters {
-	states: string[]
-	assignee: { not: boolean; values: string[] }
+	state: ValuePick
+	assignee: ValuePick
 	waiting: "" | "yes" | "no"
 }
 
-const ANY_ASSIGNEE = { not: false, values: [] }
-const TAKEN_OR_READY = ["ready", "in-progress"]
-const NOT_AN_AGENT = ["human", "reviewer", "shipper"]
+export function matchesPick(value: string, pick: ValuePick): boolean {
+	return pick.values.length === 0 || pick.values.includes(value) !== pick.not
+}
+
+const ANY = { not: false, values: [] }
+const is = (...values: string[]): ValuePick => ({ not: false, values })
+const isNot = (...values: string[]): ValuePick => ({ not: true, values })
+const TAKEN_OR_READY = is("ready", "in-progress")
+const NOT_AN_AGENT = isNot("human", "reviewer", "shipper")
 
 // The lanes the herdr Issues panel and the web Issues page both draw, in order: the lane, its label, the words a
 // count's tooltip uses, and the filters that make it. Both surfaces read this list from /api/issues/lanes: the
@@ -1094,27 +1107,26 @@ const NOT_AN_AGENT = ["human", "reviewer", "shipper"]
 // an open item matches at most one lane.
 export const ISSUE_LANES: { lane: IssueLane; label: string; words: string; filters: IssueLaneFilters }[] = [
 	{ lane: "ready", label: "Ready", words: "ready",
-		filters: { states: ["ready"], assignee: { not: true, values: NOT_AN_AGENT }, waiting: "no" } },
+		filters: { state: is("ready"), assignee: NOT_AN_AGENT, waiting: "no" } },
 	{ lane: "human", label: "Human", words: "for human",
-		filters: { states: TAKEN_OR_READY, assignee: { not: false, values: ["human"] }, waiting: "" } },
+		filters: { state: TAKEN_OR_READY, assignee: is("human"), waiting: "" } },
 	{ lane: "in-progress", label: "In progress", words: "in progress",
-		filters: { states: ["in-progress"], assignee: { not: true, values: NOT_AN_AGENT }, waiting: "no" } },
+		filters: { state: is("in-progress"), assignee: NOT_AN_AGENT, waiting: "no" } },
 	{ lane: "waiting", label: "Waiting", words: "waiting",
-		filters: { states: TAKEN_OR_READY, assignee: { not: true, values: ["human"] }, waiting: "yes" } },
+		filters: { state: TAKEN_OR_READY, assignee: isNot("human"), waiting: "yes" } },
 	{ lane: "review", label: "In review", words: "in review",
-		filters: { states: TAKEN_OR_READY, assignee: { not: false, values: ["reviewer"] }, waiting: "no" } },
+		filters: { state: TAKEN_OR_READY, assignee: is("reviewer"), waiting: "no" } },
 	{ lane: "shipping", label: "Shipping", words: "shipping",
-		filters: { states: TAKEN_OR_READY, assignee: { not: false, values: ["shipper"] }, waiting: "no" } },
+		filters: { state: TAKEN_OR_READY, assignee: is("shipper"), waiting: "no" } },
 	{ lane: "backlog", label: "Backlog", words: "in backlog",
-		filters: { states: ["backlog"], assignee: ANY_ASSIGNEE, waiting: "" } },
+		filters: { state: is("backlog"), assignee: ANY, waiting: "" } },
 ]
 
 // Whether an item's frontmatter passes a lane's filters; the web page's filters read the same three fields the same
 // way (web/src/views/Issues.tsx `filterIssues`).
 export function matchesLaneFilters(meta: Record<string, string>, filters: IssueLaneFilters): boolean {
-	if (filters.states.length > 0 && !filters.states.includes(meta.state ?? "")) return false
-	const { not, values } = filters.assignee
-	if (values.length > 0 && values.includes((meta.assignee ?? "").trim()) === not) return false
+	if (!matchesPick(meta.state ?? "", filters.state)) return false
+	if (!matchesPick((meta.assignee ?? "").trim(), filters.assignee)) return false
 	const waiting = Boolean((meta.blockedBy ?? "").trim())
 	if (filters.waiting === "yes" && !waiting) return false
 	if (filters.waiting === "no" && waiting) return false

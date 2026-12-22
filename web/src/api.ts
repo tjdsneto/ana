@@ -253,11 +253,18 @@ export interface IssueMetadata {
 // The server's `issueLane` (server/src/files.ts): the herdr Issues panel's column for an open item, null when closed.
 export type IssueLane = "ready" | "human" | "in-progress" | "waiting" | "review" | "shipping" | "backlog"
 
-// What a lane is made of (server/src/files.ts `IssueLaneFilters`): the state is one of `states`; the assignee is one
-// of `assignee.values`, or with `not` none of them; `waiting` asks for a blockedBy line or none. Empty means any.
+// A filter on one field (server/src/files.ts `ValuePick`): the value is one of `values`, or with `not` none of
+// them. No values means any.
+export interface ValuePick {
+	not: boolean
+	values: string[]
+}
+
+// What a lane is made of (server/src/files.ts `IssueLaneFilters`): a pick on the state and one on the assignee, and
+// `waiting`, which asks for a blockedBy line or none.
 export interface IssueLaneFilters {
-	states: string[]
-	assignee: { not: boolean; values: string[] }
+	state: ValuePick
+	assignee: ValuePick
 	waiting: "" | "yes" | "no"
 }
 
