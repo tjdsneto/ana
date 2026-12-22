@@ -467,12 +467,15 @@ def _change_html(change: dict, worktree: str | None) -> str:
     return "".join(rows)
 
 
-def build_page(*, evidence: str, attached: list[str], change: dict, worktree: str | None) -> str:
-    """The report's picture: the before and after images beside their captions, then the change."""
-    return (
-        _PAGE_STYLE + '<div class="ana-report">'
-        + _evidence_html(evidence, attached) + _change_html(change, worktree) + "</div>\n"
-    )
+def build_page(*, evidence: str, attached: list[str], change: dict | None, worktree: str | None) -> str:
+    """The report's picture: the before and after images beside their captions, then the change. With
+    no `change` the page leaves the branch, commits and files out: the inbox's change header shows them.
+    Empty when there is nothing to show."""
+    images = _evidence_html(evidence, attached)
+    lists = _change_html(change, worktree) if change is not None else ""
+    if not images and not lists:
+        return ""
+    return _PAGE_STYLE + '<div class="ana-report">' + images + lists + "</div>\n"
 
 
 def build_completion_post(
@@ -566,6 +569,7 @@ def publish_completion(
     html_file: Path | None = None,
     script: str = "autopilot",
     force: bool = False,
+    by: str = "worker",
 ) -> dict:
     """Publish the latest `## Work` as an inbox info post for this tested commit.
 
@@ -624,31 +628,69 @@ def publish_completion(
         pr_url=pr_url,
         summary=summary,
     )
-    page_dir = None
-    if html_file is None:
-        worktree = meta.get("worktree") or None
-        repo = Path(worktree) if worktree and Path(worktree).is_dir() else root
-        base = meta.get("baseBranch") or default_branch(repo)
-        page = build_page(
-            evidence=parts.get("Evidence", ""),
-            attached=attached,
-            change=git_change(repo, meta.get("branch") or None, base, commit),
-            worktree=worktree,
+    worktree = meta.get("worktree") or None
+    repo = Path(worktree) if worktree and Path(worktree).is_dir() else root
+    base = meta.get("baseBranch") or default_branch(repo)
+    change = git_change(repo, meta.get("branch") or None, base, commit)
+    # The change file and the inbox's change review are this project's own review; a pull request is
+    # the change when the project hands work in that way.
+    change_path = None
+    if review_mode == "issue" and change["branch"] and not change["problem"]:
+        import ana_changes
+        change_path = ana_changes.path_for(issues_dir, path, meta)
+        full = (_git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{commit}^{{commit}}") or commit).strip()
+        entry["change"] = ana_changes.change_field(
+            {"repo": str(root), "branch": change["branch"], "base": change["base"], "head": full,
+             "worktree": worktree or ""},
+            project=project_name, item_meta=meta, item_body=body, change_path=change_path,
         )
-        page_dir = tempfile.TemporaryDirectory(prefix="ana-report-")
-        html_file = Path(page_dir.name) / "report.html"
-        html_file.write_text(page)
-    try:
-        entry_id = _run_inbox_post(
-            inbox, root, entry, script=script, attach=attach, embed=embed, html_file=html_file,
-        )
-    finally:
-        if page_dir is not None:
-            page_dir.cleanup()
+    warnings: list[str] = []
 
-    def change(m: dict) -> None:
+    def post(with_change: bool) -> str:
+        request = entry if with_change else {k: v for k, v in entry.items() if k != "change"}
+        page_file, page_dir = html_file, None
+        if page_file is None:
+            page = build_page(
+                evidence=parts.get("Evidence", ""), attached=attached,
+                change=None if with_change and "change" in entry else change, worktree=worktree,
+            )
+            if page:
+                page_dir = tempfile.TemporaryDirectory(prefix="ana-report-")
+                page_file = Path(page_dir.name) / "report.html"
+                page_file.write_text(page)
+        try:
+            return _run_inbox_post(inbox, root, request, script=script, attach=attach, embed=embed, html_file=page_file)
+        finally:
+            if page_dir is not None:
+                page_dir.cleanup()
+
+    try:
+        entry_id = post(True)
+    except ana_items.ItemError as err:
+        if "change" not in entry or "change" not in err.message:
+            raise
+        # An inbox that refuses the change review still takes the report, with the lists on its page.
+        warnings.append(f"the inbox refused the change review, so the report lists the change itself: {err.message}")
+        head = entry.pop("change")["head"]
+        entry_id = post(False)
+    else:
+        head = entry["change"]["head"] if "change" in entry else commit
+
+    def stamp(m: dict) -> None:
         m[REPORT_INBOX_KEY] = entry_id
         m[REPORT_COMMIT_KEY] = commit
 
-    ana_items.update(issues_dir, item_id, change)
-    return {"entry": entry_id, "commit": commit, "skipped": False, "title": entry["title"]}
+    ana_items.update(issues_dir, item_id, stamp)
+    result = {"entry": entry_id, "commit": commit, "skipped": False, "title": entry["title"], "warnings": warnings}
+    if change_path is not None:
+        import ana_changes
+        fresh_meta, fresh_body = ana_items.parse(path.read_text())
+        written = ana_changes.record_report(
+            issues_dir, path, fresh_meta, fresh_body, repo=root, change=change, head=head,
+            entry_id=entry_id, attach=attach, by=by,
+        )
+        result["changeFile"] = str(written)
+        withdrawn = ana_changes.withdraw_stale_question(issues_dir, item_id, commit, inbox=inbox, root=root, by=by)
+        if withdrawn:
+            result["withdrawn"] = withdrawn
+    return result
