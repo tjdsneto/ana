@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -56,7 +57,8 @@ def make_item(folder: Path, body: str = FIXTURE_WORK) -> Path:
         "title": "Enrich worker completed-work reports and publish them to the inbox",
         "state": "in-progress",
         "assignee": "worker",
-    }, "\n# 0018 — Enrich\n\n" + body + "\n\n## Log\n\n- 2026-11-29 — worker — finishing\n"))
+    }, "\n# 0018 — Enrich\n\n**Summary:** Reports were five-line notes. Make them readable.\n\n" + body
+        + "\n\n## Changelog\n\nWorker reports now read as a full report.\n\n## Log\n\n- 2026-11-29 — worker — finishing\n"))
     return path
 
 
@@ -204,6 +206,11 @@ def test_worker_template_names_report_shape() -> None:
         "What missed the intent",
         "file correction",
         "deferred",
+        "After ship",
+        "before-<view>.png",
+        "`**Name.**`",
+        "it refuses, naming what is missing",
+        "`## Changelog`",
         "handoffMode",
     ):
         if needle == "handoffMode":
@@ -257,6 +264,324 @@ def test_corrective_issue_docs_and_fixture() -> None:
     check("After: a primary button labelled “Save”." in original, "fixture original report rewritten")
 
 
+# ---------- 0220: the report reads like a pull request ----------
+
+ITEM_SUMMARY = (
+    "Images on inbox entries read as part of the page. On a phone they shrink to nothing. "
+    "A broken frame shows nothing at all."
+)
+CHANGELOG = "Image attachments now show as captioned cards that open full size."
+
+FULL_WORK = """## Work (2026-12-15)
+
+### Intended outcome
+Images read as attachments.
+
+### Before / after
+Before: bare images. After: captioned cards.
+
+### Decisions
+Cards, not a gallery.
+
+### Tests
+`pytest -q`: 559 passed.
+
+### Limitations
+Not checked on the phone.
+
+### Evidence
+- `before-phone.png`, `before-desktop.png`: live today, run together.
+- `after-phone.png`, `after-desktop.png`: captioned cards.
+
+### Done criteria
+- Reads as an attachment: met.
+"""
+
+GIT_ENV = {
+    **os.environ,
+    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+}
+
+
+def git(repo: Path, *args: str) -> str:
+    out = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=GIT_ENV)
+    if out.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)}: {out.stderr}")
+    return out.stdout.strip()
+
+
+def make_project(tmp: Path, *, work: str = FULL_WORK, ship_mode: str = "human", eval_text: str = "",
+                 summary: str = ITEM_SUMMARY, changes: str | None = CHANGELOG, title: str | None = None,
+                 review_mode: str | None = None) -> dict:
+    """A project with a git repository (main plus a two-commit branch in a worktree) and item 0150."""
+    root = tmp / "proj"
+    issues = root / ".ana" / "issues"
+    issues.mkdir(parents=True)
+    settings = {"version": 1, "shipMode": ship_mode}
+    if review_mode:
+        settings["reviewMode"] = review_mode
+    (root / ".ana" / "settings.json").write_text(json.dumps(settings))
+    subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True, env=GIT_ENV)
+    (root / ".gitignore").write_text(".ana/\n")
+    (root / "a.py").write_text("".join(f"line {n}\n" for n in range(1, 41)))
+    (root / "b.md").write_text("A paragraph.\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "base")
+    wt = tmp / "wt"
+    branch = "tn/fix/0150-images"
+    git(root, "worktree", "add", "-q", "-b", branch, str(wt), "main")
+    lines = (wt / "a.py").read_text().splitlines(keepends=True)
+    lines[4] = "line five, changed\n"
+    lines[29:29] = ["added 1\n", "added 2\n"]
+    (wt / "a.py").write_text("".join(lines))
+    git(wt, "commit", "-q", "-am", "Change a.py")
+    (wt / "b.md").write_text("A paragraph, changed.\n")
+    git(wt, "commit", "-q", "-am", "Change b.md")
+    head = git(wt, "rev-parse", "HEAD")
+    body = f"\n# 0150 — Images\n\n**Summary:** {summary}\n\n" if summary else "\n# 0150 — Images\n\n"
+    body += work + "\n"
+    if changes is not None:
+        body += f"\n## Changelog\n\n{changes}\n"
+    if eval_text:
+        body += f"\n## Eval\n\n**Checks**\n\n{eval_text}\n"
+    body += "\n## Log\n\n- 2026-12-15 — human — filed\n- 2026-12-15 19:44 — worker — finished the work, in review\n"
+    (issues / "0150-images.md").write_text(ana_items.dump({
+        "id": "0150",
+        "title": title or "Inbox images read as part of the page",
+        "state": "in-progress",
+        "assignee": "worker",
+        "branch": branch,
+        "worktree": str(wt),
+    }, body))
+    shots = tmp / "shots"
+    shots.mkdir()
+    for name in ("before-phone.png", "before-desktop.png", "after-phone.png", "after-desktop.png", "extra.png"):
+        (shots / name).write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 8)
+    return {"root": root, "issues": issues, "wt": wt, "branch": branch, "head": head, "shots": shots}
+
+
+def attach_specs(shots: Path, names: tuple[str, ...]) -> list[str]:
+    return [f"{name}={shots / name}" for name in names]
+
+
+ALL_SHOTS = ("before-phone.png", "before-desktop.png", "after-phone.png", "after-desktop.png", "extra.png")
+
+
+def html_inbox(tmp: Path) -> tuple[list[str], Path]:
+    """Like fake_inbox, and also keeps the page passed with --html-file (it is deleted after the post)."""
+    log = tmp / "inbox.jsonl"
+    script = tmp / "html-inbox"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        f"log = pathlib.Path({str(log)!r})\n"
+        "argv = sys.argv[1:]\n"
+        "attach = [argv[i+1] for i, a in enumerate(argv) if a == '--attach' and i+1 < len(argv)]\n"
+        "page = [pathlib.Path(argv[i+1]).read_text() for i, a in enumerate(argv) if a == '--html-file' and i+1 < len(argv)]\n"
+        "req = json.loads(sys.stdin.read() or '{}')\n"
+        "n = len(log.read_text().splitlines()) if log.exists() else 0\n"
+        "entry = f'ib-test{n+1}'\n"
+        "log.open('a').write(json.dumps({'entry': entry, 'request': req, 'attach': attach, 'page': page[0] if page else None}) + '\\n')\n"
+        "print(json.dumps({'entry': entry, 'state': 'unread'}))\n"
+    )
+    script.chmod(0o755)
+    return [sys.executable, str(script)], log
+
+
+def post_once(fx: dict, tmp: Path, *, attach: tuple[str, ...] = ALL_SHOTS[:4], commit: str | None = None, **kw) -> dict:
+    inbox, log = html_inbox(tmp)
+    ana_report.publish_completion(
+        fx["issues"], "0150", commit=commit or fx["head"], inbox=inbox, project="agent-tools",
+        attach=attach_specs(fx["shots"], attach), force=True, **kw,
+    )
+    return json.loads(log.read_text().splitlines()[-1])
+
+
+def test_e1_title_names_the_item_not_the_commit() -> None:
+    long_title = ("Inbox: image attachments render but read as part of the page — no frame, caption or name; "
+                  "tiny on a phone; a broken frame shows nothing")
+    check(len(long_title) > 120, "fixture title too short")
+    title = ana_report.build_completion_post(
+        project="agent-tools", item_id="0150", title=long_title, work_date="2026-12-15",
+        work=FULL_WORK, commit="156ff6a0123456789",
+    )["title"]
+    middle = title[len("0150 · "):-len(" · finished, in review")]
+    check(title.startswith("0150 · ") and title.endswith(" · finished, in review"), f"E-1 title shape: {title}")
+    check(middle.endswith("…") and len(middle) <= 91, f"E-1 cut: {middle!r} ({len(middle)})")
+    kept = middle[:-1]
+    check(long_title.startswith(kept) and not long_title[len(kept)].isalnum(), f"E-1 not cut at a word: {middle!r}")
+    check(not re.search(r"\b[0-9a-f]{7,}\b", title), f"E-1 title has a commit hash: {title}")
+
+
+def test_e2_summary_recalls_the_item() -> None:
+    for mode, eval_text, expect in (
+        ("human", "", "when it passes, it waits for your approval."),
+        ("ship", "", "it ships on the reviewer's approval."),
+        ("ship", "- E-4 (covers R-1) · manual, for Tiago · Why Tiago: his phone. · Steps: open. · Expected: ok.",
+         "it waits for your approval. E-4 is yours to check."),
+    ):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            fx = make_project(tmp, ship_mode=mode, eval_text=eval_text)
+            summary = post_once(fx, tmp)["request"]["summary"]
+            order = [
+                "**Item 0150**", "filed 2026-12-15", "https://ana.home/#/issues/agent-tools/0150",
+                "Images on inbox entries read as part of the page. On a phone they shrink to nothing.",
+                f"**What changed:** {CHANGELOG}", "**What is expected of you:**", expect,
+            ]
+            at = [summary.find(s) for s in order]
+            check(all(i >= 0 for i in at) and at == sorted(at), f"E-2 ({mode}, {bool(eval_text)}) order {at}: {summary}")
+            check("A broken frame shows nothing at all." not in summary, f"E-2 third sentence leaked: {summary}")
+
+
+def test_e3_bold_lead_work_still_recalls_the_item() -> None:
+    work = """## Work (2026-12-15)
+
+Branch `tn/fix/0150-inbox-images-blend-in` (worktree `/x/0150`), commit 156ff6a, pushed to origin.
+
+**Intended outcome.** Image attachments read as attachments.
+
+**Before / after.**
+- Before: bare images. After: cards.
+
+**Decisions.**
+- Viewer rather than only a new tab.
+
+**Tests.** All run from the worktree:
+- `pytest -q`: 559 passed.
+
+**Limitations.**
+- Not checked on the phone.
+
+**Evidence** (attached to the completion post):
+- `before-phone-frame.png`, `before-desktop-frame.png`: live av-i1159 today.
+- `after-phone-frame.png`, `after-desktop-frame.png`, `after-desktop-dark-frame.png`: the same screenshots as cards.
+- `E-viewer-actual-phone.png`: the viewer on a phone.
+- `E-viewer-fit-phone.png`: the same image after a tap, fitted.
+- `E-viewer-desktop.png`: the viewer at 1280.
+- `F-frame-down-phone.png`: the frame host unreachable.
+
+**Done criteria.**
+- Reads as an attachment: met.
+"""
+    names = ("before-phone-frame.png", "before-desktop-frame.png", "after-phone-frame.png",
+             "after-desktop-frame.png", "after-desktop-dark-frame.png", "E-viewer-actual-phone.png",
+             "E-viewer-fit-phone.png", "E-viewer-desktop.png", "F-frame-down-phone.png")
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fx = make_project(tmp, work=work)
+        for name in names:
+            (fx["shots"] / name).write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 8)
+        posted = post_once(fx, tmp, attach=names)
+        summary = posted["request"]["summary"]
+        check(summary.startswith("**Item 0150**"), f"E-3 recall line missing: {summary}")
+        check("Branch `tn/" not in summary, f"E-3 summary fell back to the branch line: {summary}")
+        page = posted["page"] or ""
+        for name in names:
+            check(page.count(f'src="artifact:{name}"') == 1, f"E-3 {name} not placed once")
+
+
+def test_e4_page_places_before_and_after() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fx = make_project(tmp)
+        page = post_once(fx, tmp, attach=ALL_SHOTS)["page"] or ""
+        for stem in ("phone", "desktop"):
+            row = re.search(r'<div class="pair">(.*?)</figure></div>', page[page.find(f"<h3>{stem.capitalize()}</h3>"):], re.S)
+            check(row is not None, f"E-4 no pair row for {stem}")
+            if row:
+                inner = row.group(0)
+                check(inner.find(f'src="artifact:before-{stem}.png"') < inner.find(f'src="artifact:after-{stem}.png"')
+                      and f'src="artifact:before-{stem}.png"' in inner, f"E-4 {stem} pair order: {inner}")
+                check(">Before<" in inner and ">After<" in inner, f"E-4 {stem} labels")
+                check("live today, run together." in inner and "captioned cards." in inner, f"E-4 {stem} captions")
+        check(page.find("<h3>Other images</h3>") < page.find('src="artifact:extra.png"') and "Other images" in page,
+              "E-4 extra.png not under Other images")
+        for name in ALL_SHOTS:
+            check(page.count(f'src="artifact:{name}"') == 1, f"E-4 {name} count {page.count(f'src=\"artifact:{name}\"')}")
+
+
+def test_e5_page_lists_the_change() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fx = make_project(tmp)
+        page = post_once(fx, tmp)["page"] or ""
+        check(f"<code>{fx['branch']}</code> → <code>main</code>" in page, "E-5 branch → main missing")
+        check(str(fx["wt"]) in page, "E-5 worktree path missing")
+        b_md, a_py = page.find("Change b.md"), page.find("Change a.py")
+        check(0 <= b_md < a_py, f"E-5 commits not newest first ({b_md}, {a_py})")
+        check(re.search(r"<code>[0-9a-f]{7,}</code> Change b\.md", page) is not None, "E-5 short hash missing")
+        check("<code>a.py</code> <span class=\"num\">+3 \u22121</span>" in page, "E-5 a.py counts")
+        check("<code>b.md</code> <span class=\"num\">+1 \u22121</span>" in page, "E-5 b.md counts")
+
+        gone = post_once(fx, tmp, commit="0123456789abcdef0123456789abcdef01234567")["page"] or ""
+        check("is not in the repository" in gone, "E-5 missing commit not said")
+        check("<h3>Commits" not in gone and "<h3>Files changed" not in gone, "E-5 lists drawn for a missing commit")
+
+
+def test_e6_refuses_a_report_with_missing_parts() -> None:
+    no_tests = FULL_WORK.replace("### Tests\n`pytest -q`: 559 passed.\n\n", "")
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fx = make_project(tmp, work=no_tests, changes=None)
+        inbox, log = html_inbox(tmp)
+        try:
+            ana_report.publish_completion(fx["issues"], "0150", commit=fx["head"], inbox=inbox,
+                                          attach=attach_specs(fx["shots"], ALL_SHOTS[:4]))
+            check(False, "E-6 posted without Changelog and Tests")
+        except ana_items.ItemError as err:
+            check("Changelog" in str(err) and "Tests" in str(err), f"E-6 error does not name both: {err}")
+        check(not log.exists(), "E-6 inbox called for a refused report")
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fx = make_project(tmp, work=FULL_WORK.replace("captioned cards.", "captioned cards.\n- `missing.png`: gone."))
+        inbox, log = html_inbox(tmp)
+        try:
+            ana_report.publish_completion(fx["issues"], "0150", commit=fx["head"], inbox=inbox,
+                                          attach=attach_specs(fx["shots"], ALL_SHOTS[:4]))
+            check(False, "E-6 posted with an unattached evidence file")
+        except ana_items.ItemError as err:
+            check("missing.png" in str(err), f"E-6 error does not name missing.png: {err}")
+        check(not log.exists(), "E-6 inbox called for an unattached file")
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fx = make_project(tmp, work=no_tests, changes=None, review_mode="pull-request")
+        inbox, log = html_inbox(tmp)
+        done = ana_report.publish_completion(fx["issues"], "0150", commit=fx["head"], inbox=inbox,
+                                             pr_url="https://example.com/pr/1")
+        check(not done["skipped"] and log.exists(), "E-6 pull-request mode refused")
+
+
+def test_e7_after_ship_steps_in_summary() -> None:
+    work = FULL_WORK + "\n### After ship\n1. Open the entry on the phone.\n2. Check the cards.\n"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fx = make_project(tmp, work=work)
+        summary = post_once(fx, tmp)["request"]["summary"]
+        check(summary.rstrip().endswith("**After ship, check:**\n\n1. Open the entry on the phone.\n2. Check the cards."),
+              f"E-7 after-ship steps: {summary!r}")
+
+
+def test_e8_detail_is_the_whole_work() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fx = make_project(tmp)
+        detail = post_once(fx, tmp)["request"]["detail"]
+        work = FULL_WORK.split("\n", 1)[1].strip()
+        check(work in detail, "E-8 detail is not the whole Work")
+        check(ana_report.STATUS_BLURB in detail, "E-8 status line lost")
+
+
+def test_work_parts_reads_both_forms() -> None:
+    parts = ana_report.work_parts("**Intended outcome.** A.\n\n### Tests\nran\n\n**Evidence** (attached):\n- `x.png`: y\n")
+    check(parts.get("Intended outcome") == "A.", f"bold lead: {parts}")
+    check(parts.get("Tests") == "ran", f"heading: {parts}")
+    check("`x.png`" in parts.get("Evidence", ""), f"evidence with trailing text: {parts}")
+    check(ana_report.work_parts("Some **Tests.** inline\n") == {}, "a bold word mid-paragraph is not a part")
+
+
 def main() -> int:
     test_work_sections_preserve_revisions()
     test_build_post_issue_and_pr()
@@ -264,6 +589,15 @@ def main() -> int:
     test_cli_report_post_dry_walkthrough()
     test_worker_template_names_report_shape()
     test_corrective_issue_docs_and_fixture()
+    test_work_parts_reads_both_forms()
+    test_e1_title_names_the_item_not_the_commit()
+    test_e2_summary_recalls_the_item()
+    test_e3_bold_lead_work_still_recalls_the_item()
+    test_e4_page_places_before_and_after()
+    test_e5_page_lists_the_change()
+    test_e6_refuses_a_report_with_missing_parts()
+    test_e7_after_ship_steps_in_summary()
+    test_e8_detail_is_the_whole_work()
     if FAILURES:
         for f in FAILURES:
             print(f"FAIL: {f}", file=sys.stderr)
