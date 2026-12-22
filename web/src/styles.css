@@ -910,7 +910,8 @@ select:hover {
 	padding: 0;
 	accent-color: var(--accent);
 }
-/* A filter with several values: drawn like a select, its choices open in a panel under it. */
+/* A filter with several values: drawn like the selects beside it (`.filters select`), its choices open in a panel
+   under it. The `.filters` prefix outranks the page-wide details and summary rules further down. */
 .filter-field {
 	display: flex;
 	flex-direction: column;
@@ -918,33 +919,38 @@ select:hover {
 	font-size: 0.8125rem;
 	color: var(--text-2);
 }
-.filter-multi {
+.filters .filter-multi,
+.filters .filter-multi[open] {
 	position: relative;
+	border: 0;
+	border-radius: 0;
+	background: transparent;
+	padding: 0;
 }
-.filter-multi > summary {
+.filters .filter-multi > summary,
+.filters .filter-multi[open] > summary {
 	list-style: none;
 	font-size: 0.875rem;
+	font-weight: 400;
+	line-height: inherit;
 	color: var(--text);
 	background: var(--surface);
-	border: 1px solid var(--line-strong);
+	border: 1px solid var(--line);
 	border-radius: var(--r-sm);
-	padding: 6px 28px 6px 10px;
-	min-width: 140px;
+	padding: 6px 8px;
+	margin: 0;
+	min-width: 8rem;
 	max-width: 240px;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
 	cursor: pointer;
-	background-image: linear-gradient(45deg, transparent 50%, var(--text-2) 50%), linear-gradient(135deg, var(--text-2) 50%, transparent 50%);
-	background-position: right 13px center, right 9px center;
-	background-size: 4px 4px;
-	background-repeat: no-repeat;
 }
-.filter-multi > summary::-webkit-details-marker {
+.filters .filter-multi > summary::-webkit-details-marker {
 	display: none;
 }
-.filter-multi > summary:hover,
-.filter-multi[open] > summary {
+.filters .filter-multi > summary:hover,
+.filters .filter-multi[open] > summary {
 	border-color: var(--text-2);
 }
 .filter-multi-panel {
