@@ -43,7 +43,9 @@ MEDIA_EXT = IMAGE_EXT | VIDEO_EXT | AUDIO_EXT
 _MEDIA_NAME = re.compile(r"`([^`\s]+\.(?:" + "|".join(sorted(MEDIA_EXT)) + r"))`", re.IGNORECASE)
 _HEADING = re.compile(r"^###\s+(.+?)\s*$")
 _BOLD_LEAD = re.compile(r"^\*\*([^*\n]+?)[.:]?\*\*[.:]?\s*(.*)$")
-_TIAGO_CHECK = re.compile(r"^- (E-\d+)\b[^\n]*?·\s*manual, for Tiago", re.MULTILINE)
+# The type is the field right after the id and its optional `(covers …)`; a check's Steps may
+# quote another check's type, so the match must not run on into the rest of the line.
+_TIAGO_CHECK = re.compile(r"^- (E-\d+)\b(?:\s*\([^)\n]*\))?\s*·\s*manual, for Tiago", re.MULTILINE)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9`*\"(\[])")
 
 

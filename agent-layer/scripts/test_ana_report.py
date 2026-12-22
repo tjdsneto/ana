@@ -421,6 +421,10 @@ def test_e2_summary_recalls_the_item() -> None:
         ("ship", "", "it ships on the reviewer's approval."),
         ("ship", "- E-4 (covers R-1) · manual, for Tiago · Why Tiago: his phone. · Steps: open. · Expected: ok.",
          "it waits for your approval. E-4 is yours to check."),
+        # A check whose Steps quote another check's type is not itself for Tiago.
+        ("ship", "- E-2 (covers R-2) · test · Steps: add `- E-4 · manual, for Tiago · …`. · Expected: ok.\n"
+         "- E-10 (covers R-1) · manual, for Tiago · Why Tiago: his phone. · Steps: open. · Expected: ok.",
+         "it waits for your approval. E-10 is yours to check."),
     ):
         with tempfile.TemporaryDirectory() as t:
             tmp = Path(t)
