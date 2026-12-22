@@ -2,7 +2,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, sym
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, expect, it, vi } from "vitest"
-import { compareIssues, enrichIssues, hasRules, issueLane, ISSUE_LANES, issueMetadata, matchesLaneFilters, projectIssueLanes, parseChangelog, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readChangelog, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, readValidateFile, renderTemplate, resolveRunDir, runOutcome, usageFromOutput } from "./files.js"
+import { compareIssues, enrichIssues, hasRules, issueLane, ISSUE_LANES, issueMetadata, matchesLaneFilters, matchesPick, projectIssueLanes, parseChangelog, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readChangelog, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, readValidateFile, renderTemplate, resolveRunDir, runOutcome, usageFromOutput } from "./files.js"
 import { readPricing } from "./pricing.js"
 
 // readFileSync stays the real one; the spy only lets a test count which files a read opened.
@@ -835,6 +835,12 @@ describe("readProjectDetail", () => {
 				}
 			}
 		}
+
+		// A pick is one of its values, or with `not` none of them; no values passes anything.
+		expect(matchesPick("ready", { not: false, values: ["ready", "backlog"] })).toBe(true)
+		expect(matchesPick("ready", { not: true, values: ["ready", "backlog"] })).toBe(false)
+		expect(matchesPick("split", { not: true, values: ["ready", "backlog"] })).toBe(true)
+		expect(matchesPick("", { not: true, values: [] })).toBe(true)
 
 		const p = project()
 		const issues = join(p.path, ".ana", "issues")
