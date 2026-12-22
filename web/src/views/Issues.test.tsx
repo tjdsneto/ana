@@ -90,7 +90,7 @@ describe("Issues list logic and rendering", () => {
 		])
 	})
 
-	it("filters For me, Blocked, Parked, Ready, In review, dropdowns, and search", () => {
+	it("filters For me, Blocked, Parked, Ready, In progress, Waiting, In review, dropdowns, and search", () => {
 		expect(filterIssues(fixture, emptyFilters({ quick: "for-me" })).map((i) => i.id)).toEqual(["0002"])
 		expect(filterIssues(fixture, emptyFilters({ quick: "blocked" })).map((i) => i.id)).toEqual(["0001"])
 		expect(filterIssues(fixture, emptyFilters({ quick: "parked" })).map((i) => i.id)).toEqual(["0003"])
@@ -106,6 +106,21 @@ describe("Issues list logic and rendering", () => {
 		]
 		expect(filterIssues(lane, emptyFilters({ quick: "ready" })).map((i) => i.id)).toEqual(["0010", "0011"])
 		expect(parseIssueFilters("#/projects/ana/issues?quick=ready", true, "ana")).toMatchObject({ quick: "ready" })
+		// In progress and Waiting are the panel's lanes for taken items: a blockedBy line (not just spaces) makes one
+		// waiting, whoever holds it; the reviewer's and the shipper's taken items are in neither In progress nor Ready.
+		const taken = [
+			row({ id: "0020", meta: { state: "in-progress", assignee: "worker" } }),
+			row({ id: "0021", meta: { state: "in-progress", assignee: "interactive-session", blockedBy: "Tiago picks a take" } }),
+			row({ id: "0022", meta: { state: "in-progress", assignee: "reviewer", blockedBy: "Cursor usage limit" } }),
+			row({ id: "0023", meta: { state: "in-progress", assignee: "reviewer" } }),
+			row({ id: "0024", meta: { state: "in-progress", assignee: "worker", blockedBy: "   " } }),
+			row({ id: "0025", meta: { state: "ready", assignee: "human", blockedBy: "Tiago grades the cuts" } }),
+			row({ id: "0026", meta: { state: "in-progress", assignee: "worker", blockedBy: "x" }, closed: true }),
+		]
+		expect(filterIssues(taken, emptyFilters({ quick: "in-progress" })).map((i) => i.id)).toEqual(["0020", "0024"])
+		expect(filterIssues(taken, emptyFilters({ quick: "waiting" })).map((i) => i.id)).toEqual(["0021", "0022"])
+		expect(parseIssueFilters("#/projects/ana/issues?quick=waiting", true, "ana")).toMatchObject({ quick: "waiting" })
+		expect(parseIssueFilters("#/projects/ana/issues?quick=in-progress", true, "ana")).toMatchObject({ quick: "in-progress" })
 		expect(filterIssues(fixture, emptyFilters({ project: "ana", severity: "medium" })).map((i) => i.id)).toEqual(["0004"])
 		expect(filterIssues(fixture, emptyFilters({ q: "tiago" })).map((i) => i.id)).toEqual(["0002"])
 	})

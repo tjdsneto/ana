@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react"
 import { INBOX_URL, type IssueRow } from "../api"
 import { ago, clock, duration, formatHashWithQuery, href, Problem, readHashQuery, replaceHashQuery, Skeleton, useData } from "../lib"
 
-export type QuickFilter = "" | "for-me" | "blocked" | "parked" | "ready" | "in-review"
+export type QuickFilter = "" | "for-me" | "blocked" | "parked" | "ready" | "in-progress" | "waiting" | "in-review"
 
 export interface IssueFilters {
 	quick: QuickFilter
@@ -37,6 +37,8 @@ const QUICK_OPTIONS: { id: Exclude<QuickFilter, "">; label: string }[] = [
 	{ id: "blocked", label: "Blocked" },
 	{ id: "parked", label: "Parked" },
 	{ id: "ready", label: "Ready" },
+	{ id: "in-progress", label: "In progress" },
+	{ id: "waiting", label: "Waiting" },
 	{ id: "in-review", label: "In review" },
 ]
 
@@ -106,6 +108,23 @@ export function isReadyLane(item: IssueRow): boolean {
 	return !item.closed && item.meta.state === "ready" && !NOT_READY_LANE.has((item.meta.assignee ?? "").trim())
 }
 
+// The panel's Waiting lane: a taken item with a blockedBy line, whoever holds it. A line of only spaces is none.
+export function isWaitingLane(item: IssueRow): boolean {
+	return !item.closed && item.meta.state === "in-progress" && Boolean(item.meta.blockedBy?.trim())
+}
+
+// The panel's In progress lane: a taken item being worked, so not waiting and not with the reviewer or the shipper.
+const NOT_IN_PROGRESS_LANE = new Set(["reviewer", "shipper"])
+
+export function isInProgressLane(item: IssueRow): boolean {
+	return (
+		!item.closed &&
+		item.meta.state === "in-progress" &&
+		!isWaitingLane(item) &&
+		!NOT_IN_PROGRESS_LANE.has((item.meta.assignee ?? "").trim())
+	)
+}
+
 export function matchesQuickFilter(item: IssueRow, quick: QuickFilter): boolean {
 	switch (quick) {
 		case "for-me":
@@ -116,6 +135,10 @@ export function matchesQuickFilter(item: IssueRow, quick: QuickFilter): boolean 
 			return item.parked
 		case "ready":
 			return isReadyLane(item)
+		case "in-progress":
+			return isInProgressLane(item)
+		case "waiting":
+			return isWaitingLane(item)
 		case "in-review":
 			return isInReview(item)
 		default:
@@ -397,6 +420,8 @@ export function IssueList({
 			blocked: 0,
 			parked: 0,
 			ready: 0,
+			"in-progress": 0,
+			waiting: 0,
 			"in-review": 0,
 		}
 		for (const item of quickScope) {
@@ -404,6 +429,8 @@ export function IssueList({
 			if (item.blocked) counts.blocked += 1
 			if (item.parked) counts.parked += 1
 			if (isReadyLane(item)) counts.ready += 1
+			if (isInProgressLane(item)) counts["in-progress"] += 1
+			if (isWaitingLane(item)) counts.waiting += 1
 			if (isInReview(item)) counts["in-review"] += 1
 		}
 		return counts
