@@ -390,6 +390,8 @@ _PAGE_STYLE = """<style>
 .ana-report details.fold > summary { padding: 12px 14px; min-height: 44px; box-sizing: border-box; cursor: pointer; font-weight: 600; }
 .ana-report details.fold > .inner { padding: 0 14px 12px; }
 .ana-report ul { list-style: none; padding: 0; margin: 0; }
+.ana-report ol.steps { margin: 0; padding-left: 22px; }
+.ana-report ol.steps li { border: 0; padding: 4px 0; }
 .ana-report li { padding: 6px 0; border-bottom: 1px solid #e5e7eb; }
 .ana-report li:last-child { border-bottom: 0; }
 .ana-report .num, .ana-report .when { color: #6b7280; font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -545,6 +547,26 @@ def _evidence_html(evidence: str, attached: list[str], paths: dict[str, Path] | 
     return out
 
 
+def _inline(text: str) -> str:
+    """Escaped text with `code` spans kept."""
+    return re.sub(r"`([^`]+)`", r"<code>\1</code>", _esc(text))
+
+
+def _after_ship_html(steps: str) -> str:
+    """The Work's After ship steps, folded: Tiago checks them once the change is live, not to review it."""
+    items: list[str] = []
+    for line in (steps or "").splitlines():
+        numbered = re.match(r"^\s*\d+[.)]\s+(.*)$", line)
+        if numbered:
+            items.append(numbered.group(1).strip())
+        elif items and line.strip():
+            items[-1] += " " + line.strip()
+    if not items:
+        return ""
+    rows = "".join(f"<li>{_inline(item)}</li>" for item in items)
+    return _fold(f"After ship, check ({len(items)})", f'<ol class="steps">{rows}</ol>')
+
+
 def _count(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
 
@@ -585,14 +607,14 @@ def _change_html(change: dict, worktree: str | None) -> str:
 
 def build_page(
     *, evidence: str, attached: list[str], change: dict, worktree: str | None,
-    paths: dict[str, Path] | None = None,
+    paths: dict[str, Path] | None = None, after_ship: str = "",
 ) -> str:
     """The report's picture: it opens with the before and after images, each its first screen beside
-    its caption, and folds the rest (other images, the change) under one line each. `paths` maps an
-    attached name to its file, so its first screen can be cut and embedded."""
+    its caption, and folds the rest (other images, the After ship steps, the change) under one line
+    each. `paths` maps an attached name to its file, so its first screen can be cut and embedded."""
     return (
-        _PAGE_STYLE + '<div class="ana-report">'
-        + _evidence_html(evidence, attached, paths) + _change_html(change, worktree) + "</div>\n"
+        _PAGE_STYLE + '<div class="ana-report">' + _evidence_html(evidence, attached, paths)
+        + _after_ship_html(after_ship) + _change_html(change, worktree) + "</div>\n"
     )
 
 
@@ -732,7 +754,6 @@ def publish_completion(
         changes=changelog(body),
         filed=filed_date(body),
         expected=expected_line(ship_mode, tiago_checks(body)),
-        after_ship=parts.get("After ship", ""),
         checks=tiago_check_details(body),
     )
     entry = build_completion_post(
@@ -757,6 +778,7 @@ def publish_completion(
             change=git_change(repo, meta.get("branch") or None, base, commit),
             worktree=worktree,
             paths=dict(attached_files(attach)),
+            after_ship=parts.get("After ship", ""),
         )
         page_dir = tempfile.TemporaryDirectory(prefix="ana-report-")
         html_file = Path(page_dir.name) / "report.html"

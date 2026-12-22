@@ -639,14 +639,21 @@ def test_e6_refuses_a_report_with_missing_parts() -> None:
         check(not done["skipped"] and log.exists(), "E-6 pull-request mode refused")
 
 
-def test_e7_after_ship_steps_in_summary() -> None:
-    work = FULL_WORK + "\n### After ship\n1. Open the entry on the phone.\n2. Check the cards.\n"
+def test_e7_after_ship_steps_folded_on_the_page() -> None:
+    work = FULL_WORK + "\n### After ship\n1. Open the entry on the phone.\n2. Check the `cards`.\n"
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         fx = make_project(tmp, work=work)
-        summary = post_once(fx, tmp)["request"]["summary"]
-        check(summary.rstrip().endswith("**After ship, check:**\n\n1. Open the entry on the phone.\n2. Check the cards."),
-              f"E-7 after-ship steps: {summary!r}")
+        posted = post_once(fx, tmp)
+        page, summary = posted["page"] or "", posted["request"]["summary"]
+        fold = '<details class="fold"><summary>After ship, check (2)</summary>'
+        check(fold in page, f"E-7 After ship steps not folded on the page: {page[-600:]}")
+        steps = page[page.find(fold):]
+        check('<ol class="steps"><li>Open the entry on the phone.</li><li>Check the <code>cards</code>.</li></ol>' in steps,
+              "E-7 the steps are not the same numbered list")
+        check(page.find(fold) < page.find("The change ·"), "E-7 After ship sits below the change")
+        check("After ship" not in summary and "Open the entry on the phone." not in summary,
+              f"E-7 After ship steps still in the summary: {summary!r}")
 
 
 def test_e8_detail_is_the_whole_work() -> None:
@@ -681,7 +688,7 @@ def main() -> int:
     test_e4_page_places_before_and_after()
     test_e5_page_lists_the_change()
     test_e6_refuses_a_report_with_missing_parts()
-    test_e7_after_ship_steps_in_summary()
+    test_e7_after_ship_steps_folded_on_the_page()
     test_e8_detail_is_the_whole_work()
     if FAILURES:
         for f in FAILURES:

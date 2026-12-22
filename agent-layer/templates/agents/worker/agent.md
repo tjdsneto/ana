@@ -34,7 +34,7 @@ Tiago reads it like a pull request, often coming back from other work: it must t
 - **Limitations** — gaps, skips, anything awaiting review, shipping, install, or restart
 - **Evidence** — screenshots, video, sound, or embeds via the inbox artifact store (`agt inbox post --agent worker --item <id> --attach` / `--embed`, or `ana issue report-post` with `--attach` / `--embed`). One bullet per file or group of files: the file names in backticks, then a colon and the caption, which says what they show (``- `before-phone.png`, `before-desktop.png`: the cards run together.``). The report places each named file beside its caption. For a visual diff, follow the screenshot requirement above. Say when other evidence was skipped or unavailable.
 - **Done criteria** — each criterion and how you checked it. For an item with a `## Eval` section, report each check by check id (`E-1`, `E-2`, …) instead, with its result and the evidence, named by check id (`E-3-before.png`, `E-3-output.txt`).
-- **After ship** (optional) — numbered steps Tiago checks once the change is live, when there are any. They show on the post's first panel.
+- **After ship** (optional) — numbered steps Tiago checks once the change is live, when there are any. The post's page folds them under "After ship, check".
 - Branch, commits, and (when `reviewMode` is `pull-request`) the pull request URL and tested revision
 
 `reviewMode` decides where the full report lives:
