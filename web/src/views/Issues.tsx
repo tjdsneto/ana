@@ -272,8 +272,10 @@ function waitingDetail(item: IssueRow) {
 }
 
 function IssueActivityPanel({ issues, fixedProject }: { issues: IssueRow[]; fixedProject?: string }) {
-	const working = issues.filter((item) => item.meta.state === "in-progress")
-	const queued = issues.filter(({ meta }) => meta.state === "ready" && (meta.assignee === "reviewer" || meta.assignee === "shipper"))
+	// A taken item with a blockedBy line is held, not worked: it gets its own group, as in the herdr panel's Waiting lane.
+	const held = issues.filter(isWaitingLane)
+	const working = issues.filter((item) => item.meta.state === "in-progress" && !isWaitingLane(item))
+	const queued =issues.filter(({ meta }) => meta.state === "ready" && (meta.assignee === "reviewer" || meta.assignee === "shipper"))
 	const waiting = issues.filter((item) => item.waitsOnTiago)
 	const hasLiveRun = working.some((item) => item.activity?.kind === "run")
 	const [now, setNow] = useState(() => Date.now())
@@ -305,6 +307,16 @@ function IssueActivityPanel({ issues, fixedProject }: { issues: IssueRow[]; fixe
 				}
 				return <span>{meta.assignee ? `${meta.assignee} · ` : ""}In progress with no live run</span>
 			},
+		},
+		{
+			title: "Waiting",
+			items: held,
+			detail: ({ activity, meta }: IssueRow) => <>
+				<span>{meta.blockedBy?.trim()}</span>
+				{activity?.kind === "session"
+					? <span>Session you drive{activity.sessionId && <> · <span className="mono">{activity.sessionId}</span></>}</span>
+					: meta.assignee && <span>{meta.assignee}</span>}
+			</>,
 		},
 		{
 			title: "Queued",
