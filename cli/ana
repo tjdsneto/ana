@@ -836,35 +836,12 @@ def cmd_project_set(args) -> int:
 
 
 OPEN_COUNTED = ("backlog", "ready", "in-progress", "split")
-LANES = ("ready", "human", "in-progress", "waiting", "review", "shipping", "backlog")
-
-
-def issue_lane(meta: dict) -> str | None:
-    """The herdr Issues panel's column for an open item. A taken one with a `blockedBy` line is waiting, whoever
-    holds it; otherwise one assigned to the reviewer or the shipper, taken or not, is in review or shipping; a ready
-    one assigned to human waits on Tiago; any other ready one waits on an agent. A split item is in no lane."""
-    state = meta.get("state")
-    if state == "backlog":
-        return "backlog"
-    if state not in ("ready", "in-progress"):
-        return None
-    if state == "in-progress" and (meta.get("blockedBy") or "").strip():
-        return "waiting"
-    assignee = (meta.get("assignee") or "").strip()
-    if assignee == ana_items.REVIEWER:
-        return "review"
-    if assignee == ana_items.SHIPPER:
-        return "shipping"
-    if state == "ready" and assignee == ana_items.HUMAN:
-        return "human"
-    return state
 
 
 def project_issue_counts(root: Path) -> dict:
-    """A project's open items (the issue folder, not `closed/`) by state and by lane; a file that does not parse is
-    unreadable."""
+    """A project's open items (the issue folder, not `closed/`) by state; a file that does not parse is unreadable.
+    The herdr Issues panel's lanes are the Ana server's (`issueLane` in server/src/files.ts), not counted here."""
     counts = {state: 0 for state in OPEN_COUNTED}
-    lanes = {lane: 0 for lane in LANES}
     unreadable = 0
     issues = root / ".ana" / "issues"
     for path in sorted(issues.glob("*.md")) if issues.is_dir() else []:
@@ -878,10 +855,7 @@ def project_issue_counts(root: Path) -> dict:
         state = meta.get("state")
         if state in counts:
             counts[state] += 1
-        lane = issue_lane(meta)
-        if lane:
-            lanes[lane] += 1
-    return {"counts": counts, "lanes": lanes, "open": sum(counts.values()), "unreadable": unreadable}
+    return {"counts": counts, "open": sum(counts.values()), "unreadable": unreadable}
 
 
 def project_autopilot(root: Path) -> dict:
