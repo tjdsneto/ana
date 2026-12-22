@@ -150,6 +150,7 @@ describe("Issue detail view", () => {
 						id: "0070",
 						file: "0070-fixture.md",
 						closed: false,
+						lane: "ready",
 						meta: issue0070.meta,
 						blocked: true,
 						dependencies: issue0070.dependencies,

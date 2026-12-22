@@ -1,8 +1,22 @@
 import { useEffect, useMemo, useState } from "react"
-import { INBOX_URL, type IssueRow } from "../api"
+import { INBOX_URL, type IssueLane, type IssueRow } from "../api"
 import { ago, clock, formatHashWithQuery, href, Problem, readHashQuery, replaceHashQuery, Skeleton, useData } from "../lib"
 
-export type QuickFilter = "" | "for-me" | "blocked" | "parked" | "ready" | "in-progress" | "waiting" | "in-review"
+export type QuickFilter = "" | IssueLane | "blocked" | "parked"
+
+// "" is the default order. Every other sort keeps the default order among items that tie on its key.
+export type IssueSort = "" | "severity" | "priority" | "size" | "newest" | "last-run"
+
+export const SORT_OPTIONS: { id: IssueSort; label: string }[] = [
+	{ id: "", label: "Human first, then severity, priority, id (default)" },
+	{ id: "severity", label: "Severity, highest first" },
+	{ id: "priority", label: "Priority, P0 first" },
+	{ id: "size", label: "Size, smallest first" },
+	{ id: "newest", label: "Newest id first" },
+	{ id: "last-run", label: "Last run, most recent first" },
+]
+
+const VALID_SORT = new Set<string>(SORT_OPTIONS.map((o) => o.id).filter(Boolean))
 
 export interface IssueFilters {
 	quick: QuickFilter
@@ -17,6 +31,8 @@ export interface IssueFilters {
 	priority: string
 	size: string
 	q: string
+	// Not a filter: Clear filters keeps it.
+	sort: IssueSort
 }
 
 export const EMPTY_FILTERS: Omit<IssueFilters, "openOnly"> = {
@@ -30,17 +46,29 @@ export const EMPTY_FILTERS: Omit<IssueFilters, "openOnly"> = {
 	priority: "",
 	size: "",
 	q: "",
+	sort: "",
 }
 
-const QUICK_OPTIONS: { id: Exclude<QuickFilter, "">; label: string }[] = [
-	{ id: "for-me", label: "For me" },
-	{ id: "blocked", label: "Blocked" },
-	{ id: "parked", label: "Parked" },
+// The herdr Issues panel's columns, in its order and with its labels (server/src/files.ts `ISSUE_LANES`): each
+// lists the open items the server put in that lane. Blocked and Parked follow; they cut across the lanes.
+const LANE_OPTIONS: { id: IssueLane; label: string }[] = [
 	{ id: "ready", label: "Ready" },
+	{ id: "human", label: "Human" },
 	{ id: "in-progress", label: "In progress" },
 	{ id: "waiting", label: "Waiting" },
-	{ id: "in-review", label: "In review" },
+	{ id: "review", label: "In review" },
+	{ id: "shipping", label: "Shipping" },
+	{ id: "backlog", label: "Backlog" },
 ]
+
+const QUICK_OPTIONS: { id: Exclude<QuickFilter, "">; label: string }[] = [
+	...LANE_OPTIONS,
+	{ id: "blocked", label: "Blocked" },
+	{ id: "parked", label: "Parked" },
+]
+
+// Older links, the Now page's among them: for-me is the Human lane, in-review the In review one.
+const QUICK_ALIASES: Record<string, Exclude<QuickFilter, "">> = { "for-me": "human", "in-review": "review" }
 
 const VALID_QUICK = new Set<string>(QUICK_OPTIONS.map((o) => o.id))
 
@@ -95,73 +123,60 @@ export function stateLabel(meta: Record<string, string>): string {
 	return state
 }
 
-export function isInReview(item: IssueRow): boolean {
-	const state = item.meta.state ?? ""
-	return !item.closed && (state === "ready" || state === "in-progress") && item.meta.assignee === "reviewer"
-}
-
-// The herdr Issues panel's Ready lane (`issue_lane` in cli/ana): a ready item waiting on an agent to pick it up,
-// so not one waiting on human, the reviewer or the shipper.
-const NOT_READY_LANE = new Set(["human", "reviewer", "shipper"])
-
-export function isReadyLane(item: IssueRow): boolean {
-	return !item.closed && item.meta.state === "ready" && !NOT_READY_LANE.has((item.meta.assignee ?? "").trim())
-}
-
-// The panel's Waiting lane: a taken item with a blockedBy line, whoever holds it. A line of only spaces is none.
-export function isWaitingLane(item: IssueRow): boolean {
-	return !item.closed && item.meta.state === "in-progress" && Boolean(item.meta.blockedBy?.trim())
-}
-
-// The panel's In progress lane: a taken item being worked, so not waiting and not with the reviewer or the shipper.
-const NOT_IN_PROGRESS_LANE = new Set(["reviewer", "shipper"])
-
-export function isInProgressLane(item: IssueRow): boolean {
-	return (
-		!item.closed &&
-		item.meta.state === "in-progress" &&
-		!isWaitingLane(item) &&
-		!NOT_IN_PROGRESS_LANE.has((item.meta.assignee ?? "").trim())
-	)
-}
-
 export function matchesQuickFilter(item: IssueRow, quick: QuickFilter): boolean {
-	switch (quick) {
-		case "for-me":
-			return item.waitsOnTiago
-		case "blocked":
-			return item.blocked
-		case "parked":
-			return item.parked
-		case "ready":
-			return isReadyLane(item)
-		case "in-progress":
-			return isInProgressLane(item)
-		case "waiting":
-			return isWaitingLane(item)
-		case "in-review":
-			return isInReview(item)
-		default:
-			return true
-	}
+	if (!quick) return true
+	if (quick === "blocked") return item.blocked
+	if (quick === "parked") return item.parked
+	return item.lane === quick
 }
 
-export function sortIssues(issues: IssueRow[]): IssueRow[] {
-	return [...issues].sort((a, b) => {
-		const tiagoDiff = (a.waitsOnTiago ? 0 : 1) - (b.waitsOnTiago ? 0 : 1)
-		if (tiagoDiff !== 0) return tiagoDiff
-		const closedDiff = (a.closed ? 1 : 0) - (b.closed ? 1 : 0)
-		if (closedDiff !== 0) return closedDiff
-		const sevA = SEVERITY_RANK[(a.meta.severity ?? "").toLowerCase()] ?? 4
-		const sevB = SEVERITY_RANK[(b.meta.severity ?? "").toLowerCase()] ?? 4
-		if (sevA !== sevB) return sevA - sevB
-		const rawPriA = Number(a.meta.priority)
-		const rawPriB = Number(b.meta.priority)
-		const priA = a.meta.priority && Number.isFinite(rawPriA) ? rawPriA : Number.POSITIVE_INFINITY
-		const priB = b.meta.priority && Number.isFinite(rawPriB) ? rawPriB : Number.POSITIVE_INFINITY
-		if (priA !== priB) return priA < priB ? -1 : 1
-		return a.id.localeCompare(b.id) || a.project.localeCompare(b.project)
-	})
+function severityRank(item: IssueRow): number {
+	return SEVERITY_RANK[(item.meta.severity ?? "").toLowerCase()] ?? 4
+}
+
+// An unset or unreadable priority sorts after every set one.
+function priorityRank(item: IssueRow): number {
+	const raw = Number(item.meta.priority)
+	return item.meta.priority && Number.isFinite(raw) ? raw : Number.POSITIVE_INFINITY
+}
+
+function byNumber(a: number, b: number): number {
+	return a === b ? 0 : a < b ? -1 : 1
+}
+
+function defaultOrder(a: IssueRow, b: IssueRow): number {
+	const tiagoDiff = (a.waitsOnTiago ? 0 : 1) - (b.waitsOnTiago ? 0 : 1)
+	if (tiagoDiff !== 0) return tiagoDiff
+	const closedDiff = (a.closed ? 1 : 0) - (b.closed ? 1 : 0)
+	if (closedDiff !== 0) return closedDiff
+	return byNumber(severityRank(a), severityRank(b))
+		|| byNumber(priorityRank(a), priorityRank(b))
+		|| a.id.localeCompare(b.id) || a.project.localeCompare(b.project)
+}
+
+const UNSET_LAST = Number.POSITIVE_INFINITY
+
+// Each sort's key, ascending. Items it cannot rank (no size, no run) go last.
+const SORT_KEYS: Record<Exclude<IssueSort, "">, (item: IssueRow) => number> = {
+	severity: severityRank,
+	priority: priorityRank,
+	size: (item) => item.size ?? UNSET_LAST,
+	newest: (item) => {
+		const n = Number.parseInt(item.id, 10)
+		return Number.isFinite(n) ? -n : UNSET_LAST
+	},
+	"last-run": (item) => {
+		const started = item.lastRun?.started ? Date.parse(item.lastRun.started) : Number.NaN
+		return Number.isFinite(started) ? -started : UNSET_LAST
+	},
+}
+
+export function sortIssues(issues: IssueRow[], sort: IssueSort = ""): IssueRow[] {
+	const ordered = [...issues].sort(defaultOrder)
+	if (!sort) return ordered
+	const key = SORT_KEYS[sort]
+	// Array.prototype.sort is stable, so items that tie on the key keep the default order.
+	return ordered.sort((a, b) => byNumber(key(a), key(b)))
 }
 
 function isOpenIssue(item: IssueRow): boolean {
@@ -190,7 +205,8 @@ export function filterIssues(issues: IssueRow[], filters: IssueFilters): IssueRo
 export function parseIssueFilters(hash: string, defaultOpenOnly: boolean, fixedProject?: string): IssueFilters {
 	const params = readHashQuery(hash)
 	const rawQuick = params.get("quick") ?? ""
-	const quick: QuickFilter = VALID_QUICK.has(rawQuick) ? (rawQuick as QuickFilter) : ""
+	const named = QUICK_ALIASES[rawQuick] ?? rawQuick
+	const quick: QuickFilter = VALID_QUICK.has(named) ? (named as QuickFilter) : ""
 	const legacyState = params.get("state")
 	return {
 		quick,
@@ -205,6 +221,7 @@ export function parseIssueFilters(hash: string, defaultOpenOnly: boolean, fixedP
 		priority: params.get("priority") ?? "",
 		size: params.get("size") ?? "",
 		q: params.get("q") ?? "",
+		sort: VALID_SORT.has(params.get("sort") ?? "") ? (params.get("sort") as IssueSort) : "",
 	}
 }
 
@@ -223,6 +240,7 @@ export function buildFilterParams(filters: IssueFilters, defaultOpenOnly: boolea
 	if (filters.priority) params.set("priority", filters.priority)
 	if (filters.size) params.set("size", filters.size)
 	if (filters.q) params.set("q", filters.q)
+	if (filters.sort) params.set("sort", filters.sort)
 	return params
 }
 
@@ -276,12 +294,12 @@ export function IssueList({
 	}
 
 	function clearFilters(): void {
-		const next: IssueFilters = { ...EMPTY_FILTERS, openOnly: hasClosed }
+		const next: IssueFilters = { ...EMPTY_FILTERS, openOnly: hasClosed, sort: filters.sort }
 		setFilters(next)
 		replaceHashQuery(buildFilterParams(next, hasClosed, fixedProject))
 	}
 
-	const sorted = useMemo(() => sortIssues(issues), [issues])
+	const sorted = useMemo(() => sortIssues(issues, filters.sort), [issues, filters.sort])
 
 	const projects = useMemo(
 		() => [...new Set(issues.map((i) => i.project).filter(Boolean))].sort(),
@@ -306,23 +324,11 @@ export function IssueList({
 		[sorted],
 	)
 	const quickCounts = useMemo(() => {
-		const counts: Record<Exclude<QuickFilter, "">, number> = {
-			"for-me": 0,
-			blocked: 0,
-			parked: 0,
-			ready: 0,
-			"in-progress": 0,
-			waiting: 0,
-			"in-review": 0,
-		}
+		const counts = Object.fromEntries(QUICK_OPTIONS.map(({ id }) => [id, 0])) as Record<Exclude<QuickFilter, "">, number>
 		for (const item of quickScope) {
-			if (item.waitsOnTiago) counts["for-me"] += 1
+			if (item.lane) counts[item.lane] += 1
 			if (item.blocked) counts.blocked += 1
 			if (item.parked) counts.parked += 1
-			if (isReadyLane(item)) counts.ready += 1
-			if (isInProgressLane(item)) counts["in-progress"] += 1
-			if (isWaitingLane(item)) counts.waiting += 1
-			if (isInReview(item)) counts["in-review"] += 1
 		}
 		return counts
 	}, [quickScope])
@@ -376,7 +382,7 @@ export function IssueList({
 					})}
 				</div>
 
-				<div className="filters" role="group" aria-label="Filter issues">
+				<div className="filters" role="group" aria-label="Filter and sort issues">
 					{!fixedProject && (
 						<label>
 							<span className="muted small">Project</span>
@@ -475,6 +481,14 @@ export function IssueList({
 							</select>
 						</label>
 					)}
+					<label>
+						<span className="muted small">Sort</span>
+						<select value={filters.sort} onChange={(e) => updateFilters({ sort: e.target.value as IssueSort })}>
+							{SORT_OPTIONS.map((opt) => (
+								<option key={opt.id || "default"} value={opt.id}>{opt.label}</option>
+							))}
+						</select>
+					</label>
 					<label className="filter-search">
 						<span className="muted small">Search</span>
 						<input
@@ -611,14 +625,16 @@ export function Issues() {
 	const issues = useData<IssueRow[]>("/api/issues")
 	if (issues.error) return <Problem error={issues.error} />
 	if (!issues.data) return <Skeleton rows={8} />
-	const forTiagoCount = issues.data.filter((i) => i.waitsOnTiago).length
+	// The herdr Issues panel's header words: what waits on an agent and what waits on Tiago.
+	const readyCount = issues.data.filter((i) => i.lane === "ready").length
+	const humanCount = issues.data.filter((i) => i.lane === "human").length
 
 	return (
 		<div className="stack">
 			<div className="section-head">
 				<h1>Issues</h1>
 				<span className="muted num">
-					{issues.data.length} open{forTiagoCount > 0 ? ` · ${forTiagoCount} for you` : ""}
+					{issues.data.length} open · {readyCount} ready · {humanCount} for human
 				</span>
 			</div>
 			<IssueList issues={issues.data} />

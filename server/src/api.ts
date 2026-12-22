@@ -3,7 +3,7 @@ import { join } from "node:path"
 import type { Config } from "./config.js"
 import type { Db } from "./db.js"
 import { notify } from "./db.js"
-import { AGENT_NAME_RE, CHECKOUT_DIRT_CAUSE, CHECKOUT_WRITES_CAUSE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, type IssueLiveRun, isTimestampFuture, ISSUE_ID_RE, type Outcome, type ProjectValidation, readAgentDetail, readAgents, readChangelog, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE, type RunMeta, type ValidationProblem, watchdogFlags } from "./files.js"
+import { AGENT_NAME_RE, CHECKOUT_DIRT_CAUSE, CHECKOUT_WRITES_CAUSE, compareIssues, type DriftEntry, type DriftState, type EnrichedIssue, enrichIssues, type IssueLastRun, type IssueLiveRun, isTimestampFuture, ISSUE_ID_RE, ISSUE_LANES, type Outcome, projectIssueLanes, type ProjectValidation, readAgentDetail, readAgents, readChangelog, readIssueDetail, readIssueIndex, readJson, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRegistry, readRegistryFull, readRun, readRunDetail, readTemplates, renderTemplate, resolveRunDir, RUN_NAME_RE, type RunMeta, type ValidationProblem, watchdogFlags } from "./files.js"
 
 import { ingestOnce } from "./ingest.js"
 import { callLever, isLeverAction, leverOriginAllowed, leverPayload } from "./levers.js"
@@ -699,6 +699,13 @@ export async function issues(config: Config, db: Db, at: Date = new Date()): Pro
 	return all.sort(compareIssues)
 }
 
+// The herdr Issues panel's table: the lanes in order with their labels, and each registered project's open items
+// counted by lane. The web Issues page filters by the same lanes (`lane` on each row of /api/issues).
+export function issueLanes(config: Config): Json {
+	const projects = readRegistry(config.registry).map((entry) => ({ name: entry.name, lanes: projectIssueLanes(entry) }))
+	return { columns: ISSUE_LANES, projects }
+}
+
 export async function issue(config: Config, db: Db, projectName: string, id: string, at: Date = new Date()): Promise<Json | null> {
 	const entry = readRegistry(config.registry).find((p) => p.name === projectName)
 	if (!entry || !ISSUE_ID_RE.test(id)) return null
@@ -906,6 +913,7 @@ export async function handle(
 			send(res, detail ? 200 : 404, detail ?? { error: "no such run" })
 		} else if (url.pathname === "/api/agents") send(res, 200, await agents(config, db))
 		else if (url.pathname === "/api/issues") send(res, 200, await issues(config, db))
+		else if (url.pathname === "/api/issues/lanes") send(res, 200, issueLanes(config))
 		else if (issueRoute) {
 			const entry = readRegistry(config.registry).find((p) => p.name === issueRoute.project)
 			if (!entry) send(res, 404, { error: "no such project" })

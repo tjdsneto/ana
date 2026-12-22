@@ -2,7 +2,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, sym
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, expect, it, vi } from "vitest"
-import { compareIssues, enrichIssues, hasRules, issueMetadata, parseChangelog, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readChangelog, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, readValidateFile, renderTemplate, resolveRunDir, runOutcome, usageFromOutput } from "./files.js"
+import { compareIssues, enrichIssues, hasRules, issueLane, ISSUE_LANES, issueMetadata, projectIssueLanes, parseChangelog, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readChangelog, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, readValidateFile, renderTemplate, resolveRunDir, runOutcome, usageFromOutput } from "./files.js"
 import { readPricing } from "./pricing.js"
 
 // readFileSync stays the real one; the spy only lets a test count which files a read opened.
@@ -797,6 +797,43 @@ describe("readProjectDetail", () => {
 
 		const openSorted = enriched.filter((i) => !i.closed).sort(compareIssues)
 		expect(openSorted.map((i) => i.id)).toEqual(["0005", "0004", "0003", "0006", "0007"])
+	})
+
+	it("puts each open item in the lane the herdr panel and the web page both draw", () => {
+		const lane = (meta: Record<string, string>, closed = false) => issueLane(closed, meta)
+		expect(lane({ state: "backlog", assignee: "human" })).toBe("backlog")
+		expect(lane({ state: "ready", assignee: "worker" })).toBe("ready")
+		expect(lane({ state: "ready" })).toBe("ready")
+		expect(lane({ state: "ready", assignee: "project-manager" })).toBe("ready")
+		expect(lane({ state: "ready", assignee: "human" })).toBe("human")
+		// Only a taken item waits: a ready one with a line stays where its assignee puts it.
+		expect(lane({ state: "ready", assignee: "human", blockedBy: "Tiago grades the cuts" })).toBe("human")
+		expect(lane({ state: "ready", assignee: "reviewer" })).toBe("review")
+		expect(lane({ state: "in-progress", assignee: "reviewer" })).toBe("review")
+		expect(lane({ state: "in-progress", assignee: "reviewer", blockedBy: "Cursor usage limit" })).toBe("waiting")
+		expect(lane({ state: "ready", assignee: " shipper " })).toBe("shipping")
+		expect(lane({ state: "in-progress", assignee: "worker" })).toBe("in-progress")
+		expect(lane({ state: "in-progress", assignee: "interactive-session", blockedBy: "Tiago picks a take" })).toBe("waiting")
+		expect(lane({ state: "in-progress", assignee: "worker", blockedBy: "   " })).toBe("in-progress")
+		expect(lane({ state: "split" })).toBeNull()
+		expect(lane({ state: "done" })).toBeNull()
+		expect(lane({ state: "ready", assignee: "worker" }, true)).toBeNull()
+		expect(ISSUE_LANES.map((c) => c.label)).toEqual(["Ready", "Human", "In progress", "Waiting", "In review", "Shipping", "Backlog"])
+
+		const p = project()
+		const issues = join(p.path, ".ana", "issues")
+		mkdirSync(join(issues, "closed"), { recursive: true })
+		const write = (path: string, id: string, body: string) => writeFileSync(join(issues, path), `---\nid: "${id}"\n${body}\n---\n`)
+		write("closed/0001-done.md", "0001", "state: done")
+		write("0002-ready.md", "0002", "state: ready\nassignee: worker")
+		write("0003-human.md", "0003", "state: ready\nassignee: human")
+		write("0004-held.md", "0004", "state: in-progress\nassignee: interactive-session\nblockedBy: Tiago approves")
+		write("0005-taken.md", "0005", "state: in-progress\nassignee: worker")
+		write("0006-backlog.md", "0006", "state: backlog")
+		write("0007-split.md", "0007", "state: split")
+		expect(projectIssueLanes(p)).toEqual({ ready: 1, human: 1, "in-progress": 1, waiting: 1, review: 0, shipping: 0, backlog: 1 })
+		const byId = new Map(enrichIssues("proj", readIssueIndex(p)).map((i) => [i.id, i.lane]))
+		expect(Object.fromEntries(byId)).toEqual({ "0001": null, "0002": "ready", "0003": "human", "0004": "waiting", "0005": "in-progress", "0006": "backlog", "0007": null })
 	})
 
 	it("reads type, tags, priority and size off an issue, and leaves them unset on older items", () => {

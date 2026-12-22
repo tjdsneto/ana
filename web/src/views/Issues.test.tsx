@@ -18,6 +18,7 @@ function row(overrides: Partial<IssueRow> & { id: string; project?: string; meta
 		id,
 		file: `${id}-item.md`,
 		closed: false,
+		lane: null,
 		meta: { id, title: `Title ${id}`, state: "ready", assignee: "worker", ...meta },
 		blocked: false,
 		dependencies: [],
@@ -48,6 +49,7 @@ describe("Issues list logic and rendering", () => {
 			id: "0001",
 			project: "ana",
 			meta: { id: "0001", title: "Critical blocked", state: "ready", assignee: "worker", severity: "critical", priority: "2" },
+			lane: "ready",
 			blocked: true,
 			dependencies: [{ id: "0099", complete: false, status: "open", title: "Dep 0099" }],
 		}),
@@ -55,6 +57,7 @@ describe("Issues list logic and rendering", () => {
 			id: "0002",
 			project: "agent-tools",
 			meta: { id: "0002", title: "Waiting on Tiago", state: "ready", assignee: "human", severity: "low", inbox: "ib-uw6y" },
+			lane: "human",
 			waitsOnTiago: true,
 			inbox: "ib-uw6y",
 		}),
@@ -62,6 +65,7 @@ describe("Issues list logic and rendering", () => {
 			id: "0003",
 			project: "beta",
 			meta: { id: "0003", title: "Parked item", state: "ready", assignee: "worker", severity: "high", priority: "1", dispatchDeferReason: "dirty" },
+			lane: "ready",
 			parked: true,
 			dispatchAfter: "2099-01-01T12:00:00Z",
 		}),
@@ -69,12 +73,14 @@ describe("Issues list logic and rendering", () => {
 			id: "0004",
 			project: "ana",
 			meta: { id: "0004", title: "In review item", state: "ready", assignee: "reviewer", severity: "medium" },
+			lane: "review",
 			lastRun: { agent: "worker", name: "20261209-100000-worker", started: "2026-12-09T10:00:00Z", outcome: "finished" },
 		}),
 		row({
 			id: "0005",
 			project: "am-videos",
 			meta: { id: "0005", title: "Backlog human", state: "backlog", assignee: "human", severity: "high" },
+			lane: "backlog",
 			oddAssignee: true,
 		}),
 	]
@@ -90,45 +96,67 @@ describe("Issues list logic and rendering", () => {
 		])
 	})
 
-	it("filters For me, Blocked, Parked, Ready, In progress, Waiting, In review, dropdowns, and search", () => {
-		expect(filterIssues(fixture, emptyFilters({ quick: "for-me" })).map((i) => i.id)).toEqual(["0002"])
+	it("sorts by the chosen key, keeping the default order among ties and unranked items last", () => {
+		const items = [
+			row({ id: "0030", meta: { severity: "low", priority: "1" }, size: 3, lastRun: { agent: "worker", name: "r1", started: "2026-12-20T10:00:00Z", outcome: "finished" } }),
+			row({ id: "0031", meta: { severity: "high" }, size: null, lastRun: null }),
+			row({ id: "0032", meta: { severity: "high", priority: "0" }, size: 1, lastRun: { agent: "worker", name: "r2", started: "2026-12-22T10:00:00Z", outcome: "finished" } }),
+			row({ id: "0033", meta: { severity: "low" }, size: 3, waitsOnTiago: true, lastRun: null }),
+		]
+		const ids = (sort: Parameters<typeof sortIssues>[1]) => sortIssues(items, sort).map((i) => i.id)
+		expect(ids("")).toEqual(["0033", "0032", "0031", "0030"])
+		expect(ids("severity")).toEqual(["0032", "0031", "0033", "0030"])
+		expect(ids("priority")).toEqual(["0032", "0030", "0033", "0031"])
+		// 0033 and 0030 tie on size 3: the default order puts 0033 (human) first. No size goes last.
+		expect(ids("size")).toEqual(["0032", "0033", "0030", "0031"])
+		expect(ids("newest")).toEqual(["0033", "0032", "0031", "0030"])
+		expect(ids("last-run")).toEqual(["0032", "0030", "0033", "0031"])
+	})
+
+	it("keeps the sort in the URL, drops an unknown one, and names the default order on the page", () => {
+		const hash = formatIssueHash("#/issues", emptyFilters({ sort: "last-run" }), false)
+		expect(hash).toContain("sort=last-run")
+		expect(parseIssueFilters(hash, false)).toEqual(emptyFilters({ sort: "last-run" }))
+		expect(parseIssueFilters("#/issues?sort=bogus", false).sort).toBe("")
+		expect(formatIssueHash("#/issues", emptyFilters(), false)).not.toContain("sort=")
+		const markup = renderToStaticMarkup(<IssueList issues={[row({ id: "0040" })]} />)
+		expect(markup).toContain("<span class=\"muted small\">Sort</span>")
+		expect(markup).toContain('<option value="" selected="">Human first, then severity, priority, id (default)</option>')
+	})
+
+	it("filters by the server's lane, Blocked, Parked, dropdowns, and search", () => {
+		expect(filterIssues(fixture, emptyFilters({ quick: "human" })).map((i) => i.id)).toEqual(["0002"])
 		expect(filterIssues(fixture, emptyFilters({ quick: "blocked" })).map((i) => i.id)).toEqual(["0001"])
 		expect(filterIssues(fixture, emptyFilters({ quick: "parked" })).map((i) => i.id)).toEqual(["0003"])
-		expect(filterIssues(fixture, emptyFilters({ quick: "in-review" })).map((i) => i.id)).toEqual(["0004"])
-		// Ready is the herdr Issues panel's Ready lane: ready, and not waiting on human, the reviewer or the shipper.
+		expect(filterIssues(fixture, emptyFilters({ quick: "review" })).map((i) => i.id)).toEqual(["0004"])
 		expect(filterIssues(fixture, emptyFilters({ quick: "ready" })).map((i) => i.id)).toEqual(["0001", "0003"])
-		const lane = [
-			row({ id: "0010", meta: { state: "ready", assignee: "" } }),
-			row({ id: "0011", meta: { state: "ready", assignee: "project-manager" } }),
-			row({ id: "0012", meta: { state: "ready", assignee: "shipper" } }),
-			row({ id: "0013", meta: { state: "in-progress", assignee: "worker" } }),
-			row({ id: "0014", meta: { state: "ready", assignee: "worker" }, closed: true }),
+		expect(filterIssues(fixture, emptyFilters({ quick: "backlog" })).map((i) => i.id)).toEqual(["0005"])
+		// The page reads the lane the server set and does not work one out from the frontmatter: which lane an item
+		// is in is server/src/files.ts `issueLane`, tested there.
+		const held = [
+			row({ id: "0020", meta: { state: "in-progress", assignee: "worker" }, lane: "waiting" }),
+			row({ id: "0021", meta: { state: "in-progress", assignee: "worker" }, lane: "in-progress" }),
+			row({ id: "0022", meta: { state: "ready", assignee: "shipper" }, lane: "shipping" }),
+			row({ id: "0023", meta: { state: "split" } }),
 		]
-		expect(filterIssues(lane, emptyFilters({ quick: "ready" })).map((i) => i.id)).toEqual(["0010", "0011"])
-		expect(parseIssueFilters("#/projects/ana/issues?quick=ready", true, "ana")).toMatchObject({ quick: "ready" })
-		// In progress and Waiting are the panel's lanes for taken items: a blockedBy line (not just spaces) makes one
-		// waiting, whoever holds it; the reviewer's and the shipper's taken items are in neither In progress nor Ready.
-		const taken = [
-			row({ id: "0020", meta: { state: "in-progress", assignee: "worker" } }),
-			row({ id: "0021", meta: { state: "in-progress", assignee: "interactive-session", blockedBy: "Tiago picks a take" } }),
-			row({ id: "0022", meta: { state: "in-progress", assignee: "reviewer", blockedBy: "Cursor usage limit" } }),
-			row({ id: "0023", meta: { state: "in-progress", assignee: "reviewer" } }),
-			row({ id: "0024", meta: { state: "in-progress", assignee: "worker", blockedBy: "   " } }),
-			row({ id: "0025", meta: { state: "ready", assignee: "human", blockedBy: "Tiago grades the cuts" } }),
-			row({ id: "0026", meta: { state: "in-progress", assignee: "worker", blockedBy: "x" }, closed: true }),
-		]
-		expect(filterIssues(taken, emptyFilters({ quick: "in-progress" })).map((i) => i.id)).toEqual(["0020", "0024"])
-		expect(filterIssues(taken, emptyFilters({ quick: "waiting" })).map((i) => i.id)).toEqual(["0021", "0022"])
-		expect(parseIssueFilters("#/projects/ana/issues?quick=waiting", true, "ana")).toMatchObject({ quick: "waiting" })
-		expect(parseIssueFilters("#/projects/ana/issues?quick=in-progress", true, "ana")).toMatchObject({ quick: "in-progress" })
+		expect(filterIssues(held, emptyFilters({ quick: "waiting" })).map((i) => i.id)).toEqual(["0020"])
+		expect(filterIssues(held, emptyFilters({ quick: "in-progress" })).map((i) => i.id)).toEqual(["0021"])
+		expect(filterIssues(held, emptyFilters({ quick: "shipping" })).map((i) => i.id)).toEqual(["0022"])
+		for (const quick of ["ready", "human", "in-progress", "waiting", "review", "shipping", "backlog"] as const) {
+			expect(parseIssueFilters(`#/projects/ana/issues?quick=${quick}`, true, "ana")).toMatchObject({ quick })
+		}
+		// Older links keep working: for-me is the Human lane, in-review the In review one.
+		expect(parseIssueFilters("#/issues?quick=for-me", true)).toMatchObject({ quick: "human" })
+		expect(parseIssueFilters("#/issues?quick=in-review", true)).toMatchObject({ quick: "review" })
+		expect(parseIssueFilters("#/issues?quick=bogus", true)).toMatchObject({ quick: "" })
 		expect(filterIssues(fixture, emptyFilters({ project: "ana", severity: "medium" })).map((i) => i.id)).toEqual(["0004"])
 		expect(filterIssues(fixture, emptyFilters({ q: "tiago" })).map((i) => i.id)).toEqual(["0002"])
 	})
 
 	it("round-trips filters in the URL hash across navigation and reload", () => {
-		const saved = formatIssueHash("#/issues", emptyFilters({ quick: "for-me", project: "agent-tools", q: "a/b" }), false)
-		expect(saved).toBe("#/issues?quick=for-me&project=agent-tools&q=a%2Fb")
-		expect(parseIssueFilters(saved, false)).toEqual(emptyFilters({ quick: "for-me", project: "agent-tools", q: "a/b" }))
+		const saved = formatIssueHash("#/issues", emptyFilters({ quick: "human", project: "agent-tools", q: "a/b" }), false)
+		expect(saved).toBe("#/issues?quick=human&project=agent-tools&q=a%2Fb")
+		expect(parseIssueFilters(saved, false)).toEqual(emptyFilters({ quick: "human", project: "agent-tools", q: "a/b" }))
 
 		const projectHash = formatIssueHash("#/projects/ana/issues", emptyFilters({ quick: "blocked", state: "", project: "ignored" }), true, "ana")
 		expect(projectHash).toBe("#/projects/ana/issues?quick=blocked&open=0")
@@ -180,7 +208,7 @@ describe("Issues list logic and rendering", () => {
 		expect(html).toContain("critical")
 		expect(html).not.toContain("0002-item.md")
 
-		const forMeHtml = renderToStaticMarkup(<IssueList issues={fixture} initialFilters={emptyFilters({ quick: "for-me" })} />)
+		const forMeHtml = renderToStaticMarkup(<IssueList issues={fixture} initialFilters={emptyFilters({ quick: "human" })} />)
 		expect(forMeHtml).toContain("0002")
 		expect(forMeHtml).not.toContain("0001")
 		expect(forMeHtml).not.toContain("0005")
@@ -275,29 +303,24 @@ describe("Issues metadata: type, tags, priority and size", () => {
 })
 
 describe("Issues page top", () => {
-	it("shows only the quick filters, each with the count of the items it would list", () => {
+	it("shows the herdr panel's lanes in its order and labels, then Blocked and Parked, each with its count", () => {
 		const markup = renderToStaticMarkup(<IssueList fixedProject="ana" issues={[
-			row({
-				id: "0001",
-				meta: { state: "in-progress" },
-				activity: { kind: "run", run: { name: "live-run", agent: "worker", engine: "codex", model: "gpt-6.2-sol", started: new Date().toISOString() } },
-			}),
-			row({ id: "0002", meta: { state: "in-progress", assignee: "interactive-session", blockedBy: "Tiago approves the take" } }),
-			row({ id: "0003", meta: { assignee: "human" }, waitsOnTiago: true, inbox: "ib-top" }),
-			row({ id: "0004", meta: { assignee: "reviewer" } }),
-			row({ id: "0005" }),
+			row({ id: "0001", meta: { state: "in-progress" }, lane: "in-progress" }),
+			row({ id: "0002", meta: { state: "in-progress", blockedBy: "Tiago approves the take" }, lane: "waiting" }),
+			row({ id: "0003", meta: { assignee: "human" }, lane: "human", waitsOnTiago: true, inbox: "ib-top" }),
+			row({ id: "0004", meta: { assignee: "reviewer" }, lane: "review", blocked: true }),
+			row({ id: "0005", lane: "ready", parked: true }),
+			row({ id: "0006", meta: { assignee: "shipper" }, lane: "shipping" }),
+			row({ id: "0007", meta: { state: "backlog" }, lane: "backlog" }),
+			row({ id: "0008", meta: { state: "backlog" }, lane: "backlog" }),
 		]} />)
 		// No activity lists above the filters.
 		expect(markup).not.toContain("issue-activity")
 		expect(markup).not.toContain("Being worked on")
 		expect(markup).not.toContain("<h2>")
 		expect(markup.indexOf("Quick filters")).toBeLessThan(markup.indexOf('href="#/issues/ana/0001"'))
-		const chip = (label: string, count: number) => `<span>${label}</span><span class="chip-count num">${count}</span>`
-		expect(markup).toContain(chip("For me", 1))
-		expect(markup).toContain(chip("Ready", 1))
-		expect(markup).toContain(chip("In progress", 1))
-		expect(markup).toContain(chip("Waiting", 1))
-		expect(markup).toContain(chip("In review", 1))
+		const chips = [...markup.matchAll(/<span>([^<]+)<\/span><span class="chip-count num">(\d+)<\/span>/g)].map((m) => `${m[1]} ${m[2]}`)
+		expect(chips).toEqual(["Ready 1", "Human 1", "In progress 1", "Waiting 1", "In review 1", "Shipping 1", "Backlog 2", "Blocked 1", "Parked 1"])
 		// The list rows keep the inbox link the Waiting on Tiago group used to carry.
 		expect(markup).toContain('/e/ib-top"')
 	})
