@@ -836,18 +836,20 @@ def cmd_project_set(args) -> int:
 
 
 OPEN_COUNTED = ("backlog", "ready", "in-progress", "split")
-LANES = ("ready", "human", "in-progress", "review", "shipping", "backlog")
+LANES = ("ready", "human", "in-progress", "waiting", "review", "shipping", "backlog")
 
 
 def issue_lane(meta: dict) -> str | None:
-    """The herdr Issues panel's column for an open item. One assigned to the reviewer or the shipper, taken or not,
-    is in review or shipping; a ready one assigned to human waits on Tiago; any other ready one waits on an agent.
-    A split item is in no lane."""
+    """The herdr Issues panel's column for an open item. A taken one with a `blockedBy` line is waiting, whoever
+    holds it; otherwise one assigned to the reviewer or the shipper, taken or not, is in review or shipping; a ready
+    one assigned to human waits on Tiago; any other ready one waits on an agent. A split item is in no lane."""
     state = meta.get("state")
     if state == "backlog":
         return "backlog"
     if state not in ("ready", "in-progress"):
         return None
+    if state == "in-progress" and (meta.get("blockedBy") or "").strip():
+        return "waiting"
     assignee = (meta.get("assignee") or "").strip()
     if assignee == ana_items.REVIEWER:
         return "review"
