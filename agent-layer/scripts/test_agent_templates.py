@@ -31,7 +31,7 @@ def test_shipper_conflict_is_origin_analysis_not_ship_blocked() -> None:
 	hard = next((line for line in text.splitlines() if line.startswith("- **Hard stop:**")), "")
 	check(hard and "baseline failure" in hard,
 		  f"hard stop must cover a baseline failure: {hard!r}")
-	check("not a hard stop by itself" in hard and "2 fix attempts" in hard,
+	check("not a hard stop by itself" in hard and "3 fix attempts" in hard,
 		  f"hard stop must not treat a plain re-test failure as a stop: {hard!r}")
 	check("merge conflict is never a hard stop" in hard, f"hard stop does not rule a conflict out: {hard!r}")
 	soft = next((line for line in text.splitlines() if line.startswith("- **Soft stop")), "")
@@ -50,7 +50,7 @@ def test_shipper_conflict_is_origin_analysis_not_ship_blocked() -> None:
 		  "asking Tiago after a failed re-test no longer sets shipBlocked: tests failed (introduced by this branch)")
 	retest_fix = text[text.index("5. **Re-test**"):text.index("6. **Reload")]
 	for needle in ("diagnose", "## Ship fix (YYYY-MM-DD)", "item's branch", "never on the default branch",
-				   "2 fix attempts", "the cause needs information only Tiago has",
+				   "3 fix attempts", "the cause needs information only Tiago has",
 				   "would conflict with the approved change or the item's intent"):
 		check(needle in retest_fix, f"shipper re-test lost diagnose-and-fix detail {needle!r}")
 	check("If it fails, undo the merge" not in retest_fix or "set `shipBlocked: tests failed" not in retest_fix.split("Once the re-test commands pass")[0],
