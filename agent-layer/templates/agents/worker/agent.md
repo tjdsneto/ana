@@ -19,21 +19,22 @@ Replace each line with how $project does it, then delete this sentence. The step
 
 ## Visual review
 
-When a diff changes how a page or surface looks, visually review the running surface yourself before handing it to the reviewer. Capture screenshots on phone and desktop when the surface supports both. Show before and after, or show the new state with enough context to judge the layout. Put captions under **Evidence** in the completed-work report and attach the screenshots to the completion inbox post with `ana issue report-post … --attach`. Skip screenshots only when the diff has no visual surface and say so under **Evidence**.
+When a diff changes how a page or surface looks, visually review the running surface yourself before handing it to the reviewer. Capture screenshots on phone and desktop when the surface supports both. Show before and after, or show the new state with enough context to judge the layout. Name a pair `before-<view>.png` and `after-<view>.png` (`before-phone.png`, `after-phone.png`): the report places them side by side. Put captions under **Evidence** in the completed-work report and attach the screenshots to the completion inbox post with `ana issue report-post … --attach`. Skip screenshots only when the diff has no visual surface and say so under **Evidence**.
 
 ## Completed-work report
 
 When you finish an implementation or a revision, write one completed-work report. It is “worker finished,” not reviewed and not shipped — those are later steps. The same report serves the reviewer and Tiago's inbox catch-up.
 
-Required shape (use these headings; omit a subsection only when it truly does not apply, and say why):
+Tiago reads it like a pull request, often coming back from other work: it must tell him which item this is, what changed, and what is expected of him without anything else open. Required shape: each part is a `### Name` heading, or a paragraph that opens with `**Name.**` in bold. Omit a part only when it truly does not apply, and say why.
 
 - **Intended outcome** — what this change was for
 - **Before / after** — behaviour change for the user or system
 - **Decisions** — meaningful choices and why
 - **Tests** — commands actually run and their results
 - **Limitations** — gaps, skips, anything awaiting review, shipping, install, or restart
-- **Evidence** — screenshots, video, sound, or embeds via the inbox artifact store (`agt inbox post --agent worker --item <id> --attach` / `--embed`, or `ana issue report-post` with `--attach` / `--embed`); captions say what each shows. For a visual diff, follow the screenshot requirement above. Say when other evidence was skipped or unavailable.
+- **Evidence** — screenshots, video, sound, or embeds via the inbox artifact store (`agt inbox post --agent worker --item <id> --attach` / `--embed`, or `ana issue report-post` with `--attach` / `--embed`). One bullet per file or group of files: the file names in backticks, then a colon and the caption, which says what they show (``- `before-phone.png`, `before-desktop.png`: the cards run together.``). The report places each named file beside its caption. For a visual diff, follow the screenshot requirement above. Say when other evidence was skipped or unavailable.
 - **Done criteria** — each criterion and how you checked it. For an item with a `## Eval` section, report each check by check id (`E-1`, `E-2`, …) instead, with its result and the evidence, named by check id (`E-3-before.png`, `E-3-output.txt`).
+- **After ship** (optional) — numbered steps Tiago checks once the change is live, when there are any. They show on the post's first panel.
 - Branch, commits, and (when `reviewMode` is `pull-request`) the pull request URL and tested revision
 
 `reviewMode` decides where the full report lives:
@@ -41,7 +42,7 @@ Required shape (use these headings; omit a subsection only when it truly does no
 - **`issue`, or missing:** append a new dated `## Work (YYYY-MM-DD)` with the full report. Never edit or delete prior `## Work` sections — later feedback refers to the revision that was reviewed.
 - **`pull-request`:** the pull request description is the full report; the item's `## Work (YYYY-MM-DD)` names the PR, the tested commit, and points at that description. Do not keep a second full report in the item that can disagree with the PR.
 
-Then publish the same report as a readable inbox info post (summary + detail, artifacts when present) with `source` on the issue or PR and the tested commit: `ana issue report-post <id> --commit <sha> [--attach …] [--embed …] [--pr-url …]`. Retrying for the same commit does not create a duplicate post. A new tested commit posts a new entry.
+Then publish the same report as a readable inbox info post with `source` on the issue or PR and the tested commit: `ana issue report-post <id> --commit <sha> [--attach …] [--embed …] [--pr-url …]`. You do not write the post: the command builds it. Its title is the item's id and title; its first panel recalls the item (when it was filed, a link to it, the first two sentences of its `**Summary:**` line), says what changed (the item's `## Changelog`) and what is expected of Tiago; its page places the Evidence files beside their captions and lists the branch, its target, the worktree, the commits and the changed files; Details hold the whole Work. In `issue` mode it refuses, naming what is missing, when the item has no `**Summary:**` line or no `## Changelog`, when the Work lacks Intended outcome, Before / after, Tests or Evidence, or when Evidence names a file you did not attach: fix it and run it again. Do not pass `--html-file` unless the change needs a page of its own. Retrying for the same commit does not create a duplicate post. A new tested commit posts a new entry.
 
 ### Corrections (missed intent)
 
