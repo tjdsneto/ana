@@ -1073,8 +1073,51 @@ export interface IssueMetadata {
 	size: number | null
 }
 
+export type IssueLane = "ready" | "human" | "in-progress" | "waiting" | "review" | "shipping" | "backlog"
+
+// The lanes the herdr Issues panel and the web Issues page both draw, in order: the lane, its label, and the words
+// a count's tooltip uses. Both surfaces take them from here, so a new lane or a renamed one changes both.
+export const ISSUE_LANES: { lane: IssueLane; label: string; words: string }[] = [
+	{ lane: "ready", label: "Ready", words: "ready" },
+	{ lane: "human", label: "Human", words: "ready for human" },
+	{ lane: "in-progress", label: "In progress", words: "in progress" },
+	{ lane: "waiting", label: "Waiting", words: "waiting" },
+	{ lane: "review", label: "In review", words: "in review" },
+	{ lane: "shipping", label: "Shipping", words: "shipping" },
+	{ lane: "backlog", label: "Backlog", words: "in backlog" },
+]
+
+// An open item's lane. A taken one with a `blockedBy` line is waiting, whoever holds it; otherwise one assigned to
+// the reviewer or the shipper, taken or not, is in review or shipping; a ready one assigned to human waits on Tiago;
+// any other ready or taken one waits on, or is with, an agent. A closed, done or split item is in no lane.
+export function issueLane(closed: boolean, meta: Record<string, string>): IssueLane | null {
+	if (closed) return null
+	const state = meta.state ?? ""
+	if (state === "backlog") return "backlog"
+	if (state !== "ready" && state !== "in-progress") return null
+	if (state === "in-progress" && (meta.blockedBy ?? "").trim()) return "waiting"
+	const assignee = (meta.assignee ?? "").trim()
+	if (assignee === "reviewer") return "review"
+	if (assignee === "shipper") return "shipping"
+	if (state === "ready" && assignee === "human") return "human"
+	return state
+}
+
+export type IssueLaneCounts = Record<IssueLane, number>
+
+// Each project's open items counted by lane, for the herdr Issues panel.
+export function projectIssueLanes(project: Project): IssueLaneCounts {
+	const lanes = Object.fromEntries(ISSUE_LANES.map(({ lane }) => [lane, 0])) as IssueLaneCounts
+	for (const entry of readIssueIndex(project)) {
+		const lane = issueLane(entry.closed, entry.meta)
+		if (lane) lanes[lane] += 1
+	}
+	return lanes
+}
+
 export interface EnrichedIssue extends IssueIndexEntry, IssueMetadata {
 	project: string
+	lane: IssueLane | null
 	blocked: boolean
 	dependencies: IssueDependency[]
 	parked: boolean
@@ -1422,6 +1465,7 @@ export function enrichIssues(
 			...entry,
 			...issueMetadata(meta),
 			project: projectName,
+			lane: issueLane(entry.closed, meta),
 			blocked,
 			dependencies,
 			parked,
