@@ -262,11 +262,11 @@ def test_issue_writer_template() -> None:
 	for name, place in (("opening", opening), ("hard rule", hard_rule), ("step 3", repro_step)):
 		check(".ana/issues/" in place and "`.ana/tmp/issue-writer/`" in place and "tracked file" in place,
 			  f"issue-writer {name} does not allow the scratch folder while banning tracked-file changes: {place!r}")
-	# The skill states it as a readiness rule for every new-shape bug item, with Tiago's go-ahead as the way past it.
+	# The skill states it as a readiness rule for every new-shape bug item, with the human's go-ahead as the way past it.
 	skill = (TEMPLATES.parents[1] / "skills" / "ana-project" / "SKILL.md").read_text()
 	new_shape = next((para for para in skill.split("\n\n") if para.startswith("**New-shape items.**")), "")
 	check("A `type: bug` item is not `ready` until its E-1 is a `command` or `test` check, or a `page` check for a bug only a page shows, recorded as failing on the base branch" in new_shape
-		  and "or Tiago has said it may go ahead without one" in new_shape,
+		  and "or the human has said it may go ahead without one" in new_shape,
 		  "ana-project skill's New-shape items paragraph lost the bug reproduction rule")
 	# Checks the reviewer can run; only real judgment is left for Tiago, marked with its reason (ana 0151).
 	for needle in ("manual, for Tiago", "Why Tiago", "unattended", "taste", "product call", "split"):

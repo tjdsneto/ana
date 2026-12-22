@@ -334,7 +334,7 @@ def test_instructions() -> None:
           "the Unexpected errors section has a $, which the daemon's template fill would eat")
     skill = (SCRIPTS.parent / "skills" / "ana-project" / "SKILL.md").read_text()
     for needle in ("### The error registry", ".ana/errors.json", "agent-layer/errors.json", "ana error add",
-                   "ana error approve", "ana issue attempt", "Dissect", "approve it only on his yes"):
+                   "ana error approve", "ana issue attempt", "Dissect", "approve it only on the human's yes"):
         check(needle in skill, f"the ana-project skill lacks {needle!r}")
     design = (ROOT / "docs" / "autonomous-backlog-design.md").read_text()
     for needle in ("errors.json", "Unexpected errors", "ana issue attempt", "dissect"):
