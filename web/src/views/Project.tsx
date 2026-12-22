@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react"
 import type { AgentDetail, AnaSlot, Lesson, ProjectDetail, ValidationProblem } from "../api"
 import { ago, clock, href, Markdown, Problem, Skeleton, useData } from "../lib"
 import { Issue } from "./Issue"
-import { IssueList } from "./Issues"
+import { IssueList, useIssueLanes } from "./Issues"
 import { ChangelogPane } from "./Changelog"
 import { RunList } from "./Now"
 import { STATUS, anaExtraLabel } from "./Projects"
@@ -55,7 +55,13 @@ function IssuesPane({ project, name, focusId }: { project: ProjectDetail; name: 
 	if (focusId) {
 		return <Issue project={name} id={focusId} embedded />
 	}
-	return <IssueList key={name} issues={project.issues} fixedProject={name} />
+	return <ProjectIssueList project={project} name={name} />
+}
+
+function ProjectIssueList({ project, name }: { project: ProjectDetail; name: string }) {
+	const lanes = useIssueLanes()
+	if (!lanes.ready) return <Skeleton rows={6} />
+	return <IssueList key={name} issues={project.issues} columns={lanes.columns} fixedProject={name} />
 }
 
 function fieldValue(value: unknown): string {

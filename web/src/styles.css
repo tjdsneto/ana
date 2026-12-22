@@ -910,6 +910,70 @@ select:hover {
 	padding: 0;
 	accent-color: var(--accent);
 }
+/* A filter with several values: drawn like a select, its choices open in a panel under it. */
+.filter-field {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	font-size: 0.8125rem;
+	color: var(--text-2);
+}
+.filter-multi {
+	position: relative;
+}
+.filter-multi > summary {
+	list-style: none;
+	font-size: 0.875rem;
+	color: var(--text);
+	background: var(--surface);
+	border: 1px solid var(--line-strong);
+	border-radius: var(--r-sm);
+	padding: 6px 28px 6px 10px;
+	min-width: 140px;
+	max-width: 240px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	cursor: pointer;
+	background-image: linear-gradient(45deg, transparent 50%, var(--text-2) 50%), linear-gradient(135deg, var(--text-2) 50%, transparent 50%);
+	background-position: right 13px center, right 9px center;
+	background-size: 4px 4px;
+	background-repeat: no-repeat;
+}
+.filter-multi > summary::-webkit-details-marker {
+	display: none;
+}
+.filter-multi > summary:hover,
+.filter-multi[open] > summary {
+	border-color: var(--text-2);
+}
+.filter-multi-panel {
+	position: absolute;
+	z-index: 20;
+	top: calc(100% + 4px);
+	left: 0;
+	min-width: 100%;
+	max-height: 320px;
+	overflow-y: auto;
+	display: flex;
+	flex-direction: column;
+	padding: 6px 10px;
+	background: var(--surface);
+	border: 1px solid var(--line-strong);
+	border-radius: var(--r-sm);
+	box-shadow: 0 6px 20px color-mix(in oklch, var(--text) 12%, transparent);
+}
+.filters .filter-multi-panel label.filter-check {
+	padding: 4px 0;
+	white-space: nowrap;
+}
+.filter-multi-mode {
+	display: flex;
+	gap: 12px;
+	padding-bottom: 4px;
+	margin-bottom: 4px;
+	border-bottom: 1px solid var(--line);
+}
 .button,
 .button-quiet {
 	font: inherit;

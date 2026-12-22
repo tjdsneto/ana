@@ -1,11 +1,12 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
-import { type IssueRow } from "../api"
+import { type IssueLane, type IssueLaneColumn, type IssueRow } from "../api"
 import {
 	EMPTY_FILTERS,
 	IssueList,
 	filterIssues,
 	formatIssueHash,
+	hasLaneFilters,
 	parseIssueFilters,
 	sortIssues,
 	type IssueFilters,
@@ -42,6 +43,23 @@ const emptyFilters = (overrides: Partial<IssueFilters> = {}): IssueFilters => ({
 	openOnly: false,
 	...overrides,
 })
+
+// What /api/issues/lanes serves: server/src/files.ts ISSUE_LANES, copied so these tests read the page alone.
+const NOT_AN_AGENT = ["human", "reviewer", "shipper"]
+const TAKEN_OR_READY = ["ready", "in-progress"]
+const COLUMNS: IssueLaneColumn[] = [
+	{ lane: "ready", label: "Ready", words: "ready", filters: { states: ["ready"], assignee: { not: true, values: NOT_AN_AGENT }, waiting: "no" } },
+	{ lane: "human", label: "Human", words: "for human", filters: { states: TAKEN_OR_READY, assignee: { not: false, values: ["human"] }, waiting: "" } },
+	{ lane: "in-progress", label: "In progress", words: "in progress", filters: { states: ["in-progress"], assignee: { not: true, values: NOT_AN_AGENT }, waiting: "no" } },
+	{ lane: "waiting", label: "Waiting", words: "waiting", filters: { states: TAKEN_OR_READY, assignee: { not: true, values: ["human"] }, waiting: "yes" } },
+	{ lane: "review", label: "In review", words: "in review", filters: { states: TAKEN_OR_READY, assignee: { not: false, values: ["reviewer"] }, waiting: "no" } },
+	{ lane: "shipping", label: "Shipping", words: "shipping", filters: { states: TAKEN_OR_READY, assignee: { not: false, values: ["shipper"] }, waiting: "no" } },
+	{ lane: "backlog", label: "Backlog", words: "in backlog", filters: { states: ["backlog"], assignee: { not: false, values: [] }, waiting: "" } },
+]
+const preset = (lane: IssueLane): Pick<IssueFilters, "states" | "assignee" | "waiting"> => {
+	const { filters } = COLUMNS.find((c) => c.lane === lane)!
+	return { states: [...filters.states], assignee: { ...filters.assignee, values: [...filters.assignee.values] }, waiting: filters.waiting }
+}
 
 describe("Issues list logic and rendering", () => {
 	const fixture: IssueRow[] = [
@@ -124,50 +142,112 @@ describe("Issues list logic and rendering", () => {
 		expect(markup).toContain('<option value="" selected="">Human first, then severity, priority, id (default)</option>')
 	})
 
-	it("filters by the server's lane, Blocked, Parked, dropdowns, and search", () => {
-		expect(filterIssues(fixture, emptyFilters({ lane: "human" })).map((i) => i.id)).toEqual(["0002"])
-		expect(filterIssues(fixture, emptyFilters({ blocked: true })).map((i) => i.id)).toEqual(["0001"])
-		expect(filterIssues(fixture, emptyFilters({ parked: true })).map((i) => i.id)).toEqual(["0003"])
-		expect(filterIssues(fixture, emptyFilters({ lane: "review" })).map((i) => i.id)).toEqual(["0004"])
-		expect(filterIssues(fixture, emptyFilters({ lane: "ready" })).map((i) => i.id)).toEqual(["0001", "0003"])
-		expect(filterIssues(fixture, emptyFilters({ lane: "backlog" })).map((i) => i.id)).toEqual(["0005"])
-		// The page reads the lane the server set and does not work one out from the frontmatter: which lane an item
-		// is in is server/src/files.ts `issueLane`, tested there.
-		const held = [
-			row({ id: "0020", meta: { state: "in-progress", assignee: "worker" }, lane: "waiting" }),
-			row({ id: "0021", meta: { state: "in-progress", assignee: "worker" }, lane: "in-progress" }),
-			row({ id: "0022", meta: { state: "ready", assignee: "shipper" }, lane: "shipping" }),
-			row({ id: "0023", meta: { state: "split" } }),
+	it("filters by State, Assignee, Waiting line, Deps open, Parked, dropdowns, and search", () => {
+		const ids = (patch: Partial<IssueFilters>) => filterIssues(fixture, emptyFilters(patch)).map((i) => i.id)
+		expect(ids({ states: ["backlog"] })).toEqual(["0005"])
+		expect(ids({ states: ["ready", "backlog"] })).toEqual(["0001", "0002", "0003", "0004", "0005"])
+		expect(ids({ assignee: { not: false, values: ["human"] } })).toEqual(["0002", "0005"])
+		expect(ids({ assignee: { not: true, values: ["human", "reviewer"] } })).toEqual(["0001", "0003"])
+		// "is not" with nothing picked is no filter.
+		expect(ids({ assignee: { not: true, values: [] } })).toEqual(["0001", "0002", "0003", "0004", "0005"])
+		expect(ids({ blocked: true })).toEqual(["0001"])
+		expect(ids({ parked: true })).toEqual(["0003"])
+		expect(ids({ project: "ana", severity: "medium" })).toEqual(["0004"])
+		expect(ids({ q: "tiago" })).toEqual(["0002"])
+		const lines = [
+			row({ id: "0020", meta: { state: "in-progress", blockedBy: "waits on 0019" } }),
+			row({ id: "0021", meta: { state: "in-progress", blockedBy: "   " } }),
+			row({ id: "0022", meta: { state: "in-progress" } }),
 		]
-		expect(filterIssues(held, emptyFilters({ lane: "waiting" })).map((i) => i.id)).toEqual(["0020"])
-		expect(filterIssues(held, emptyFilters({ lane: "in-progress" })).map((i) => i.id)).toEqual(["0021"])
-		expect(filterIssues(held, emptyFilters({ lane: "shipping" })).map((i) => i.id)).toEqual(["0022"])
-		for (const lane of ["ready", "human", "in-progress", "waiting", "review", "shipping", "backlog"] as const) {
-			expect(parseIssueFilters(`#/projects/ana/issues?lane=${lane}`, true, "ana")).toMatchObject({ lane })
-			// Older quick= links, the herdr panel's and the Now page's among them, open the same lane.
-			expect(parseIssueFilters(`#/projects/ana/issues?quick=${lane}`, true, "ana")).toMatchObject({ lane })
+		expect(filterIssues(lines, emptyFilters({ waiting: "yes" })).map((i) => i.id)).toEqual(["0020"])
+		expect(filterIssues(lines, emptyFilters({ waiting: "no" })).map((i) => i.id)).toEqual(["0021", "0022"])
+	})
+
+	it("gives each pill filters that list the items the server counts in its lane", () => {
+		expect(filterIssues(fixture, emptyFilters(preset("ready"))).map((i) => i.id)).toEqual(["0001", "0003"])
+		expect(filterIssues(fixture, emptyFilters(preset("human"))).map((i) => i.id)).toEqual(["0002"])
+		expect(filterIssues(fixture, emptyFilters(preset("review"))).map((i) => i.id)).toEqual(["0004"])
+		expect(filterIssues(fixture, emptyFilters(preset("backlog"))).map((i) => i.id)).toEqual(["0005"])
+		// The edges: a line moves a ready or taken item to Waiting, unless it is the human's; the human's taken
+		// items stay under Human.
+		const edges = [
+			row({ id: "0030", meta: { state: "ready", assignee: "worker", blockedBy: "waits on 0029" } }),
+			row({ id: "0031", meta: { state: "ready", assignee: "reviewer", blockedBy: "waits on CI" } }),
+			row({ id: "0032", meta: { state: "in-progress", assignee: "human" } }),
+			row({ id: "0033", meta: { state: "ready", assignee: "human", blockedBy: "waits on Jéssika" } }),
+			row({ id: "0034", meta: { state: "in-progress", assignee: "interactive-session" } }),
+			row({ id: "0035", meta: { state: "ready", assignee: "shipper" } }),
+		]
+		const lane = (id: string) => COLUMNS.filter((c) => filterIssues(edges, emptyFilters(preset(c.lane))).some((i) => i.id === id)).map((c) => c.lane)
+		expect(lane("0030")).toEqual(["waiting"])
+		expect(lane("0031")).toEqual(["waiting"])
+		expect(lane("0032")).toEqual(["human"])
+		expect(lane("0033")).toEqual(["human"])
+		expect(lane("0034")).toEqual(["in-progress"])
+		expect(lane("0035")).toEqual(["shipping"])
+		// Every open state, assignee and line lands under exactly one pill; split lands under none.
+		const grid: IssueRow[] = []
+		for (const state of ["backlog", "ready", "in-progress", "split"]) {
+			for (const assignee of ["", "worker", "project-manager", "interactive-session", "human", "reviewer", "shipper"]) {
+				for (const blockedBy of ["", "waits on x"]) grid.push(row({ id: `${state}/${assignee}/${blockedBy}`, meta: { state, assignee, blockedBy } }))
+			}
 		}
-		expect(parseIssueFilters("#/issues?quick=for-me", true)).toMatchObject({ lane: "human" })
-		expect(parseIssueFilters("#/issues?quick=in-review", true)).toMatchObject({ lane: "review" })
-		expect(parseIssueFilters("#/issues?quick=blocked", true)).toMatchObject({ lane: "", blocked: true, parked: false })
-		expect(parseIssueFilters("#/issues?quick=parked", true)).toMatchObject({ lane: "", blocked: false, parked: true })
-		expect(parseIssueFilters("#/issues?lane=bogus", true)).toMatchObject({ lane: "" })
-		// Blocked and Parked combine with a lane: a ready item that is also blocked.
-		expect(filterIssues(fixture, emptyFilters({ lane: "ready", blocked: true })).map((i) => i.id)).toEqual(["0001"])
-		expect(filterIssues(fixture, emptyFilters({ lane: "ready", parked: true })).map((i) => i.id)).toEqual(["0003"])
-		expect(filterIssues(fixture, emptyFilters({ lane: "human", blocked: true })).map((i) => i.id)).toEqual([])
-		expect(filterIssues(fixture, emptyFilters({ project: "ana", severity: "medium" })).map((i) => i.id)).toEqual(["0004"])
-		expect(filterIssues(fixture, emptyFilters({ q: "tiago" })).map((i) => i.id)).toEqual(["0002"])
+		for (const item of grid) {
+			const hits = COLUMNS.filter((c) => filterIssues([item], emptyFilters(preset(c.lane))).length === 1)
+			expect([item.id, hits.length]).toEqual([item.id, item.meta.state === "split" ? 0 : 1])
+		}
+	})
+
+	it("opens a lane link with that pill's filters, and lets the link's own filters win", () => {
+		for (const column of COLUMNS) {
+			expect(parseIssueFilters(`#/projects/ana/issues?lane=${column.lane}`, true, "ana", COLUMNS)).toMatchObject(preset(column.lane))
+			// Older quick= links open the same filters.
+			expect(parseIssueFilters(`#/projects/ana/issues?quick=${column.lane}`, true, "ana", COLUMNS)).toMatchObject(preset(column.lane))
+		}
+		expect(parseIssueFilters("#/issues?quick=for-me", true, undefined, COLUMNS)).toMatchObject(preset("human"))
+		expect(parseIssueFilters("#/issues?quick=in-review", true, undefined, COLUMNS)).toMatchObject(preset("review"))
+		expect(parseIssueFilters("#/issues?quick=blocked", true, undefined, COLUMNS)).toMatchObject({ states: [], blocked: true, parked: false })
+		expect(parseIssueFilters("#/issues?quick=parked", true, undefined, COLUMNS)).toMatchObject({ states: [], blocked: false, parked: true })
+		expect(parseIssueFilters("#/issues?lane=bogus", true, undefined, COLUMNS)).toMatchObject({ states: [], assignee: { values: [] }, waiting: "" })
+		// Without the lanes (the server did not answer) a lane link sets nothing rather than guessing.
+		expect(parseIssueFilters("#/issues?lane=human", true)).toMatchObject({ states: [], assignee: { values: [] }, waiting: "" })
+		expect(parseIssueFilters("#/issues?lane=human&state=in-progress", true, undefined, COLUMNS)).toMatchObject({
+			states: ["in-progress"],
+			assignee: { not: false, values: ["human"] },
+		})
+		expect(parseIssueFilters("#/issues?lane=ready&not-assignee=human&waiting=yes", true, undefined, COLUMNS)).toMatchObject({
+			states: ["ready"],
+			assignee: { not: true, values: ["human"] },
+			waiting: "yes",
+		})
+	})
+
+	it("lights a pill only while the filters are exactly its own", () => {
+		const human = COLUMNS.find((c) => c.lane === "human")!.filters
+		const backlog = COLUMNS.find((c) => c.lane === "backlog")!.filters
+		expect(hasLaneFilters(emptyFilters(preset("human")), human)).toBe(true)
+		// The same values in another order still match.
+		expect(hasLaneFilters(emptyFilters({ ...preset("human"), states: ["in-progress", "ready"] }), human)).toBe(true)
+		expect(hasLaneFilters(emptyFilters({ ...preset("human"), states: ["ready"] }), human)).toBe(false)
+		expect(hasLaneFilters(emptyFilters({ ...preset("human"), waiting: "yes" }), human)).toBe(false)
+		expect(hasLaneFilters(emptyFilters({ ...preset("human"), assignee: { not: true, values: ["human"] } }), human)).toBe(false)
+		// Backlog's "any assignee" matches "is not" with nothing picked.
+		expect(hasLaneFilters(emptyFilters({ states: ["backlog"], assignee: { not: true, values: [] } }), backlog)).toBe(true)
+		// Deps open, Parked and the other filters narrow a pill without turning it off.
+		expect(hasLaneFilters(emptyFilters({ ...preset("human"), blocked: true, q: "x" }), human)).toBe(true)
+		expect(hasLaneFilters(emptyFilters(), backlog)).toBe(false)
 	})
 
 	it("round-trips filters in the URL hash across navigation and reload", () => {
-		const saved = formatIssueHash("#/issues", emptyFilters({ lane: "human", project: "agent-tools", q: "a/b" }), false)
-		expect(saved).toBe("#/issues?lane=human&project=agent-tools&q=a%2Fb")
-		expect(parseIssueFilters(saved, false)).toEqual(emptyFilters({ lane: "human", project: "agent-tools", q: "a/b" }))
+		const human = emptyFilters({ ...preset("human"), project: "agent-tools", q: "a/b" })
+		const saved = formatIssueHash("#/issues", human, false)
+		expect(saved).toBe("#/issues?project=agent-tools&state=ready,in-progress&assignee=human&q=a%2Fb")
+		expect(parseIssueFilters(saved, false)).toEqual(human)
 
-		const projectHash = formatIssueHash("#/projects/ana/issues", emptyFilters({ lane: "ready", blocked: true, parked: true, state: "", project: "ignored" }), true, "ana")
-		expect(projectHash).toBe("#/projects/ana/issues?lane=ready&blocked=1&parked=1&open=0")
-		expect(parseIssueFilters(projectHash, true, "ana")).toEqual(emptyFilters({ lane: "ready", blocked: true, parked: true }))
+		const ready = emptyFilters({ ...preset("ready"), blocked: true, parked: true, project: "ignored" })
+		const projectHash = formatIssueHash("#/projects/ana/issues", ready, true, "ana")
+		expect(projectHash).toBe("#/projects/ana/issues?state=ready&not-assignee=human,reviewer,shipper&waiting=no&blocked=1&parked=1")
+		expect(parseIssueFilters(projectHash, true, "ana")).toEqual({ ...ready, project: "" })
 	})
 
 	it("shows blockedBy under the title and leaves a row without it unchanged", () => {
@@ -181,10 +261,10 @@ describe("Issues list logic and rendering", () => {
 	})
 
 	it("preserves old scope links and combines Open only with a real state", () => {
-		expect(parseIssueFilters("#/issues?state=open", false)).toMatchObject({ openOnly: true, state: "" })
-		expect(parseIssueFilters("#/issues?state=all", true)).toMatchObject({ openOnly: false, state: "" })
-		expect(parseIssueFilters("#/issues?state=done", true)).toMatchObject({ openOnly: false, state: "done" })
-		const filters = emptyFilters({ openOnly: true, state: "ready" })
+		expect(parseIssueFilters("#/issues?state=open", false)).toMatchObject({ openOnly: true, states: [] })
+		expect(parseIssueFilters("#/issues?state=all", true)).toMatchObject({ openOnly: false, states: [] })
+		expect(parseIssueFilters("#/issues?state=done", true)).toMatchObject({ openOnly: false, states: ["done"] })
+		const filters = emptyFilters({ openOnly: true, states: ["ready"] })
 		const hash = formatIssueHash("#/issues", filters, true)
 		expect(hash).toBe("#/issues?state=ready&open=1")
 		expect(parseIssueFilters(hash, true)).toEqual(filters)
@@ -215,7 +295,7 @@ describe("Issues list logic and rendering", () => {
 		expect(html).toContain("critical")
 		expect(html).not.toContain("0002-item.md")
 
-		const forMeHtml = renderToStaticMarkup(<IssueList issues={fixture} initialFilters={emptyFilters({ lane: "human" })} />)
+		const forMeHtml = renderToStaticMarkup(<IssueList issues={fixture} initialFilters={emptyFilters(preset("human"))} />)
 		expect(forMeHtml).toContain("0002")
 		expect(forMeHtml).not.toContain("0001")
 		expect(forMeHtml).not.toContain("0005")
@@ -291,9 +371,9 @@ describe("Issues metadata: type, tags, priority and size", () => {
 	})
 
 	it("round-trips the new filters through the URL beside the existing ones", () => {
-		const filters = emptyFilters({ blocked: true, project: "ana", state: "ready", severity: "high", type: "bug", tag: "component-web", priority: "0", size: "13", q: "x" })
+		const filters = emptyFilters({ blocked: true, project: "ana", states: ["ready"], severity: "high", type: "bug", tag: "component-web", priority: "0", size: "13", q: "x" })
 		const hash = formatIssueHash("#/issues", filters, false)
-		expect(hash).toBe("#/issues?blocked=1&project=ana&state=ready&severity=high&type=bug&tag=component-web&priority=0&size=13&q=x")
+		expect(hash).toBe("#/issues?project=ana&state=ready&blocked=1&severity=high&type=bug&tag=component-web&priority=0&size=13&q=x")
 		expect(parseIssueFilters(hash, false)).toEqual(filters)
 
 		const projectFilters = emptyFilters({ openOnly: true, tag: "visual", priority: "0" })
@@ -310,8 +390,8 @@ describe("Issues metadata: type, tags, priority and size", () => {
 })
 
 describe("Issues page top", () => {
-	it("shows the herdr panel's lanes in its order and labels, then Blocked and Parked, each with its count", () => {
-		const markup = renderToStaticMarkup(<IssueList fixedProject="ana" issues={[
+	it("shows the herdr panel's lanes in its order and labels, then Deps open and Parked, each with its count", () => {
+		const markup = renderToStaticMarkup(<IssueList fixedProject="ana" columns={COLUMNS} issues={[
 			row({ id: "0001", meta: { state: "in-progress" }, lane: "in-progress" }),
 			row({ id: "0002", meta: { state: "in-progress", blockedBy: "Tiago approves the take" }, lane: "waiting" }),
 			row({ id: "0003", meta: { assignee: "human" }, lane: "human", waitsOnTiago: true, inbox: "ib-top" }),
@@ -321,31 +401,52 @@ describe("Issues page top", () => {
 			row({ id: "0007", meta: { state: "backlog" }, lane: "backlog" }),
 			row({ id: "0008", meta: { state: "backlog" }, lane: "backlog" }),
 		]} />)
-		// No activity lists above the filters.
 		expect(markup).not.toContain("issue-activity")
-		expect(markup).not.toContain("Being worked on")
 		expect(markup).not.toContain("<h2>")
 		expect(markup.indexOf("Quick filters")).toBeLessThan(markup.indexOf('href="#/issues/ana/0001"'))
 		const chips = [...markup.matchAll(/<span>([^<]+)<\/span><span class="chip-count num">(\d+)<\/span>/g)].map((m) => `${m[1]} ${m[2]}`)
-		expect(chips).toEqual(["Ready 1", "Human 1", "In progress 1", "Waiting 1", "In review 1", "Shipping 1", "Backlog 2", "Blocked 1", "Parked 1"])
-		// The list rows keep the inbox link the Waiting on Tiago group used to carry.
+		expect(chips).toEqual(["Ready 1", "Human 1", "In progress 1", "Waiting 1", "In review 1", "Shipping 1", "Backlog 2", "Deps open 1", "Parked 1"])
+		// The dependency filter says what it means: an open dependency, not a waiting line.
+		expect(markup).toContain('title="Depends on an item that is not done yet"')
+		expect(markup).not.toContain(">Blocked<")
+		// There is no Lane filter: a pill sets State, Assignee and Waiting line instead.
+		expect(markup).not.toContain(">Lane<")
+		expect(markup).toContain('<span class="muted small">State</span>')
+		expect(markup).toContain('<span class="muted small">Assignee</span>')
+		expect(markup).toContain('<span class="muted small">Waiting line</span>')
 		expect(markup).toContain('/e/ib-top"')
 	})
 
-	it("shows an active chip's filter in the controls below: the Lane select and the Blocked and Parked boxes", () => {
-		const markup = renderToStaticMarkup(<IssueList fixedProject="ana" issues={[
-			row({ id: "0001", lane: "human", waitsOnTiago: true, blocked: true }),
-			row({ id: "0002", lane: "human", waitsOnTiago: true }),
+	it("shows an active pill's filters in the controls below", () => {
+		const markup = renderToStaticMarkup(<IssueList fixedProject="ana" columns={COLUMNS} issues={[
+			row({ id: "0001", meta: { assignee: "human" }, lane: "human", waitsOnTiago: true, blocked: true }),
+			row({ id: "0002", meta: { assignee: "human" }, lane: "human", waitsOnTiago: true }),
 			row({ id: "0003", lane: "ready" }),
-		]} initialFilters={emptyFilters({ lane: "human", blocked: true })} />)
+		]} initialFilters={emptyFilters({ ...preset("human"), blocked: true })} />)
 		expect(markup).toContain('<button type="button" class="chip chip-active" aria-pressed="true"><span>Human</span>')
-		expect(markup).toContain('<option value="human" selected="">Human (2)</option>')
-		expect(markup).toContain('<input type="checkbox" checked=""/><span>Blocked</span>')
+		expect(markup).toContain('<button type="button" class="chip" aria-pressed="false"><span>Ready</span>')
+		// State and Assignee show the pill's values; Waiting line shows Any.
+		expect(markup).toContain('<summary title="ready, in-progress">ready, in-progress</summary>')
+		expect(markup).toContain('<summary title="human">human</summary>')
+		expect(markup).toMatch(/<input type="checkbox" checked=""\/><span>in-progress<\/span>/)
+		expect(markup).toMatch(/<input type="radio" name="Assignee-mode" checked=""\/><span>is<\/span>/)
+		expect(markup).toContain('<option value="" selected="">Any</option>')
+		expect(markup).toContain('<input type="checkbox" checked=""/><span>Deps open</span>')
 		expect(markup).toContain('<input type="checkbox"/><span>Parked</span>')
-		// Human and Blocked together list only 0001.
 		expect(markup).toContain('href="#/issues/ana/0001"')
 		expect(markup).not.toContain('href="#/issues/ana/0002"')
 		expect(markup).not.toContain('href="#/issues/ana/0003"')
 		expect(markup).toContain("Clear filters")
+	})
+
+	it("shows an is-not assignee and a waiting line from the Waiting pill", () => {
+		const markup = renderToStaticMarkup(<IssueList fixedProject="ana" columns={COLUMNS} issues={[
+			row({ id: "0001", meta: { state: "in-progress", blockedBy: "waits on 0002" }, lane: "waiting" }),
+		]} initialFilters={emptyFilters(preset("waiting"))} />)
+		expect(markup).toContain('<button type="button" class="chip chip-active" aria-pressed="true"><span>Waiting</span>')
+		expect(markup).toContain('<summary title="not human">not human</summary>')
+		expect(markup).toMatch(/<input type="radio" name="Assignee-mode" checked=""\/><span>is not<\/span>/)
+		expect(markup).toContain('<option value="yes" selected="">')
+		expect(markup).toContain('href="#/issues/ana/0001"')
 	})
 })
