@@ -973,11 +973,16 @@ select:hover {
 	padding: 4px 0;
 	white-space: nowrap;
 }
+/* is / is not stays in view while a long list (Tag) scrolls under it. */
 .filter-multi-mode {
+	position: sticky;
+	top: -6px;
+	z-index: 1;
 	display: flex;
 	gap: 12px;
-	padding-bottom: 4px;
-	margin-bottom: 4px;
+	margin: -6px 0 4px;
+	padding: 6px 0 4px;
+	background: var(--surface);
 	border-bottom: 1px solid var(--line);
 }
 .button,
