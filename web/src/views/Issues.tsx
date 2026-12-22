@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { INBOX_URL, type IssueLane, type IssueLaneColumn, type IssueLaneFilters, type IssueLanes, type IssueRow } from "../api"
+import { INBOX_URL, type IssueLane, type IssueLaneColumn, type IssueLaneFilters, type IssueLanes, type IssueRow, type ValuePick } from "../api"
 import { ago, clock, formatHashWithQuery, href, Problem, readHashQuery, replaceHashQuery, Skeleton, useData } from "../lib"
 
 // "" is the default order. Every other sort keeps the default order among items that tie on its key.
@@ -17,44 +17,54 @@ export const SORT_OPTIONS: { id: IssueSort; label: string }[] = [
 const VALID_SORT = new Set<string>(SORT_OPTIONS.map((o) => o.id).filter(Boolean))
 
 export interface IssueFilters {
-	// A lane pill sets these three (server/src/files.ts `ISSUE_LANES`), and is lit while they are exactly its own:
-	// the state is one of `states`, the assignee is (or with `not`, is not) one of `assignee.values`, and `waiting`
-	// asks for a blockedBy line or none. Empty means any.
-	states: string[]
-	assignee: { not: boolean; values: string[] }
+	// A lane pill sets state, assignee and waiting (server/src/files.ts `ISSUE_LANES`), and is lit while they are
+	// exactly its own. Every pick is "is one of" or, with `not`, "is none of"; no values means any.
+	state: ValuePick
+	assignee: ValuePick
+	// A blockedBy line ("yes"), none ("no"), or either ("").
 	waiting: "" | "yes" | "no"
 	// Unmet dependencies (the Deps open filter) and a future dispatchAfter (Parked); each combines with the rest.
 	blocked: boolean
 	parked: boolean
-	project: string
+	project: ValuePick
 	openOnly: boolean
-	severity: string
-	type: string
-	tag: string
-	// Kept as the text in the URL, so priority 0 is the string "0" and never reads as unset.
-	priority: string
-	size: string
+	severity: ValuePick
+	type: ValuePick
+	// An item matches when any of its tags is picked; with `not`, when none is.
+	tag: ValuePick
+	// Values are the text in the URL, so priority 0 is the string "0" and never reads as unset. An item without a
+	// priority or size passes only "is none of".
+	priority: ValuePick
+	size: ValuePick
 	q: string
 	// Not a filter: Clear filters keeps it.
 	sort: IssueSort
 }
 
-const ANY_ASSIGNEE = { not: false, values: [] as string[] }
+// The picks, in the order the URL lists them. Each is `<key>=a,b`, or `not-<key>=a,b` for "is none of".
+const PICKS = ["project", "state", "assignee", "severity", "type", "tag", "priority", "size"] as const
+type PickKey = (typeof PICKS)[number]
+
+const ANY: ValuePick = { not: false, values: [] }
 
 export const EMPTY_FILTERS: Omit<IssueFilters, "openOnly"> = {
-	states: [],
-	assignee: ANY_ASSIGNEE,
+	state: ANY,
+	assignee: ANY,
 	waiting: "",
 	blocked: false,
 	parked: false,
-	project: "",
-	severity: "",
-	type: "",
-	tag: "",
-	priority: "",
-	size: "",
+	project: ANY,
+	severity: ANY,
+	type: ANY,
+	tag: ANY,
+	priority: ANY,
+	size: ANY,
 	q: "",
 	sort: "",
+}
+
+function matchesPick(value: string, pick: ValuePick): boolean {
+	return pick.values.length === 0 || pick.values.includes(value) !== pick.not
 }
 
 const WAITING_OPTIONS: { id: IssueFilters["waiting"]; label: string }[] = [
@@ -67,22 +77,22 @@ const WAITING_OPTIONS: { id: IssueFilters["waiting"]; label: string }[] = [
 // or quick=parked. The herdr panel and the Now page link that way; such a link opens with that lane's filters set.
 const LEGACY_QUICK_LANE: Record<string, IssueLane> = { "for-me": "human", "in-review": "review" }
 
-function sameSet(a: string[], b: string[]): boolean {
-	return a.length === b.length && a.every((value) => b.includes(value))
+// Two picks are the same filter: the same values in any order, and the same sense. With no values, is and is not
+// both mean any.
+function samePick(a: ValuePick, b: ValuePick): boolean {
+	if (a.values.length === 0 || b.values.length === 0) return a.values.length === b.values.length
+	return a.not === b.not && a.values.length === b.values.length && a.values.every((value) => b.values.includes(value))
 }
 
-// Whether the page's filters are exactly a lane's, so its pill is lit. With no values, is and is not both mean any.
+// Whether the page's filters are exactly a lane's, so its pill is lit.
 export function hasLaneFilters(filters: IssueFilters, lane: IssueLaneFilters): boolean {
-	const notA = filters.assignee.values.length > 0 && filters.assignee.not
-	const notB = lane.assignee.values.length > 0 && lane.assignee.not
-	return sameSet(filters.states, lane.states)
-		&& notA === notB
-		&& sameSet(filters.assignee.values, lane.assignee.values)
-		&& filters.waiting === lane.waiting
+	return samePick(filters.state, lane.state) && samePick(filters.assignee, lane.assignee) && filters.waiting === lane.waiting
 }
 
-function laneFilters(lane: IssueLaneFilters): Pick<IssueFilters, "states" | "assignee" | "waiting"> {
-	return { states: [...lane.states], assignee: { not: lane.assignee.not, values: [...lane.assignee.values] }, waiting: lane.waiting }
+const copyPick = (pick: ValuePick): ValuePick => ({ not: pick.not, values: [...pick.values] })
+
+function laneFilters(lane: IssueLaneFilters): Pick<IssueFilters, "state" | "assignee" | "waiting"> {
+	return { state: copyPick(lane.state), assignee: copyPick(lane.assignee), waiting: lane.waiting }
 }
 
 const SEVERITY_RANK: Record<string, number> = {
@@ -194,21 +204,21 @@ export function filterIssues(issues: IssueRow[], filters: IssueFilters): IssueRo
 	return issues.filter((item) => {
 		// State, assignee and line read the frontmatter as server/src/files.ts `matchesLaneFilters` does, so a lane's
 		// filters list the items the server counts in it.
-		if (filters.states.length > 0 && !filters.states.includes(item.meta.state ?? "")) return false
-		const { not, values } = filters.assignee
-		if (values.length > 0 && values.includes((item.meta.assignee ?? "").trim()) === not) return false
+		if (!matchesPick(item.meta.state ?? "", filters.state)) return false
+		if (!matchesPick((item.meta.assignee ?? "").trim(), filters.assignee)) return false
 		const hasLine = Boolean(item.meta.blockedBy?.trim())
 		if (filters.waiting === "yes" && !hasLine) return false
 		if (filters.waiting === "no" && hasLine) return false
 		if (filters.blocked && !item.blocked) return false
 		if (filters.parked && !item.parked) return false
-		if (filters.project && item.project !== filters.project) return false
+		if (!matchesPick(item.project, filters.project)) return false
 		if (filters.openOnly && !isOpenIssue(item)) return false
-		if (filters.severity && (item.meta.severity ?? "").toLowerCase() !== filters.severity) return false
-		if (filters.type && item.type !== filters.type) return false
-		if (filters.tag && !item.tags.includes(filters.tag)) return false
-		if (filters.priority && (item.priority === null || String(item.priority) !== filters.priority)) return false
-		if (filters.size && (item.size === null || String(item.size) !== filters.size)) return false
+		if (!matchesPick((item.meta.severity ?? "").toLowerCase(), filters.severity)) return false
+		if (!matchesPick(item.type ?? "", filters.type)) return false
+		const { tag } = filters
+		if (tag.values.length > 0 && item.tags.some((t) => tag.values.includes(t)) === tag.not) return false
+		if (!matchesPick(item.priority === null ? "" : String(item.priority), filters.priority)) return false
+		if (!matchesPick(item.size === null ? "" : String(item.size), filters.size)) return false
 		if (!needle) return true
 		const title = (item.meta.title ?? "").toLowerCase()
 		return item.id.toLowerCase().includes(needle) || title.includes(needle)
@@ -217,6 +227,12 @@ export function filterIssues(issues: IssueRow[], filters: IssueFilters): IssueRo
 
 function listParam(raw: string | null): string[] {
 	return (raw ?? "").split(",").map((v) => v.trim()).filter(Boolean)
+}
+
+function readPick(params: URLSearchParams, key: PickKey): ValuePick | null {
+	const not = params.get(`not-${key}`)
+	if (not !== null) return { not: true, values: listParam(not) }
+	return params.has(key) ? { not: false, values: listParam(params.get(key)) } : null
 }
 
 export function parseIssueFilters(
@@ -229,51 +245,52 @@ export function parseIssueFilters(
 	const quick = params.get("quick") ?? ""
 	const laneName = params.get("lane") ?? LEGACY_QUICK_LANE[quick] ?? quick
 	const lane = columns.find((c) => c.lane === laneName)
+	// Older links encoded the scope in State: state=open and state=all pick no state.
 	const legacyState = params.get("state")
-	const states = legacyState === "open" || legacyState === "all" ? [] : listParam(legacyState)
-	const notAssignee = params.get("not-assignee")
+	const scopeOnly = legacyState === "open" || legacyState === "all"
+	const picks = Object.fromEntries(PICKS.map((key) => [key, readPick(params, key) ?? ANY])) as Record<PickKey, ValuePick>
+	if (scopeOnly) picks.state = ANY
+	if (fixedProject) picks.project = ANY
 	const waiting = params.get("waiting")
 	return {
+		...picks,
 		// A named lane sets its filters; a state, assignee or line in the same link wins over the lane's.
-		...(lane ? laneFilters(lane.filters) : { states: [], assignee: ANY_ASSIGNEE, waiting: "" as const }),
-		...(states.length > 0 ? { states } : {}),
-		...(notAssignee !== null
-			? { assignee: { not: true, values: listParam(notAssignee) } }
-			: params.has("assignee") ? { assignee: { not: false, values: listParam(params.get("assignee")) } } : {}),
+		...(lane ? laneFilters(lane.filters) : { waiting: "" as const }),
+		...(picks.state.values.length > 0 ? { state: picks.state } : {}),
+		...(picks.assignee.values.length > 0 ? { assignee: picks.assignee } : {}),
 		...(waiting === "yes" || waiting === "no" ? { waiting } : {}),
 		blocked: params.get("blocked") === "1" || quick === "blocked",
 		parked: params.get("parked") === "1" || quick === "parked",
-		project: fixedProject ? "" : (params.get("project") ?? ""),
-		// Older links encoded the scope in State. Explicit open= wins on new links.
-		openOnly: params.has("open") ? params.get("open") === "1" : legacyState === "open" || (legacyState === null && defaultOpenOnly),
-		severity: params.get("severity") ?? "",
-		type: params.get("type") ?? "",
-		tag: params.get("tag") ?? "",
-		priority: params.get("priority") ?? "",
-		size: params.get("size") ?? "",
+		// Explicit open= wins. Without it, picking states shows them closed or not, and "is none of" keeps the default.
+		openOnly: params.has("open")
+			? params.get("open") === "1"
+			: legacyState === "open" || (!picksClosedOrOpen(picks.state) && !scopeOnly && defaultOpenOnly),
 		q: params.get("q") ?? "",
 		sort: VALID_SORT.has(params.get("sort") ?? "") ? (params.get("sort") as IssueSort) : "",
 	}
 }
 
+// A positive state pick names the states to show, so it alone decides whether closed ones show.
+function picksClosedOrOpen(state: ValuePick): boolean {
+	return state.values.length > 0 && !state.not
+}
+
 export function buildFilterParams(filters: IssueFilters, defaultOpenOnly: boolean, fixedProject?: string): URLSearchParams {
 	const params = new URLSearchParams()
-	if (!fixedProject && filters.project) params.set("project", filters.project)
-	if (filters.states.length > 0) params.set("state", filters.states.join(","))
-	if (filters.openOnly !== (filters.states.length > 0 ? false : defaultOpenOnly)) {
+	const writePick = (key: PickKey): void => {
+		const pick = filters[key]
+		if (pick.values.length > 0) params.set(pick.not ? `not-${key}` : key, pick.values.join(","))
+	}
+	if (!fixedProject) writePick("project")
+	writePick("state")
+	if (filters.openOnly !== (picksClosedOrOpen(filters.state) ? false : defaultOpenOnly)) {
 		params.set("open", filters.openOnly ? "1" : "0")
 	}
-	if (filters.assignee.values.length > 0) {
-		params.set(filters.assignee.not ? "not-assignee" : "assignee", filters.assignee.values.join(","))
-	}
+	writePick("assignee")
 	if (filters.waiting) params.set("waiting", filters.waiting)
 	if (filters.blocked) params.set("blocked", "1")
 	if (filters.parked) params.set("parked", "1")
-	if (filters.severity) params.set("severity", filters.severity)
-	if (filters.type) params.set("type", filters.type)
-	if (filters.tag) params.set("tag", filters.tag)
-	if (filters.priority) params.set("priority", filters.priority)
-	if (filters.size) params.set("size", filters.size)
+	for (const key of ["severity", "type", "tag", "priority", "size"] as const) writePick(key)
 	if (filters.q) params.set("q", filters.q)
 	if (filters.sort) params.set("sort", filters.sort)
 	return params
@@ -284,8 +301,9 @@ export function formatIssueHash(baseHash: string, filters: IssueFilters, default
 }
 
 // A value from the URL stays in the list while no issue carries it, so the select shows what is filtered.
-function withSelected(values: string[], selected: string): string[] {
-	return selected && !values.includes(selected) ? [...values, selected] : values
+// A filter's values in their order, then any the URL picked that no issue carries, so they stay shown.
+function withSelected(values: string[], pick: ValuePick): string[] {
+	return [...values, ...pick.values.filter((v) => !values.includes(v))]
 }
 
 export function severityClass(severity: string | undefined): string {
@@ -299,17 +317,16 @@ export function severityClass(severity: string | undefined): string {
 function MultiPick({
 	label,
 	options,
-	selected,
+	pick,
 	onChange,
-	not = false,
-	onNot,
+	format = (value) => value,
 }: {
 	label: string
 	options: string[]
-	selected: string[]
-	onChange: (values: string[]) => void
-	not?: boolean
-	onNot?: (not: boolean) => void
+	pick: ValuePick
+	onChange: (pick: ValuePick) => void
+	// How a value reads: P0 for priority 0.
+	format?: (value: string) => string
 }) {
 	const ref = useRef<HTMLDetailsElement>(null)
 	useEffect(() => {
@@ -320,29 +337,28 @@ function MultiPick({
 		document.addEventListener("mousedown", close)
 		return () => document.removeEventListener("mousedown", close)
 	}, [])
-	const shown = selected.length === 0 ? "All" : `${not ? "not " : ""}${selected.join(", ")}`
+	const { not, values } = pick
+	const shown = values.length === 0 ? "All" : `${not ? "not " : ""}${values.map(format).join(", ")}`
 	const toggle = (value: string): void =>
-		onChange(selected.includes(value) ? selected.filter((v) => v !== value) : [...selected, value])
+		onChange({ not, values: values.includes(value) ? values.filter((v) => v !== value) : [...values, value] })
 	return (
 		<div className="filter-field">
 			<span className="muted small">{label}</span>
 			<details ref={ref} className="filter-multi">
 				<summary title={shown}>{shown}</summary>
 				<div className="filter-multi-panel" role="group" aria-label={label}>
-					{onNot && (
-						<div className="filter-multi-mode">
-							{([false, true] as const).map((value) => (
-								<label key={String(value)} className="filter-check">
-									<input type="radio" name={`${label}-mode`} checked={not === value} onChange={() => onNot(value)} />
-									<span>{value ? "is not" : "is"}</span>
-								</label>
-							))}
-						</div>
-					)}
+					<div className="filter-multi-mode">
+						{([false, true] as const).map((value) => (
+							<label key={String(value)} className="filter-check">
+								<input type="radio" name={`${label}-mode`} checked={not === value} onChange={() => onChange({ not: value, values })} />
+								<span>{value ? "is not" : "is"}</span>
+							</label>
+						))}
+					</div>
 					{options.map((option) => (
 						<label key={option} className="filter-check">
-							<input type="checkbox" checked={selected.includes(option)} onChange={() => toggle(option)} />
-							<span>{option}</span>
+							<input type="checkbox" checked={values.includes(option)} onChange={() => toggle(option)} />
+							<span>{format(option)}</span>
 						</label>
 					))}
 				</div>
@@ -412,8 +428,8 @@ export function IssueList({
 		[issues],
 	)
 	const stateChoices = useMemo(
-		() => choices(states, columns.flatMap((c) => c.filters.states), filters.states),
-		[states, columns, filters.states],
+		() => choices(states, columns.flatMap((c) => c.filters.state.values), filters.state.values),
+		[states, columns, filters.state.values],
 	)
 	const assigneeChoices = useMemo(
 		() => choices(
@@ -448,18 +464,11 @@ export function IssueList({
 
 	const filtered = useMemo(() => filterIssues(sorted, filters), [sorted, filters])
 	const hasActiveFilters = Boolean(
-		filters.states.length > 0 ||
-			filters.assignee.values.length > 0 ||
+		PICKS.some((key) => filters[key].values.length > 0 && !(key === "project" && fixedProject)) ||
 			filters.waiting ||
 			filters.blocked ||
 			filters.parked ||
-			(!fixedProject && filters.project) ||
 			filters.openOnly !== hasClosed ||
-			filters.severity ||
-			filters.type ||
-			filters.tag ||
-			filters.priority ||
-			filters.size ||
 			filters.q,
 	)
 
@@ -468,6 +477,9 @@ export function IssueList({
 	function isClosedState(state: string): boolean {
 		return states.includes(state) && !openStates.has(state)
 	}
+	// Picking a closed state to show turns Open only off; "is none of" a closed state does not.
+	const showsClosed = (pick: ValuePick): boolean => !pick.not && pick.values.some(isClosedState)
+	const pickProps = (key: Exclude<PickKey, "state">) => ({ pick: filters[key], onChange: (pick: ValuePick) => updateFilters({ [key]: pick }) })
 	const emptyText =
 		issues.length === 0
 			? fixedProject
@@ -487,7 +499,7 @@ export function IssueList({
 								type="button"
 								className={`chip${active ? " chip-active" : ""}`}
 								aria-pressed={active}
-								onClick={() => updateFilters(active ? { states: [], assignee: ANY_ASSIGNEE, waiting: "" } : laneFilters(column.filters))}
+								onClick={() => updateFilters(active ? { state: ANY, assignee: ANY, waiting: "" } : laneFilters(column.filters))}
 							>
 								<span>{column.label}</span>
 								<span className="chip-count num">{quickCounts.lanes[column.lane] ?? 0}</span>
@@ -513,17 +525,7 @@ export function IssueList({
 				</div>
 
 				<div className="filters" role="group" aria-label="Filter and sort issues">
-					{!fixedProject && (
-						<label>
-							<span className="muted small">Project</span>
-							<select value={filters.project} onChange={(e) => updateFilters({ project: e.target.value })}>
-								<option value="">All</option>
-								{projects.map((p) => (
-									<option key={p} value={p}>{p}</option>
-								))}
-							</select>
-						</label>
-					)}
+					{!fixedProject && <MultiPick label="Project" options={withSelected(projects, filters.project)} {...pickProps("project")} />}
 					{hasClosed && (
 						<label className="filter-check">
 							<input
@@ -531,7 +533,8 @@ export function IssueList({
 								checked={filters.openOnly}
 								onChange={(e) => {
 									const openOnly = e.target.checked
-									updateFilters({ openOnly, states: openOnly ? filters.states.filter((s) => !isClosedState(s)) : filters.states })
+									const { state } = filters
+									updateFilters({ openOnly, state: openOnly && !state.not ? { not: false, values: state.values.filter((s) => !isClosedState(s)) } : state })
 								}}
 							/>
 							<span>Open only</span>
@@ -540,16 +543,13 @@ export function IssueList({
 					<MultiPick
 						label="State"
 						options={stateChoices}
-						selected={filters.states}
-						onChange={(next) => updateFilters({ states: next, openOnly: filters.openOnly && !next.some(isClosedState) })}
+						pick={filters.state}
+						onChange={(state) => updateFilters({ state, openOnly: filters.openOnly && !showsClosed(state) })}
 					/>
 					<MultiPick
 						label="Assignee"
 						options={assigneeChoices}
-						selected={filters.assignee.values}
-						not={filters.assignee.not}
-						onChange={(values) => updateFilters({ assignee: { not: filters.assignee.not, values } })}
-						onNot={(not) => updateFilters({ assignee: { not, values: filters.assignee.values } })}
+						{...pickProps("assignee")}
 					/>
 					<label>
 						<span className="muted small">Waiting line</span>
@@ -567,58 +567,18 @@ export function IssueList({
 						<input type="checkbox" checked={filters.parked} onChange={(e) => updateFilters({ parked: e.target.checked })} />
 						<span>Parked</span>
 					</label>
-					<label>
-						<span className="muted small">Severity</span>
-						<select value={filters.severity} onChange={(e) => updateFilters({ severity: e.target.value })}>
-							<option value="">All</option>
-							{severities.map((s) => (
-								<option key={s} value={s}>{s}</option>
-							))}
-						</select>
-					</label>
-					{(options.types.length > 0 || filters.type) && (
-						<label>
-							<span className="muted small">Type</span>
-							<select value={filters.type} onChange={(e) => updateFilters({ type: e.target.value })}>
-								<option value="">All</option>
-								{withSelected(options.types, filters.type).map((t) => (
-									<option key={t} value={t}>{t}</option>
-								))}
-							</select>
-						</label>
+					<MultiPick label="Severity" options={withSelected(severities, filters.severity)} {...pickProps("severity")} />
+					{(options.types.length > 0 || filters.type.values.length > 0) && (
+						<MultiPick label="Type" options={withSelected(options.types, filters.type)} {...pickProps("type")} />
 					)}
-					{(options.tags.length > 0 || filters.tag) && (
-						<label>
-							<span className="muted small">Tag</span>
-							<select value={filters.tag} onChange={(e) => updateFilters({ tag: e.target.value })}>
-								<option value="">All</option>
-								{withSelected(options.tags, filters.tag).map((t) => (
-									<option key={t} value={t}>{t}</option>
-								))}
-							</select>
-						</label>
+					{(options.tags.length > 0 || filters.tag.values.length > 0) && (
+						<MultiPick label="Tag" options={withSelected(options.tags, filters.tag)} {...pickProps("tag")} />
 					)}
-					{(options.priorities.length > 0 || filters.priority) && (
-						<label>
-							<span className="muted small">Priority</span>
-							<select value={filters.priority} onChange={(e) => updateFilters({ priority: e.target.value })}>
-								<option value="">All</option>
-								{withSelected(options.priorities, filters.priority).map((p) => (
-									<option key={p} value={p}>P{p}</option>
-								))}
-							</select>
-						</label>
+					{(options.priorities.length > 0 || filters.priority.values.length > 0) && (
+						<MultiPick label="Priority" options={withSelected(options.priorities, filters.priority)} format={(v) => `P${v}`} {...pickProps("priority")} />
 					)}
-					{(options.sizes.length > 0 || filters.size) && (
-						<label>
-							<span className="muted small">Size</span>
-							<select value={filters.size} onChange={(e) => updateFilters({ size: e.target.value })}>
-								<option value="">All</option>
-								{withSelected(options.sizes, filters.size).map((n) => (
-									<option key={n} value={n}>{n}</option>
-								))}
-							</select>
-						</label>
+					{(options.sizes.length > 0 || filters.size.values.length > 0) && (
+						<MultiPick label="Size" options={withSelected(options.sizes, filters.size)} format={(v) => `${v} pt`} {...pickProps("size")} />
 					)}
 					<label>
 						<span className="muted small">Sort</span>
