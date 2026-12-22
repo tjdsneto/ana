@@ -4301,6 +4301,12 @@ def test_projects_counts_open_issues() -> None:
                                          ("0015", "backlog", "human")):
             (issues / f"{item_id}-x.md").write_text(
                 core.ana_items.dump({"id": item_id, "title": "x", "state": state, "assignee": assignee}, "\n"))
+        for item_id, state, assignee, line in (("0016", "in-progress", "interactive-session", "Tiago picks a take"),
+                                               ("0017", "in-progress", "reviewer", "Cursor usage limit — resets"),
+                                               ("0018", "ready", "human", "Tiago grades the cuts"),
+                                               ("0019", "in-progress", "worker", "   ")):
+            (issues / f"{item_id}-x.md").write_text(core.ana_items.dump(
+                {"id": item_id, "title": "x", "state": state, "assignee": assignee, "blockedBy": line}, "\n"))
         (issues / "closed").mkdir()
         (issues / "closed" / "0007-y.md").write_text(core.ana_items.dump({"id": "0007", "title": "y", "state": "done"}, "\n"))
         (issues / "0008-broken.md").write_text("no front matter\n")
@@ -4321,15 +4327,18 @@ def test_projects_counts_open_issues() -> None:
         check(set(rows) == {"proj", "bare", "odd"}, f"projects listed: {sorted(rows)}")
         proj = rows["proj"]
         check(proj["root"] == str(root), f"root: {proj}")
-        check(proj["counts"] == {"backlog": 2, "ready": 7, "in-progress": 2, "split": 1}, f"counts: {proj['counts']}")
-        check(proj["open"] == 12 and proj["unreadable"] == 1, f"open/unreadable: {proj}")
-        # The Issues panel's columns: a ready item assigned to human waits on Tiago; one assigned to the reviewer or
+        check(proj["counts"] == {"backlog": 2, "ready": 8, "in-progress": 5, "split": 1}, f"counts: {proj['counts']}")
+        check(proj["open"] == 16 and proj["unreadable"] == 1, f"open/unreadable: {proj}")
+        # The Issues panel's columns: a taken item with a blockedBy line is waiting, whoever holds it (a blank line is
+        # none); a ready item assigned to human waits on Tiago, with or without one; one assigned to the reviewer or
         # the shipper, taken or not, is in review or shipping; any other ready one waits on an agent. Split is in none.
-        check(proj["lanes"] == {"ready": 4, "human": 1, "in-progress": 1, "review": 2, "shipping": 1, "backlog": 2},
+        check(proj["lanes"] == {"ready": 4, "human": 2, "in-progress": 2, "waiting": 2, "review": 2, "shipping": 1,
+                                "backlog": 2},
               f"lanes: {proj.get('lanes')}")
         check(rows["bare"]["counts"] == {"backlog": 0, "ready": 0, "in-progress": 0, "split": 0} and rows["bare"]["open"] == 0,
               f"a project with no issues folder: {rows['bare']}")
-        check(rows["bare"]["lanes"] == {"ready": 0, "human": 0, "in-progress": 0, "review": 0, "shipping": 0, "backlog": 0},
+        check(rows["bare"]["lanes"] == {"ready": 0, "human": 0, "in-progress": 0, "waiting": 0, "review": 0,
+                                        "shipping": 0, "backlog": 0},
               f"lanes with no issues folder: {rows['bare'].get('lanes')}")
         # Each project's own agent cap, as the daemon reads it, for the herdr project caps panel: the contended
         # cap never above maxAgents, and a project with no settings has autopilot off at the default cap of 1.
@@ -4342,7 +4351,7 @@ def test_projects_counts_open_issues() -> None:
 
         text = subprocess.run([sys.executable, str(cli), "project", "list", "--registry", str(registry)],
                               capture_output=True, text=True, timeout=20)
-        check(text.returncode == 0 and "proj  7 ready, 2 in-progress, 2 backlog, 1 split" in text.stdout,
+        check(text.returncode == 0 and "proj  8 ready, 5 in-progress, 2 backlog, 1 split" in text.stdout,
               f"ana project list text: {text.stdout}{text.stderr}")
 
 
