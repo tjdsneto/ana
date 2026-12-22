@@ -1075,33 +1075,58 @@ export interface IssueMetadata {
 
 export type IssueLane = "ready" | "human" | "in-progress" | "waiting" | "review" | "shipping" | "backlog"
 
-// The lanes the herdr Issues panel and the web Issues page both draw, in order: the lane, its label, and the words
-// a count's tooltip uses. The herdr panel takes them from /api/issues/lanes; the web page's quick filters repeat the
-// order and labels (web/src/views/Issues.tsx `LANE_OPTIONS`) and filter on each row's `lane`, so change both.
-export const ISSUE_LANES: { lane: IssueLane; label: string; words: string }[] = [
-	{ lane: "ready", label: "Ready", words: "ready" },
-	{ lane: "human", label: "Human", words: "ready for human" },
-	{ lane: "in-progress", label: "In progress", words: "in progress" },
-	{ lane: "waiting", label: "Waiting", words: "waiting" },
-	{ lane: "review", label: "In review", words: "in review" },
-	{ lane: "shipping", label: "Shipping", words: "shipping" },
-	{ lane: "backlog", label: "Backlog", words: "in backlog" },
+// The filters a lane is made of, the same ones the web Issues page offers under its lane pills: the item's state
+// is one of `states` (any when empty); its assignee is one of `assignee.values`, or with `assignee.not` is none of
+// them (any when empty); and `waiting` asks for a `blockedBy` line ("yes"), none ("no"), or either ("").
+export interface IssueLaneFilters {
+	states: string[]
+	assignee: { not: boolean; values: string[] }
+	waiting: "" | "yes" | "no"
+}
+
+const ANY_ASSIGNEE = { not: false, values: [] }
+const TAKEN_OR_READY = ["ready", "in-progress"]
+const NOT_AN_AGENT = ["human", "reviewer", "shipper"]
+
+// The lanes the herdr Issues panel and the web Issues page both draw, in order: the lane, its label, the words a
+// count's tooltip uses, and the filters that make it. Both surfaces read this list from /api/issues/lanes: the
+// panel counts each project's items by `issueLane`, and a web pill sets its lane's filters. The filters are made so
+// an open item matches at most one lane.
+export const ISSUE_LANES: { lane: IssueLane; label: string; words: string; filters: IssueLaneFilters }[] = [
+	{ lane: "ready", label: "Ready", words: "ready",
+		filters: { states: ["ready"], assignee: { not: true, values: NOT_AN_AGENT }, waiting: "no" } },
+	{ lane: "human", label: "Human", words: "for human",
+		filters: { states: TAKEN_OR_READY, assignee: { not: false, values: ["human"] }, waiting: "" } },
+	{ lane: "in-progress", label: "In progress", words: "in progress",
+		filters: { states: ["in-progress"], assignee: { not: true, values: NOT_AN_AGENT }, waiting: "no" } },
+	{ lane: "waiting", label: "Waiting", words: "waiting",
+		filters: { states: TAKEN_OR_READY, assignee: { not: true, values: ["human"] }, waiting: "yes" } },
+	{ lane: "review", label: "In review", words: "in review",
+		filters: { states: TAKEN_OR_READY, assignee: { not: false, values: ["reviewer"] }, waiting: "no" } },
+	{ lane: "shipping", label: "Shipping", words: "shipping",
+		filters: { states: TAKEN_OR_READY, assignee: { not: false, values: ["shipper"] }, waiting: "no" } },
+	{ lane: "backlog", label: "Backlog", words: "in backlog",
+		filters: { states: ["backlog"], assignee: ANY_ASSIGNEE, waiting: "" } },
 ]
 
-// An open item's lane. A taken one with a `blockedBy` line is waiting, whoever holds it; otherwise one assigned to
-// the reviewer or the shipper, taken or not, is in review or shipping; a ready one assigned to human waits on Tiago;
-// any other ready or taken one waits on, or is with, an agent. A closed, done or split item is in no lane.
+// Whether an item's frontmatter passes a lane's filters; the web page's filters read the same three fields the same
+// way (web/src/views/Issues.tsx `filterIssues`).
+export function matchesLaneFilters(meta: Record<string, string>, filters: IssueLaneFilters): boolean {
+	if (filters.states.length > 0 && !filters.states.includes(meta.state ?? "")) return false
+	const { not, values } = filters.assignee
+	if (values.length > 0 && values.includes((meta.assignee ?? "").trim()) === not) return false
+	const waiting = Boolean((meta.blockedBy ?? "").trim())
+	if (filters.waiting === "yes" && !waiting) return false
+	if (filters.waiting === "no" && waiting) return false
+	return true
+}
+
+// An open item's lane: the one whose filters it passes. One assigned to human is Tiago's, line or not; any other
+// ready or taken one with a `blockedBy` line is waiting; otherwise the reviewer's and the shipper's are in review and
+// shipping, and the rest are ready or in progress. A closed, done or split item is in no lane.
 export function issueLane(closed: boolean, meta: Record<string, string>): IssueLane | null {
 	if (closed) return null
-	const state = meta.state ?? ""
-	if (state === "backlog") return "backlog"
-	if (state !== "ready" && state !== "in-progress") return null
-	if (state === "in-progress" && (meta.blockedBy ?? "").trim()) return "waiting"
-	const assignee = (meta.assignee ?? "").trim()
-	if (assignee === "reviewer") return "review"
-	if (assignee === "shipper") return "shipping"
-	if (state === "ready" && assignee === "human") return "human"
-	return state
+	return ISSUE_LANES.find(({ filters }) => matchesLaneFilters(meta, filters))?.lane ?? null
 }
 
 export type IssueLaneCounts = Record<IssueLane, number>

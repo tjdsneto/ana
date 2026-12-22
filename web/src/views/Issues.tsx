@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react"
-import { INBOX_URL, type IssueLane, type IssueRow } from "../api"
+import { useEffect, useMemo, useRef, useState } from "react"
+import { INBOX_URL, type IssueLane, type IssueLaneColumn, type IssueLaneFilters, type IssueLanes, type IssueRow } from "../api"
 import { ago, clock, formatHashWithQuery, href, Problem, readHashQuery, replaceHashQuery, Skeleton, useData } from "../lib"
 
 // "" is the default order. Every other sort keeps the default order among items that tie on its key.
@@ -17,16 +17,17 @@ export const SORT_OPTIONS: { id: IssueSort; label: string }[] = [
 const VALID_SORT = new Set<string>(SORT_OPTIONS.map((o) => o.id).filter(Boolean))
 
 export interface IssueFilters {
-	// The herdr panel's lane. The lane chips and the Lane select are this one filter, so either shows what the
-	// other set.
-	lane: IssueLane | ""
-	// Each cuts across the lanes and combines with one; the Blocked and Parked chips and checkboxes toggle them.
+	// A lane pill sets these three (server/src/files.ts `ISSUE_LANES`), and is lit while they are exactly its own:
+	// the state is one of `states`, the assignee is (or with `not`, is not) one of `assignee.values`, and `waiting`
+	// asks for a blockedBy line or none. Empty means any.
+	states: string[]
+	assignee: { not: boolean; values: string[] }
+	waiting: "" | "yes" | "no"
+	// Unmet dependencies (the Deps open filter) and a future dispatchAfter (Parked); each combines with the rest.
 	blocked: boolean
 	parked: boolean
 	project: string
 	openOnly: boolean
-	state: string
-	assignee: string
 	severity: string
 	type: string
 	tag: string
@@ -38,13 +39,15 @@ export interface IssueFilters {
 	sort: IssueSort
 }
 
+const ANY_ASSIGNEE = { not: false, values: [] as string[] }
+
 export const EMPTY_FILTERS: Omit<IssueFilters, "openOnly"> = {
-	lane: "",
+	states: [],
+	assignee: ANY_ASSIGNEE,
+	waiting: "",
 	blocked: false,
 	parked: false,
 	project: "",
-	state: "",
-	assignee: "",
 	severity: "",
 	type: "",
 	tag: "",
@@ -54,23 +57,33 @@ export const EMPTY_FILTERS: Omit<IssueFilters, "openOnly"> = {
 	sort: "",
 }
 
-// The herdr Issues panel's columns, in its order and with its labels (server/src/files.ts `ISSUE_LANES`): each
-// lists the open items the server put in that lane. Blocked and Parked follow as chips of their own.
-const LANE_OPTIONS: { id: IssueLane; label: string }[] = [
-	{ id: "ready", label: "Ready" },
-	{ id: "human", label: "Human" },
-	{ id: "in-progress", label: "In progress" },
-	{ id: "waiting", label: "Waiting" },
-	{ id: "review", label: "In review" },
-	{ id: "shipping", label: "Shipping" },
-	{ id: "backlog", label: "Backlog" },
+const WAITING_OPTIONS: { id: IssueFilters["waiting"]; label: string }[] = [
+	{ id: "", label: "Any" },
+	{ id: "yes", label: "Has a line" },
+	{ id: "no", label: "No line" },
 ]
 
-const VALID_LANE = new Set<string>(LANE_OPTIONS.map((o) => o.id))
-
-// Older links used quick= for one filter at a time: a lane (for-me was Human, in-review In review), Blocked or
-// Parked. The herdr panel and the Now page linked that way; such a link still opens the same list.
+// Older links named a lane (lane=, or quick= with for-me for Human and in-review for In review), or quick=blocked
+// or quick=parked. The herdr panel and the Now page link that way; such a link opens with that lane's filters set.
 const LEGACY_QUICK_LANE: Record<string, IssueLane> = { "for-me": "human", "in-review": "review" }
+
+function sameSet(a: string[], b: string[]): boolean {
+	return a.length === b.length && a.every((value) => b.includes(value))
+}
+
+// Whether the page's filters are exactly a lane's, so its pill is lit. With no values, is and is not both mean any.
+export function hasLaneFilters(filters: IssueFilters, lane: IssueLaneFilters): boolean {
+	const notA = filters.assignee.values.length > 0 && filters.assignee.not
+	const notB = lane.assignee.values.length > 0 && lane.assignee.not
+	return sameSet(filters.states, lane.states)
+		&& notA === notB
+		&& sameSet(filters.assignee.values, lane.assignee.values)
+		&& filters.waiting === lane.waiting
+}
+
+function laneFilters(lane: IssueLaneFilters): Pick<IssueFilters, "states" | "assignee" | "waiting"> {
+	return { states: [...lane.states], assignee: { not: lane.assignee.not, values: [...lane.assignee.values] }, waiting: lane.waiting }
+}
 
 const SEVERITY_RANK: Record<string, number> = {
 	critical: 0,
@@ -179,13 +192,18 @@ function isOpenIssue(item: IssueRow): boolean {
 export function filterIssues(issues: IssueRow[], filters: IssueFilters): IssueRow[] {
 	const needle = filters.q.trim().toLowerCase()
 	return issues.filter((item) => {
-		if (filters.lane && item.lane !== filters.lane) return false
+		// State, assignee and line read the frontmatter as server/src/files.ts `matchesLaneFilters` does, so a lane's
+		// filters list the items the server counts in it.
+		if (filters.states.length > 0 && !filters.states.includes(item.meta.state ?? "")) return false
+		const { not, values } = filters.assignee
+		if (values.length > 0 && values.includes((item.meta.assignee ?? "").trim()) === not) return false
+		const hasLine = Boolean(item.meta.blockedBy?.trim())
+		if (filters.waiting === "yes" && !hasLine) return false
+		if (filters.waiting === "no" && hasLine) return false
 		if (filters.blocked && !item.blocked) return false
 		if (filters.parked && !item.parked) return false
 		if (filters.project && item.project !== filters.project) return false
 		if (filters.openOnly && !isOpenIssue(item)) return false
-		if (filters.state && (item.meta.state ?? "") !== filters.state) return false
-		if (filters.assignee && (item.meta.assignee ?? "") !== filters.assignee) return false
 		if (filters.severity && (item.meta.severity ?? "").toLowerCase() !== filters.severity) return false
 		if (filters.type && item.type !== filters.type) return false
 		if (filters.tag && !item.tags.includes(filters.tag)) return false
@@ -197,20 +215,37 @@ export function filterIssues(issues: IssueRow[], filters: IssueFilters): IssueRo
 	})
 }
 
-export function parseIssueFilters(hash: string, defaultOpenOnly: boolean, fixedProject?: string): IssueFilters {
+function listParam(raw: string | null): string[] {
+	return (raw ?? "").split(",").map((v) => v.trim()).filter(Boolean)
+}
+
+export function parseIssueFilters(
+	hash: string,
+	defaultOpenOnly: boolean,
+	fixedProject?: string,
+	columns: IssueLaneColumn[] = [],
+): IssueFilters {
 	const params = readHashQuery(hash)
 	const quick = params.get("quick") ?? ""
-	const rawLane = params.get("lane") ?? LEGACY_QUICK_LANE[quick] ?? quick
+	const laneName = params.get("lane") ?? LEGACY_QUICK_LANE[quick] ?? quick
+	const lane = columns.find((c) => c.lane === laneName)
 	const legacyState = params.get("state")
+	const states = legacyState === "open" || legacyState === "all" ? [] : listParam(legacyState)
+	const notAssignee = params.get("not-assignee")
+	const waiting = params.get("waiting")
 	return {
-		lane: VALID_LANE.has(rawLane) ? (rawLane as IssueLane) : "",
+		// A named lane sets its filters; a state, assignee or line in the same link wins over the lane's.
+		...(lane ? laneFilters(lane.filters) : { states: [], assignee: ANY_ASSIGNEE, waiting: "" as const }),
+		...(states.length > 0 ? { states } : {}),
+		...(notAssignee !== null
+			? { assignee: { not: true, values: listParam(notAssignee) } }
+			: params.has("assignee") ? { assignee: { not: false, values: listParam(params.get("assignee")) } } : {}),
+		...(waiting === "yes" || waiting === "no" ? { waiting } : {}),
 		blocked: params.get("blocked") === "1" || quick === "blocked",
 		parked: params.get("parked") === "1" || quick === "parked",
 		project: fixedProject ? "" : (params.get("project") ?? ""),
 		// Older links encoded the scope in State. Explicit open= wins on new links.
 		openOnly: params.has("open") ? params.get("open") === "1" : legacyState === "open" || (legacyState === null && defaultOpenOnly),
-		state: legacyState === "open" || legacyState === "all" ? "" : legacyState ?? "",
-		assignee: params.get("assignee") ?? "",
 		severity: params.get("severity") ?? "",
 		type: params.get("type") ?? "",
 		tag: params.get("tag") ?? "",
@@ -223,15 +258,17 @@ export function parseIssueFilters(hash: string, defaultOpenOnly: boolean, fixedP
 
 export function buildFilterParams(filters: IssueFilters, defaultOpenOnly: boolean, fixedProject?: string): URLSearchParams {
 	const params = new URLSearchParams()
-	if (filters.lane) params.set("lane", filters.lane)
-	if (filters.blocked) params.set("blocked", "1")
-	if (filters.parked) params.set("parked", "1")
 	if (!fixedProject && filters.project) params.set("project", filters.project)
-	if (filters.state) params.set("state", filters.state)
-	if (filters.openOnly !== (filters.state ? false : defaultOpenOnly)) {
+	if (filters.states.length > 0) params.set("state", filters.states.join(","))
+	if (filters.openOnly !== (filters.states.length > 0 ? false : defaultOpenOnly)) {
 		params.set("open", filters.openOnly ? "1" : "0")
 	}
-	if (filters.assignee) params.set("assignee", filters.assignee)
+	if (filters.assignee.values.length > 0) {
+		params.set(filters.assignee.not ? "not-assignee" : "assignee", filters.assignee.values.join(","))
+	}
+	if (filters.waiting) params.set("waiting", filters.waiting)
+	if (filters.blocked) params.set("blocked", "1")
+	if (filters.parked) params.set("parked", "1")
 	if (filters.severity) params.set("severity", filters.severity)
 	if (filters.type) params.set("type", filters.type)
 	if (filters.tag) params.set("tag", filters.tag)
@@ -257,12 +294,79 @@ export function severityClass(severity: string | undefined): string {
 	return "sev"
 }
 
+// A filter that takes several values, drawn like the selects beside it: the button shows what is chosen and opens
+// the choices under it. With `onNot` (Assignee) it also turns "is one of" into "is none of".
+function MultiPick({
+	label,
+	options,
+	selected,
+	onChange,
+	not = false,
+	onNot,
+}: {
+	label: string
+	options: string[]
+	selected: string[]
+	onChange: (values: string[]) => void
+	not?: boolean
+	onNot?: (not: boolean) => void
+}) {
+	const ref = useRef<HTMLDetailsElement>(null)
+	useEffect(() => {
+		const close = (e: MouseEvent): void => {
+			const el = ref.current
+			if (el?.open && !el.contains(e.target as Node)) el.open = false
+		}
+		document.addEventListener("mousedown", close)
+		return () => document.removeEventListener("mousedown", close)
+	}, [])
+	const shown = selected.length === 0 ? "All" : `${not ? "not " : ""}${selected.join(", ")}`
+	const toggle = (value: string): void =>
+		onChange(selected.includes(value) ? selected.filter((v) => v !== value) : [...selected, value])
+	return (
+		<div className="filter-field">
+			<span className="muted small">{label}</span>
+			<details ref={ref} className="filter-multi">
+				<summary title={shown}>{shown}</summary>
+				<div className="filter-multi-panel" role="group" aria-label={label}>
+					{onNot && (
+						<div className="filter-multi-mode">
+							{([false, true] as const).map((value) => (
+								<label key={String(value)} className="filter-check">
+									<input type="radio" name={`${label}-mode`} checked={not === value} onChange={() => onNot(value)} />
+									<span>{value ? "is not" : "is"}</span>
+								</label>
+							))}
+						</div>
+					)}
+					{options.map((option) => (
+						<label key={option} className="filter-check">
+							<input type="checkbox" checked={selected.includes(option)} onChange={() => toggle(option)} />
+							<span>{option}</span>
+						</label>
+					))}
+				</div>
+			</details>
+		</div>
+	)
+}
+
+// The values a multi filter offers: what the issues carry, what a lane names, and what the URL selected.
+function choices(...lists: string[][]): string[] {
+	return [...new Set(lists.flat().filter(Boolean))].sort()
+}
+
+const DEPS_TITLE = "Depends on an item that is not done yet"
+
 export function IssueList({
 	issues,
+	columns = [],
 	fixedProject,
 	initialFilters,
 }: {
 	issues: IssueRow[]
+	// The lanes from /api/issues/lanes: a pill each, in order.
+	columns?: IssueLaneColumn[]
 	fixedProject?: string
 	initialFilters?: IssueFilters
 }) {
@@ -271,17 +375,17 @@ export function IssueList({
 	const [filters, setFilters] = useState<IssueFilters>(() => {
 		if (initialFilters) return initialFilters
 		const hash = typeof window !== "undefined" ? window.location.hash : ""
-		return parseIssueFilters(hash, hasClosed, fixedProject)
+		return parseIssueFilters(hash, hasClosed, fixedProject, columns)
 	})
 
 	useEffect(() => {
 		if (typeof window === "undefined") return
 		const onHashChange = (): void => {
-			setFilters(parseIssueFilters(window.location.hash, hasClosed, fixedProject))
+			setFilters(parseIssueFilters(window.location.hash, hasClosed, fixedProject, columns))
 		}
 		window.addEventListener("hashchange", onHashChange)
 		return () => window.removeEventListener("hashchange", onHashChange)
-	}, [hasClosed, fixedProject])
+	}, [hasClosed, fixedProject, columns])
 
 	function updateFilters(patch: Partial<IssueFilters>): void {
 		setFilters((prev) => {
@@ -307,9 +411,17 @@ export function IssueList({
 		() => [...new Set(issues.map((i) => i.meta.state).filter((s): s is string => Boolean(s)))].sort(),
 		[issues],
 	)
-	const assignees = useMemo(
-		() => [...new Set(issues.map((i) => i.meta.assignee).filter((s): s is string => Boolean(s)))].sort(),
-		[issues],
+	const stateChoices = useMemo(
+		() => choices(states, columns.flatMap((c) => c.filters.states), filters.states),
+		[states, columns, filters.states],
+	)
+	const assigneeChoices = useMemo(
+		() => choices(
+			issues.map((i) => (i.meta.assignee ?? "").trim()),
+			columns.flatMap((c) => c.filters.assignee.values),
+			filters.assignee.values,
+		),
+		[issues, columns, filters.assignee.values],
 	)
 	const severities = useMemo(() => {
 		const values = [...new Set(issues.map((i) => (i.meta.severity ?? "").toLowerCase()).filter(Boolean))]
@@ -321,12 +433,13 @@ export function IssueList({
 		() => sorted.filter(isOpenIssue),
 		[sorted],
 	)
+	// Pill counts are the server's lanes, the ones the herdr panel shows; a pill's filters list the same items.
 	const quickCounts = useMemo(() => {
-		const lanes = Object.fromEntries(LANE_OPTIONS.map(({ id }) => [id, 0])) as Record<IssueLane, number>
+		const lanes: Partial<Record<IssueLane, number>> = {}
 		let blocked = 0
 		let parked = 0
 		for (const item of quickScope) {
-			if (item.lane) lanes[item.lane] += 1
+			if (item.lane) lanes[item.lane] = (lanes[item.lane] ?? 0) + 1
 			if (item.blocked) blocked += 1
 			if (item.parked) parked += 1
 		}
@@ -335,13 +448,13 @@ export function IssueList({
 
 	const filtered = useMemo(() => filterIssues(sorted, filters), [sorted, filters])
 	const hasActiveFilters = Boolean(
-		filters.lane ||
+		filters.states.length > 0 ||
+			filters.assignee.values.length > 0 ||
+			filters.waiting ||
 			filters.blocked ||
 			filters.parked ||
 			(!fixedProject && filters.project) ||
 			filters.openOnly !== hasClosed ||
-			filters.state ||
-			filters.assignee ||
 			filters.severity ||
 			filters.type ||
 			filters.tag ||
@@ -366,18 +479,18 @@ export function IssueList({
 		<div className="stack">
 			<div className="issue-controls">
 				<div className="quick-filters" role="group" aria-label="Quick filters">
-					{LANE_OPTIONS.map((opt) => {
-						const active = filters.lane === opt.id
+					{columns.map((column) => {
+						const active = hasLaneFilters(filters, column.filters)
 						return (
 							<button
-								key={opt.id}
+								key={column.lane}
 								type="button"
 								className={`chip${active ? " chip-active" : ""}`}
 								aria-pressed={active}
-								onClick={() => updateFilters({ lane: active ? "" : opt.id })}
+								onClick={() => updateFilters(active ? { states: [], assignee: ANY_ASSIGNEE, waiting: "" } : laneFilters(column.filters))}
 							>
-								<span>{opt.label}</span>
-								<span className="chip-count num">{quickCounts.lanes[opt.id]}</span>
+								<span>{column.label}</span>
+								<span className="chip-count num">{quickCounts.lanes[column.lane] ?? 0}</span>
 							</button>
 						)
 					})}
@@ -389,9 +502,10 @@ export function IssueList({
 								type="button"
 								className={`chip${active ? " chip-active" : ""}`}
 								aria-pressed={active}
-								onClick={() => updateFilters({ [flag]: !active })}
+								title={flag === "blocked" ? DEPS_TITLE : undefined}
+								onClick={() => updateFilters(flag === "blocked" ? { blocked: !active } : { parked: !active })}
 							>
-								<span>{flag === "blocked" ? "Blocked" : "Parked"}</span>
+								<span>{flag === "blocked" ? "Deps open" : "Parked"}</span>
 								<span className="chip-count num">{quickCounts[flag]}</span>
 							</button>
 						)
@@ -399,21 +513,6 @@ export function IssueList({
 				</div>
 
 				<div className="filters" role="group" aria-label="Filter and sort issues">
-					<label>
-						<span className="muted small">Lane</span>
-						<select value={filters.lane} onChange={(e) => updateFilters({ lane: e.target.value as IssueLane | "" })}>
-							<option value="">All</option>
-							{LANE_OPTIONS.map((opt) => (
-								<option key={opt.id} value={opt.id}>{opt.label} ({quickCounts.lanes[opt.id]})</option>
-							))}
-						</select>
-					</label>
-					{(["blocked", "parked"] as const).map((flag) => (
-						<label key={flag} className="filter-check">
-							<input type="checkbox" checked={filters[flag]} onChange={(e) => updateFilters({ [flag]: e.target.checked })} />
-							<span>{flag === "blocked" ? "Blocked" : "Parked"}</span>
-						</label>
-					))}
 					{!fixedProject && (
 						<label>
 							<span className="muted small">Project</span>
@@ -432,32 +531,41 @@ export function IssueList({
 								checked={filters.openOnly}
 								onChange={(e) => {
 									const openOnly = e.target.checked
-									updateFilters({ openOnly, state: openOnly && isClosedState(filters.state) ? "" : filters.state })
+									updateFilters({ openOnly, states: openOnly ? filters.states.filter((s) => !isClosedState(s)) : filters.states })
 								}}
 							/>
 							<span>Open only</span>
 						</label>
 					)}
+					<MultiPick
+						label="State"
+						options={stateChoices}
+						selected={filters.states}
+						onChange={(next) => updateFilters({ states: next, openOnly: filters.openOnly && !next.some(isClosedState) })}
+					/>
+					<MultiPick
+						label="Assignee"
+						options={assigneeChoices}
+						selected={filters.assignee.values}
+						not={filters.assignee.not}
+						onChange={(values) => updateFilters({ assignee: { not: filters.assignee.not, values } })}
+						onNot={(not) => updateFilters({ assignee: { not, values: filters.assignee.values } })}
+					/>
 					<label>
-						<span className="muted small">State</span>
-						<select value={filters.state} onChange={(e) => {
-							const state = e.target.value
-							updateFilters({ state, openOnly: filters.openOnly && !isClosedState(state) })
-						}}>
-							<option value="">All</option>
-							{states.map((s) => (
-								<option key={s} value={s}>{s}</option>
+						<span className="muted small">Waiting line</span>
+						<select value={filters.waiting} onChange={(e) => updateFilters({ waiting: e.target.value as IssueFilters["waiting"] })}>
+							{WAITING_OPTIONS.map((opt) => (
+								<option key={opt.id || "any"} value={opt.id}>{opt.label}</option>
 							))}
 						</select>
 					</label>
-					<label>
-						<span className="muted small">Assignee</span>
-						<select value={filters.assignee} onChange={(e) => updateFilters({ assignee: e.target.value })}>
-							<option value="">All</option>
-							{assignees.map((a) => (
-								<option key={a} value={a}>{a}</option>
-							))}
-						</select>
+					<label className="filter-check" title={DEPS_TITLE}>
+						<input type="checkbox" checked={filters.blocked} onChange={(e) => updateFilters({ blocked: e.target.checked })} />
+						<span>Deps open</span>
+					</label>
+					<label className="filter-check">
+						<input type="checkbox" checked={filters.parked} onChange={(e) => updateFilters({ parked: e.target.checked })} />
+						<span>Parked</span>
 					</label>
 					<label>
 						<span className="muted small">Severity</span>
@@ -652,10 +760,19 @@ export function IssueList({
 	)
 }
 
+// The lanes the pills show, from the server that also feeds the herdr panel. `ready` once they loaded or failed:
+// the list waits for them, so a `lane=` link opens with its pill's filters set. A failed load leaves no pills.
+export function useIssueLanes(): { columns: IssueLaneColumn[]; ready: boolean } {
+	const lanes = useData<IssueLanes>("/api/issues/lanes")
+	const columns = useMemo(() => lanes.data?.columns ?? [], [lanes.data])
+	return { columns, ready: Boolean(lanes.data || lanes.error) }
+}
+
 export function Issues() {
 	const issues = useData<IssueRow[]>("/api/issues")
+	const lanes = useIssueLanes()
 	if (issues.error) return <Problem error={issues.error} />
-	if (!issues.data) return <Skeleton rows={8} />
+	if (!issues.data || !lanes.ready) return <Skeleton rows={8} />
 	// The herdr Issues panel's header words: what waits on an agent and what waits on Tiago.
 	const readyCount = issues.data.filter((i) => i.lane === "ready").length
 	const humanCount = issues.data.filter((i) => i.lane === "human").length
@@ -668,7 +785,7 @@ export function Issues() {
 					{issues.data.length} open · {readyCount} ready · {humanCount} for human
 				</span>
 			</div>
-			<IssueList issues={issues.data} />
+			<IssueList issues={issues.data} columns={lanes.columns} />
 		</div>
 	)
 }

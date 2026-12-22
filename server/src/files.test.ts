@@ -2,7 +2,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, sym
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, expect, it, vi } from "vitest"
-import { compareIssues, enrichIssues, hasRules, issueLane, ISSUE_LANES, issueMetadata, projectIssueLanes, parseChangelog, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readChangelog, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, readValidateFile, renderTemplate, resolveRunDir, runOutcome, usageFromOutput } from "./files.js"
+import { compareIssues, enrichIssues, hasRules, issueLane, ISSUE_LANES, issueMetadata, matchesLaneFilters, projectIssueLanes, parseChangelog, parseFrontmatter, parseIdList, readAgentDetail, readAgents, readChangelog, readDriftFile, readIssueDetail, readIssueIndex, readProjectAgentOrigins, readProjectDetail, readProjectInfo, readRun, readRunDetail, readTemplates, readValidateFile, renderTemplate, resolveRunDir, runOutcome, usageFromOutput } from "./files.js"
 import { readPricing } from "./pricing.js"
 
 // readFileSync stays the real one; the spy only lets a test count which files a read opened.
@@ -815,10 +815,26 @@ describe("readProjectDetail", () => {
 		expect(lane({ state: "in-progress", assignee: "worker" })).toBe("in-progress")
 		expect(lane({ state: "in-progress", assignee: "interactive-session", blockedBy: "Tiago picks a take" })).toBe("waiting")
 		expect(lane({ state: "in-progress", assignee: "worker", blockedBy: "   " })).toBe("in-progress")
+		// A ready item with a line waits too, unless it is human's; human's items are Tiago's, taken or not.
+		expect(lane({ state: "ready", assignee: "worker", blockedBy: "checkout busy" })).toBe("waiting")
+		expect(lane({ state: "ready", assignee: "reviewer", blockedBy: "Cursor usage limit" })).toBe("waiting")
+		expect(lane({ state: "in-progress", assignee: "human" })).toBe("human")
+		expect(lane({ state: "in-progress", assignee: "human", blockedBy: "Tiago picks" })).toBe("human")
 		expect(lane({ state: "split" })).toBeNull()
 		expect(lane({ state: "done" })).toBeNull()
 		expect(lane({ state: "ready", assignee: "worker" }, true)).toBeNull()
 		expect(ISSUE_LANES.map((c) => c.label)).toEqual(["Ready", "Human", "In progress", "Waiting", "In review", "Shipping", "Backlog"])
+		// Each lane is its filters: every open combination of state, assignee and line passes at most one lane's, and
+		// every ready, taken or backlog one passes exactly one.
+		for (const state of ["backlog", "ready", "in-progress", "split"]) {
+			for (const assignee of ["", "worker", "project-manager", "interactive-session", "human", "reviewer", "shipper"]) {
+				for (const blockedBy of ["", "waits on x"]) {
+					const meta = { state, assignee, blockedBy }
+					const passed = ISSUE_LANES.filter((c) => matchesLaneFilters(meta, c.filters)).map((c) => c.lane)
+					expect(passed.length, JSON.stringify({ meta, passed })).toBe(state === "split" ? 0 : 1)
+				}
+			}
+		}
 
 		const p = project()
 		const issues = join(p.path, ".ana", "issues")

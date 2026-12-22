@@ -26,7 +26,8 @@ export function readHashQuery(hash = typeof window !== "undefined" ? window.loca
 
 export function formatHashWithQuery(hash: string, params: URLSearchParams): string {
 	const base = hash.split("?")[0] || "#/now"
-	const query = params.toString()
+	// A comma reads back the same unescaped, and keeps a list filter (state=ready,in-progress) readable in the bar.
+	const query = params.toString().replace(/%2C/gi, ",")
 	return query ? `${base}?${query}` : base
 }
 

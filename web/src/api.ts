@@ -253,6 +253,27 @@ export interface IssueMetadata {
 // The server's `issueLane` (server/src/files.ts): the herdr Issues panel's column for an open item, null when closed.
 export type IssueLane = "ready" | "human" | "in-progress" | "waiting" | "review" | "shipping" | "backlog"
 
+// What a lane is made of (server/src/files.ts `IssueLaneFilters`): the state is one of `states`; the assignee is one
+// of `assignee.values`, or with `not` none of them; `waiting` asks for a blockedBy line or none. Empty means any.
+export interface IssueLaneFilters {
+	states: string[]
+	assignee: { not: boolean; values: string[] }
+	waiting: "" | "yes" | "no"
+}
+
+export interface IssueLaneColumn {
+	lane: IssueLane
+	label: string
+	words: string
+	filters: IssueLaneFilters
+}
+
+// /api/issues/lanes: the lanes in order, and each registered project's open items counted by lane.
+export interface IssueLanes {
+	columns: IssueLaneColumn[]
+	projects: { name: string; lanes: Record<IssueLane, number> }[]
+}
+
 export interface IssueRow extends IssueIndexEntry, IssueMetadata {
 	project: string
 	lane: IssueLane | null
