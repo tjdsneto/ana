@@ -90,6 +90,34 @@ describe("Issues list logic and rendering", () => {
 		])
 	})
 
+	it("sorts by the chosen key, keeping the default order among ties and unranked items last", () => {
+		const items = [
+			row({ id: "0030", meta: { severity: "low", priority: "1" }, size: 3, lastRun: { agent: "worker", name: "r1", started: "2026-12-20T10:00:00Z", outcome: "finished" } }),
+			row({ id: "0031", meta: { severity: "high" }, size: null, lastRun: null }),
+			row({ id: "0032", meta: { severity: "high", priority: "0" }, size: 1, lastRun: { agent: "worker", name: "r2", started: "2026-12-22T10:00:00Z", outcome: "finished" } }),
+			row({ id: "0033", meta: { severity: "low" }, size: 3, waitsOnTiago: true, lastRun: null }),
+		]
+		const ids = (sort: Parameters<typeof sortIssues>[1]) => sortIssues(items, sort).map((i) => i.id)
+		expect(ids("")).toEqual(["0033", "0032", "0031", "0030"])
+		expect(ids("severity")).toEqual(["0032", "0031", "0033", "0030"])
+		expect(ids("priority")).toEqual(["0032", "0030", "0033", "0031"])
+		// 0033 and 0030 tie on size 3: the default order puts 0033 (for you) first. No size goes last.
+		expect(ids("size")).toEqual(["0032", "0033", "0030", "0031"])
+		expect(ids("newest")).toEqual(["0033", "0032", "0031", "0030"])
+		expect(ids("last-run")).toEqual(["0032", "0030", "0033", "0031"])
+	})
+
+	it("keeps the sort in the URL, drops an unknown one, and names the default order on the page", () => {
+		const hash = formatIssueHash("#/issues", emptyFilters({ sort: "last-run" }), false)
+		expect(hash).toContain("sort=last-run")
+		expect(parseIssueFilters(hash, false)).toEqual(emptyFilters({ sort: "last-run" }))
+		expect(parseIssueFilters("#/issues?sort=bogus", false).sort).toBe("")
+		expect(formatIssueHash("#/issues", emptyFilters(), false)).not.toContain("sort=")
+		const markup = renderToStaticMarkup(<IssueList issues={[row({ id: "0040" })]} />)
+		expect(markup).toContain("<span class=\"muted small\">Sort</span>")
+		expect(markup).toContain('<option value="" selected="">For you first, then severity, priority, id (default)</option>')
+	})
+
 	it("filters For me, Blocked, Parked, Ready, In progress, Waiting, In review, dropdowns, and search", () => {
 		expect(filterIssues(fixture, emptyFilters({ quick: "for-me" })).map((i) => i.id)).toEqual(["0002"])
 		expect(filterIssues(fixture, emptyFilters({ quick: "blocked" })).map((i) => i.id)).toEqual(["0001"])

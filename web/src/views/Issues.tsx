@@ -4,6 +4,20 @@ import { ago, clock, formatHashWithQuery, href, Problem, readHashQuery, replaceH
 
 export type QuickFilter = "" | "for-me" | "blocked" | "parked" | "ready" | "in-progress" | "waiting" | "in-review"
 
+// "" is the default order. Every other sort keeps the default order among items that tie on its key.
+export type IssueSort = "" | "severity" | "priority" | "size" | "newest" | "last-run"
+
+export const SORT_OPTIONS: { id: IssueSort; label: string }[] = [
+	{ id: "", label: "For you first, then severity, priority, id (default)" },
+	{ id: "severity", label: "Severity, highest first" },
+	{ id: "priority", label: "Priority, P0 first" },
+	{ id: "size", label: "Size, smallest first" },
+	{ id: "newest", label: "Newest id first" },
+	{ id: "last-run", label: "Last run, most recent first" },
+]
+
+const VALID_SORT = new Set<string>(SORT_OPTIONS.map((o) => o.id).filter(Boolean))
+
 export interface IssueFilters {
 	quick: QuickFilter
 	project: string
@@ -17,6 +31,8 @@ export interface IssueFilters {
 	priority: string
 	size: string
 	q: string
+	// Not a filter: Clear filters keeps it.
+	sort: IssueSort
 }
 
 export const EMPTY_FILTERS: Omit<IssueFilters, "openOnly"> = {
@@ -30,6 +46,7 @@ export const EMPTY_FILTERS: Omit<IssueFilters, "openOnly"> = {
 	priority: "",
 	size: "",
 	q: "",
+	sort: "",
 }
 
 const QUICK_OPTIONS: { id: Exclude<QuickFilter, "">; label: string }[] = [
@@ -146,22 +163,53 @@ export function matchesQuickFilter(item: IssueRow, quick: QuickFilter): boolean 
 	}
 }
 
-export function sortIssues(issues: IssueRow[]): IssueRow[] {
-	return [...issues].sort((a, b) => {
-		const tiagoDiff = (a.waitsOnTiago ? 0 : 1) - (b.waitsOnTiago ? 0 : 1)
-		if (tiagoDiff !== 0) return tiagoDiff
-		const closedDiff = (a.closed ? 1 : 0) - (b.closed ? 1 : 0)
-		if (closedDiff !== 0) return closedDiff
-		const sevA = SEVERITY_RANK[(a.meta.severity ?? "").toLowerCase()] ?? 4
-		const sevB = SEVERITY_RANK[(b.meta.severity ?? "").toLowerCase()] ?? 4
-		if (sevA !== sevB) return sevA - sevB
-		const rawPriA = Number(a.meta.priority)
-		const rawPriB = Number(b.meta.priority)
-		const priA = a.meta.priority && Number.isFinite(rawPriA) ? rawPriA : Number.POSITIVE_INFINITY
-		const priB = b.meta.priority && Number.isFinite(rawPriB) ? rawPriB : Number.POSITIVE_INFINITY
-		if (priA !== priB) return priA < priB ? -1 : 1
-		return a.id.localeCompare(b.id) || a.project.localeCompare(b.project)
-	})
+function severityRank(item: IssueRow): number {
+	return SEVERITY_RANK[(item.meta.severity ?? "").toLowerCase()] ?? 4
+}
+
+// An unset or unreadable priority sorts after every set one.
+function priorityRank(item: IssueRow): number {
+	const raw = Number(item.meta.priority)
+	return item.meta.priority && Number.isFinite(raw) ? raw : Number.POSITIVE_INFINITY
+}
+
+function byNumber(a: number, b: number): number {
+	return a === b ? 0 : a < b ? -1 : 1
+}
+
+function defaultOrder(a: IssueRow, b: IssueRow): number {
+	const tiagoDiff = (a.waitsOnTiago ? 0 : 1) - (b.waitsOnTiago ? 0 : 1)
+	if (tiagoDiff !== 0) return tiagoDiff
+	const closedDiff = (a.closed ? 1 : 0) - (b.closed ? 1 : 0)
+	if (closedDiff !== 0) return closedDiff
+	return byNumber(severityRank(a), severityRank(b))
+		|| byNumber(priorityRank(a), priorityRank(b))
+		|| a.id.localeCompare(b.id) || a.project.localeCompare(b.project)
+}
+
+const UNSET_LAST = Number.POSITIVE_INFINITY
+
+// Each sort's key, ascending. Items it cannot rank (no size, no run) go last.
+const SORT_KEYS: Record<Exclude<IssueSort, "">, (item: IssueRow) => number> = {
+	severity: severityRank,
+	priority: priorityRank,
+	size: (item) => item.size ?? UNSET_LAST,
+	newest: (item) => {
+		const n = Number.parseInt(item.id, 10)
+		return Number.isFinite(n) ? -n : UNSET_LAST
+	},
+	"last-run": (item) => {
+		const started = item.lastRun?.started ? Date.parse(item.lastRun.started) : Number.NaN
+		return Number.isFinite(started) ? -started : UNSET_LAST
+	},
+}
+
+export function sortIssues(issues: IssueRow[], sort: IssueSort = ""): IssueRow[] {
+	const ordered = [...issues].sort(defaultOrder)
+	if (!sort) return ordered
+	const key = SORT_KEYS[sort]
+	// Array.prototype.sort is stable, so items that tie on the key keep the default order.
+	return ordered.sort((a, b) => byNumber(key(a), key(b)))
 }
 
 function isOpenIssue(item: IssueRow): boolean {
@@ -205,6 +253,7 @@ export function parseIssueFilters(hash: string, defaultOpenOnly: boolean, fixedP
 		priority: params.get("priority") ?? "",
 		size: params.get("size") ?? "",
 		q: params.get("q") ?? "",
+		sort: VALID_SORT.has(params.get("sort") ?? "") ? (params.get("sort") as IssueSort) : "",
 	}
 }
 
@@ -223,6 +272,7 @@ export function buildFilterParams(filters: IssueFilters, defaultOpenOnly: boolea
 	if (filters.priority) params.set("priority", filters.priority)
 	if (filters.size) params.set("size", filters.size)
 	if (filters.q) params.set("q", filters.q)
+	if (filters.sort) params.set("sort", filters.sort)
 	return params
 }
 
@@ -276,12 +326,12 @@ export function IssueList({
 	}
 
 	function clearFilters(): void {
-		const next: IssueFilters = { ...EMPTY_FILTERS, openOnly: hasClosed }
+		const next: IssueFilters = { ...EMPTY_FILTERS, openOnly: hasClosed, sort: filters.sort }
 		setFilters(next)
 		replaceHashQuery(buildFilterParams(next, hasClosed, fixedProject))
 	}
 
-	const sorted = useMemo(() => sortIssues(issues), [issues])
+	const sorted = useMemo(() => sortIssues(issues, filters.sort), [issues, filters.sort])
 
 	const projects = useMemo(
 		() => [...new Set(issues.map((i) => i.project).filter(Boolean))].sort(),
@@ -376,7 +426,7 @@ export function IssueList({
 					})}
 				</div>
 
-				<div className="filters" role="group" aria-label="Filter issues">
+				<div className="filters" role="group" aria-label="Filter and sort issues">
 					{!fixedProject && (
 						<label>
 							<span className="muted small">Project</span>
@@ -475,6 +525,14 @@ export function IssueList({
 							</select>
 						</label>
 					)}
+					<label>
+						<span className="muted small">Sort</span>
+						<select value={filters.sort} onChange={(e) => updateFilters({ sort: e.target.value as IssueSort })}>
+							{SORT_OPTIONS.map((opt) => (
+								<option key={opt.id || "default"} value={opt.id}>{opt.label}</option>
+							))}
+						</select>
+					</label>
 					<label className="filter-search">
 						<span className="muted small">Search</span>
 						<input
