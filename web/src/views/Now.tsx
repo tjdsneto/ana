@@ -373,7 +373,7 @@ export function NowView({
 			<section aria-labelledby="waiting-heading">
 				<div className="section-head">
 					<h2 id="waiting-heading">Issues waiting on you</h2>
-					<a href={hrefQuery(["issues"], { quick: "human" })}>
+					<a href={hrefQuery(["issues"], { lane: "human" })}>
 						{waitingCount > 0 ? `All ${waitingCount} in Issues` : "Issues"}
 					</a>
 				</div>
