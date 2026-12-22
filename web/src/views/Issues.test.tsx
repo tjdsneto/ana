@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
-import { INBOX_URL, type IssueRow } from "../api"
+import { type IssueRow } from "../api"
 import {
 	EMPTY_FILTERS,
 	IssueList,
@@ -274,117 +274,31 @@ describe("Issues metadata: type, tags, priority and size", () => {
 	})
 })
 
-describe("Issue activity", () => {
-	it("shows live owners, queue deferrals, and inbox links above the issue filters", () => {
-		const markup = renderToStaticMarkup(<IssueList issues={[
+describe("Issues page top", () => {
+	it("shows only the quick filters, each with the count of the items it would list", () => {
+		const markup = renderToStaticMarkup(<IssueList fixedProject="ana" issues={[
 			row({
 				id: "0001",
 				meta: { state: "in-progress" },
-				activity: { kind: "run", run: { name: "live-run", agent: "worker", engine: "codex", model: "gpt-6.2-sol", started: new Date(Date.now() - 60_000).toISOString() } },
+				activity: { kind: "run", run: { name: "live-run", agent: "worker", engine: "codex", model: "gpt-6.2-sol", started: new Date().toISOString() } },
 			}),
-			row({
-				id: "0002",
-				meta: { state: "in-progress", assignee: "interactive-session" },
-				activity: { kind: "session", sessionId: "chat-session" },
-			}),
-			row({ id: "0003", meta: { state: "in-progress" } }),
-			row({
-				id: "0004",
-				meta: { assignee: "shipper", dispatchDeferReason: "checkout busy" },
-				parked: true,
-				dispatchAfter: "2099-01-01T12:00:00Z",
-			}),
-			row({ id: "0005", meta: { assignee: "human" }, waitsOnTiago: true, inbox: "ib-activity" }),
-			row({
-				id: "0008",
-				meta: { state: "in-progress", assignee: "interactive-session", blockedBy: "Tiago approves the take" },
-				activity: { kind: "session", sessionId: "held-session" },
-			}),
-		]} initialFilters={emptyFilters({ q: "matches nothing" })} />)
-		expect(markup).toContain("Being worked on")
-		expect(markup).toContain('href="#/runs/ana/live-run"')
-		expect(markup).toContain("codex · gpt-6.2-sol")
-		expect(markup).toContain("elapsed")
-		expect(markup).toContain("Session you drive")
-		expect(markup).toContain("chat-session")
-		expect(markup).toContain("In progress with no live run")
-		expect(markup).toContain("Queued")
-		expect(markup).toContain("Shipping")
-		expect(markup).toContain("Deferred until")
-		expect(markup).toContain("checkout busy")
-		expect(markup).toContain("Waiting on Tiago")
-		expect(markup).toContain('/e/ib-activity"')
-		expect(markup.indexOf("Being worked on")).toBeLessThan(markup.indexOf("Quick filters"))
-		// A held item sits only under Waiting, with its blockedBy line, never under Being worked on.
-		expect(markup).toContain("<h2>Waiting</h2>")
-		expect(markup).toContain("Tiago approves the take")
-		expect(markup).toContain("held-session")
-		expect(markup.split('href="#/issues/ana/0008"')).toHaveLength(2)
-		expect(markup.indexOf('href="#/issues/ana/0008"')).toBeGreaterThan(markup.indexOf("<h2>Waiting</h2>"))
-		expect(markup.indexOf("<h2>Waiting</h2>")).toBeGreaterThan(markup.indexOf('href="#/issues/ana/0003"'))
-	})
-
-	it("omits empty groups and shows a single message when there is no activity", () => {
-		const idle = renderToStaticMarkup(<IssueList issues={[row({ id: "0006" })]} />)
-		expect(idle).toContain("No issue activity right now.")
-		expect(idle).not.toContain("Being worked on")
-		expect(idle).not.toContain("Waiting on Tiago")
-		const queued = renderToStaticMarkup(<IssueList fixedProject="ana" issues={[
-			row({ id: "0007", meta: { assignee: "reviewer" } }),
+			row({ id: "0002", meta: { state: "in-progress", assignee: "interactive-session", blockedBy: "Tiago approves the take" } }),
+			row({ id: "0003", meta: { assignee: "human" }, waitsOnTiago: true, inbox: "ib-top" }),
+			row({ id: "0004", meta: { assignee: "reviewer" } }),
+			row({ id: "0005" }),
 		]} />)
-		expect(queued).toContain("Queued")
-		expect(queued).toContain("Review")
-		expect(queued).not.toContain("Being worked on")
-		expect(queued).not.toContain("Waiting on Tiago")
-		expect(queued).not.toContain("No issue activity right now.")
-		const held = renderToStaticMarkup(<IssueList fixedProject="ana" issues={[
-			row({ id: "0009", meta: { state: "in-progress", assignee: "worker", blockedBy: "Cursor usage limit" } }),
-			row({ id: "0011", meta: { state: "in-progress", assignee: "worker", blockedBy: "   " } }),
-		]} />)
-		expect(held).toContain("<h2>Waiting</h2>")
-		expect(held).toContain("Cursor usage limit")
-		expect(held).toContain("worker")
-		// A blank line does not hold the item: it stays under Being worked on.
-		expect(held).toContain("Being worked on")
-		expect(held.indexOf('href="#/issues/ana/0011"')).toBeLessThan(held.indexOf("<h2>Waiting</h2>"))
-	})
-
-	it("links human-approval items to reportInbox and falls back to the inbox home when neither reference exists", () => {
-		const approval = renderToStaticMarkup(<IssueList issues={[
-			row({
-				id: "0010",
-				meta: {
-					state: "ready",
-					assignee: "human",
-					handedBy: "reviewer",
-					reviewVerdict: "pass",
-					reportInbox: "ib-approval",
-				},
-				waitsOnTiago: true,
-			}),
-		]} />)
-		expect(approval).toContain("Waiting on Tiago")
-		expect(approval).toContain("Needs approval")
-		expect(approval).toContain(`href="${INBOX_URL}/e/ib-approval"`)
-		expect(approval).toContain(">Open completion post</a>")
-
-		const noRef = renderToStaticMarkup(<IssueList issues={[
-			row({
-				id: "0473",
-				project: "am-videos",
-				meta: {
-					state: "ready",
-					assignee: "human",
-					handedBy: "reviewer",
-					reviewVerdict: "pass",
-				},
-				waitsOnTiago: true,
-			}),
-		]} />)
-		expect(noRef).toContain("Waiting on Tiago")
-		expect(noRef).toContain("Needs approval")
-		expect(noRef).toContain(`href="${INBOX_URL}/"`)
-		expect(noRef).toContain(">Open inbox</a>")
-		expect(noRef).not.toContain("/e/")
+		// No activity lists above the filters.
+		expect(markup).not.toContain("issue-activity")
+		expect(markup).not.toContain("Being worked on")
+		expect(markup).not.toContain("<h2>")
+		expect(markup.indexOf("Quick filters")).toBeLessThan(markup.indexOf('href="#/issues/ana/0001"'))
+		const chip = (label: string, count: number) => `<span>${label}</span><span class="chip-count num">${count}</span>`
+		expect(markup).toContain(chip("For me", 1))
+		expect(markup).toContain(chip("Ready", 1))
+		expect(markup).toContain(chip("In progress", 1))
+		expect(markup).toContain(chip("Waiting", 1))
+		expect(markup).toContain(chip("In review", 1))
+		// The list rows keep the inbox link the Waiting on Tiago group used to carry.
+		expect(markup).toContain('/e/ib-top"')
 	})
 })
