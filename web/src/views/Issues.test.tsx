@@ -295,6 +295,11 @@ describe("Issue activity", () => {
 				dispatchAfter: "2099-01-01T12:00:00Z",
 			}),
 			row({ id: "0005", meta: { assignee: "human" }, waitsOnTiago: true, inbox: "ib-activity" }),
+			row({
+				id: "0008",
+				meta: { state: "in-progress", assignee: "interactive-session", blockedBy: "Tiago approves the take" },
+				activity: { kind: "session", sessionId: "held-session" },
+			}),
 		]} initialFilters={emptyFilters({ q: "matches nothing" })} />)
 		expect(markup).toContain("Being worked on")
 		expect(markup).toContain('href="#/runs/ana/live-run"')
@@ -310,6 +315,13 @@ describe("Issue activity", () => {
 		expect(markup).toContain("Waiting on Tiago")
 		expect(markup).toContain('/e/ib-activity"')
 		expect(markup.indexOf("Being worked on")).toBeLessThan(markup.indexOf("Quick filters"))
+		// A held item sits only under Waiting, with its blockedBy line, never under Being worked on.
+		expect(markup).toContain("<h2>Waiting</h2>")
+		expect(markup).toContain("Tiago approves the take")
+		expect(markup).toContain("held-session")
+		expect(markup.split('href="#/issues/ana/0008"')).toHaveLength(2)
+		expect(markup.indexOf('href="#/issues/ana/0008"')).toBeGreaterThan(markup.indexOf("<h2>Waiting</h2>"))
+		expect(markup.indexOf("<h2>Waiting</h2>")).toBeGreaterThan(markup.indexOf('href="#/issues/ana/0003"'))
 	})
 
 	it("omits empty groups and shows a single message when there is no activity", () => {
@@ -325,6 +337,16 @@ describe("Issue activity", () => {
 		expect(queued).not.toContain("Being worked on")
 		expect(queued).not.toContain("Waiting on Tiago")
 		expect(queued).not.toContain("No issue activity right now.")
+		const held = renderToStaticMarkup(<IssueList fixedProject="ana" issues={[
+			row({ id: "0009", meta: { state: "in-progress", assignee: "worker", blockedBy: "Cursor usage limit" } }),
+			row({ id: "0011", meta: { state: "in-progress", assignee: "worker", blockedBy: "   " } }),
+		]} />)
+		expect(held).toContain("<h2>Waiting</h2>")
+		expect(held).toContain("Cursor usage limit")
+		expect(held).toContain("worker")
+		// A blank line does not hold the item: it stays under Being worked on.
+		expect(held).toContain("Being worked on")
+		expect(held.indexOf('href="#/issues/ana/0011"')).toBeLessThan(held.indexOf("<h2>Waiting</h2>"))
 	})
 
 	it("links human-approval items to reportInbox and falls back to the inbox home when neither reference exists", () => {
