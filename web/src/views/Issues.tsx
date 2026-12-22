@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useState } from "react"
-import { INBOX_URL, type IssueRow } from "../api"
+import { INBOX_URL, type IssueLane, type IssueRow } from "../api"
 import { ago, clock, formatHashWithQuery, href, Problem, readHashQuery, replaceHashQuery, Skeleton, useData } from "../lib"
 
-export type QuickFilter = "" | "for-me" | "blocked" | "parked" | "ready" | "in-progress" | "waiting" | "in-review"
+export type QuickFilter = "" | IssueLane | "blocked" | "parked"
 
 // "" is the default order. Every other sort keeps the default order among items that tie on its key.
 export type IssueSort = "" | "severity" | "priority" | "size" | "newest" | "last-run"
 
 export const SORT_OPTIONS: { id: IssueSort; label: string }[] = [
-	{ id: "", label: "For you first, then severity, priority, id (default)" },
+	{ id: "", label: "Human first, then severity, priority, id (default)" },
 	{ id: "severity", label: "Severity, highest first" },
 	{ id: "priority", label: "Priority, P0 first" },
 	{ id: "size", label: "Size, smallest first" },
@@ -49,15 +49,26 @@ export const EMPTY_FILTERS: Omit<IssueFilters, "openOnly"> = {
 	sort: "",
 }
 
-const QUICK_OPTIONS: { id: Exclude<QuickFilter, "">; label: string }[] = [
-	{ id: "for-me", label: "For me" },
-	{ id: "blocked", label: "Blocked" },
-	{ id: "parked", label: "Parked" },
+// The herdr Issues panel's columns, in its order and with its labels (server/src/files.ts `ISSUE_LANES`): each
+// lists the open items the server put in that lane. Blocked and Parked follow; they cut across the lanes.
+const LANE_OPTIONS: { id: IssueLane; label: string }[] = [
 	{ id: "ready", label: "Ready" },
+	{ id: "human", label: "Human" },
 	{ id: "in-progress", label: "In progress" },
 	{ id: "waiting", label: "Waiting" },
-	{ id: "in-review", label: "In review" },
+	{ id: "review", label: "In review" },
+	{ id: "shipping", label: "Shipping" },
+	{ id: "backlog", label: "Backlog" },
 ]
+
+const QUICK_OPTIONS: { id: Exclude<QuickFilter, "">; label: string }[] = [
+	...LANE_OPTIONS,
+	{ id: "blocked", label: "Blocked" },
+	{ id: "parked", label: "Parked" },
+]
+
+// Older links, the Now page's among them: for-me is the Human lane, in-review the In review one.
+const QUICK_ALIASES: Record<string, Exclude<QuickFilter, "">> = { "for-me": "human", "in-review": "review" }
 
 const VALID_QUICK = new Set<string>(QUICK_OPTIONS.map((o) => o.id))
 
@@ -112,55 +123,11 @@ export function stateLabel(meta: Record<string, string>): string {
 	return state
 }
 
-export function isInReview(item: IssueRow): boolean {
-	const state = item.meta.state ?? ""
-	return !item.closed && (state === "ready" || state === "in-progress") && item.meta.assignee === "reviewer"
-}
-
-// The herdr Issues panel's Ready lane (`issue_lane` in cli/ana): a ready item waiting on an agent to pick it up,
-// so not one waiting on human, the reviewer or the shipper.
-const NOT_READY_LANE = new Set(["human", "reviewer", "shipper"])
-
-export function isReadyLane(item: IssueRow): boolean {
-	return !item.closed && item.meta.state === "ready" && !NOT_READY_LANE.has((item.meta.assignee ?? "").trim())
-}
-
-// The panel's Waiting lane: a taken item with a blockedBy line, whoever holds it. A line of only spaces is none.
-export function isWaitingLane(item: IssueRow): boolean {
-	return !item.closed && item.meta.state === "in-progress" && Boolean(item.meta.blockedBy?.trim())
-}
-
-// The panel's In progress lane: a taken item being worked, so not waiting and not with the reviewer or the shipper.
-const NOT_IN_PROGRESS_LANE = new Set(["reviewer", "shipper"])
-
-export function isInProgressLane(item: IssueRow): boolean {
-	return (
-		!item.closed &&
-		item.meta.state === "in-progress" &&
-		!isWaitingLane(item) &&
-		!NOT_IN_PROGRESS_LANE.has((item.meta.assignee ?? "").trim())
-	)
-}
-
 export function matchesQuickFilter(item: IssueRow, quick: QuickFilter): boolean {
-	switch (quick) {
-		case "for-me":
-			return item.waitsOnTiago
-		case "blocked":
-			return item.blocked
-		case "parked":
-			return item.parked
-		case "ready":
-			return isReadyLane(item)
-		case "in-progress":
-			return isInProgressLane(item)
-		case "waiting":
-			return isWaitingLane(item)
-		case "in-review":
-			return isInReview(item)
-		default:
-			return true
-	}
+	if (!quick) return true
+	if (quick === "blocked") return item.blocked
+	if (quick === "parked") return item.parked
+	return item.lane === quick
 }
 
 function severityRank(item: IssueRow): number {
@@ -238,7 +205,8 @@ export function filterIssues(issues: IssueRow[], filters: IssueFilters): IssueRo
 export function parseIssueFilters(hash: string, defaultOpenOnly: boolean, fixedProject?: string): IssueFilters {
 	const params = readHashQuery(hash)
 	const rawQuick = params.get("quick") ?? ""
-	const quick: QuickFilter = VALID_QUICK.has(rawQuick) ? (rawQuick as QuickFilter) : ""
+	const named = QUICK_ALIASES[rawQuick] ?? rawQuick
+	const quick: QuickFilter = VALID_QUICK.has(named) ? (named as QuickFilter) : ""
 	const legacyState = params.get("state")
 	return {
 		quick,
@@ -356,23 +324,11 @@ export function IssueList({
 		[sorted],
 	)
 	const quickCounts = useMemo(() => {
-		const counts: Record<Exclude<QuickFilter, "">, number> = {
-			"for-me": 0,
-			blocked: 0,
-			parked: 0,
-			ready: 0,
-			"in-progress": 0,
-			waiting: 0,
-			"in-review": 0,
-		}
+		const counts = Object.fromEntries(QUICK_OPTIONS.map(({ id }) => [id, 0])) as Record<Exclude<QuickFilter, "">, number>
 		for (const item of quickScope) {
-			if (item.waitsOnTiago) counts["for-me"] += 1
+			if (item.lane) counts[item.lane] += 1
 			if (item.blocked) counts.blocked += 1
 			if (item.parked) counts.parked += 1
-			if (isReadyLane(item)) counts.ready += 1
-			if (isInProgressLane(item)) counts["in-progress"] += 1
-			if (isWaitingLane(item)) counts.waiting += 1
-			if (isInReview(item)) counts["in-review"] += 1
 		}
 		return counts
 	}, [quickScope])
@@ -669,14 +625,16 @@ export function Issues() {
 	const issues = useData<IssueRow[]>("/api/issues")
 	if (issues.error) return <Problem error={issues.error} />
 	if (!issues.data) return <Skeleton rows={8} />
-	const forTiagoCount = issues.data.filter((i) => i.waitsOnTiago).length
+	// The herdr Issues panel's header words: what waits on an agent and what waits on Tiago.
+	const readyCount = issues.data.filter((i) => i.lane === "ready").length
+	const humanCount = issues.data.filter((i) => i.lane === "human").length
 
 	return (
 		<div className="stack">
 			<div className="section-head">
 				<h1>Issues</h1>
 				<span className="muted num">
-					{issues.data.length} open{forTiagoCount > 0 ? ` · ${forTiagoCount} for you` : ""}
+					{issues.data.length} open · {readyCount} ready · {humanCount} for human
 				</span>
 			</div>
 			<IssueList issues={issues.data} />

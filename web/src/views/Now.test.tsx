@@ -32,6 +32,7 @@ function makeIssue(overrides: Partial<IssueRow> & { id: string; project?: string
 		id,
 		file: `${id}-item.md`,
 		closed: false,
+		lane: "human",
 		meta: { id, title: `Issue ${id}`, state: "ready", assignee: "human", ...meta },
 		blocked: false,
 		dependencies: [],

@@ -1076,7 +1076,8 @@ export interface IssueMetadata {
 export type IssueLane = "ready" | "human" | "in-progress" | "waiting" | "review" | "shipping" | "backlog"
 
 // The lanes the herdr Issues panel and the web Issues page both draw, in order: the lane, its label, and the words
-// a count's tooltip uses. Both surfaces take them from here, so a new lane or a renamed one changes both.
+// a count's tooltip uses. The herdr panel takes them from /api/issues/lanes; the web page's quick filters repeat the
+// order and labels (web/src/views/Issues.tsx `LANE_OPTIONS`) and filter on each row's `lane`, so change both.
 export const ISSUE_LANES: { lane: IssueLane; label: string; words: string }[] = [
 	{ lane: "ready", label: "Ready", words: "ready" },
 	{ lane: "human", label: "Human", words: "ready for human" },

@@ -250,8 +250,12 @@ export interface IssueMetadata {
 	size: number | null
 }
 
+// The server's `issueLane` (server/src/files.ts): the herdr Issues panel's column for an open item, null when closed.
+export type IssueLane = "ready" | "human" | "in-progress" | "waiting" | "review" | "shipping" | "backlog"
+
 export interface IssueRow extends IssueIndexEntry, IssueMetadata {
 	project: string
+	lane: IssueLane | null
 	blocked: boolean
 	dependencies: IssueDependency[]
 	parked: boolean
