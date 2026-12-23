@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -7569,6 +7569,123 @@ def test_agent_guard_wiring() -> None:
                 os.environ["HOME"] = old_home
 
 
+# ---------- ana 0221: Tiago's answer to the change-review question ----------
+
+APPROVAL_HEAD = "a1b2c3d" + "0" * 33
+
+
+def approval_world(tmp: Path, answer: dict | None, *, head: str = APPROVAL_HEAD) -> tuple[Path, dict, Path, Path]:
+    """A project with item 0150 waiting for Tiago's approval on question x-q1, its change file, and an
+    inbox whose `get` returns `answer` for x-q1."""
+    root, _registry, config = make_world(tmp, {})
+    issues = root / ".ana" / "issues"
+    answers = tmp / "answers.json"
+    answers.write_text(json.dumps({"x-q1": answer} if answer else {}))
+    inbox = tmp / "approval-inbox"
+    inbox.write_text(f"""#!{sys.executable}
+import json, sys
+answers = json.load(open({str(answers)!r}))
+if sys.argv[1] == "get":
+    print(json.dumps(answers.get(sys.argv[2]) or {{"id": sys.argv[2], "answer": None}}))
+else:
+    print(json.dumps({{"entry": "x-other"}}))
+""")
+    inbox.chmod(0o755)
+    config["inbox"] = [str(inbox)]
+    config["engines"] = {}
+    (issues / "0150-images.md").write_text(core.ana_items.dump({
+        "id": "0150", "title": "Images", "state": "ready", "assignee": "human", "reviewVerdict": "pass",
+        "handedBy": "reviewer", "branch": "tn/fix/0150-images", "reportInbox": "x-i1", "reportCommit": head,
+        "approvalInbox": "x-q1", "approvalCommit": head,
+    }, "\n# 0150 — Images\n\n## Work (2026-12-22)\n\nDone.\n\n## Log\n\n- 2026-12-22 — human — filed\n"))
+    change = root / ".ana" / "changes" / "wt.md"
+    core.ana_changes.write(change, {
+        "id": "wt", "title": "Images", "items": ["0150"], "state": "open", "branch": "tn/fix/0150-images",
+        "base": "main", "head": head, "commits": [], "files": [], "labels": [], "approvalInbox": "x-q1",
+        "created": "2026-12-22T10:00:00", "updated": "2026-12-22T10:00:00",
+    }, "\n# wt — Images\n\n## Description\n\nImages.\n\n## Log\n\n- 2026-12-22 10:00 — worker — created\n")
+    return root, config, issues / "0150-images.md", change
+
+
+def test_approval_answer_approve_ships_it() -> None:
+    """E-4: Approve for the item's tested commit approves it as Tiago and marks the change approved."""
+    for via in ("web", "chat"):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            root, config, path, change = approval_world(tmp, {
+                "id": "x-q1", "state": "answered" if via == "web" else "delivered",
+                "answer": {"value": "approve", "comment": None, "via": via, "comments": []},
+                "change": {"head": APPROVAL_HEAD},
+            })
+            core.route_items(config, "proj", root)
+            meta = core.ana_items.read(path)
+            check((meta.get("state"), meta.get("assignee")) == ("ready", "shipper"), f"E-4 ({via}) not ready for the shipper: {meta}")
+            check(meta.get("approved") == date.today().isoformat() and meta.get("approvedBy") == "human",
+                  f"E-4 ({via}) approval: {meta}")
+            cmeta, cbody = core.ana_changes.read(change)
+            check(cmeta.get("state") == "approved", f"E-4 ({via}) change state: {cmeta.get('state')}")
+            check("## Review comments" not in cbody, f"E-4 ({via}) an approval with no comments wrote a section")
+
+
+def test_approval_answer_request_changes_goes_to_the_worker() -> None:
+    """E-5: Request changes saves the note and line comments and sends the item to the worker."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, config, path, change = approval_world(tmp, {
+            "id": "x-q1", "state": "answered",
+            "answer": {"value": "revise", "comment": "two things", "via": "web", "comments": [
+                {"path": "a.py", "side": "new", "start": 5, "end": 7, "commit": APPROVAL_HEAD, "text": "Name this better."},
+                {"path": "b.md", "side": "old", "start": 1, "end": 1, "commit": APPROVAL_HEAD, "text": "Keep the old line."},
+            ]},
+            "change": {"head": APPROVAL_HEAD},
+        })
+        core.route_items(config, "proj", root)
+        today = date.today().isoformat()
+        cmeta, cbody = core.ana_changes.read(change)
+        check(cmeta.get("state") == "changes-requested", f"E-5 change state: {cmeta.get('state')}")
+        check(f"## Review comments ({today})" in cbody and "**Note:** two things" in cbody, f"E-5 section: {cbody}")
+        check("- `a.py:5-7` (new side, at a1b2c3d): Name this better." in cbody, f"E-5 a.py comment: {cbody}")
+        check("- `b.md:1-1` (old side, at a1b2c3d): Keep the old line." in cbody, f"E-5 b.md comment: {cbody}")
+        check(cbody.index("## Review comments") < cbody.index("## Log"), "E-5 the section is not above the Log")
+        meta, body = core.ana_items.parse(path.read_text())
+        check((meta.get("state"), meta.get("assignee")) == ("ready", "worker"), f"E-5 not ready for the worker: {meta}")
+        for key in ("reviewVerdict", "approved", "approvedBy", "approvalInbox"):
+            check(key not in meta, f"E-5 {key} left on the item: {meta}")
+        check(f"## Hand-back from Tiago ({today})" in body and "**Note:** two things" in body, f"E-5 hand-back: {body}")
+        check(f"`## Review comments ({today})` section of {change}" in body, f"E-5 hand-back does not point to the change file: {body}")
+        check(body.index("## Hand-back from Tiago") < body.index("## Log"), "E-5 hand-back below the Log")
+
+
+def test_approval_for_an_older_commit_is_not_applied() -> None:
+    """E-6: an approval for a commit the item no longer has is refused, and logged once."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, config, path, change = approval_world(tmp, {
+            "id": "x-q1", "state": "answered",
+            "answer": {"value": "approve", "comment": None, "via": "web", "comments": []},
+            "change": {"head": "9f8e7d6" + "0" * 33},
+        })
+        core.route_items(config, "proj", root)
+        core.route_items(config, "proj", root)
+        meta, body = core.ana_items.parse(path.read_text())
+        check("approvedBy" not in meta and (meta.get("state"), meta.get("assignee")) == ("ready", "human"),
+              f"E-6 a stale approval was applied: {meta}")
+        lines = [line for line in body.splitlines() if "was for 9f8e7d6, not the tested commit a1b2c3d" in line]
+        check(len(lines) == 1, f"E-6 the item Log has {len(lines)} stale lines, not 1: {body}")
+        _, cbody = core.ana_changes.read(change)
+        check(cbody.count("was for 9f8e7d6") == 1, f"E-6 the change Log: {cbody}")
+        check(core.ana_changes.read(change)[0].get("state") == "open", "E-6 the change left open")
+
+
+def test_unanswered_approval_question_changes_nothing() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, config, path, change = approval_world(tmp, None)
+        before, cbefore = path.read_bytes(), change.read_bytes()
+        core.route_items(config, "proj", root)
+        check(path.read_bytes() == before and change.read_bytes() == cbefore, "an unanswered question changed the item")
+
+
 def main() -> None:
     test_guard_rules_cover_linked_worktrees()
     test_cron()
@@ -7700,6 +7817,10 @@ def main() -> None:
     test_watchdog_long()
     test_watchdog_repeat()
     test_watchdog_records_once_and_stops_nothing()
+    test_approval_answer_approve_ships_it()
+    test_approval_answer_request_changes_goes_to_the_worker()
+    test_approval_for_an_older_commit_is_not_applied()
+    test_unanswered_approval_question_changes_nothing()
     print("ok: autopilot")
 
 

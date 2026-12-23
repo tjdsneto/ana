@@ -31,7 +31,9 @@
   ana issue approve <id>                                      Tiago approves a passed item: ready for the shipper
   ana issue log <id> "<what happened>" [--as <who>]          append a timed line at the end of the item's ## Log
   ana issue defer <id> --minutes <n>|--after <ISO> --reason <text>  arm a later re-dispatch (soft stop)
-  ana issue report-post <id> --commit <sha> [--attach …]      publish the latest ## Work as an inbox info post
+  ana issue report-post <id> --commit <sha> [--attach …]      publish the latest ## Work as an inbox info post; write its change file
+  ana changes [--all] [--json]                                the change files still open (--all: every one)
+  ana change show <name|item id>                              print a change file
   ana project set <key> <value>                               write one value in .ana/settings.json (dotted key)
   ana project list [--json]                                   every registered project's open issues by state (--json: and by lane)
   ana note add "<line>"                                       append a bullet to today's note
@@ -78,6 +80,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "agent-layer" / "scripts"))
 sys.path.insert(0, str(ROOT / "autopilot"))
 import ana_items  # noqa: E402
+import ana_changes  # noqa: E402
 import ana_errors  # noqa: E402
 import ana_origin  # noqa: E402
 import ana_progress  # noqa: E402
@@ -254,16 +257,26 @@ def _note_this_run(item_id: str) -> None:
         autopilot_core.note_taken(Path(run_dir), item_id)
 
 
+def _close_changes(folder: Path, closed_path: Path) -> None:
+    """The closed item's change files become merged (it shipped) or closed."""
+    by = os.environ.get("ANA_AGENT") or ana_items.HUMAN
+    for path in ana_changes.on_close(folder, ana_items.read(closed_path), by=by):
+        state = ana_changes.read(path)[0].get("state")
+        print(f"ana: change {path.stem} {state}", file=sys.stderr)
+
+
 def cmd_close(args) -> int:
     folder = issues_dir(args.dir)
     closed_path = ana_items.close_item(folder, args.id, args.closed_as)
     print(closed_path)
     _note_this_run(args.id)
+    _close_changes(folder, closed_path)
     if reminder := ana_items.changelog_reminder(folder, closed_path, args.closed_as):
         print(f"ana: {reminder}", file=sys.stderr)
     for item_id in ana_items.finished_splits(folder):
         split_closed = ana_items.close_item(folder, item_id)  # the last part closes its split
         print(split_closed)
+        _close_changes(folder, split_closed)
         if reminder := ana_items.changelog_reminder(folder, split_closed):
             print(f"ana: {reminder}", file=sys.stderr)
     ana_items.write_index(folder)
@@ -687,6 +700,17 @@ def cmd_verdict(args) -> int:
         "item": meta["id"],
     })
     print(f"{meta['id']} {meta['reviewVerdict']}; state {meta['state']}, waiting for {meta['assignee']}")
+    if ana_items.waits_for_approval(meta):
+        # A pass that leaves the item for Tiago asks him to approve its change in the inbox.
+        root = folder.parent.parent
+        asked = ana_changes.post_approval(folder, meta["id"], inbox=_inbox_command(args.inbox),
+                                          project=args.project or root.name, by=by)
+        if asked.get("posted"):
+            print(f"approval question {asked['entry']} posted")
+        elif asked.get("entry"):
+            print(f"approval question {asked['entry']} already asked for this tested commit")
+        else:
+            print(f"ana: no approval question posted: {asked.get('reason')}", file=sys.stderr)
     return 0
 
 
@@ -743,8 +767,14 @@ def cmd_approve(args) -> int:
     if os.environ.get("ANA_RUN_DIR"):
         raise ana_items.ItemError("ana issue approve is Tiago's approval, for his own session or the web app; "
                                   "an autopilot run cannot record it (a reviewer approves with ana issue verdict <id> pass --approve)")
-    meta = ana_items.approve(issues_dir(args.dir), args.id)
+    folder = issues_dir(args.dir)
+    question = ana_items.read(ana_items.find(folder, args.id)).get(ana_changes.APPROVAL_INBOX_KEY)
+    meta = ana_items.approve(folder, args.id)
     print(f"{meta['id']} approved {meta['approved']} by {meta['approvedBy']}; state {meta['state']}, waiting for {meta['assignee']}")
+    # The approval question in the inbox can no longer be answered: withdraw it.
+    line = ana_changes.after_approve(folder, meta["id"], question, inbox=_inbox_command(args.inbox), by=ana_items.HUMAN)
+    if line:
+        print(f"ana: {line}", file=sys.stderr)
     return 0
 
 
@@ -789,11 +819,38 @@ def cmd_report_post(args) -> int:
         embed=args.embed,
         html_file=args.html_file,
         force=args.force,
+        by=args.who or os.environ.get("ANA_AGENT") or "worker",
     )
     if result.get("skipped"):
         print(f"{result['entry']} already posted for commit {result['commit']} (skipped)")
     else:
         print(f"{result['entry']} posted for commit {result['commit']}")
+    if result.get("changeFile"):
+        print(f"change file {result['changeFile']}")
+    for warning in result.get("warnings") or []:
+        print(f"ana: warning: {warning}", file=sys.stderr)
+    if result.get("withdrawn"):
+        print(f"ana: {result['withdrawn']}", file=sys.stderr)
+    return 0
+
+
+def cmd_changes(args) -> int:
+    """The change files still open, or with --all every one."""
+    rows = ana_changes.listing(issues_dir(args.dir), include_all=args.all)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no change files" if args.all else "no open change files")
+        return 0
+    for row in rows:
+        items = ",".join(row["items"]) or "-"
+        print(f"{row['name']}  {row['state']}  items {items}  {row['branch'] or '-'}  {row['updated']}")
+    return 0
+
+
+def cmd_change_show(args) -> int:
+    print(ana_changes.find(issues_dir(args.dir), args.ref).read_text(), end="")
     return 0
 
 
@@ -2453,6 +2510,8 @@ def main() -> int:
     p.add_argument("value", choices=("pass", "fail"))
     p.add_argument("--approve", action="store_true", help="with pass: approve as agent and make it ready for the shipper (ship mode only)")
     p.add_argument("--as", dest="who", help="the agent acting (default: $ANA_AGENT)")
+    p.add_argument("--project", help="project name on the approval question (default: the folder name)")
+    p.add_argument("--inbox", nargs="+", help="inbox command words for the approval question (default: autopilot config, else agt inbox)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_verdict)
     p = issue.add_parser("ready", help="move a backlog item to ready, waiting for assignee (default: worker)")
@@ -2471,6 +2530,7 @@ def main() -> int:
     p.set_defaults(handler=cmd_backlog)
     p = issue.add_parser("approve", help="Tiago approves a passed item: approvedBy human, ready for the shipper")
     p.add_argument("id")
+    p.add_argument("--inbox", nargs="+", help="inbox command words, to withdraw the approval question (default: autopilot config, else agt inbox)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_approve)
     p = issue.add_parser("log", help="append `- YYYY-MM-DD HH:MM — <who> — <what>` at the end of the item's ## Log")
@@ -2506,8 +2566,19 @@ def main() -> int:
     p.add_argument("--force", action="store_true", help="post again even when this commit was already published")
     p.add_argument("--project", help="project name in the post title (default: the folder name)")
     p.add_argument("--inbox", nargs="+", help="inbox command words (default: autopilot config, else agt inbox)")
+    p.add_argument("--as", dest="who", help="who is posting, for the change file's Log (default: $ANA_AGENT, else worker)")
     p.add_argument("--dir", type=Path)
     p.set_defaults(handler=cmd_report_post)
+    p = sub.add_parser("changes", help="the project's change files that are not merged or closed (.ana/changes)")
+    p.add_argument("--all", action="store_true", help="every change file, merged and closed ones too")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_changes)
+    change = sub.add_parser("change", help="one change file").add_subparsers(dest="action", required=True)
+    p = change.add_parser("show", help="print a change file, by its name or an item id it serves")
+    p.add_argument("ref")
+    p.add_argument("--dir", type=Path)
+    p.set_defaults(handler=cmd_change_show)
     project = sub.add_parser("project", help="the project's settings (.ana/settings.json)").add_subparsers(dest="action", required=True)
     p = project.add_parser("set", help="write one value at a dotted key, leaving the rest of the file")
     p.add_argument("key", help="a dotted path, e.g. autopilot.maxAgents")

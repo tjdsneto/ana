@@ -26,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 PLUGINS_DIR = HERE.parent / "agent-layer" / "plugins"
 sys.path.insert(0, str(HERE.parent / "agent-layer" / "scripts"))
 import ana_items  # noqa: E402
+import ana_changes  # noqa: E402
 import ana_registry  # noqa: E402
 import harnesses  # noqa: E402
 from cron import Cron, CronError, expand_schedule  # noqa: E402
@@ -1551,8 +1552,9 @@ def _handoff_limit_entry(config: dict, project: str, path: Path, item: dict) -> 
 def route_items(config: dict, project: str, root: Path, state: dict | None = None,
                 *, dry_run: bool = False) -> dict[str, InboxFollowup]:
     """Between runs: an item handed over `handoffLimit` times (default 3) goes to Tiago with a question, an
-    item waiting on his answer goes back to whoever asked him once he has answered, and a split item whose
-    parts are all done is closed. Return the next unanswered follow-up for each asking agent."""
+    item waiting on his answer goes back to whoever asked him once he has answered, an item waiting for
+    his approval takes his answer to its change-review question, and a split item whose parts are all
+    done is closed. Return the next unanswered follow-up for each asking agent."""
     followups: dict[str, InboxFollowup] = {}
     limit = int(config.get("handoffLimit", 3))
     for path, item in _open_items(root):
@@ -1574,6 +1576,24 @@ def route_items(config: dict, project: str, root: Path, state: dict | None = Non
                 m.update(state="ready", assignee=ana_items.HUMAN, handedBy=who, inbox=asked, takenBy=None,
                          inboxFollowup=None, errorSlug=None, errorAttempts=None, blockedBy=blocked)
             _item_change(config, root, item["id"], to_human, {**event, "event": "item.limit", "inbox": asked})
+        elif (ana_items.waits_for_approval(item) and item.get(ana_changes.APPROVAL_INBOX_KEY)
+              and config.get("inbox")):
+            # Tiago's answer to the change-review question: approve ships it, request changes sends
+            # it back to the worker with his line comments saved in the change file.
+            entry = inbox_entry(config, item[ana_changes.APPROVAL_INBOX_KEY])
+            answer = entry.get("answer")
+            if dry_run or not isinstance(answer, dict) or answer.get("value") in (None, ""):
+                continue
+            issues = root / ".ana" / "issues"
+            try:
+                done = ana_changes.apply_answer(issues, item["id"], entry)
+            except (OSError, ValueError, ana_items.ItemError) as err:
+                log_event(config, {**event, "event": "item.approval", "inbox": item[ana_changes.APPROVAL_INBOX_KEY],
+                                   "error": str(err)})
+                continue
+            if done != "waiting":
+                log_event(config, {**event, "event": "item.approval", "inbox": item[ana_changes.APPROVAL_INBOX_KEY],
+                                   "outcome": done})
         elif (item["state"] == "ready" and who == ana_items.HUMAN and item.get("inbox")
               and config.get("inbox")):
             entry = inbox_entry(config, item["inbox"])

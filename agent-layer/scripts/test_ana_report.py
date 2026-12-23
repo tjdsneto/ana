@@ -586,9 +586,11 @@ def test_e4_page_places_before_and_after() -> None:
 
 
 def test_e5_page_lists_the_change() -> None:
+    # Since ana 0221 the page lists the change only when the inbox's change header does not: in
+    # pull-request review mode, or when the change cannot be read.
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        fx = make_project(tmp)
+        fx = make_project(tmp, review_mode="pull-request")
         page = post_once(fx, tmp)["page"] or ""
         fold = '<details class="fold"><summary>The change · 2 commits · 2 files · +4 \u22122</summary>'
         check(fold in page, "E-5 the change is not folded under its one line")
@@ -601,9 +603,19 @@ def test_e5_page_lists_the_change() -> None:
         check("<code>a.py</code> <span class=\"num\">+3 \u22121</span>" in page, "E-5 a.py counts")
         check("<code>b.md</code> <span class=\"num\">+1 \u22121</span>" in page, "E-5 b.md counts")
 
-        gone = post_once(fx, tmp, commit="0123456789abcdef0123456789abcdef01234567")["page"] or ""
-        check("is not in the repository" in gone, "E-5 missing commit not said")
-        check("<h3>Commits" not in gone and "<h3>Files changed" not in gone, "E-5 lists drawn for a missing commit")
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fx = make_project(tmp)
+        posted = post_once(fx, tmp)
+        page = posted["page"] or ""
+        check("change" in posted["request"], "E-5 issue mode sends no change field")
+        check("<h2>The change</h2>" not in page and "Before and after" in page,
+              "E-5 the page still lists the change beside the inbox header")
+        gone = post_once(fx, tmp, commit="0123456789abcdef0123456789abcdef01234567")
+        check("change" not in gone["request"], "E-5 a missing commit still sent a change field")
+        check("is not in the repository" in (gone["page"] or ""), "E-5 missing commit not said")
+        check("<h3>Commits" not in (gone["page"] or "") and "<h3>Files changed" not in (gone["page"] or ""),
+              "E-5 lists drawn for a missing commit")
 
 
 def test_e6_refuses_a_report_with_missing_parts() -> None:
@@ -663,7 +675,11 @@ def test_e7_after_ship_steps_folded_on_the_page() -> None:
               "E-7 the steps are not the same numbered list")
         check("tn/feat/x" not in after_ship and "Branch" not in after_ship,
               f"E-7 After ship swallowed the line after the numbered steps: {after_ship}")
-        check(page.find(fold) < page.find("The change ·"), "E-7 After ship sits below the change")
+        if "change" in posted["request"]:
+            # The inbox's change header shows the branch, so the page leaves the change out (0221).
+            check("The change ·" not in page, "E-7 the page lists the change the header already shows")
+        else:
+            check(-1 < page.find(fold) < page.find("The change ·"), "E-7 After ship sits below the change")
         check("After ship" not in summary and "Open the entry on the phone." not in summary,
               f"E-7 After ship steps still in the summary: {summary!r}")
     # A later unindented line with no blank line before it is not a step either.
