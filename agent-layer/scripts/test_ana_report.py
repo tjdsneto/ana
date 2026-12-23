@@ -640,7 +640,15 @@ def test_e6_refuses_a_report_with_missing_parts() -> None:
 
 
 def test_e7_after_ship_steps_folded_on_the_page() -> None:
-    work = FULL_WORK + "\n### After ship\n1. Open the entry on the phone.\n2. Check the `cards`.\n"
+    # The worker template ends a Work with the branch line after After ship (0220 review, 2026-12-23).
+    work = (
+        FULL_WORK
+        + "\n### After ship\n"
+        + "1. Open the entry on the phone.\n"
+        + "2. Check the `cards`.\n"
+        + "\n"
+        + "Branch `tn/feat/x`, worktree `/tmp/x`, tested commit `abc1234`.\n"
+    )
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         fx = make_project(tmp, work=work)
@@ -648,12 +656,31 @@ def test_e7_after_ship_steps_folded_on_the_page() -> None:
         page, summary = posted["page"] or "", posted["request"]["summary"]
         fold = '<details class="fold"><summary>After ship, check (2)</summary>'
         check(fold in page, f"E-7 After ship steps not folded on the page: {page[-600:]}")
-        steps = page[page.find(fold):]
-        check('<ol class="steps"><li>Open the entry on the phone.</li><li>Check the <code>cards</code>.</li></ol>' in steps,
+        start = page.find(fold)
+        end = page.find("</details>", start)
+        after_ship = page[start:end] if start != -1 and end != -1 else page[start:]
+        check('<ol class="steps"><li>Open the entry on the phone.</li><li>Check the <code>cards</code>.</li></ol>' in after_ship,
               "E-7 the steps are not the same numbered list")
+        check("tn/feat/x" not in after_ship and "Branch" not in after_ship,
+              f"E-7 After ship swallowed the line after the numbered steps: {after_ship}")
         check(page.find(fold) < page.find("The change ·"), "E-7 After ship sits below the change")
         check("After ship" not in summary and "Open the entry on the phone." not in summary,
               f"E-7 After ship steps still in the summary: {summary!r}")
+    # A later unindented line with no blank line before it is not a step either.
+    html = ana_report._after_ship_html(
+        "1. Open the entry on the phone.\n"
+        "2. Check the cards.\n"
+        "Branch `tn/feat/x`, tested commit `abc1234`.\n"
+    )
+    check('<li>Check the cards.</li>' in html and "Branch" not in html,
+          f"After ship kept a later unindented line as part of a step: {html}")
+    wrapped = ana_report._after_ship_html(
+        "1. Open the entry on the phone\n"
+        "   and check the cards.\n"
+        "2. Check the fold.\n"
+    )
+    check("Open the entry on the phone and check the cards." in wrapped,
+          f"After ship dropped an indented wrap: {wrapped}")
 
 
 def test_e8_detail_is_the_whole_work() -> None:

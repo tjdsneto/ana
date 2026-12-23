@@ -566,14 +566,24 @@ def _inline(text: str) -> str:
 
 
 def _after_ship_html(steps: str) -> str:
-    """The Work's After ship steps, folded: Tiago checks them once the change is live, not to review it."""
+    """The Work's After ship steps, folded: Tiago checks them once the change is live, not to review it.
+
+    Only the numbered list is kept. A blank line between steps is skipped. An indented wrap belongs
+    to the last step. A later unindented line, such as the branch and commit, ends the list: the
+    worker template puts that line after `### After ship`.
+    """
     items: list[str] = []
     for line in (steps or "").splitlines():
         numbered = re.match(r"^\s*\d+[.)]\s+(.*)$", line)
         if numbered:
             items.append(numbered.group(1).strip())
-        elif items and line.strip():
+            continue
+        if not items or not line.strip():
+            continue
+        if line[:1] in (" ", "\t"):
             items[-1] += " " + line.strip()
+            continue
+        break
     if not items:
         return ""
     rows = "".join(f"<li>{_inline(item)}</li>" for item in items)
