@@ -674,6 +674,30 @@ def test_work_parts_reads_both_forms() -> None:
     check(ana_report.work_parts("Some **Tests.** inline\n") == {}, "a bold word mid-paragraph is not a part")
 
 
+def test_first_screen_reads_the_device_from_the_name() -> None:
+    """A 2x or 3x phone capture is as wide as a desktop one: the name decides, then the width."""
+    if ana_report._image_tool() is None:
+        print("skip: first screen by name (ImageMagick missing)")
+        return
+    cases = [
+        ("before-phone.png", 780, (780, 1688)),
+        ("after-phone.png", 1170, (960, 2078)),
+        ("shot-mobile.png", 1290, (960, 2078)),
+        ("after-desktop.png", 780, (780, 488)),
+        ("before-desktop.png", 2560, (960, 600)),
+        ("plain.png", 780, (780, 1688)),
+        ("plain.png", 1000, (960, 600)),
+    ]
+    with tempfile.TemporaryDirectory() as t:
+        for name, width, expected in cases:
+            path = Path(t) / f"{width}-{name}"
+            path.write_bytes(png(width, 3000))
+            cut = ana_report.first_screen(path, name)
+            check(cut is not None and cut[1], f"first screen by name: {name} at {width} not cut")
+            if cut:
+                check(jpeg_size(cut[0]) == expected, f"first screen by name: {name} at {width} is {jpeg_size(cut[0])}, not {expected}")
+
+
 def main() -> int:
     test_work_sections_preserve_revisions()
     test_build_post_issue_and_pr()
@@ -686,6 +710,7 @@ def main() -> int:
     test_e2_summary_recalls_the_item()
     test_e3_bold_lead_work_still_recalls_the_item()
     test_e4_page_places_before_and_after()
+    test_first_screen_reads_the_device_from_the_name()
     test_e5_page_lists_the_change()
     test_e6_refuses_a_report_with_missing_parts()
     test_e7_after_ship_steps_folded_on_the_page()

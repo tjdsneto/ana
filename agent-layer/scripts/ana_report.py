@@ -52,10 +52,14 @@ _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9`*\"(\[])")
 _CHECK_EXPECTED = re.compile(r"·\s*Expected:\s*(.+?)\s*$")
 
 # An image shows its first screen: the top of it, one screen tall at its width. A phone screenshot is
-# 390 × 844, a desktop one 1280 × 800; an image under 700 px wide counts as a phone one.
+# 390 × 844, a desktop one 1280 × 800. The file name says which when it holds "phone" or "desktop",
+# because a phone capture at 2× or 3× is as wide as a desktop one; otherwise an image under 900 px
+# wide counts as a phone one (a 2× phone capture is 780 px wide).
 PHONE_SCREEN = (390, 844)
 DESKTOP_SCREEN = (1280, 800)
-PHONE_WIDTH_LIMIT = 700
+PHONE_WIDTH_LIMIT = 900
+_PHONE_WORDS = frozenset({"phone", "mobile"})
+_DESKTOP_WORDS = frozenset({"desktop", "laptop"})
 CUT_EXT = frozenset({"png", "jpg", "jpeg", "webp"})
 # Embedded first screens, as base64 text, stay under this so the page stays under the inbox's 2 MB.
 EMBED_BUDGET = 1_200_000
@@ -420,15 +424,24 @@ def _image_tool() -> str | None:
     return shutil.which("magick")
 
 
-def screen_height(width: int) -> int:
-    """One screen's height at this width: a phone's under PHONE_WIDTH_LIMIT, else a desktop's."""
-    w, h = PHONE_SCREEN if width < PHONE_WIDTH_LIMIT else DESKTOP_SCREEN
+def screen_height(width: int, name: str = "") -> int:
+    """One screen's height at this width: a phone's when the name says phone, a desktop's when it says
+    desktop, else a phone's under PHONE_WIDTH_LIMIT and a desktop's from there up."""
+    words = set(re.split(r"[^a-z0-9]+", name.lower()))
+    if words & _PHONE_WORDS:
+        phone = True
+    elif words & _DESKTOP_WORDS:
+        phone = False
+    else:
+        phone = width < PHONE_WIDTH_LIMIT
+    w, h = PHONE_SCREEN if phone else DESKTOP_SCREEN
     return round(width * h / w)
 
 
-def first_screen(path: Path | None) -> tuple[bytes, bool] | None:
+def first_screen(path: Path | None, name: str = "") -> tuple[bytes, bool] | None:
     """The top of the image, one screen tall at its width, as a JPEG, and whether anything was cut
-    off below it. None when the image can't be cut: no ImageMagick, another format, or a bad file."""
+    off below it. `name` is the attached name, which can say phone or desktop. None when the image
+    can't be cut: no ImageMagick, another format, or a bad file."""
     tool = _image_tool()
     if tool is None or path is None or path.suffix.lower().lstrip(".") not in CUT_EXT or not path.is_file():
         return None
@@ -441,7 +454,7 @@ def first_screen(path: Path | None) -> tuple[bytes, bool] | None:
         return None
     if size.returncode != 0 or width <= 0 or height <= 0:
         return None
-    tall = min(height, screen_height(width))
+    tall = min(height, screen_height(width, name or path.name))
     try:
         out = subprocess.run(
             [tool, f"{path}[0]", "-crop", f"{width}x{tall}+0+0", "+repage", "-background", "white",
@@ -474,7 +487,7 @@ class _Shots:
             return f'<audio src="{ref}" controls preload="metadata"></audio>', False
         alt = _esc(caption or name)
         link = f'<a class="shot" href="{ref}" target="_blank" rel="noopener">'
-        cut = first_screen(self.paths.get(name))
+        cut = first_screen(self.paths.get(name), name)
         if cut is not None:
             data = base64.b64encode(cut[0]).decode("ascii")
             if len(data) <= self.left:
