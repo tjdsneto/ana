@@ -53,3 +53,21 @@ else
     ln -sfn "$cli" "$link"
     echo "  linked $link -> $cli"
 fi
+
+echo "launchd:"
+SNAPSHOT_LABEL="com.tjdsneto.ana-layer-snapshot"
+SNAPSHOT_SRC="$ROOT/launchd/$SNAPSHOT_LABEL.plist"
+SNAPSHOT_DST="$HOME/Library/LaunchAgents/$SNAPSHOT_LABEL.plist"
+rendered="$(sed -e "s|__ROOT__|$ROOT|g" -e "s|__HOME__|$HOME|g" "$SNAPSHOT_SRC")"
+if [ -f "$SNAPSHOT_DST" ] && [ "$(cat "$SNAPSHOT_DST")" = "$rendered" ]; then
+    echo "  ok $SNAPSHOT_LABEL"
+elif [ "$DRY_RUN" = true ]; then
+    echo "  WOULD install $SNAPSHOT_DST (daily .ana snapshot, 03:30)"
+else
+    mkdir -p "$(dirname "$SNAPSHOT_DST")"
+    printf '%s\n' "$rendered" > "$SNAPSHOT_DST"
+    uid="$(id -u)"
+    launchctl bootout "gui/$uid/$SNAPSHOT_LABEL" 2>/dev/null || true
+    launchctl bootstrap "gui/$uid" "$SNAPSHOT_DST"
+    echo "  loaded $SNAPSHOT_LABEL (daily .ana snapshot, 03:30)"
+fi

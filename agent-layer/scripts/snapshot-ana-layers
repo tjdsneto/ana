@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Commit and push the versioned .ana layer of every registered ana project.
+
+A project's `.ana/` is versioned in one of two places:
+
+- its own repo: `.ana/.git` (a local layout, where the code repo ignores `.ana/`);
+- the project root's repo, when that repo does not ignore `.ana/` (a wrapper-git layout, such as
+  a wrapper's `{name}-ana` repo).
+
+For each project this stages everything under `.ana/` that the repo does not ignore, commits only
+those paths (anything else staged in a wrapper repo stays staged), and pushes to `origin` when there
+is one. Run state stays out through each repo's own .gitignore (`runs/`, `tmp/`, `issues/.lock`).
+A project whose `.ana/` is in no repo is reported and left alone. Nothing is ever force-pushed.
+
+    snapshot-ana-layers              # every registered project
+    snapshot-ana-layers --dry-run    # say what would be committed, change nothing
+    snapshot-ana-layers --no-push    # commit, do not push
+"""
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ana_registry import default_registry_path, load  # noqa: E402
+
+
+def git(repo: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+
+
+def ana_repo(root: Path) -> tuple[Path, str] | None:
+    """The repo that versions `root/.ana` and the pathspec of the layer in it, or None."""
+    ana = root / ".ana"
+    if not ana.is_dir():
+        return None
+    if (ana / ".git").exists():
+        return ana, "."
+    top = git(root, "rev-parse", "--show-toplevel")
+    if top.returncode != 0 or Path(top.stdout.strip()).resolve() != root.resolve():
+        return None
+    if git(root, "check-ignore", "-q", ".ana/settings.json").returncode == 0:
+        return None  # the root repo ignores the layer (a local layout without its own .ana repo)
+    return root, ".ana"
+
+
+def snapshot(root: Path, today: str, dry_run: bool, push: bool) -> tuple[str, bool]:
+    """Snapshot one project. Returns (what happened, ok)."""
+    found = ana_repo(root)
+    if found is None:
+        return "not versioned (no .ana repo, and the root repo ignores .ana/ or is not a repo)", True
+    repo, spec = found
+    where = f"{repo}" + ("" if spec == "." else f" ({spec}/)")
+    status = git(repo, "status", "--porcelain", "--", spec)
+    if status.returncode != 0:
+        return f"git status failed in {where}: {status.stderr.strip()}", False
+    changed = [line for line in status.stdout.splitlines() if line.strip()]
+    pushed = ""
+    if changed:
+        if dry_run:
+            return f"would commit {len(changed)} change(s) in {where}", True
+        add = git(repo, "add", "-A", "--", spec)
+        if add.returncode != 0:
+            return f"git add failed in {where}: {add.stderr.strip()}", False
+        commit = git(repo, "commit", "-q", "-m", f"chore(ana): snapshot {today}", "--", spec)
+        if commit.returncode != 0:
+            return f"git commit failed in {where}: {(commit.stderr or commit.stdout).strip()}", False
+    elif dry_run:
+        return f"nothing to commit in {where}", True
+    if push and git(repo, "remote", "get-url", "origin").returncode == 0:
+        ahead = git(repo, "rev-list", "--count", "@{upstream}..HEAD")
+        if ahead.returncode != 0 or ahead.stdout.strip() != "0":
+            sent = git(repo, "push", "-q", "origin", "HEAD")
+            if sent.returncode != 0:
+                return f"committed, push failed in {where}: {sent.stderr.strip()}", False
+            pushed = ", pushed"
+    if not changed:
+        return f"nothing to commit in {where}{pushed}", True
+    return f"committed {len(changed)} change(s) in {where}{pushed}", True
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Commit and push every registered project's versioned .ana layer.")
+    parser.add_argument("--registry", type=Path, default=default_registry_path())
+    parser.add_argument("--dry-run", action="store_true", help="say what would be committed, change nothing")
+    parser.add_argument("--no-push", action="store_true", help="commit, do not push")
+    args = parser.parse_args()
+    today = date.today().isoformat()
+    failed = 0
+    for project in load(args.registry).get("projects", []):
+        root = Path(project["path"])
+        message, ok = snapshot(root, today, args.dry_run, not args.no_push)
+        failed += not ok
+        print(f"{project.get('name', root.name)}: {message}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
