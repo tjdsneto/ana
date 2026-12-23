@@ -2,10 +2,12 @@
 """Completed-work reports: shape helpers and idempotent inbox publication for the worker."""
 from __future__ import annotations
 
+import base64
 import html
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -47,6 +49,16 @@ _BOLD_LEAD = re.compile(r"^\*\*([^*\n]+?)[.:]?\*\*[.:]?\s*(.*)$")
 # quote another check's type, so the match must not run on into the rest of the line.
 _TIAGO_CHECK = re.compile(r"^- (E-\d+)\b(?:\s*\([^)\n]*\))?\s*·\s*manual, for Tiago", re.MULTILINE)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9`*\"(\[])")
+_CHECK_EXPECTED = re.compile(r"·\s*Expected:\s*(.+?)\s*$")
+
+# An image shows its first screen: the top of it, one screen tall at its width. A phone screenshot is
+# 390 × 844, a desktop one 1280 × 800; an image under 700 px wide counts as a phone one.
+PHONE_SCREEN = (390, 844)
+DESKTOP_SCREEN = (1280, 800)
+PHONE_WIDTH_LIMIT = 700
+CUT_EXT = frozenset({"png", "jpg", "jpeg", "webp"})
+# Embedded first screens, as base64 text, stay under this so the page stays under the inbox's 2 MB.
+EMBED_BUDGET = 1_200_000
 
 
 def work_sections(body: str) -> list[tuple[str, str]]:
@@ -181,6 +193,22 @@ def tiago_checks(body: str) -> list[str]:
     return _TIAGO_CHECK.findall(_h2_section(body, "Eval"))
 
 
+def tiago_check_details(body: str) -> list[tuple[str, str]]:
+    """(id, Expected text) for each Eval check marked `manual, for Tiago`: what he looks for."""
+    out: list[tuple[str, str]] = []
+    for line in _h2_section(body, "Eval").splitlines():
+        match = _TIAGO_CHECK.match(line)
+        if match:
+            expected = _CHECK_EXPECTED.search(line)
+            out.append((match.group(1), expected.group(1) if expected else ""))
+    return out
+
+
+def sentences(text: str) -> list[str]:
+    """The text's sentences, with its line breaks folded."""
+    return [s for s in _SENTENCE_END.split(" ".join((text or "").split())) if s]
+
+
 def item_url(project: str, item_id: str) -> str:
     return f"{PANEL_ORIGIN}/#/issues/{project}/{item_id}"
 
@@ -200,12 +228,8 @@ def post_title(item_id: str, title: str) -> str:
 def expected_line(ship_mode: str, checks: list[str]) -> str:
     """What the report asks of Tiago, by where the review will leave the item."""
     if ship_mode == "human" or checks:
-        line = "Nothing yet. The reviewer checks it next; when it passes, it waits for your approval."
-        if checks:
-            names = ", ".join(checks)
-            line += f" {names} {'is' if len(checks) == 1 else 'are'} yours to check."
-        return line
-    return "Nothing. The reviewer checks it next; when it passes, it ships on the reviewer's approval."
+        return "Once the reviewer passes it, approve it."
+    return "Nothing: it ships when the reviewer passes it."
 
 
 def build_summary(
@@ -217,16 +241,20 @@ def build_summary(
     filed: str | None,
     expected: str,
     after_ship: str = "",
+    checks: list[tuple[str, str]] | None = None,
 ) -> str:
-    """The panel that shows without opening anything: which item, what changed, what is asked of Tiago."""
-    filed_part = f", filed {filed}" if filed else ""
-    recall = f"**Item {item_id}**{filed_part} ([open the item]({item_url(project, item_id)}))"
+    """The panel that shows without opening anything, short enough to take in at a glance: which item,
+    what changed, what is his to do and the checks that are his."""
+    filed_part = f" · filed {filed}" if filed else ""
+    parts = [f"**Item {item_id}**{filed_part} · [open the item]({item_url(project, item_id)})"]
     if summary:
-        recall += f": {summary}"
-    parts = [recall]
+        parts.append(summary)
     if changes:
-        parts.append(f"**What changed:** {changes}")
-    parts.append(f"**What is expected of you:** {expected}")
+        parts.append("**What changed**\n\n" + "\n".join(f"- {line}" for line in sentences(changes)))
+    yours = f"**Your part:** {expected}"
+    if checks:
+        yours += "\n\n" + "\n".join(f"- **{cid}:** {text}" if text else f"- **{cid}**" for cid, text in checks)
+    parts.append(yours)
     if after_ship:
         parts.append(f"**After ship, check:**\n\n{after_ship}")
     return "\n\n".join(parts)
@@ -262,16 +290,21 @@ def evidence_entries(evidence: str) -> list[tuple[list[str], str]]:
     return entries
 
 
-def attached_names(attach: list[str] | None) -> list[str]:
-    """The artifact names `--attach [NAME=]PATH` gives, as the inbox names them."""
-    names: list[str] = []
+def attached_files(attach: list[str] | None) -> list[tuple[str, Path]]:
+    """(artifact name, file) for each `--attach [NAME=]PATH`, named as the inbox names it."""
+    out: list[tuple[str, Path]] = []
     for spec in attach or []:
         head, sep, tail = spec.partition("=")
         if sep and head and "/" not in head and re.fullmatch(r"[A-Za-z0-9._-]+", head):
-            names.append(head)
+            out.append((head, Path(tail)))
         else:
-            names.append(Path(spec).name)
-    return names
+            out.append((Path(spec).name, Path(spec)))
+    return out
+
+
+def attached_names(attach: list[str] | None) -> list[str]:
+    """The artifact names `--attach [NAME=]PATH` gives, as the inbox names them."""
+    return [name for name, _path in attached_files(attach)]
 
 
 def report_problems(meta: dict, body: str, work: str, attached: list[str]) -> list[str]:
@@ -341,17 +374,24 @@ def git_change(repo: Path | None, branch: str | None, base: str | None, head: st
 
 _PAGE_STYLE = """<style>
 .ana-report { font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #111827; }
-.ana-report h2 { font-size: 17px; font-weight: 650; margin: 20px 0 8px; }
+.ana-report h2 { font-size: 17px; font-weight: 650; margin: 4px 0 8px; }
 .ana-report h3 { font-size: 15px; font-weight: 600; margin: 16px 0 8px; }
 .ana-report .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
 .ana-report figure { margin: 0 0 16px; min-width: 0; }
 .ana-report .pair figure { margin: 0; }
+.ana-report a.shot { display: block; }
 .ana-report img, .ana-report video { display: block; max-width: 100%; height: auto; border: 1px solid #e5e7eb; border-radius: 12px; }
 .ana-report audio { width: 100%; }
 .ana-report .label { font-size: 13px; font-weight: 600; color: #4b5563; margin-bottom: 6px; }
 .ana-report figcaption { font-size: 14px; color: #6b7280; margin-top: 6px; }
+.ana-report .more { display: block; font-size: 13px; color: #6b7280; margin-top: 2px; }
 .ana-report code { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+.ana-report details.fold { border: 1px solid #e5e7eb; border-radius: 10px; margin: 16px 0 0; }
+.ana-report details.fold > summary { padding: 12px 14px; min-height: 44px; box-sizing: border-box; cursor: pointer; font-weight: 600; }
+.ana-report details.fold > .inner { padding: 0 14px 12px; }
 .ana-report ul { list-style: none; padding: 0; margin: 0; }
+.ana-report ol.steps { margin: 0; padding-left: 22px; }
+.ana-report ol.steps li { border: 0; padding: 4px 0; }
 .ana-report li { padding: 6px 0; border-bottom: 1px solid #e5e7eb; }
 .ana-report li:last-child { border-bottom: 0; }
 .ana-report .num, .ana-report .when { color: #6b7280; font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -360,9 +400,9 @@ _PAGE_STYLE = """<style>
 @media (prefers-color-scheme: dark) {
   .ana-report { color: #e5e7eb; }
   .ana-report .label { color: #c3c8cf; }
-  .ana-report figcaption, .ana-report .num, .ana-report .when, .ana-report .note { color: #9ca3af; }
+  .ana-report figcaption, .ana-report .num, .ana-report .when, .ana-report .note, .ana-report .more { color: #9ca3af; }
   .ana-report img, .ana-report video { border-color: #2a2f37; }
-  .ana-report li { border-color: #2a2f37; }
+  .ana-report li, .ana-report details.fold { border-color: #2a2f37; }
 }
 </style>
 """
@@ -372,21 +412,83 @@ def _esc(text: str) -> str:
     return html.escape(text or "", quote=True)
 
 
-def _media(name: str, caption: str) -> str:
-    kind = media_kind(name)
-    src = _esc(f"artifact:{name}")
-    if kind == "video":
-        return f'<video src="{src}" controls playsinline preload="metadata"></video>'
-    if kind == "audio":
-        return f'<audio src="{src}" controls preload="metadata"></audio>'
-    # Not lazy: the frame measures its height once the page has loaded, and a lazy image has none yet.
-    return f'<a href="{src}"><img src="{src}" alt="{_esc(caption or name)}"></a>'
+def _image_tool() -> str | None:
+    """ImageMagick's `magick`, which cuts an image's first screen; None when it is missing or
+    `ANA_REPORT_NO_CUT` is set (the images then show whole from their `artifact:` sources)."""
+    if os.environ.get("ANA_REPORT_NO_CUT"):
+        return None
+    return shutil.which("magick")
 
 
-def _figure(name: str, caption: str, label: str | None = None) -> str:
-    head = f'<div class="label">{_esc(label)}</div>' if label else ""
-    text = f" {_esc(caption)}" if caption else ""
-    return f"<figure>{head}{_media(name, caption)}<figcaption><code>{_esc(name)}</code>{text}</figcaption></figure>"
+def screen_height(width: int) -> int:
+    """One screen's height at this width: a phone's under PHONE_WIDTH_LIMIT, else a desktop's."""
+    w, h = PHONE_SCREEN if width < PHONE_WIDTH_LIMIT else DESKTOP_SCREEN
+    return round(width * h / w)
+
+
+def first_screen(path: Path | None) -> tuple[bytes, bool] | None:
+    """The top of the image, one screen tall at its width, as a JPEG, and whether anything was cut
+    off below it. None when the image can't be cut: no ImageMagick, another format, or a bad file."""
+    tool = _image_tool()
+    if tool is None or path is None or path.suffix.lower().lstrip(".") not in CUT_EXT or not path.is_file():
+        return None
+    try:
+        size = subprocess.run(
+            [tool, "identify", "-format", "%w %h", f"{path}[0]"], capture_output=True, text=True, timeout=30,
+        )
+        width, height = (int(n) for n in size.stdout.split()[:2])
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if size.returncode != 0 or width <= 0 or height <= 0:
+        return None
+    tall = min(height, screen_height(width))
+    try:
+        out = subprocess.run(
+            [tool, f"{path}[0]", "-crop", f"{width}x{tall}+0+0", "+repage", "-background", "white",
+             "-flatten", "-strip", "-resize", "960x>", "-quality", "82", "jpg:-"],
+            capture_output=True, timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0 or not out.stdout:
+        return None
+    return out.stdout, height > tall
+
+
+class _Shots:
+    """Places media on the page. An image shows its first screen embedded in the page, which a browser
+    that refuses the frame's own requests still draws, until the embedded images reach EMBED_BUDGET;
+    a tap opens the whole image."""
+
+    def __init__(self, paths: dict[str, Path]):
+        self.paths = paths
+        self.left = EMBED_BUDGET
+
+    def media(self, name: str, caption: str) -> tuple[str, bool]:
+        """The element for one file and whether it shows only its first screen."""
+        kind = media_kind(name)
+        ref = _esc(f"artifact:{name}")
+        if kind == "video":
+            return f'<video src="{ref}" controls playsinline preload="metadata"></video>', False
+        if kind == "audio":
+            return f'<audio src="{ref}" controls preload="metadata"></audio>', False
+        alt = _esc(caption or name)
+        link = f'<a class="shot" href="{ref}" target="_blank" rel="noopener">'
+        cut = first_screen(self.paths.get(name))
+        if cut is not None:
+            data = base64.b64encode(cut[0]).decode("ascii")
+            if len(data) <= self.left:
+                self.left -= len(data)
+                return f'{link}<img src="data:image/jpeg;base64,{data}" alt="{alt}"></a>', cut[1]
+        # Not lazy: the frame measures its height once the page has loaded, and a lazy image has none yet.
+        return f'{link}<img src="{ref}" alt="{alt}"></a>', False
+
+    def figure(self, name: str, caption: str, label: str | None = None) -> str:
+        head = f'<div class="label">{_esc(label)}</div>' if label else ""
+        text = f" {_esc(caption)}" if caption else ""
+        element, cut = self.media(name, caption)
+        more = '<span class="more">First screen. Tap it to see the whole image.</span>' if cut else ""
+        return f"<figure>{head}{element}<figcaption><code>{_esc(name)}</code>{text}{more}</figcaption></figure>"
 
 
 def _pair_stem(name: str) -> tuple[str, str] | None:
@@ -395,10 +497,15 @@ def _pair_stem(name: str) -> tuple[str, str] | None:
     return (match.group(1).lower(), match.group(2)) if match else None
 
 
-def _evidence_html(evidence: str, attached: list[str]) -> str:
+def _fold(summary: str, inner: str) -> str:
+    return f'<details class="fold"><summary>{summary}</summary><div class="inner">{inner}</div></details>'
+
+
+def _evidence_html(evidence: str, attached: list[str], paths: dict[str, Path] | None = None) -> str:
     media = [name for name in attached if media_kind(name)]
     if not media:
         return ""
+    shots = _Shots(paths or {})
     have = set(media)
     captions: dict[str, str] = {}
     order: list[str] = []
@@ -425,23 +532,47 @@ def _evidence_html(evidence: str, attached: list[str]) -> str:
             title = title[:1].upper() + title[1:]
             blocks.append(
                 f"<h3>{_esc(title)}</h3><div class=\"pair\">"
-                f"{_figure(before, captions.get(before, ''), 'Before')}"
-                f"{_figure(after, captions.get(after, ''), 'After')}</div>"
+                f"{shots.figure(before, captions.get(before, ''), 'Before')}"
+                f"{shots.figure(after, captions.get(after, ''), 'After')}</div>"
             )
         else:
             placed.add(name)
             label = stem[0].capitalize() if stem else None
-            blocks.append(_figure(name, captions.get(name, ""), label))
+            blocks.append(shots.figure(name, captions.get(name, ""), label))
     others = [name for name in media if name not in placed]
     has_pair = any('class="pair"' in block for block in blocks)
     out = f"<h2>{'Before and after' if has_pair else 'Evidence'}</h2>" + "".join(blocks) if blocks else ""
     if others:
-        out += "<h3>Other images</h3>" + "".join(_figure(name, "") for name in others)
+        out += _fold(f"Other images ({len(others)})", "".join(shots.figure(name, "") for name in others))
     return out
 
 
+def _inline(text: str) -> str:
+    """Escaped text with `code` spans kept."""
+    return re.sub(r"`([^`]+)`", r"<code>\1</code>", _esc(text))
+
+
+def _after_ship_html(steps: str) -> str:
+    """The Work's After ship steps, folded: Tiago checks them once the change is live, not to review it."""
+    items: list[str] = []
+    for line in (steps or "").splitlines():
+        numbered = re.match(r"^\s*\d+[.)]\s+(.*)$", line)
+        if numbered:
+            items.append(numbered.group(1).strip())
+        elif items and line.strip():
+            items[-1] += " " + line.strip()
+    if not items:
+        return ""
+    rows = "".join(f"<li>{_inline(item)}</li>" for item in items)
+    return _fold(f"After ship, check ({len(items)})", f'<ol class="steps">{rows}</ol>')
+
+
+def _count(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
 def _change_html(change: dict, worktree: str | None) -> str:
-    rows = ["<h2>The change</h2>"]
+    rows: list[str] = []
     branch, base = change.get("branch"), change.get("base")
     if branch:
         rows.append(f"<p><code>{_esc(branch)}</code> → <code>{_esc(base or '(unknown target)')}</code></p>")
@@ -451,7 +582,7 @@ def _change_html(change: dict, worktree: str | None) -> str:
         rows.append(f"<p>Worktree <code>{_esc(worktree)}</code></p>")
     if change.get("problem"):
         rows.append(f'<p class="note">{_esc(change["problem"])}</p>')
-        return "".join(rows)
+        return _fold("The change · the commits and files can't be listed", "".join(rows))
     commits, files = change.get("commits") or [], change.get("files") or []
     rows.append(f"<h3>Commits ({len(commits)})</h3><ul>")
     rows.extend(
@@ -460,22 +591,35 @@ def _change_html(change: dict, worktree: str | None) -> str:
     )
     rows.append("</ul>")
     rows.append(f"<h3>Files changed ({len(files)})</h3><ul>")
+    added = removed = 0
     for f in files:
-        counts = "binary" if f["added"] == "-" else f"+{f['added']} \u2212{f['removed']}"
+        if f["added"] == "-":
+            counts = "binary"
+        else:
+            counts = f"+{f['added']} \u2212{f['removed']}"
+            added += int(f["added"] or 0)
+            removed += int(f["removed"] or 0)
         rows.append(f'<li><code>{_esc(f["path"])}</code> <span class="num">{_esc(counts)}</span></li>')
     rows.append("</ul>")
-    return "".join(rows)
+    line = f"The change · {_count(len(commits), 'commit')} · {_count(len(files), 'file')} · +{added} \u2212{removed}"
+    return _fold(_esc(line), "".join(rows))
 
 
-def build_page(*, evidence: str, attached: list[str], change: dict | None, worktree: str | None) -> str:
-    """The report's picture: the before and after images beside their captions, then the change. With
-    no `change` the page leaves the branch, commits and files out: the inbox's change header shows them.
-    Empty when there is nothing to show."""
-    images = _evidence_html(evidence, attached)
+def build_page(
+    *, evidence: str, attached: list[str], change: dict | None, worktree: str | None,
+    paths: dict[str, Path] | None = None, after_ship: str = "",
+) -> str:
+    """The report's picture: it opens with the before and after images, each its first screen beside
+    its caption, and folds the rest (other images, the After ship steps, the change) under one line
+    each. `paths` maps an attached name to its file, so its first screen can be cut and embedded.
+    With no `change` the page leaves the branch, commits and files out: the inbox's change header
+    shows them. Empty when there is nothing to show."""
+    images = _evidence_html(evidence, attached, paths)
+    steps = _after_ship_html(after_ship)
     lists = _change_html(change, worktree) if change is not None else ""
-    if not images and not lists:
+    if not images and not steps and not lists:
         return ""
-    return _PAGE_STYLE + '<div class="ana-report">' + images + lists + "</div>\n"
+    return _PAGE_STYLE + '<div class="ana-report">' + images + steps + lists + "</div>\n"
 
 
 def build_completion_post(
@@ -611,11 +755,11 @@ def publish_completion(
     summary = build_summary(
         project=project_name,
         item_id=meta["id"],
-        summary=first_sentences(item_summary(body)) or first_sentences(summary_from_work(work)),
+        summary=first_sentences(item_summary(body), 1) or first_sentences(summary_from_work(work), 1),
         changes=changelog(body),
         filed=filed_date(body),
         expected=expected_line(ship_mode, tiago_checks(body)),
-        after_ship=parts.get("After ship", ""),
+        checks=tiago_check_details(body),
     )
     entry = build_completion_post(
         project=project_name,
@@ -653,6 +797,7 @@ def publish_completion(
             page = build_page(
                 evidence=parts.get("Evidence", ""), attached=attached,
                 change=None if with_change and "change" in entry else change, worktree=worktree,
+                paths=dict(attached_files(attach)), after_ship=parts.get("After ship", ""),
             )
             if page:
                 page_dir = tempfile.TemporaryDirectory(prefix="ana-report-")

@@ -2,12 +2,16 @@
 """Contract tests for completed-work report helpers and idempotent inbox publication."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 
 import ana_items
@@ -362,6 +366,36 @@ def make_project(tmp: Path, *, work: str = FULL_WORK, ship_mode: str = "human", 
     return {"root": root, "issues": issues, "wt": wt, "branch": branch, "head": head, "shots": shots}
 
 
+def png(width: int, height: int, band: int = 40) -> bytes:
+    """A real PNG, grey bands every `band` rows, so ImageMagick can read and cut it."""
+    raw = bytearray()
+    for y in range(height):
+        shade = 40 if (y // band) % 2 else 235
+        raw.append(0)
+        raw.extend(bytes((shade, shade, shade)) * width)
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
+
+
+def jpeg_size(data: bytes) -> tuple[int, int]:
+    """(width, height) from a JPEG's start-of-frame marker."""
+    i = 2
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker, length = data[i + 1], struct.unpack(">H", data[i + 2:i + 4])[0]
+        if marker in (0xC0, 0xC1, 0xC2):
+            height, width = struct.unpack(">HH", data[i + 5:i + 9])
+            return width, height
+        i += 2 + length
+    return 0, 0
+
+
 def attach_specs(shots: Path, names: tuple[str, ...]) -> list[str]:
     return [f"{name}={shots / name}" for name in names]
 
@@ -416,28 +450,35 @@ def test_e1_title_names_the_item_not_the_commit() -> None:
 
 
 def test_e2_summary_recalls_the_item() -> None:
-    for mode, eval_text, expect in (
-        ("human", "", "when it passes, it waits for your approval."),
-        ("ship", "", "it ships on the reviewer's approval."),
-        ("ship", "- E-4 (covers R-1) · manual, for Tiago · Why Tiago: his phone. · Steps: open. · Expected: ok.",
-         "it waits for your approval. E-4 is yours to check."),
+    changes = "Image attachments now show as captioned cards that open full size. A broken frame now says so."
+    approve = "**Your part:** Once the reviewer passes it, approve it."
+    for mode, eval_text, expect, mine in (
+        ("human", "", approve, None),
+        ("ship", "", "**Your part:** Nothing: it ships when the reviewer passes it.", None),
+        ("ship", "- E-4 (covers R-1) · manual, for Tiago · Why Tiago: his phone. · Steps: open. · Expected: the cards show.",
+         approve, "- **E-4:** the cards show."),
         # A check whose Steps quote another check's type is not itself for Tiago.
         ("ship", "- E-2 (covers R-2) · test · Steps: add `- E-4 · manual, for Tiago · …`. · Expected: ok.\n"
-         "- E-10 (covers R-1) · manual, for Tiago · Why Tiago: his phone. · Steps: open. · Expected: ok.",
-         "it waits for your approval. E-10 is yours to check."),
+         "- E-10 (covers R-1) · manual, for Tiago · Why Tiago: his phone. · Steps: open. · Expected: he reads it.",
+         approve, "- **E-10:** he reads it."),
     ):
         with tempfile.TemporaryDirectory() as t:
             tmp = Path(t)
-            fx = make_project(tmp, ship_mode=mode, eval_text=eval_text)
+            fx = make_project(tmp, ship_mode=mode, eval_text=eval_text, changes=changes)
             summary = post_once(fx, tmp)["request"]["summary"]
             order = [
                 "**Item 0150**", "filed 2026-12-15", "https://ana.home/#/issues/agent-tools/0150",
-                "Images on inbox entries read as part of the page. On a phone they shrink to nothing.",
-                f"**What changed:** {CHANGELOG}", "**What is expected of you:**", expect,
-            ]
-            at = [summary.find(s) for s in order]
-            check(all(i >= 0 for i in at) and at == sorted(at), f"E-2 ({mode}, {bool(eval_text)}) order {at}: {summary}")
-            check("A broken frame shows nothing at all." not in summary, f"E-2 third sentence leaked: {summary}")
+                "Images on inbox entries read as part of the page.",
+                "**What changed**\n\n- Image attachments now show as captioned cards that open full size.\n"
+                "- A broken frame now says so.", expect,
+            ] + ([mine] if mine else [])
+            at = [summary.find(x) for x in order]
+            label = f"E-2 ({mode}, {bool(eval_text)})"
+            check(all(i >= 0 for i in at) and at == sorted(at), f"{label} order {at}: {summary}")
+            check("On a phone they shrink to nothing." not in summary, f"{label} second sentence leaked: {summary}")
+            check("E-2:" not in summary, f"{label} a check that is not his is listed: {summary}")
+            if mine is None:
+                check("- **E-" not in summary, f"{label} lists a check: {summary}")
 
 
 def test_e3_bold_lead_work_still_recalls_the_item() -> None:
@@ -484,27 +525,64 @@ Branch `tn/fix/0150-inbox-images-blend-in` (worktree `/x/0150`), commit 156ff6a,
         check("Branch `tn/" not in summary, f"E-3 summary fell back to the branch line: {summary}")
         page = posted["page"] or ""
         for name in names:
-            check(page.count(f'src="artifact:{name}"') == 1, f"E-3 {name} not placed once")
+            check(page.count(f'href="artifact:{name}"') == 1, f"E-3 {name} not placed once")
 
 
 def test_e4_page_places_before_and_after() -> None:
-    with tempfile.TemporaryDirectory() as t:
-        tmp = Path(t)
-        fx = make_project(tmp)
-        page = post_once(fx, tmp, attach=ALL_SHOTS)["page"] or ""
+    sizes = {"before-phone.png": 390, "after-phone.png": 390, "before-desktop.png": 1280,
+             "after-desktop.png": 1280, "extra.png": 390}
+    for cut in (True, False):
+        if cut and not shutil.which("magick"):
+            print("skip: E-4 with ImageMagick (magick is not installed)")
+            continue
+        saved = os.environ.pop("ANA_REPORT_NO_CUT", None)
+        if not cut:
+            os.environ["ANA_REPORT_NO_CUT"] = "1"
+        try:
+            with tempfile.TemporaryDirectory() as t:
+                tmp = Path(t)
+                fx = make_project(tmp)
+                for name, width in sizes.items():
+                    (fx["shots"] / name).write_bytes(png(width, 1500))
+                page = post_once(fx, tmp, attach=ALL_SHOTS)["page"] or ""
+        finally:
+            os.environ.pop("ANA_REPORT_NO_CUT", None)
+            if saved is not None:
+                os.environ["ANA_REPORT_NO_CUT"] = saved
+        label = f"E-4 ({'cut' if cut else 'whole'})"
+        top = page.find('<div class="ana-report">') + len('<div class="ana-report">')
+        check(page.find("<h2>Before and after</h2>") == top, f"{label} the page does not open with Before and after")
         for stem in ("phone", "desktop"):
             row = re.search(r'<div class="pair">(.*?)</figure></div>', page[page.find(f"<h3>{stem.capitalize()}</h3>"):], re.S)
-            check(row is not None, f"E-4 no pair row for {stem}")
-            if row:
-                inner = row.group(0)
-                check(inner.find(f'src="artifact:before-{stem}.png"') < inner.find(f'src="artifact:after-{stem}.png"')
-                      and f'src="artifact:before-{stem}.png"' in inner, f"E-4 {stem} pair order: {inner}")
-                check(">Before<" in inner and ">After<" in inner, f"E-4 {stem} labels")
-                check("live today, run together." in inner and "captioned cards." in inner, f"E-4 {stem} captions")
-        check(page.find("<h3>Other images</h3>") < page.find('src="artifact:extra.png"') and "Other images" in page,
-              "E-4 extra.png not under Other images")
+            check(row is not None, f"{label} no pair row for {stem}")
+            if not row:
+                continue
+            inner = row.group(0)
+            b, a = inner.find(f'href="artifact:before-{stem}.png"'), inner.find(f'href="artifact:after-{stem}.png"')
+            check(0 <= b < a, f"{label} {stem} pair order")
+            check(">Before<" in inner and ">After<" in inner, f"{label} {stem} labels")
+            check("live today, run together." in inner and "captioned cards." in inner, f"{label} {stem} captions")
+            figures = inner.split("<figure>")[1:]
+            check(len(figures) == 2, f"{label} {stem} has {len(figures)} figures")
+            for fig in figures:
+                if cut:
+                    data = re.search(r'src="data:image/jpeg;base64,([^"]+)"', fig)
+                    check(data is not None, f"{label} {stem} image not embedded")
+                    if data:
+                        width, height = jpeg_size(base64.b64decode(data.group(1)))
+                        screen = (390, 844) if stem == "phone" else (960, 600)
+                        check((width, height) == screen, f"{label} {stem} first screen is {width}x{height}, not {screen}")
+                    check("First screen. Tap it to see the whole image." in fig, f"{label} {stem} no first-screen note")
+                else:
+                    check(re.search(r'src="artifact:(before|after)-' + stem + r'\.png"', fig) is not None,
+                          f"{label} {stem} image not from its artifact source")
+                    check("data:image" not in fig and "First screen" not in fig, f"{label} {stem} cut with the cut off")
+        other = page.find('<details class="fold"><summary>Other images (1)</summary>')
+        check(0 <= other < page.find('href="artifact:extra.png"') < page.find("</details>", other),
+              f"{label} extra.png not folded under Other images (1)")
         for name in ALL_SHOTS:
-            check(page.count(f'src="artifact:{name}"') == 1, f"E-4 {name} count {page.count(f'src=\"artifact:{name}\"')}")
+            n = page.count(f'href="artifact:{name}"')
+            check(n == 1, f"{label} {name} linked {n} times")
 
 
 def test_e5_page_lists_the_change() -> None:
@@ -514,6 +592,9 @@ def test_e5_page_lists_the_change() -> None:
         tmp = Path(t)
         fx = make_project(tmp, review_mode="pull-request")
         page = post_once(fx, tmp)["page"] or ""
+        fold = '<details class="fold"><summary>The change · 2 commits · 2 files · +4 \u22122</summary>'
+        check(fold in page, "E-5 the change is not folded under its one line")
+        check(page.find(fold) < page.find(f"<code>{fx['branch']}</code>"), "E-5 the lists sit outside the fold")
         check(f"<code>{fx['branch']}</code> → <code>main</code>" in page, "E-5 branch → main missing")
         check(str(fx["wt"]) in page, "E-5 worktree path missing")
         b_md, a_py = page.find("Change b.md"), page.find("Change a.py")
@@ -570,14 +651,25 @@ def test_e6_refuses_a_report_with_missing_parts() -> None:
         check(not done["skipped"] and log.exists(), "E-6 pull-request mode refused")
 
 
-def test_e7_after_ship_steps_in_summary() -> None:
-    work = FULL_WORK + "\n### After ship\n1. Open the entry on the phone.\n2. Check the cards.\n"
+def test_e7_after_ship_steps_folded_on_the_page() -> None:
+    work = FULL_WORK + "\n### After ship\n1. Open the entry on the phone.\n2. Check the `cards`.\n"
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         fx = make_project(tmp, work=work)
-        summary = post_once(fx, tmp)["request"]["summary"]
-        check(summary.rstrip().endswith("**After ship, check:**\n\n1. Open the entry on the phone.\n2. Check the cards."),
-              f"E-7 after-ship steps: {summary!r}")
+        posted = post_once(fx, tmp)
+        page, summary = posted["page"] or "", posted["request"]["summary"]
+        fold = '<details class="fold"><summary>After ship, check (2)</summary>'
+        check(fold in page, f"E-7 After ship steps not folded on the page: {page[-600:]}")
+        steps = page[page.find(fold):]
+        check('<ol class="steps"><li>Open the entry on the phone.</li><li>Check the <code>cards</code>.</li></ol>' in steps,
+              "E-7 the steps are not the same numbered list")
+        if "change" in posted["request"]:
+            # The inbox's change header shows the branch, so the page leaves the change out (0221).
+            check("The change ·" not in page, "E-7 the page lists the change the header already shows")
+        else:
+            check(-1 < page.find(fold) < page.find("The change ·"), "E-7 After ship sits below the change")
+        check("After ship" not in summary and "Open the entry on the phone." not in summary,
+              f"E-7 After ship steps still in the summary: {summary!r}")
 
 
 def test_e8_detail_is_the_whole_work() -> None:
@@ -612,7 +704,7 @@ def main() -> int:
     test_e4_page_places_before_and_after()
     test_e5_page_lists_the_change()
     test_e6_refuses_a_report_with_missing_parts()
-    test_e7_after_ship_steps_in_summary()
+    test_e7_after_ship_steps_folded_on_the_page()
     test_e8_detail_is_the_whole_work()
     if FAILURES:
         for f in FAILURES:

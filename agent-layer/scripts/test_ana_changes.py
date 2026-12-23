@@ -206,7 +206,7 @@ def test_an_inbox_that_refuses_the_change_still_takes_the_report() -> None:
         result = post(fx, [str(picky)])
         sent = [json.loads(line) for line in log.read_text().splitlines()]
         check(result["entry"] == "x-i9" and len(sent) == 2 and "change" not in sent[1]["request"], f"fallback: {result} {sent}")
-        check("<h2>The change</h2>" in (sent[1]["page"] or ""), "the fallback page does not list the change")
+        check('<details class="fold"><summary>The change · ' in (sent[1]["page"] or ""), "the fallback page does not list the change")
         check(result.get("warnings") and "refused the change review" in result["warnings"][0], f"fallback warning: {result}")
         check(result.get("changeFile") == str(change_file(fx)) and change_file(fx).is_file(),
               "the change file is ana's record and is written even when the inbox refuses the change")
