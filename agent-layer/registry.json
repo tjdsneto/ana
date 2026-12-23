@@ -4,7 +4,7 @@
     {
       "path": "/Users/tjdsneto/projects/am-videos",
       "name": "am-videos",
-      "layout": "wrapper",
+      "layout": "wrapper-git",
       "appliedVersion": 1,
       "appliedAt": "2026-12-11"
     },
@@ -46,7 +46,7 @@
     {
       "path": "/Users/tjdsneto/projects/obra-manager",
       "name": "obra-manager",
-      "layout": "wrapper",
+      "layout": "wrapper-git",
       "appliedVersion": 1,
       "appliedAt": "2026-12-11"
     },
@@ -60,7 +60,7 @@
     {
       "path": "/Users/tjdsneto/projects/tjdsneto-infra",
       "name": "tjdsneto-infra",
-      "layout": "wrapper",
+      "layout": "wrapper-git",
       "appliedVersion": 1,
       "appliedAt": "2026-12-11"
     },
