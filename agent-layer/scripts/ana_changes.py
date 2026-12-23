@@ -450,11 +450,11 @@ def post_approval(issues_dir: Path, item_id: str, *, inbox: list[str], project: 
     summary = ana_report.build_summary(
         project=project,
         item_id=item_meta["id"],
-        summary=ana_report.first_sentences(ana_report.item_summary(item_body)),
+        summary=ana_report.first_sentences(ana_report.item_summary(item_body), 1),
         changes=ana_report.changelog(item_body),
         filed=ana_report.filed_date(item_body),
         expected=expected,
-        after_ship=parts.get("After ship", ""),
+        checks=ana_report.tiago_check_details(item_body),
     )
     who = "The reviewer" if by == ana_items.REVIEWER else f"The reviewer ({by})"
     detail = (
@@ -473,10 +473,13 @@ def post_approval(issues_dir: Path, item_id: str, *, inbox: list[str], project: 
         "change": change_field(meta, project=project, item_meta=item_meta, item_body=item_body, change_path=path),
         "source": {"kind": "file", "ref": str(item_path)},
     }
-    page = ana_report.build_page(evidence=parts.get("Evidence", ""), attached=names, change=None, worktree=None)
+    page = ana_report.build_page(
+        evidence=parts.get("Evidence", ""), attached=names, change=None, worktree=None,
+        paths=dict(ana_report.attached_files(specs)), after_ship=parts.get("After ship", ""),
+    )
     with tempfile.TemporaryDirectory(prefix="ana-approval-") as tmp:
         html_file = None
-        if names:
+        if page:
             html_file = Path(tmp) / "approval.html"
             html_file.write_text(page)
         try:
