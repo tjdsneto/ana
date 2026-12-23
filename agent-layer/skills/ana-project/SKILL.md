@@ -213,10 +213,10 @@ When the human asks a session to keep working on something overnight or while th
 | Layout | When | Claude hook config | `.ana/` itself |
 |---|---|---|---|
 | **wrapper** | cwd is not a git repo | `.claude/settings.json` | unversioned |
-| **local** | cwd is a git repo | `.claude/settings.local.json` | `.ana/` and `tmp/` added to the repo `.gitignore` |
+| **local** | cwd is a git repo | `.claude/settings.local.json` | `.ana/` and `tmp/` added to the repo `.gitignore`. `.ana/` may be a git repo of its own, which the project repo never sees. |
 | **wrapper-git** | personal wrapper under your own git | `.claude/settings.json` | tracked. Pass `--layout wrapper-git`. Child repo dirs, `tmp/`, the issues lock (`.ana/issues/.lock`) and the run records (`.ana/runs/`) are ignored. |
 
-`auto` picks wrapper or local. `wrapper-git` does not add a remote. Pushing company-derived notes to a personal GitHub account needs an AM SOP decision first.
+`auto` picks wrapper or local. Neither script adds a remote or makes `.ana/` a repo of its own. Tiago keeps each project's `.ana/` history in a private GitHub repo, `tjdsneto/<project>-ana` (ana 0005): a `wrapper-git` root is that repo (tjdsneto-setup's keeps its own name), and a local project's `.ana/` is a repo of its own with that remote. Only the run state stays out: `runs/`, `tmp/` and `issues/.lock`. `agent-layer/scripts/snapshot-ana-layers`, run daily by a LaunchAgent, commits and pushes what changed under each `.ana/`. Whether a company project's `.ana/` gets a remote is Tiago's call, per project.
 
 ## Run it
 
