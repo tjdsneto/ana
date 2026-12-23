@@ -2146,6 +2146,52 @@ def test_worker_main_checkout_dirt() -> None:
         check_worker_main_checkout_dirt(layout)
 
 
+def test_checkout_dirt_skips_ana_layer() -> None:
+    """E-1 (0225): a versioned `.ana/` (tracked at the root, or a repo of its own) is not main-checkout dirt;
+    changes outside it, at the root and in a child checkout, still are."""
+    def git(path: Path, *args: str) -> None:
+        subprocess.run(["git", "-C", str(path), "-c", "core.hooksPath=/dev/null",
+                        "-c", "user.email=ana@example.invalid", "-c", "user.name=Ana Test", *args],
+                       check=True, capture_output=True)
+
+    def commit_files(path: Path, files: dict[str, str]) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+        git(path, "init", "-q")
+        for name, text in files.items():
+            (path / name).parent.mkdir(parents=True, exist_ok=True)
+            (path / name).write_text(text)
+        git(path, "add", "--", *files)
+        git(path, "commit", "-q", "-m", "init")
+
+    def change(path: Path, *names: str) -> None:
+        for name in names:
+            (path / name).write_text("changed\n")
+
+    with tempfile.TemporaryDirectory() as t:
+        tracked = Path(t) / "tracked"  # wrapper-git: the root repo tracks .ana/
+        tracked.mkdir()
+        commit_files(tracked, {".ana/issues/0001-x.md": "item\n", "app.txt": "app\n"})
+        (tracked / "repo").mkdir()
+        commit_files(tracked / "repo", {"code.txt": "code\n"})
+        change(tracked, ".ana/issues/0001-x.md", "app.txt", "repo/code.txt")
+        dirty = core.checkout_dirt(tracked) or {}
+        check(sorted(dirty) == ["app.txt", "repo/code.txt"], f"tracked .ana/ counted as dirt: {sorted(dirty)}")
+
+        nested = Path(t) / "nested"  # local layout: .ana/ is ignored by the root and is a repo of its own
+        nested.mkdir()
+        commit_files(nested, {".gitignore": ".ana/\n", "app.txt": "app\n"})
+        commit_files(nested / ".ana", {"issues/0001-x.md": "item\n"})
+        change(nested, ".ana/issues/0001-x.md", "app.txt")
+        dirty = core.checkout_dirt(nested) or {}
+        check(sorted(dirty) == ["app.txt"], f".ana/ repo counted as a child checkout: {sorted(dirty)}")
+
+        plain = Path(t) / "plain"  # plain wrapper: no root repo, .ana/ is a repo of its own
+        plain.mkdir()
+        commit_files(plain / ".ana", {"issues/0001-x.md": "item\n"})
+        change(plain, ".ana/issues/0001-x.md")
+        check(not core.checkout_dirt(plain), f".ana/ repo in a plain wrapper counted: {core.checkout_dirt(plain)}")
+
+
 def test_main_checkout_dirt_without_a_write_is_a_note() -> None:
     """E-2 (0170): another session's edit leaves an exit-0 run finished with a note and one inbox report;
     the report says whether the engine record shows a write or keeps no record."""
@@ -7570,6 +7616,7 @@ def main() -> None:
     test_dispatch_and_reap()
     test_reap_ended_from_exit_mtime()
     test_worker_main_checkout_dirt()
+    test_checkout_dirt_skips_ana_layer()
     test_main_checkout_dirt_without_a_write_is_a_note()
     test_codex_engine()
     test_edit_claude_folders_opt_in()

@@ -706,10 +706,17 @@ def _git_checkout_dirt(root: Path) -> dict[str, str] | None:
 
 
 def checkout_dirt(root: Path) -> dict[str, str] | None:
-    """Inspect the project root and the immediate Git checkouts inside a wrapper."""
+    """Inspect the project root and the immediate Git checkouts inside a wrapper.
+
+    The project's own ana layer is left out: agents write their items and logs in `.ana/`, whether the
+    root repo tracks it (wrapper-git) or `.ana/` is a repo of its own (0225)."""
     dirty = _git_checkout_dirt(root)
+    if dirty is not None:
+        dirty = {path: fingerprint for path, fingerprint in dirty.items() if path.split("/", 1)[0] != ".ana"}
     for marker in sorted(root.glob("*/.git")):
         child = marker.parent
+        if child.name == ".ana":
+            continue
         changes = _git_checkout_dirt(child)
         if changes is not None:
             if dirty is None:
