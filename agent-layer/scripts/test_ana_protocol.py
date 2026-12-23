@@ -189,6 +189,29 @@ def main() -> None:
         if kept.returncode == 0:
             fail("wrapper-git layout ignores .ana/settings.json, which it should version")
 
+    # An anchored line (`/child/`) already keeps the entry out, so apply adds nothing (am-videos,
+    # obra-manager and tjdsneto-infra, 2026-12-23). A `.ana/` that is its own repo is not a child
+    # repo: ignoring it would stop the wrapper versioning its ana layer.
+    with tempfile.TemporaryDirectory(prefix="ana-protocol-anchored-") as tmp:
+        root = Path(tmp) / "project"
+        (root / "child").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(root)], check=True, timeout=20)
+        subprocess.run(["git", "init", "-q", str(root / "child")], check=True, timeout=20)
+        (root / ".ana").mkdir()
+        subprocess.run(["git", "init", "-q", str(root / ".ana")], check=True, timeout=20)
+        gitignore = root / ".gitignore"
+        gitignore.write_text("/child/\n/tmp/\n/.ana/runs/\n/.ana/issues/.lock\n")
+        before = gitignore.read_text()
+        proc = subprocess.run(
+            [sys.executable, str(APPLY), "--layout", "wrapper-git", "--root", str(root),
+             "--registry", str(Path(tmp) / "registry.json")],
+            capture_output=True, text=True, timeout=20,
+        )
+        if proc.returncode != 0:
+            fail(f"wrapper-git apply exited {proc.returncode}: {proc.stderr}")
+        if gitignore.read_text() != before:
+            fail(f"apply added lines the anchored .gitignore already covers:\n{gitignore.read_text()}")
+
     print("ok")
 
 

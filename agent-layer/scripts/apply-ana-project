@@ -130,7 +130,9 @@ def merge_settings(settings_path: Path, mem_dir: Path, actions: list[str], dry: 
 def ensure_gitignore(root: Path, entries: list[str], actions: list[str], dry: bool):
     gi = root / ".gitignore"
     existing = gi.read_text().splitlines() if gi.exists() else []
-    missing = [e for e in entries if e not in existing]
+    # `/repo/` keeps the root's repo/ out as `repo/` does, so an anchored line already covers the entry.
+    covered = {line.strip().lstrip("/") for line in existing}
+    missing = [e for e in entries if e.lstrip("/") not in covered]
     if not missing:
         return
     actions.append(f"add to {gi}: {', '.join(missing)}")
@@ -250,11 +252,13 @@ def git_init(root: Path, actions: list[str], dry: bool):
 
 
 def detect_child_repos(root: Path) -> list[str]:
-    """Immediate subdirectories that are their own git repos (have .git)."""
+    """Immediate subdirectories that are their own git repos (have .git).
+
+    The ana layer is left out even when `.ana/` is a repo of its own: it is the project's, not a child's."""
     children = []
     try:
         for d in sorted(root.iterdir()):
-            if d.is_dir() and (d / ".git").exists():
+            if d.is_dir() and d.name != ".ana" and (d / ".git").exists():
                 children.append(d.name + "/")
     except OSError:
         pass
