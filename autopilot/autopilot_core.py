@@ -3660,20 +3660,22 @@ def _dsh_wiring_problem() -> str | None:
     return None
 
 
-CURSOR_GUARD_TOOLS = ("Shell", "Write", "Delete", "Edit", "MultiEdit", "NotebookEdit")
+CURSOR_GUARD_PLUGIN = "grok-guard"
+CURSOR_GUARD_ADAPTER = "agent-guard-grok"
 
 
 def _cursor_wiring_problem() -> str | None:
-    """What is missing from the Cursor agent-guard guard plugin, or None when it is wired.
+    """What is missing from the agent-guard plugin the cursor engine loads, or None when it is wired.
 
-    The plugin lives in ana's own sources and is passed at launch with `--plugin-dir`. Its
-    `preToolUse` entry must run ana's Cursor adapter (through ${CURSOR_PLUGIN_ROOT}) and set
-    `failClosed: true`, and its matcher must cover the shell and write/edit/delete tools.
+    Since 2026-12-24 `agent` is Grok's agent host, which reads a `--plugin-dir` hooks.json in Grok's own
+    format (ana 0234). The plugin lives in ana's own sources (`agent-layer/plugins/grok-guard`) and is passed
+    at launch. Its `PreToolUse` group must have no matcher, so every tool call reaches the adapter, and an
+    inner `hooks` handler must run ana's Grok adapter (through ${GROK_PLUGIN_ROOT}) with `failClosed: true`.
     """
-    plugin = PLUGINS_DIR / "cursor-guard"
-    manifest = plugin / ".cursor-plugin" / "plugin.json"
+    plugin = PLUGINS_DIR / CURSOR_GUARD_PLUGIN
+    manifest = plugin / ".grok-plugin" / "plugin.json"
     hooks = plugin / "hooks" / "hooks.json"
-    adapter = plugin / "hooks" / "agent-guard-cursor"
+    adapter = plugin / "hooks" / CURSOR_GUARD_ADAPTER
     if not plugin.is_dir():
         return f"plugin folder {plugin} is missing"
     if not manifest.is_file():
@@ -3686,44 +3688,41 @@ def _cursor_wiring_problem() -> str | None:
         data = json.loads(hooks.read_text())
     except (OSError, json.JSONDecodeError) as err:
         return f"plugin {hooks} is unreadable: {err}"
-    pre = (data.get("hooks") or {}).get("preToolUse") if isinstance(data, dict) else None
-    entries = [entry for entry in pre if isinstance(entry, dict)] if isinstance(pre, list) else []
-    if not entries:
-        return f"plugin {hooks} has no preToolUse hook entry"
+    pre = (data.get("hooks") or {}).get("PreToolUse") if isinstance(data, dict) else None
+    groups = [group for group in pre if isinstance(group, dict)] if isinstance(pre, list) else []
+    if not groups:
+        return f"plugin {hooks} has no PreToolUse hook group"
     expected = adapter.resolve()
-    matched: dict | None = None
-    for entry in entries:
-        command = entry.get("command")
-        if not isinstance(command, str):
-            continue
-        resolved = command.replace("${CURSOR_PLUGIN_ROOT}", str(plugin)).replace("${CLAUDE_PLUGIN_ROOT}", str(plugin))
-        try:
-            parts = shlex.split(resolved)
-        except ValueError:
-            parts = []
-        if len(parts) == 2 and os.path.basename(parts[0]).startswith("python"):
-            script = Path(parts[1])
-        elif len(parts) == 1:
-            script = Path(parts[0])
-        else:
-            continue
-        if script.resolve() == expected:
-            matched = entry
+    matched: tuple[dict, dict] | None = None
+    for group in groups:
+        handlers = group.get("hooks")
+        for handler in handlers if isinstance(handlers, list) else []:
+            command = handler.get("command") if isinstance(handler, dict) else None
+            if not isinstance(command, str):
+                continue
+            resolved = command.replace("${GROK_PLUGIN_ROOT}", str(plugin)).replace("${CLAUDE_PLUGIN_ROOT}", str(plugin))
+            try:
+                parts = shlex.split(resolved)
+            except ValueError:
+                parts = []
+            if len(parts) == 2 and os.path.basename(parts[0]).startswith("python"):
+                script = Path(parts[1])
+            elif len(parts) == 1:
+                script = Path(parts[0])
+            else:
+                continue
+            if script.resolve() == expected:
+                matched = (group, handler)
+                break
+        if matched:
             break
     if matched is None:
-        return f"plugin {hooks} has no preToolUse agent-guard entry naming {adapter}"
-    if matched.get("failClosed") is not True:
-        return f"plugin {hooks} agent-guard preToolUse entry is not failClosed"
-    matcher = matched.get("matcher")
-    try:
-        pattern = re.compile(matcher) if isinstance(matcher, str) and matcher else None
-    except re.error:
-        pattern = None
-    if pattern is None:
-        return f"plugin {hooks} agent-guard preToolUse entry has no valid tool matcher"
-    missing = [tool for tool in CURSOR_GUARD_TOOLS if not pattern.search(tool)]
-    if missing:
-        return f"plugin {hooks} agent-guard preToolUse matcher misses {', '.join(missing)}"
+        return f"plugin {hooks} has no PreToolUse agent-guard handler naming {adapter}"
+    group, handler = matched
+    if handler.get("failClosed") is not True and handler.get("fail_closed") is not True:
+        return f"plugin {hooks} agent-guard PreToolUse handler is not failClosed"
+    if group.get("matcher"):
+        return f"plugin {hooks} agent-guard PreToolUse group has a matcher; it must reach every tool call"
     return None
 
 
@@ -4176,7 +4175,8 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
     and Cursor (`agent -p`) assign the session themselves, take the model only, and read the prompt on stdin.
     The preamble is part of that prompt: neither has a system-prompt flag that keeps its own instructions.
     Cursor is `--force` and `--trust` so an unattended run does not stop on an approval or a trust prompt, and
-    loads the agent-guard plugin from `agent-layer/plugins/cursor-guard` with `--plugin-dir` on new runs and resumes.
+    loads the agent-guard plugin from `agent-layer/plugins/grok-guard` with `--plugin-dir` on new runs and resumes
+    (`agent` is Grok's agent host since 2026-12-24, ana 0234).
     """
     if choice is None:
         engine, model = agent.meta.get("engine", "claude"), agent.meta.get("model")
@@ -4206,7 +4206,7 @@ def launch_command(config: dict, agent: Agent, session_id: str, run_dir: Path, *
         return cmd
     if engine == "cursor":
         cmd = [*base, "--print", "--output-format", "stream-json", "--force", "--trust",
-               "--plugin-dir", str(PLUGINS_DIR / "cursor-guard")]
+               "--plugin-dir", str(PLUGINS_DIR / CURSOR_GUARD_PLUGIN)]
         if resume and session_id:
             cmd += ["--resume", session_id]
         if model:

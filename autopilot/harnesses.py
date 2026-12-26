@@ -36,7 +36,7 @@ FALLBACK = {
             "agents": {"dir": ".claude/agents", "file": "{name}.md", "layout": "flat", "format": "claude"},
         },
         "cursor": {
-            "engines": {"cursor": {"binary": "agent", "provider": "cursor-plan", "session_env": "CURSOR_CONVERSATION_ID",
+            "engines": {"cursor": {"binary": "agent", "provider": "cursor-plan", "session_env": "GROK_SESSION_ID",
                                     "models_adapter": "cursor", "id_kind": "model", "tools_off": "not supported (no tools flag)", "family": "cursor"}},
             "agents": {"dir": ".cursor/agents", "file": "{name}.md", "layout": "flat", "format": "cursor"},
         },
