@@ -40,9 +40,6 @@
       "codex",
       "exec"
     ],
-    "cursor": [
-      "agent"
-    ],
     "agy": [
       "agy"
     ]
@@ -56,6 +53,9 @@
     ],
     "dsh": [
       "dsh"
+    ],
+    "cursor": [
+      "agent"
     ]
   },
   "budget": [
