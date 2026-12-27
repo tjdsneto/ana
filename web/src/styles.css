@@ -1265,6 +1265,10 @@ select:hover {
 		align-items: baseline;
 		gap: 10px;
 	}
+	/* The agent's name stays whole; the line beside it wraps. */
+	.issue-runs .row-title {
+		flex: none;
+	}
 
 	.issue-layout {
 		grid-template: "top rail" auto "text rail" 1fr / minmax(0, 1fr) 288px;
