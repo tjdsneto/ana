@@ -234,6 +234,23 @@ describe("Now waiting-on-you view", () => {
 		expect(html).not.toContain("Plain wait · inbox")
 	})
 
+	it("names an unmet dependency in the Issues list's words, and not one that is done", () => {
+		const html = renderToStaticMarkup(<NowView now={makeNow()} runs={[]} issues={[
+			makeIssue({
+				id: "0012",
+				blocked: true,
+				dependencies: [
+					{ id: "0009", complete: false, status: "open", title: "Runs panel" },
+					{ id: "0010", complete: true, status: "done", title: "Row ids" },
+					{ id: "0099", complete: false, status: "missing", title: null },
+				],
+			}),
+		]} />)
+		expect(html).toContain("depends on 0009 (open), 0099 (missing)")
+		expect(html).not.toContain("blocked on")
+		expect(html).not.toContain("0010")
+	})
+
 	it("renders empty state and All clear when nothing waits and no runs need a look", () => {
 		const html = renderToStaticMarkup(<NowView now={makeNow()} runs={[]} issues={[]} />)
 		expect(html).toContain("verdict-ok")
