@@ -1158,7 +1158,6 @@ select:hover {
 	font-size: 1.375rem;
 	font-weight: 650;
 	line-height: 1.25;
-	max-width: 46rem;
 	overflow-wrap: anywhere;
 }
 .issue-meta {
@@ -1241,14 +1240,35 @@ select:hover {
 .issue .prose > :first-child {
 	margin-top: 0;
 }
+/* Text keeps a readable line; a table or a code block may use the column. */
+.issue .prose {
+	max-width: none;
+}
+.issue .prose > :not(table, pre) {
+	max-width: 64ch;
+}
 .issue-summary .prose > :last-child,
 .issue-text .prose > :last-child {
 	margin-bottom: 0;
 }
+/* Not wide enough for a column of their own: the facts stand side by side. */
+@container issue (min-width: 560px) and (max-width: 859.98px) {
+	.issue-facts {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+		column-gap: 32px;
+	}
+}
 @container issue (min-width: 860px) {
+	.issue-runs .row-main {
+		flex-direction: row;
+		align-items: baseline;
+		gap: 10px;
+	}
+
 	.issue-layout {
-		grid-template: "top rail" auto "text rail" 1fr / minmax(0, 1fr) 264px;
-		column-gap: 40px;
+		grid-template: "top rail" auto "text rail" 1fr / minmax(0, 1fr) 288px;
+		column-gap: 48px;
 	}
 	.issue-top {
 		grid-area: top;
