@@ -9,6 +9,7 @@ import {
 	hasLaneFilters,
 	parseIssueFilters,
 	sortIssues,
+	stateBadge,
 	type IssueFilters,
 } from "./Issues"
 
@@ -467,6 +468,11 @@ describe("Issues page top", () => {
 		expect(markup).not.toContain('href="#/issues/ana/0002"')
 		expect(markup).not.toContain('href="#/issues/ana/0003"')
 		expect(markup).toContain("Clear filters")
+	})
+
+	it("draws a queued issue unlike one an agent is on, one that waits on Tiago, or the backlog", () => {
+		const metas: Record<string, string>[] = [{ state: "ready", assignee: "worker" }, { state: "in-progress", assignee: "worker" }, { state: "ready", assignee: "human" }, { state: "backlog" }]
+		expect(metas.map(stateBadge)).toEqual(["badge-ready", "badge-running", "badge-failed", "badge-muted"])
 	})
 
 	it("shows an is-not assignee and a waiting line from the Waiting pill", () => {

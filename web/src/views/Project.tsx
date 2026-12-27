@@ -587,35 +587,11 @@ export function Project({ name, section, focusId }: { name: string; section?: st
 	return <ProjectView project={project.data} section={section} focusId={focusId} />
 }
 
-export function ProjectView({ project: p, section, focusId }: { project: ProjectDetail; section?: string; focusId?: string }) {
+function ProjectHead({ project: p }: { project: ProjectDetail }) {
 	const status = STATUS[p.status]
-	const rawActive = section && (SECTION_LABEL[section] || section === "also") ? section : DEFAULT_SECTION
-	// Mistakes and learnings are one surface now: both route to the Lessons pane.
-	const active = rawActive === "mistakes" ? "learnings" : rawActive
-	const title = SECTION_LABEL[active] ?? active
-	const navIds = [
-		...p.layer.slots.map((s) => s.id),
-		"validate",
-		...(p.layer.extra.length > 0 ? ["also"] : []),
-	]
-	const navSlots = p.layer.slots.filter((s) => s.id !== "mistakes")
-	const focusParent = active === "issues" || active === "agents" ? active : null
 	const v = p.validation
-	const showValidationBanner = active !== "validate" && v != null && (Boolean(v.error) || v.problems.length > 0)
-
 	return (
-		<article className="stack">
-			<nav className="crumbs" aria-label="Breadcrumb">
-				<a href={href("projects")}>Projects</a> <span aria-hidden="true">/</span>{" "}
-				<a href={href("projects", p.name)}>{p.name}</a>
-				{active !== DEFAULT_SECTION || focusId ? (
-					<>
-						{" "}<span aria-hidden="true">/</span>{" "}
-						{focusId && focusParent ? <a href={href("projects", p.name, focusParent)}>{title}</a> : <span>{title}</span>}
-					</>
-				) : null}
-				{focusId ? <>{" "}<span aria-hidden="true">/</span> <span className="mono">{focusId}</span></> : null}
-			</nav>
+		<>
 			<header className="run-head">
 				<div>
 					<h1>{p.name}</h1>
@@ -657,6 +633,47 @@ export function ProjectView({ project: p, section, focusId }: { project: Project
 				</div>
 				<div><dt>Last run</dt><dd>{p.lastRun ? <a href={href("runs", p.name, p.lastRun.name)}>{ago(p.lastRun.started)}, {p.lastRun.agent}</a> : "never"}</dd></div>
 			</dl>
+		</>
+	)
+}
+
+export function ProjectView({ project: p, section, focusId }: { project: ProjectDetail; section?: string; focusId?: string }) {
+	const rawActive = section && (SECTION_LABEL[section] || section === "also") ? section : DEFAULT_SECTION
+	// Mistakes and learnings are one surface now: both route to the Lessons pane.
+	const active = rawActive === "mistakes" ? "learnings" : rawActive
+	const title = SECTION_LABEL[active] ?? active
+	const navIds = [
+		...p.layer.slots.map((s) => s.id),
+		"validate",
+		...(p.layer.extra.length > 0 ? ["also"] : []),
+	]
+	const navSlots = p.layer.slots.filter((s) => s.id !== "mistakes")
+	const focusParent = active === "issues" || active === "agents" ? active : null
+	const v = p.validation
+	const invalid = v != null && (Boolean(v.error) || v.problems.length > 0)
+	// An open issue is what is being read: the project is its breadcrumb, and a validation failure a link beside that.
+	const readingIssue = active === "issues" && Boolean(focusId)
+	const showValidationBanner = active !== "validate" && invalid && !readingIssue
+
+	return (
+		<article className="stack">
+			<nav className="crumbs" aria-label="Breadcrumb">
+				<a href={href("projects")}>Projects</a> <span aria-hidden="true">/</span>{" "}
+				<a href={href("projects", p.name)}>{p.name}</a>
+				{active !== DEFAULT_SECTION || focusId ? (
+					<>
+						{" "}<span aria-hidden="true">/</span>{" "}
+						{focusId && focusParent ? <a href={href("projects", p.name, focusParent)}>{title}</a> : <span>{title}</span>}
+					</>
+				) : null}
+				{focusId ? <>{" "}<span aria-hidden="true">/</span> <span className="mono">{focusId}</span></> : null}
+				{readingIssue && invalid && (
+					<a href={sectionHref(p.name, "validate")} className={`badge crumbs-flag ${v.error ? "badge-lost" : "badge-failed"}`}>
+						{v.error ? "Could not check the project" : `${v.problems.length} validation ${v.problems.length === 1 ? "problem" : "problems"}`}
+					</a>
+				)}
+			</nav>
+			{!readingIssue && <ProjectHead project={p} />}
 
 			{showValidationBanner && v && (
 				<section className="stack-tight" aria-label="Validation problems">

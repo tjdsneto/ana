@@ -154,3 +154,28 @@ describe("ProjectView validation display", () => {
 		expect(html).toContain("Checked ")
 	})
 })
+
+describe("ProjectView with an issue open", () => {
+	const problem = { area: "issues", ref: "0082", message: "assignee 'lead' is not an agent here" }
+	const checked = { checkedAt: "2026-12-09T18:55:00.000Z" }
+
+	it("leaves the project's facts out, and keeps its name and the way back to its issues", () => {
+		const html = renderToStaticMarkup(<ProjectView project={baseDetail()} section="issues" focusId="0236" />)
+		expect(html).toContain('<a href="#/projects/ana">ana</a>')
+		expect(html).toContain('<a href="#/projects/ana/issues">Issues</a>')
+		expect(html).not.toContain('class="facts"')
+		expect(html).not.toContain("<h1")
+		expect(html).not.toContain("crumbs-flag")
+		expect(renderToStaticMarkup(<ProjectView project={baseDetail()} section="agents" focusId="worker" />)).toContain('class="facts"')
+	})
+
+	it.each([
+		["1 validation problem", { ok: false, problems: [problem], error: null, ...checked }],
+		["2 validation problems", { ok: false, problems: [problem, problem], error: null, ...checked }],
+		["Could not check the project", { ok: false, problems: [], error: "validate exited 2", ...checked }],
+	])("links to a failed validation as %s", (label, validation) => {
+		const html = renderToStaticMarkup(<ProjectView project={baseDetail({ validation })} section="issues" focusId="0236" />)
+		expect(html).toMatch(new RegExp(`<a href="#/projects/ana/validate" class="badge crumbs-flag [^"]+">${label}</a>`))
+		expect(html).not.toContain("is not an agent here")
+	})
+})
