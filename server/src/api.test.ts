@@ -767,7 +767,7 @@ describe.skipIf(!url)("api", () => {
 		mkdirSync(join(alpha, ".ana", "issues"), { recursive: true })
 		mkdirSync(join(beta, ".ana", "issues"), { recursive: true })
 		writeFileSync(join(alpha, ".ana", "settings.json"), JSON.stringify({ version: 1, shipMode: "ship" }))
-		writeFileSync(join(alpha, ".ana", "issues", "0069-base.md"), '---\nid: "0069"\ntitle: "Base"\nstate: ready\nassignee: worker\n---\n\nBase body.\n')
+		writeFileSync(join(alpha, ".ana", "issues", "0069-base.md"), '---\nid: "0069"\ntitle: "Base"\nstate: ready\nassignee: worker\nfiledBy: "run:20261209-120000-reviewer"\n---\n\nBase body.\n')
 		writeFileSync(join(alpha, ".ana", "issues", "0070-child.md"), '---\nid: "0070"\ntitle: "Child"\nstate: ready\nassignee: worker\ndependsOn: "0069"\n---\n\nChild body.\n')
 		writeFileSync(join(beta, ".ana", "issues", "0070-other.md"), '---\nid: "0070"\ntitle: "Other"\nstate: ready\n---\n')
 
@@ -800,12 +800,14 @@ describe.skipIf(!url)("api", () => {
 			blocks: { id: string }[]
 			runs: { name: string; agent: string; items: string[] }[]
 			shipMode: { effective: string; source: string }
+			filedRun: { agent: string; name: string; outcome: string } | null
 		}
 		const detail70 = (await issueApi(worldCfg, db, "alpha", "0070")) as {
 			id: string
 			blocked: boolean
 			dependencies: { id: string; status: string }[]
 			runs: { name: string }[]
+			filedRun: unknown
 		}
 		rmSync(world, { recursive: true, force: true })
 
@@ -816,6 +818,9 @@ describe.skipIf(!url)("api", () => {
 			["20261209-120000-reviewer", "reviewer"],
 			["20261209-090000-worker", "worker"],
 		])
+
+		expect(detail69.filedRun).toMatchObject({ agent: "reviewer", name: "20261209-120000-reviewer", outcome: "failed" })
+		expect(detail70.filedRun).toBeNull()
 
 		expect(detail70.blocked).toBe(true)
 		expect(detail70.dependencies).toMatchObject([{ id: "0069", status: "open" }])

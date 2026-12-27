@@ -8,6 +8,8 @@ export interface Config {
 	// The host helper's per-install token, read on every lever call. Only the path is configured.
 	helperSecretFile: string
 	webOrigin?: string
+	// The agent registry's daemon (agent-tools), asked about the sessions an issue names. Read only.
+	agentRegistryUrl: string
 	anaHome: string
 	registry: string
 	templatesDir: string
@@ -50,6 +52,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 		helperUrl: env.ANA_HELPER_URL ?? "http://127.0.0.1:8802",
 		helperSecretFile: env.ANA_HELPER_SECRET_FILE ?? join(anaHome, "autopilot", "state", "helper-secret"),
 		webOrigin: env.ANA_WEB_ORIGIN,
+		agentRegistryUrl: env.ANA_AGENT_REGISTRY_URL ?? "http://127.0.0.1:8765",
 		anaHome,
 		registry: join(anaHome, "agent-layer", "registry.json"),
 		templatesDir: join(anaHome, "agent-layer", "templates", "agents"),
