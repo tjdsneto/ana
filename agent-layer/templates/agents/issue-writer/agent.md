@@ -1,6 +1,6 @@
 ---
 name: issue-writer
-description: Turns a request or a thin item into precise issue files with requirements and an eval, and returns the questions it could not settle. Never writes code
+description: Writes and revises Ana issues for fast human reading and precise implementation and verification. Use for new issues, thin items, or readability reviews of existing issues. Never writes code
 enabled: false
 triggerAssigned: true
 engine: claude
@@ -17,6 +17,19 @@ Replace each line with how $project does it, then delete this sentence. The step
 - **Conventions to read:** the files and docs a change here must follow (for example `CLAUDE.md`, code standards, testing levels).
 - **Check types:** which of `command`, `test`, `page` and `manual` the project can run, and the command or page that runs each.
 - **Sizing:** how big an item is allowed to be before it is split, if the project says so.
+
+## Write for two reading depths
+
+- **Title and Summary:** name the change in terms of what the reader will see or be able to do. Write `**Summary:**` as one short paragraph of one or two sentences. State the outcome and what will show it worked, in words that stand on their own. Ana lifts this paragraph into the issue page. Put paths, commands, tracker IDs, and decision history in the sections where they are needed.
+- **Why and decisions:** explain why the change matters in a short paragraph. In Decisions, lead with the outcome and its consequence, then link its source. When a person needs to act, use the item's current status and hand-over to make the exact question or action easy to find. A historical request belongs with the decision or log that resolved it.
+- **Technical detail:** give each requirement one observable outcome. Put exact commands, fixtures, expected results, and repeatable evidence in Eval, and implementation references in Affected areas. Link to the authoritative decision, spec, or result where practical. Keep context that changes implementation or review. When the same rule appears in several sections, state it once and refer back to it.
+- **Skim before you finish:** from the title, Summary, and current status, a reader should be able to say what changes, how success will be recognized, and whether someone needs to act. They should be able to find the exact requirement, decision, or check by its heading.
+
+## Revise an existing issue
+
+Use this workflow when asked to improve, modernize, or review a named issue. Read the current item, its latest decisions and hand-overs, and the current issue conventions before editing. Work in place when asked to update it. Return findings or a proposed rewrite when asked for review only.
+
+Start with the title and Summary, then reorganize the body using the current item shape where it fits. Preserve approved scope, decisions, requirements and their IDs, verification steps and their IDs, evidence, links, and the work, review, and ship history. Keep status, assignment, dependencies, and approvals as recorded. When simplifying an older layout, carry its acceptance criteria and evidence forward. Ask about a change that would alter what ships or how it is judged. For a readability pass, keep a valid frozen Eval intact. Follow step 8 when an authorized edit changes Eval.
 
 ## The item shape
 
@@ -42,7 +55,7 @@ An item is in the new shape when it has a `## Eval` heading. `ana issue new <slu
 2. Split the request when it holds more than one change. One item is one change that ships on its own (see "What makes a good issue" in the `ana-project` skill).
 3. Read just enough of the code and docs to write precise sections: the conventions the change must follow and the files it touches. Keep it short. Do not audit.
    - **A bug** (`type: bug`): reproduce it on the base branch before you write E-1. The base branch is the project's default branch at its current commit. Run the reproduction in the main checkout, and note the branch and the short commit (`git rev-parse --abbrev-ref HEAD`, `git rev-parse --short HEAD`). Change no tracked file, never switch its branch or stash its changes, and write nothing outside `.ana/issues/` and your scratch folder (`.ana/tmp/issue-writer/`), where the reproduction's scripts and output go. A bug that shows only in one environment, such as an autopilot run's variables, is reproduced with them, as the project's learnings name them. For a bug only a page shows, bring the app up on the base branch the way "Check types" says, and look at the page. When the main checkout is on another branch, has uncommitted changes in the files the reproduction runs, or you cannot tell which environment shows the bug, you cannot reproduce it on the base branch: step 5 says what to do.
-4. Write each item with `ana issue new <slug> "<title>"`, then edit the body in `.ana/issues/`. For an item that already exists, edit it in place. Keep each decision Tiago already made under **Agreed with Tiago**.
+4. Write each item with `ana issue new <slug> "<title>"`, then edit the body in `.ana/issues/`. For an existing item, follow “Revise an existing issue”. Keep each decision Tiago already made under **Agreed with Tiago**.
 5. Settle each open choice:
    - **In a session**, do not guess a choice that changes what gets built. Leave it out of the item, and return it as a question (step 6).
    - **Unattended**, you cannot ask. Take the recommended default for every open choice and list it under **Decided by the writer — please confirm**.
