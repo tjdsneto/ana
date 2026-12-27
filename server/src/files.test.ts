@@ -686,6 +686,15 @@ describe("readProjectDetail", () => {
 		expect(readIssueDetail(p, "1")).toBeNull()
 	})
 
+	it("reads a long issue to its end", () => {
+		const p = project()
+		mkdirSync(join(p.path, ".ana", "issues"))
+		writeFileSync(join(p.path, ".ana", "issues", "0001-long.md"), `---\nid: "0001"\nstate: ready\n---\n\n${"word ".repeat(18_000)}\n\n## Hand-over to human\n\nThe newest note.\n`)
+		const body = readIssueDetail(p, "0001")?.body
+		expect(body).toContain("The newest note.")
+		expect(body).not.toContain("(truncated)")
+	})
+
 	it("returns dependencies, reverse blocks, parent/children, and effective shipMode for issue detail", () => {
 		const p = project()
 		writeFileSync(join(p.path, ".ana", "settings.json"), JSON.stringify({ version: 1, shipMode: "ship" }))
@@ -719,6 +728,34 @@ describe("readProjectDetail", () => {
 
 		const d50 = readIssueDetail(p, "0050")
 		expect(d50?.children.map((c) => c.id)).toEqual(["0070"])
+	})
+
+	it("holds an issue as the autopilot does: the shipper until a dependency ships, the others until it passes review", () => {
+		const p = project()
+		const issues = join(p.path, ".ana", "issues")
+		mkdirSync(join(issues, "closed"), { recursive: true })
+		const write = (id: string, meta: string): void => writeFileSync(join(issues, `${id}-x.md`), `---\nid: "${id.slice(-4)}"\n${meta}\n---\n`)
+		write("0001", "state: ready\nassignee: shipper\nreviewVerdict: pass")
+		write("0002", "state: ready\nassignee: worker")
+		write("closed/0003", "state: done\nclosedAs: discarded\nreviewVerdict: pass")
+		write("closed/0004", "state: done\nclosedAs: completed")
+		write("0010", 'state: ready\nassignee: reviewer\ndependsOn: "0001, 0004"')
+		write("0011", 'state: ready\nassignee: shipper\ndependsOn: "0001"')
+		write("0012", 'state: ready\ndependsOn: "0002"')
+		write("0013", 'state: ready\nassignee: worker\ndependsOn: "0003"')
+		write("0014", 'state: backlog\nassignee: worker\ndependsOn: "0002"')
+		write("0015", 'state: ready\nassignee: human\nreviewVerdict: pass\ndependsOn: "0001"')
+		const read = (id: string) => {
+			const detail = readIssueDetail(p, id)!
+			return [detail.held, detail.dependencies.filter((d) => d.holds).map((d) => d.id)]
+		}
+		expect(read("0010")).toEqual([false, []])
+		expect(read("0011")).toEqual([true, ["0001"]])
+		expect(read("0012")).toEqual([true, ["0002"]])
+		expect(read("0013")).toEqual([true, ["0003"]])
+		expect(read("0014")).toEqual([false, ["0002"]])
+		expect(read("0015")).toEqual([false, ["0001"]])
+		expect(readIssueDetail(p, "0001")!.blocks.map((b) => [b.id, b.held])).toEqual([["0010", false], ["0011", true], ["0015", false]])
 	})
 
 	it("reads settings, memory, notes and any other prose file, and caps a long notes directory", () => {

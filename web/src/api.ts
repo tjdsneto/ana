@@ -303,6 +303,8 @@ export interface IssueRelated {
 	closed: boolean
 	closedAs: string | null
 	missing: boolean
+	// Ready, and the autopilot leaves it waiting for something it depends on.
+	held: boolean
 }
 
 export interface IssueDetailDependency extends IssueDependency {
@@ -310,6 +312,9 @@ export interface IssueDetailDependency extends IssueDependency {
 	assignee: string | null
 	closed: boolean
 	closedAs: string | null
+	// The issue still waits for it. One that passed review no longer holds a worker or a reviewer, only the shipper.
+	holds: boolean
+	held: boolean
 }
 
 export interface IssueShipMode {
@@ -325,6 +330,7 @@ export interface IssueDetail {
 	meta: Record<string, string>
 	body: string
 	blocked: boolean
+	held: boolean
 	dependencies: IssueDetailDependency[]
 	blocks: IssueRelated[]
 	parent: IssueRelated | null
@@ -336,6 +342,31 @@ export interface IssueDetail {
 	oddAssignee: boolean
 	shipMode: IssueShipMode
 	runs: RunRow[]
+	filedRun: FiledRun | null
+}
+
+// The autopilot run that filed an issue, which may have run in another project.
+export interface FiledRun {
+	project: string
+	agent: string
+	name: string
+	engine: string | null
+	model: string | null
+	started: string | null
+	outcome: Outcome
+}
+
+// /api/sessions/:id: what the agent registry knows about a session (server/src/sessions.ts).
+export interface SessionInfo {
+	id: string
+	status: "known" | "unknown" | "unreachable"
+	title: string | null
+	engine: string | null
+	model: string | null
+	state: "live" | "idle" | "ended" | null
+	project: string | null
+	lastSeen: string | null
+	intent: { id: string; title: string | null } | null
 }
 
 export interface ChangelogEntry {
@@ -414,11 +445,17 @@ export interface LogEvent {
 	runModel?: string | null
 }
 
-// On the tailnet the inbox is served on port 8444 of the same host (`tailscale serve`, set up in agent-tools).
-export const INBOX_URL =
-	typeof location !== "undefined" && location.hostname.endsWith(".ts.net")
-		? `https://${location.hostname}:8444`
-		: "http://127.0.0.1:8797"
+// Another app of this laptop, by the door this page came through: a port of the same tailnet host (`tailscale
+// serve`), its own `*.home` name, or loopback.
+export function siblingUrl(hostname: string, name: string, servePort: number, port: number): string {
+	if (hostname.endsWith(".ts.net")) return `https://${hostname}:${servePort}`
+	if (hostname.endsWith(".home")) return `https://${name}.home`
+	return `http://127.0.0.1:${port}`
+}
+
+const HOSTNAME = typeof location === "undefined" ? "" : location.hostname
+export const INBOX_URL = siblingUrl(HOSTNAME, "inbox", 8444, 8797)
+export const REGISTRY_URL = siblingUrl(HOSTNAME, "registry", 8447, 8765)
 
 export async function get<T>(path: string): Promise<T> {
 	const res = await fetch(path, { headers: { accept: "application/json" } })

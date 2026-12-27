@@ -8,6 +8,7 @@ import { AGENT_NAME_RE, CHECKOUT_DIRT_CAUSE, CHECKOUT_WRITES_CAUSE, compareIssue
 import { ingestOnce } from "./ingest.js"
 import { callLever, isLeverAction, leverOriginAllowed, leverPayload } from "./levers.js"
 import { readPricing } from "./pricing.js"
+import { readSession, SESSION_ID_RE } from "./sessions.js"
 
 interface DaemonState {
 	override?: { intensity: string; until: string | null } | null
@@ -719,7 +720,17 @@ export async function issue(config: Config, db: Db, projectName: string, id: str
 		 ORDER BY started DESC NULLS LAST, name DESC, run_dir DESC`,
 		[projectName, JSON.stringify([detail.id])],
 	)
-	return { ...detail, runs: runsRes.rows }
+	return { ...detail, runs: runsRes.rows, filedRun: await filedRun(db, projectName, detail.meta.filedBy) }
+}
+
+// The autopilot run an issue was filed in (`filedBy: run:<name>`), as the runs table has it. A run can file an
+// issue in another project, and `filedBy` names no project: this project's run of that name wins, then the only
+// one there is. Two in other projects cannot be told apart, so neither is named.
+async function filedRun(db: Db, projectName: string, filedBy: string | undefined): Promise<unknown> {
+	const name = filedBy?.trim().match(/^run:(.+)$/)?.[1]
+	if (!name || !RUN_NAME_RE.test(name)) return null
+	const found = await db.query<{ project: string }>("SELECT project, agent, name, engine, model, started, outcome FROM runs WHERE name = $1", [name])
+	return found.rows.find((row) => row.project === projectName) ?? (found.rows.length === 1 ? found.rows[0] : null)
 }
 
 export async function project(config: Config, db: Db, name: string, at: Date = new Date()): Promise<Json | null> {
@@ -922,6 +933,10 @@ export async function handle(
 				const detail = await issue(config, db, issueRoute.project, issueRoute.id)
 				send(res, detail ? 200 : 404, detail ?? { error: "no such issue" })
 			}
+		}
+		else if (parts.length === 3 && parts[1] === "sessions") {
+			if (!SESSION_ID_RE.test(parts[2]!)) send(res, 404, { error: "no such session" })
+			else send(res, 200, { ...(await readSession(config, parts[2]!)) })
 		}
 		else if (url.pathname === "/api/templates") send(res, 200, await templates(config, db))
 		else if (url.pathname === "/api/projects") send(res, 200, await projects(config, db))

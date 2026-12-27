@@ -767,7 +767,7 @@ describe.skipIf(!url)("api", () => {
 		mkdirSync(join(alpha, ".ana", "issues"), { recursive: true })
 		mkdirSync(join(beta, ".ana", "issues"), { recursive: true })
 		writeFileSync(join(alpha, ".ana", "settings.json"), JSON.stringify({ version: 1, shipMode: "ship" }))
-		writeFileSync(join(alpha, ".ana", "issues", "0069-base.md"), '---\nid: "0069"\ntitle: "Base"\nstate: ready\nassignee: worker\n---\n\nBase body.\n')
+		writeFileSync(join(alpha, ".ana", "issues", "0069-base.md"), '---\nid: "0069"\ntitle: "Base"\nstate: ready\nassignee: worker\nfiledBy: "run:20261209-120000-reviewer"\n---\n\nBase body.\n')
 		writeFileSync(join(alpha, ".ana", "issues", "0070-child.md"), '---\nid: "0070"\ntitle: "Child"\nstate: ready\nassignee: worker\ndependsOn: "0069"\n---\n\nChild body.\n')
 		writeFileSync(join(beta, ".ana", "issues", "0070-other.md"), '---\nid: "0070"\ntitle: "Other"\nstate: ready\n---\n')
 
@@ -800,12 +800,14 @@ describe.skipIf(!url)("api", () => {
 			blocks: { id: string }[]
 			runs: { name: string; agent: string; items: string[] }[]
 			shipMode: { effective: string; source: string }
+			filedRun: { agent: string; name: string; outcome: string } | null
 		}
 		const detail70 = (await issueApi(worldCfg, db, "alpha", "0070")) as {
 			id: string
 			blocked: boolean
 			dependencies: { id: string; status: string }[]
 			runs: { name: string }[]
+			filedRun: unknown
 		}
 		rmSync(world, { recursive: true, force: true })
 
@@ -817,12 +819,64 @@ describe.skipIf(!url)("api", () => {
 			["20261209-090000-worker", "worker"],
 		])
 
+		expect(detail69.filedRun).toMatchObject({ agent: "reviewer", name: "20261209-120000-reviewer", outcome: "failed" })
+		expect(detail70.filedRun).toBeNull()
+
 		expect(detail70.blocked).toBe(true)
 		expect(detail70.dependencies).toMatchObject([{ id: "0069", status: "open" }])
 		expect(detail70.runs.map((r) => r.name)).toEqual([
 			"20261209-130000-worker",
 			"20261209-120000-reviewer",
 		])
+	})
+
+	it("names the run that filed an issue: this project's, else the only one of that name", async () => {
+		const world = mkdtempSync(join(tmpdir(), "ana-filed-run-"))
+		const alpha = join(world, "alpha")
+		mkdirSync(join(alpha, ".ana", "issues"), { recursive: true })
+		mkdirSync(join(world, "agent-layer"), { recursive: true })
+		writeFileSync(join(world, "agent-layer", "registry.json"), JSON.stringify({ projects: [{ name: "alpha", path: alpha }] }))
+		const filed: Record<string, string> = {
+			"0001": "run:20261209-090000-finder", "0002": "run:20261209-100000-finder", "0003": "run:20261209-110000-finder",
+			"0004": "run:20261209-120000-finder", "0005": "run:../../etc", "0006": "claude:1c711b17-a723-4aa7-85cc-fc2e349b360d",
+		}
+		for (const [id, by] of Object.entries(filed)) {
+			writeFileSync(join(alpha, ".ana", "issues", `${id}-x.md`), `---\nid: "${id}"\ntitle: "X"\nstate: backlog\nfiledBy: "${by}"\n---\n`)
+		}
+		for (const [project, name] of [
+			["alpha", "20261209-090000-finder"], ["beta", "20261209-090000-finder"],
+			["beta", "20261209-100000-finder"],
+			["beta", "20261209-110000-finder"], ["gamma", "20261209-110000-finder"],
+		]) {
+			await db.query(
+				"INSERT INTO runs (run_dir, project, agent, name, started, outcome) VALUES ($1, $2, 'finder', $3, $4, 'finished')",
+				[`/${project}/.ana/runs/${name}`, project, name, at],
+			)
+		}
+		try {
+			const cfg = loadConfig({ ANA_HOME: world })
+			const projectOf = async (id: string) => ((await issueApi(cfg, db, "alpha", id)) as { filedRun: { project: string } | null }).filedRun?.project ?? null
+			expect(await Promise.all(Object.keys(filed).map(projectOf))).toEqual(["alpha", "beta", null, null, null, null])
+		} finally {
+			rmSync(world, { recursive: true, force: true })
+		}
+	})
+
+	it("serves a session from the registry, and refuses an id that is not one", async () => {
+		const registry = createServer((_req, res) => res.writeHead(200, { "content-type": "application/json" })
+			.end(JSON.stringify({ found: true, session: { agent_type: "codex", state: "idle", title: "Fixture" } })))
+		const upstream = await listen(registry)
+		const cfg = loadConfig({ ANA_HOME: home, ANA_AGENT_REGISTRY_URL: upstream })
+		const app = createServer((req, res) => void handle(cfg, db, req, res, async () => false))
+		const base = await listen(app)
+		try {
+			const known = await fetch(`${base}/api/sessions/fixture-session-1`)
+			expect([known.status, await known.json()]).toMatchObject([200, { id: "fixture-session-1", status: "known", engine: "codex", state: "idle" }])
+			expect((await fetch(`${base}/api/sessions/${encodeURIComponent("../x/y/z")}`)).status).toBe(404)
+		} finally {
+			app.close()
+			registry.close()
+		}
 	})
 
 	it("ingests validate.json and serves validation problems on project summaries and details", async () => {

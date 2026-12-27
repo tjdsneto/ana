@@ -21,7 +21,7 @@
 	--ok-soft: oklch(0.95 0.04 155);
 	--bad: oklch(0.53 0.19 27);
 	--bad-soft: oklch(0.955 0.03 27);
-	--warn: oklch(0.55 0.12 70);
+	--warn: oklch(0.52 0.12 70);
 	--warn-soft: oklch(0.955 0.045 85);
 	--run: oklch(0.52 0.15 262);
 	--run-soft: oklch(0.95 0.03 262);
@@ -99,8 +99,7 @@ a:hover {
 }
 
 h1,
-h2,
-.issue-section-heading {
+h2 {
 	margin: 0;
 	letter-spacing: -0.015em;
 	text-wrap: balance;
@@ -110,8 +109,7 @@ h1 {
 	font-weight: 650;
 	line-height: 1.25;
 }
-h2,
-.issue-section-heading {
+h2 {
 	font-size: 0.9375rem;
 	font-weight: 600;
 	line-height: 1.3;
@@ -751,7 +749,7 @@ code,
 .cost-est-tag {
 	font-size: 0.72em;
 	font-weight: 500;
-	color: var(--text-3);
+	color: var(--text-2);
 	letter-spacing: 0.01em;
 }
 .cost-btn {
@@ -784,7 +782,7 @@ code,
 	border-radius: var(--r-sm);
 	background: var(--text);
 	color: var(--bg);
-	font-family: var(--sans);
+	font-family: var(--font);
 	font-size: 0.75rem;
 	font-weight: 400;
 	line-height: 1.4;
@@ -1004,6 +1002,17 @@ select:hover {
 .button:hover {
 	border-color: var(--text-2);
 }
+/* The one action that waits on Tiago. */
+.button-primary {
+	color: var(--bg);
+	background: var(--accent);
+	border-color: transparent;
+}
+.button-primary:hover {
+	background: color-mix(in oklch, var(--accent) 88%, var(--text));
+	border-color: transparent;
+	text-decoration: none;
+}
 .button-quiet {
 	color: var(--accent);
 	background: transparent;
@@ -1019,21 +1028,6 @@ select:hover {
 }
 
 /* ---------- issues ---------- */
-
-.issue-actions {
-	display: flex;
-	flex-direction: column;
-	align-items: flex-start;
-	gap: 6px;
-	margin-top: 10px;
-}
-.issue-actions .button:disabled {
-	cursor: default;
-	opacity: 0.65;
-}
-.run-head .issue-actions p {
-	margin: 0;
-}
 
 .issue-controls {
 	display: flex;
@@ -1143,44 +1137,497 @@ select:hover {
 	color: var(--text-2);
 	opacity: 0.75;
 }
-.issue-turn {
-	font-weight: 500;
-	color: var(--text);
-}
-.issue-subline {
-	font-size: 0.8125rem;
-}
-.prop-group {
+/* ---------- one issue ---------- */
+
+/* What to do about it, then what it says, with the reference facts beside both when there is room. The page is
+   its own container: embedded in a project it has less room than the window. */
+.issue {
+	container: issue / inline-size;
 	display: flex;
 	flex-direction: column;
-	gap: 6px;
+	gap: 20px;
 }
-.prop-group-title {
+.issue > .crumbs {
+	margin-bottom: -8px;
+}
+.issue h2,
+.issue h3 {
 	margin: 0;
-	font-size: 0.8125rem;
-	font-weight: 600;
+}
+.issue-head :is(h1, h2) {
+	font-size: 1.375rem;
+	font-weight: 650;
+	line-height: 1.25;
+	overflow-wrap: anywhere;
+}
+.issue-meta {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px 0;
+	margin: 8px 0 0;
+	font-size: 0.875rem;
 	color: var(--text-2);
 }
-.issue-relations {
-	display: grid;
-	grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-	gap: 16px;
-	align-items: start;
+.issue-meta-fact + .issue-meta-fact::before {
+	content: "·";
+	margin: 0 8px;
+	color: var(--text-2);
+	font-weight: 400;
 }
-.issue-relation-block {
+.issue-meta-fact + .issue-tags {
+	margin-left: 12px;
+}
+.issue-meta-fact:first-child,
+.sev-words {
+	display: inline-block;
+}
+.issue-meta-fact:first-child::first-letter,
+.sev-words::first-letter {
+	text-transform: uppercase;
+}
+.sev.sev-words {
+	font-size: inherit;
+	font-weight: 500;
+	text-transform: none;
+	letter-spacing: 0;
+	opacity: 1;
+}
+
+.issue-layout {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	gap: 28px;
+}
+.issue-top {
 	display: flex;
 	flex-direction: column;
-	gap: 6px;
+	gap: 28px;
 	min-width: 0;
 }
-.issue-relation-block :is(h3, h4) {
-	margin: 0;
-	font-size: 0.8125rem;
+.issue-rail {
+	display: flex;
+	flex-direction: column;
+	gap: 24px;
+	min-width: 0;
+}
+.issue-section {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	min-width: 0;
+}
+.issue-section .section-head {
+	justify-content: flex-start;
+	gap: 4px 10px;
+}
+.issue-section > :is(h2, h3),
+.issue-section > .section-head :is(h2, h3) {
+	font-size: 1.0625rem;
+	font-weight: 650;
+	line-height: 1.3;
+}
+/* The issue's own headings sit under the page's. */
+.issue .prose :is(h2, h3, h4) {
+	font-size: 0.9375rem;
+	font-weight: 650;
+	margin: 1.5em 0 0.5em;
+}
+.issue .prose :is(h4, h5, h6) {
+	font-size: 0.875rem;
 	font-weight: 600;
+}
+.issue .prose > :first-child {
+	margin-top: 0;
+}
+/* Text keeps a readable line; a table or a code block may use the column. */
+.issue .prose {
+	max-width: none;
+}
+.issue .prose > :not(table, pre) {
+	max-width: 64ch;
+}
+.issue-summary .prose > :last-child,
+.issue-text .prose > :last-child {
+	margin-bottom: 0;
+}
+/* Not wide enough for a column of their own: the facts stand side by side. */
+@container issue (min-width: 560px) and (max-width: 859.98px) {
+	.issue-facts {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+		column-gap: 32px;
+	}
+}
+@container issue (min-width: 860px) {
+	.issue-runs .row-main {
+		flex-direction: row;
+		align-items: baseline;
+		gap: 10px;
+	}
+
+	.issue-layout {
+		grid-template: "top rail" auto "text rail" 1fr / minmax(0, 1fr) 288px;
+		column-gap: 48px;
+	}
+	.issue-top {
+		grid-area: top;
+	}
+	.issue-text {
+		grid-area: text;
+	}
+	.issue-rail {
+		grid-area: rail;
+		align-self: start;
+		position: sticky;
+		top: 68px;
+		max-height: calc(100vh - 84px);
+		overflow-y: auto;
+		overscroll-behavior: contain;
+		/* Room for a focus ring, which the scroll box would cut. */
+		margin: -4px;
+		padding: 4px;
+	}
+}
+
+/* Whose turn it is, why, and how far it is. */
+.issue-status {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 10px;
+	padding: 16px;
+	border: 1px solid var(--line);
+	border-radius: var(--r);
+	background: var(--surface);
+}
+.issue-status > p,
+.issue-headline {
+	margin: 0;
+	overflow-wrap: anywhere;
+}
+.issue-status-line {
+	display: flex;
+	align-items: baseline;
+	gap: 10px;
+}
+.issue-status-line .badge {
+	flex: none;
+}
+.issue-headline {
+	font-weight: 600;
+	max-width: 68ch;
+}
+.issue-note {
+	font-size: 0.875rem;
+	color: var(--text-2);
+	max-width: 72ch;
+}
+.issue-note + .issue-note {
+	margin-top: -6px;
+}
+.issue-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+}
+.issue-actions .button:disabled,
+.issue-actions .button-quiet:disabled {
+	cursor: default;
+	opacity: 0.65;
+}
+.issue-actions > .button-quiet:first-child {
+	margin-left: -12px;
+}
+.issue-actions p {
+	flex-basis: 100%;
+}
+
+.steps {
+	list-style: none;
+	align-self: stretch;
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: 12px;
+	margin: 6px 0 0;
+	padding: 14px 0 0;
+	border-top: 1px solid var(--line);
+	font-size: 0.8125rem;
+}
+.steps li {
+	display: grid;
+	grid-template-columns: 14px minmax(0, 1fr);
+	column-gap: 6px;
+	align-items: baseline;
+	align-content: start;
+}
+.steps li::before {
+	content: "";
+	width: 8px;
+	height: 8px;
+	border: 1.5px solid var(--line-strong);
+	border-radius: 50%;
+}
+.steps li[data-tone="done"]::before {
+	border-color: var(--ok);
+	background: var(--ok);
+}
+.steps li[data-tone="now"]::before {
+	border-color: var(--run);
+	background: var(--run);
+}
+.steps li[data-tone="fail"]::before {
+	border-color: var(--bad);
+	background: var(--bad);
+}
+.step-label {
+	font-weight: 600;
+}
+.steps li[data-tone="todo"] .step-label {
+	font-weight: 500;
 	color: var(--text-2);
 }
-.issue-relation-block p {
+.step-detail {
+	grid-column: 2;
+	color: var(--text-2);
+	overflow-wrap: anywhere;
+}
+.steps li[data-tone="fail"] .step-detail {
+	color: var(--bad);
+}
+
+/* A sentence under a row's title, read whole: a reason, a warning. */
+.related-row {
+	align-items: flex-start;
+}
+.related-row .row-note {
+	margin-top: 2px;
+	max-width: 72ch;
+	overflow-wrap: anywhere;
+}
+.issue-relation-note {
 	margin: 0;
+	max-width: 72ch;
+}
+.issue-fold {
+	border: 0;
+	background: none;
+	padding: 0;
+}
+.issue-fold > summary {
+	width: fit-content;
+	padding: 4px 0;
+	font-size: 0.875rem;
+	font-weight: 500;
+	color: var(--accent);
+}
+.issue-fold[open] {
+	padding-bottom: 0;
+}
+.issue-fold[open] > summary {
+	border-bottom: 0;
+	margin-bottom: 6px;
+}
+.issue-more {
+	align-self: flex-start;
+	margin-left: -12px;
+}
+
+.issue-rail :is(h2, h3) {
+	font-size: 0.875rem;
+	font-weight: 600;
+	margin-bottom: 10px;
+}
+.issue-facts {
+	display: flex;
+	flex-direction: column;
+	gap: 14px;
+	margin: 0 0 14px;
+	font-size: 0.875rem;
+}
+.issue-facts dt {
+	font-size: 0.8125rem;
+	color: var(--text-2);
+}
+.issue-facts dd {
+	margin: 2px 0 0;
+	overflow-wrap: anywhere;
+}
+.copied {
+	position: relative;
+	display: inline-block;
+	max-width: 100%;
+	padding-right: 28px;
+}
+/* On the last line, whatever the value's length: it never wraps to a line of its own. */
+.copied .copy {
+	position: absolute;
+	right: 0;
+	bottom: -1px;
+}
+.issue-file {
+	margin: 0 0 10px;
+	overflow-wrap: anywhere;
+}
+.issue-raw dl {
+	display: grid;
+	gap: 8px;
+	margin: 0;
+	font-size: 0.8125rem;
+}
+.issue-raw dt {
+	font-family: var(--mono);
+	font-size: 0.75rem;
+	color: var(--text-2);
+}
+.issue-raw dd {
+	margin: 0;
+	overflow-wrap: anywhere;
+	white-space: pre-wrap;
+}
+.issue-toc {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+}
+.issue-toc button {
+	font: inherit;
+	font-size: 0.8125rem;
+	line-height: 1.4;
+	text-align: left;
+	color: var(--text-2);
+	background: none;
+	border: 0;
+	padding: 4px 0;
+	cursor: pointer;
+	overflow-wrap: anywhere;
+}
+.issue-toc button:hover {
+	color: var(--accent);
+}
+.issue-text [data-heading] {
+	scroll-margin-top: 72px;
+}
+
+/* Who an issue names: a session or a run, as the inbox draws a session. */
+.actor {
+	min-width: 0;
+	max-width: 100%;
+}
+.actor p {
+	margin: 4px 0 0;
+}
+.actor-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	max-width: 100%;
+	padding: 3px 10px 3px 8px;
+	border: 1px solid var(--line-strong);
+	border-radius: 999px;
+	background: var(--surface);
+	color: var(--text);
+	font-size: 0.75rem;
+	line-height: 1.4;
+}
+.actor-chip > * {
+	white-space: nowrap;
+}
+.actor-chip .mono {
+	font-size: 0.6875rem;
+}
+a.actor-chip:hover {
+	border-color: var(--text-2);
+	text-decoration: none;
+}
+.actor-chip svg {
+	flex: none;
+	width: 14px;
+	height: 14px;
+	color: var(--text-2);
+}
+.actor-state {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	color: var(--text-2);
+}
+.actor-state::before {
+	content: "";
+	width: 6px;
+	height: 6px;
+	border: 1.5px solid var(--text-2);
+	border-radius: 50%;
+}
+.actor-state:is([data-state="live"], [data-state="finished"])::before {
+	border-color: var(--ok);
+	background: var(--ok);
+}
+.actor-state:is([data-state="idle"], [data-state="lost"])::before {
+	border-color: var(--warn);
+	background: var(--warn);
+}
+.actor-state[data-state="running"]::before {
+	border-color: var(--run);
+	background: var(--run);
+}
+.actor-state[data-state="failed"]::before {
+	border-color: var(--bad);
+	background: var(--bad);
+}
+.actor-state[data-state="ended"]::before {
+	border-color: var(--text-2);
+	background: var(--text-2);
+}
+.actor-title {
+	font-size: 0.875rem;
+	overflow-wrap: anywhere;
+}
+.actor-facts {
+	font-size: 0.8125rem;
+	color: var(--text-2);
+	overflow-wrap: anywhere;
+}
+.actor-goal {
+	color: var(--text);
+}
+
+.copy {
+	position: relative;
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 24px;
+	height: 24px;
+	padding: 0;
+	border: 0;
+	border-radius: var(--r-sm);
+	background: none;
+	color: var(--text-2);
+	vertical-align: middle;
+	cursor: pointer;
+}
+.copy:hover {
+	color: var(--text);
+	background: var(--muted-soft);
+}
+.copy svg {
+	width: 14px;
+	height: 14px;
+}
+.copy-said:not(:empty) {
+	position: absolute;
+	right: 0;
+	bottom: calc(100% + 2px);
+	padding: 2px 8px;
+	border-radius: var(--r-sm);
+	background: var(--text);
+	color: var(--bg);
+	font-size: 0.75rem;
+	white-space: nowrap;
+	z-index: 5;
 }
 
 /* ---------- tables ---------- */
@@ -1241,6 +1688,7 @@ select:hover {
 	color: var(--text-2);
 	display: flex;
 	flex-wrap: wrap;
+	align-items: baseline;
 	gap: 2px 6px;
 	margin-bottom: -16px;
 }
@@ -1742,6 +2190,63 @@ details[open] > summary {
 	}
 	.issue-row:has(.issue-blocked) .row-main > .issue-sub {
 		grid-row: 4;
+	}
+	.issue-status-line {
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 8px;
+	}
+	.issue-fold > summary {
+		padding: 10px 0;
+	}
+	.steps {
+		grid-template-columns: minmax(0, 1fr);
+		gap: 8px;
+	}
+	.steps li {
+		grid-template-columns: 14px 5.5rem minmax(0, 1fr);
+	}
+	.step-detail {
+		grid-column: 3;
+	}
+	.row-static.related-row,
+	.row-link.related-row {
+		display: flex;
+		flex-direction: column-reverse;
+		align-items: flex-start;
+		gap: 6px;
+	}
+	.related-row .row-main {
+		display: flex;
+	}
+	.related-row .row-main > .row-sub {
+		white-space: normal;
+	}
+	.issue-actions .button,
+	.issue-actions .button-quiet,
+	.issue-more {
+		min-height: 44px;
+	}
+	.issue-actions a.button {
+		display: inline-flex;
+		align-items: center;
+	}
+	.issue-toc button {
+		min-height: 44px;
+		width: 100%;
+	}
+	.actor-chip {
+		min-height: 32px;
+	}
+	.copy {
+		width: 32px;
+		height: 32px;
+	}
+	.copied {
+		padding-right: 36px;
+	}
+	.copied .copy {
+		bottom: -5px;
 	}
 }
 

@@ -26,6 +26,7 @@ Show the state of the autopilot daemon and of every agent it dispatched, so noth
 - Marking a run looked at calls `ana runs look` through the host helper. The run leaves Needs a look while staying in the history, and the call appears in Log. Other levers (intensity override, run now, stop a run, turn agents on and off) come later through the autopilot CLI's own code paths.
 - Views: Now, Runs, Run, Agents, Projects, Log.
 - Projects lists every registered project. Opening one is a sidebar browser of that project's `.ana/`: settings (as form fields), agents (full prompt plus folder notes/plans), filterable issues (open by default; full frontmatter and body), memory / mistakes / learnings (with how they load into sessions, plus size and token estimates), boundaries, daily notes, runs (linked to the run detail), and anything else beside them. Issues are the work tracker on this page; todo.md and done.md stay on disk but are not shown. The page shows the file, nothing inferred.
+- An issue's page opens with whose turn it is and why, the one action it has, and how far it is through work, review, approval and ship. The summary, what it depends on (each with its reason), what needs it and its runs follow, then the rest of the text. Who filed and follows it, its branch and its links stand beside that, with every frontmatter key and value as written in "All fields in the file".
 - Terminology: project, agent, run, intensity, slot, outcome (running, finished, failed, lost), decision (fire, wait, skip, baseline).
 
 ## Brand Commitments
