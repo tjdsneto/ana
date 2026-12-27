@@ -18,6 +18,7 @@ function makeDetail(overrides: Partial<IssueDetail> & { id: string; meta?: Recor
 		meta: { id, title: `Issue ${id}`, state: "ready", assignee: "worker", ...meta },
 		body: "# Body\n\nDetails.",
 		blocked: false,
+		held: false,
 		dependencies: [],
 		blocks: [],
 		parent: null,
@@ -35,11 +36,11 @@ function makeDetail(overrides: Partial<IssueDetail> & { id: string; meta?: Recor
 }
 
 function related(id: string, overrides: Partial<IssueRelated> = {}): IssueRelated {
-	return { id, title: `Issue ${id}`, state: "ready", assignee: "worker", closed: false, closedAs: null, missing: false, ...overrides }
+	return { id, title: `Issue ${id}`, state: "ready", assignee: "worker", closed: false, closedAs: null, missing: false, held: false, ...overrides }
 }
 
 function dependency(id: string, overrides: Partial<IssueDetailDependency> = {}): IssueDetailDependency {
-	return { id, title: `Issue ${id}`, state: "ready", assignee: "worker", closed: false, closedAs: null, complete: false, status: "open", ...overrides }
+	return { id, title: `Issue ${id}`, state: "ready", assignee: "worker", closed: false, closedAs: null, complete: false, status: "open", holds: !overrides.complete, held: false, ...overrides }
 }
 
 const shipped = (id: string): IssueDetailDependency =>
@@ -128,7 +129,7 @@ describe("Issue detail view", () => {
 		const html = render(makeDetail({
 			id: "0636",
 			meta: { dependsOn: "0634, 0625", dependsWhy: "0634 measures the pilot graders; 0625: adds the motion measures; and one more thing" },
-			blocked: true,
+			held: true,
 			dependencies: [shipped("0625"), dependency("0634", { assignee: "human" })],
 		}))
 		expect(html).toContain('Waits for <a class="mono" href="#/issues/ana/0634">0634</a>, which is waiting on you')
@@ -151,7 +152,7 @@ describe("Issue detail view", () => {
 	it("warns about a dependency with no file or that will not ship", () => {
 		const html = render(makeDetail({
 			id: "0070",
-			blocked: true,
+			held: true,
 			dependencies: [
 				dependency("0068", { status: "missing", title: null, state: null, assignee: null }),
 				dependency("0069", { status: "deferred", state: "done", closed: true, closedAs: "deferred" }),
@@ -166,7 +167,7 @@ describe("Issue detail view", () => {
 	it("folds finished dependencies only when there are more than three", () => {
 		const some = ["0001", "0002", "0003"].map(shipped)
 		expect(render(makeDetail({ id: "0070", dependencies: some }))).not.toContain("3 done")
-		const html = render(makeDetail({ id: "0070", blocked: true, dependencies: [...some, shipped("0004"), dependency("0005")] }))
+		const html = render(makeDetail({ id: "0070", held: true, dependencies: [...some, shipped("0004"), dependency("0005")] }))
 		expect(html).toContain("<summary>4 done</summary>")
 		expect(html.indexOf('row-link related-row" href="#/issues/ana/0005"')).toBeLessThan(html.indexOf("4 done"))
 	})
@@ -240,6 +241,39 @@ describe("Issue detail view", () => {
 		expect(status).toContain(`href="#/runs/ana/${name}"`)
 	})
 
+	it("does not repeat the chip of the session at work when it also filed the issue", () => {
+		const session = "1c711b17-a723-4aa7-85cc-fc2e349b360d"
+		const meta = { state: "in-progress", assignee: "interactive-session", takenBy: session, filedBy: `claude:${session}` }
+		const html = render(makeDetail({ id: "0001", meta }))
+		expect(html.match(/class="actor-chip"/g)).toHaveLength(1)
+		expect(html).toContain("<dt>Filed by</dt><dd>The session working on it</dd>")
+		expect(render(makeDetail({ id: "0001", meta: { ...meta, takenBy: session.replace("1c", "2d") } })).match(/class="actor-chip"/g)).toHaveLength(2)
+	})
+
+	it("links the one issue that holds it, and says when a related issue is held", () => {
+		const held = { held: true, dependencies: [dependency("0002")] }
+		expect(render(makeDetail({ id: "0001", ...held }))).toContain('<a class="button" href="#/issues/ana/0002">Open 0002</a>')
+		expect(render(makeDetail({ id: "0001", meta: { state: "backlog" }, ...held, held: false }))).not.toContain("Open 0002")
+		expect(render(makeDetail({ id: "0001", held: true, dependencies: [dependency("0002"), dependency("0003")] }))).not.toContain("Open 000")
+		const needed = section(render(makeDetail({ id: "0002", blocks: [related("0001", { held: true }), related("0003", { state: "backlog" })] })), "Needed by")
+		expect([...needed.matchAll(/class="badge [^"]*">([^<]*)/g)].map((m) => m[1])).toEqual(["held", "backlog"])
+	})
+
+	it("keeps the link to a question the status does not show", () => {
+		const facts = (item: IssueDetail): string => section(render(item), "Details")
+		const link = `<dt>Question</dt><dd><a class="mono" href="${INBOX_URL}/e/ib-p5fy"`
+		expect(facts(makeDetail({ id: "0191", meta: { state: "backlog", inbox: "ib-p5fy" }, inbox: "ib-p5fy" }))).toContain(link)
+		expect(facts(makeDetail({ id: "0191", meta: { assignee: "human", reviewVerdict: "pass" }, waitsOnTiago: true, inbox: "ib-p5fy" }))).toContain(link)
+		expect(facts(makeDetail({ id: "0191", meta: { assignee: "human" }, waitsOnTiago: true, inbox: "ib-p5fy" }))).not.toContain("Question")
+		expect(facts(makeDetail({ id: "0191", meta: { state: "in-progress", blockedBy: "inbox ib-p5fy — pick one" }, inbox: "ib-p5fy" }))).not.toContain("Question")
+	})
+
+	it("says who approves the ship until it is approved", () => {
+		expect(render(makeDetail({ id: "0001", meta: { state: "backlog" } }))).toContain("<dt>Ship approval</dt><dd>Yours: the project sets no ship mode</dd>")
+		expect(render(makeDetail({ id: "0001", meta: { assignee: "shipper", approved: "2026-12-09" } }))).not.toContain("Ship approval")
+		expect(render(makeDetail({ id: "0001", meta: { state: "split" } }))).not.toContain("Ship approval")
+	})
+
 	it("offers the hand-over only while the issue waits on Tiago", () => {
 		const body = "## Hand-over to human (2026-12-18)\n\nold\n\n## Hand-over to human (2026-12-20)\n\nnew"
 		const waiting = makeDetail({ id: "0001", meta: { assignee: "human" }, waitsOnTiago: true, body })
@@ -277,7 +311,7 @@ describe("Issue detail view", () => {
 			permission: "auto", customNote: "preserve me",
 		}
 		const html = render(makeDetail({
-			id: "0077", meta, waitsOnTiago: true, inbox: "ib-rqmh", blocked: true,
+			id: "0077", meta, waitsOnTiago: true, inbox: "ib-rqmh",
 			dependencies: [dependency("0069")],
 			parent: related("0019", { state: "split", assignee: null }),
 			children: [related("0078", { state: "done", closed: true, closedAs: "completed" })],

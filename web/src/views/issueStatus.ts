@@ -19,8 +19,6 @@ export interface Step {
 	label: string
 	tone: StepTone
 	detail: Part[]
-	// Why the step reads as it does, when the words cannot say it all.
-	hint?: string
 }
 
 export const partsText = (parts: Part[]): string =>
@@ -30,11 +28,23 @@ const sentence = (text: string): string => text[0]!.toUpperCase() + text.slice(1
 
 const the = (agent: string): string => (agent === "human" ? "you" : agent === "interactive-session" ? "a session" : `the ${agent}`)
 
+export const HELD = { tone: "badge-lost", label: "held" }
+
+// The dependencies the issue still waits for.
+export const holding = (item: IssueDetail): IssueDetailDependency[] => item.dependencies.filter((d) => d.holds)
+
+const COMMIT_RE = /^[0-9a-f]{7,40}$/i
+
+// `shippedAs` is a commit, one in another project (`ana@6fdecc6`), or words: `none (research-only, no commits)`.
+const shippedPart = (value: string): Part => (COMMIT_RE.test(value) ? { commit: value } : value)
+const namesCommit = (value: string | undefined): boolean => /(?:^|[^0-9a-z])[0-9a-f]{7,40}(?:$|[^0-9a-z])/i.test(value ?? "")
+
 // How far a dependency that holds this issue is, said of the dependency.
 function whereItStands(dep: IssueDetailDependency): string {
 	if (dep.state === "ready") {
 		if (dep.assignee === "human") return "waiting on you"
 		if (dep.assignee === "reviewer") return "waiting for review"
+		if (dep.held) return "held by its own dependencies"
 		if (dep.assignee === "shipper") return "waiting to ship"
 		return `ready for ${the(dep.assignee || "worker")}`
 	}
@@ -45,7 +55,7 @@ function whereItStands(dep: IssueDetailDependency): string {
 }
 
 function heldBy(item: IssueDetail): Part[] {
-	const open = item.dependencies.filter((d) => !d.complete)
+	const open = holding(item)
 	const only = open.length === 1 ? open[0] : undefined
 	if (only) {
 		const how = only.status === "missing" ? "has no file" : only.status !== "open" ? `closed as ${only.status} and will not ship` : `is ${whereItStands(only)}`
@@ -71,12 +81,13 @@ function waitingOnYou(item: IssueDetail): Pick<IssueStatus, "headline" | "notes"
 	const shipStopped = shipBlocked ? `Ship stopped: ${shipBlocked}` : null
 	const failed = reviewVerdict === "fail" ? "The last review failed." : null
 	const passed = reviewVerdict === "pass" && !approved ? "Passed review. Ship it?" : null
-	const headline = question ?? shipStopped ?? failed ?? passed ?? (item.inbox ? "A question waits for your answer." : "Waiting on you.")
+	const asked = item.inbox ? "A question waits for your answer." : null
+	const headline = question ?? shipStopped ?? passed ?? asked ?? failed ?? "Waiting on you."
 	const notes: Part[][] = []
 	for (const other of [shipStopped, failed, passed && "Passed review, not approved yet."]) {
 		if (other && other !== headline && !(headline === passed && other.startsWith("Passed"))) notes.push([other])
 	}
-	if (item.blocked) notes.push(["It also waits for ", ...heldBy(item)])
+	if (holding(item).length > 0) notes.push(["It also waits for ", ...heldBy(item)])
 	if (handedBy && handedBy !== "human") notes.push([`${item.inbox ? "Asked" : "Handed over"} by ${the(handedBy)}`])
 	return { headline: [headline], notes }
 }
@@ -92,7 +103,8 @@ export function issueStatus(item: IssueDetail): IssueStatus {
 		const closedAs = meta.closedAs?.trim() || "completed"
 		const badge = state === "done" ? own : { tone: "badge-muted", label: "closed" }
 		if (closedAs !== "completed") return { badge, headline: [`Closed as ${closedAs}`], notes: [] }
-		return { badge, headline: meta.shippedAs ? ["Shipped as ", { commit: meta.shippedAs }] : ["Completed"], notes: [] }
+		if (meta.shippedAs && namesCommit(meta.shippedAs)) return { badge, headline: ["Shipped as ", shippedPart(meta.shippedAs)], notes: [] }
+		return { badge, headline: ["Completed"], notes: meta.shippedAs ? [[`Shipped: ${meta.shippedAs}`]] : [] }
 	}
 
 	let badge = own
@@ -114,10 +126,12 @@ export function issueStatus(item: IssueDetail): IssueStatus {
 	} else if (meta.shipBlocked) {
 		badge = { tone: "badge-lost", label: "ship stopped" }
 		headline = [`Ship stopped: ${meta.shipBlocked}`]
-	} else if (item.blocked) {
-		badge = { tone: "badge-lost", label: "held" }
+	} else if (item.held) {
+		badge = HELD
 		headline = ["Waits for ", ...heldBy(item)]
-		notes.push([state === "ready" ? `Then ${the(who)} can take it` : state === "backlog" ? "Still in the backlog, not queued" : sentence(stateLabel(meta))])
+		const only = holding(item)
+		if (only.length === 1 && only[0]!.title) notes.push([only[0]!.title])
+		notes.push([`Then ${the(who)} can take it`])
 	} else if (item.parked && item.dispatchAfter) {
 		badge = { tone: "badge-muted", label: "parked" }
 		headline = [`Parked until ${clock(item.dispatchAfter)}`]
@@ -134,6 +148,7 @@ export function issueStatus(item: IssueDetail): IssueStatus {
 		headline = [state ? `State: ${state}` : "No state set"]
 	}
 
+	if (holding(item).length > 0 && (state === "backlog" || state === "in-progress")) notes.push(["It also waits for ", ...heldBy(item)])
 	if (meta.dispatchDeferReason) {
 		const times = Number(meta.dispatchAttempts)
 		notes.push([`Put off by the autopilot${times > 0 ? ` ${times === 1 ? "once" : `${times} times`}` : ""}: ${meta.dispatchDeferReason}`])
@@ -148,10 +163,11 @@ export function shortDate(value: string): string {
 	return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString([], { month: "short", day: "numeric", year: date.getFullYear() === new Date().getFullYear() ? undefined : "numeric" })
 }
 
-const SHIP_MODE_HINT = {
-	item: "This issue asks for your approval, whatever its project says.",
-	project: { ship: "This project lets a passing review approve the ship.", human: "This project asks for your approval before a ship." },
-	"project-default": "This project sets no ship mode, so a ship needs your approval.",
+// Who approves the ship, and what says so.
+export function shipApproval({ effective, source }: IssueDetail["shipMode"]): string {
+	if (source === "item") return "Yours: this issue asks for it"
+	if (source === "project-default") return "Yours: the project sets no ship mode"
+	return effective === "ship" ? "Automatic after a pass, set by the project" : "Yours, set by the project"
 }
 
 // Work, review, approval, ship. Nothing for an issue that is not on that road: a split parent, one closed
@@ -182,7 +198,6 @@ export function issueSteps(item: IssueDetail): Step[] | null {
 				: assignee === "reviewer" && !closed ? { label: "Review", tone: "now", detail: [state === "in-progress" ? "in progress" : "waiting"] }
 					: { label: "Review", tone: "todo", detail: [closed ? "not recorded" : "not yet"] }
 
-	const { effective, source } = item.shipMode
 	const by = approvedBy === "human" ? "by you" : approvedBy === "agent" ? "by the reviewer" : approvedBy ? `by ${approvedBy}` : "approver not recorded"
 	const asked: Part[] = approvalInbox ? [" · question ", { inbox: approvalInbox }] : []
 	const yours = item.waitsOnTiago && reviewVerdict === "pass"
@@ -192,12 +207,11 @@ export function issueSteps(item: IssueDetail): Step[] | null {
 			: {
 				label: "Approval",
 				tone: yours ? "now" : "todo",
-				detail: [yours ? "waiting on you" : effective === "ship" ? "automatic after a pass" : "yours, after a pass", ...asked],
-				hint: source === "project" ? SHIP_MODE_HINT.project[effective] : SHIP_MODE_HINT[source],
+				detail: [yours ? "waiting on you" : item.shipMode.effective === "ship" ? "automatic after a pass" : "yours, after a pass", ...asked],
 			}
 
-	const ship: Step = shippedAs
-		? { label: "Ship", tone: "done", detail: closed ? ["shipped"] : [{ commit: shippedAs }] }
+	const ship: Step = shippedAs && (namesCommit(shippedAs) || !closed)
+		? { label: "Ship", tone: "done", detail: [closed ? "shipped" : shippedPart(shippedAs)] }
 		: shipBlocked && !closed ? { label: "Ship", tone: "fail", detail: ["stopped"] }
 			: assignee === "shipper" && !closed ? { label: "Ship", tone: "now", detail: [state === "in-progress" ? "in progress" : "next"] }
 				: { label: "Ship", tone: "todo", detail: [closed ? "no commit recorded" : "not yet"] }

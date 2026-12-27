@@ -1,10 +1,10 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { INBOX_URL, postIssueLever, type IssueDetail, type IssueLever, type IssueRelated, type RunRow } from "../api"
 import { ActorChip } from "../ActorChip"
-import { bodyWithoutTitle, dependencyReasons, intentTitle, parseActor, splitSummary } from "../issueFacts"
+import { type Actor, bodyWithoutTitle, dependencyReasons, intentTitle, parseActor, splitSummary } from "../issueFacts"
 import { ago, clock, CopyButton, duration, href, Markdown, OutcomeBadge, Problem, renderProse, RunCost, Skeleton, useData } from "../lib"
 import { severityClass, stateBadge, stateLabel } from "./Issues"
-import { issueStatus, issueSteps, type Part, type Step } from "./issueStatus"
+import { HELD, holding, issueStatus, issueSteps, shipApproval, type Part, type Step } from "./issueStatus"
 import { shortTrigger } from "./Runs"
 
 // Every key the page gives a place of its own. The rest are only in "All fields in the file", which counts them.
@@ -66,6 +66,7 @@ interface Relation {
 
 function RelatedRow({ project, relation: { rel, reason, warning } }: { project: string; relation: Relation }) {
 	const meta = relatedMeta(rel)
+	const badge = rel.held ? HELD : { tone: stateBadge(meta), label: stateLabel(meta) }
 	const main = (
 		<span className="row-main">
 			<span className="row-title row-title-wrap">
@@ -85,7 +86,7 @@ function RelatedRow({ project, relation: { rel, reason, warning } }: { project: 
 			) : (
 				<a className="row-link related-row" href={href("issues", project, rel.id)}>
 					{main}
-					<span className="row-side"><span className={`badge ${stateBadge(meta)}`}>{stateLabel(meta)}</span></span>
+					<span className="row-side"><span className={`badge ${badge.tone}`}>{badge.label}</span></span>
 				</a>
 			)}
 		</li>
@@ -136,10 +137,10 @@ const ACTION_LABELS = {
 	approve: "Approve",
 } satisfies Record<IssueLever, string>
 
-// Only what waits on Tiago is filled; sending an issue back is never the thing to do first.
+// Only what waits on Tiago is filled.
 const ACTION_CLASS = {
 	ready: "button",
-	backlog: "button-quiet",
+	backlog: "button",
 	approve: "button button-primary",
 } satisfies Record<IssueLever, string>
 
@@ -197,12 +198,12 @@ function IssueActions({ item, refresh, refreshing, children }: {
 					Answer in inbox
 				</a>
 			)}
+			{children}
 			{action && action !== "inbox" && (
 				<button type="button" className={ACTION_CLASS[action]} disabled={saving || refreshing} onClick={() => void run(action)}>
 					{ACTION_LABELS[action]}
 				</button>
 			)}
-			{children}
 			{result && <p className="small" role={result.error ? "alert" : "status"}>{result.text}</p>}
 		</div>
 	)
@@ -212,7 +213,7 @@ function Steps({ steps, project }: { steps: Step[]; project: string }) {
 	return (
 		<ol className="steps" aria-label="Review and ship">
 			{steps.map((step) => (
-				<li key={step.label} data-tone={step.tone} title={step.hint}>
+				<li key={step.label} data-tone={step.tone}>
 					<span className="step-label">{step.label}</span>
 					<span className="step-detail"><Parts parts={step.detail} project={project} /></span>
 				</li>
@@ -245,7 +246,7 @@ function RunRows({ item }: { item: IssueDetail }) {
 	const shown = all ? item.runs : item.runs.slice(0, RUNS_SHOWN)
 	return (
 		<>
-			<ul className="list">
+			<ul className="list issue-runs">
 				{shown.map((r) => (
 					<li key={r.run_dir}>
 						<a className="row-link run-row" href={href("runs", item.project, r.name)} title={r.name}>
@@ -297,19 +298,29 @@ function githubLabel(url: string): string {
 	return found ? `${found[1]}#${found[2]}` : url
 }
 
-function Details({ item }: { item: IssueDetail }) {
+const sameSession = (a: Actor | null, b: Actor | null): boolean => a?.kind === "session" && b?.kind === "session" && a.id === b.id
+
+function Details({ item, holder, question }: {
+	item: IssueDetail
+	holder: Actor | null
+	// The issue's inbox entry, when nothing above links it.
+	question: string | null
+}) {
 	const { meta } = item
 	const filer = parseActor(meta.filedBy)
 	const follower = parseActor(meta.coordinatedBy)
-	const same = filer?.kind === "session" && follower?.kind === "session" && filer.id === follower.id
+	const same = sameSession(filer, follower)
+	// The status names the session on the issue, with its chip.
+	const shown = (actor: Actor, chip: ReactNode): ReactNode => (sameSession(actor, holder) ? "The session working on it" : chip)
 	const intent = meta.filedIntent ? { id: meta.filedIntent, title: intentTitle(item.body, meta.filedIntent) } : null
 	const worktree = meta.worktree?.replace(/\/+$/, "")
 	const facts: ReactNode[] = []
-	if (follower && !same) facts.push(<Fact key="follower" label="Followed by"><ActorChip actor={follower} project={item.project} /></Fact>)
+	if (question) facts.push(<Fact key="question" label="Question"><InboxLink id={question} /></Fact>)
+	if (follower && !same) facts.push(<Fact key="follower" label="Followed by">{shown(follower, <ActorChip actor={follower} project={item.project} />)}</Fact>)
 	if (filer) {
 		facts.push(
 			<Fact key="filer" label={same ? "Filed and followed by" : "Filed by"}>
-				<ActorChip actor={filer} project={item.project} run={item.filedRun} intent={intent} />
+				{shown(filer, <ActorChip actor={filer} project={item.project} run={item.filedRun} intent={intent} />)}
 			</Fact>,
 		)
 	}
@@ -317,6 +328,9 @@ function Details({ item }: { item: IssueDetail }) {
 	if (meta.baseBranch) facts.push(<Fact key="base" label="Built on"><Copied value={meta.baseBranch} label="base branch" /></Fact>)
 	if (worktree && !item.closed) {
 		facts.push(<Fact key="worktree" label="Folder"><Copied value={worktree} shown={worktree.split("/").pop()} label="folder path" /></Fact>)
+	}
+	if (!item.closed && !meta.approved && meta.state !== "split" && meta.state !== "done") {
+		facts.push(<Fact key="ship" label="Ship approval">{shipApproval(item.shipMode)}</Fact>)
 	}
 	if (meta.milestone) facts.push(<Fact key="milestone" label="Milestone">{meta.milestone}</Fact>)
 	if (meta.answered) facts.push(<Fact key="answered" label="Last answer"><InboxLink id={meta.answered} /></Fact>)
@@ -368,6 +382,14 @@ export function IssueDetailView({ item, embedded = false, refresh, refreshing = 
 	const status = issueStatus(item)
 	const steps = issueSteps(item)
 	const holder = meta.state === "in-progress" && !item.closed ? parseActor(meta.takenBy) : null
+
+	// The one dependency that holds the issue: moving it is what moves this one.
+	const waitsFor = item.held ? holding(item) : []
+	const next = waitsFor.length === 1 && waitsFor[0]!.status !== "missing" ? waitsFor[0] : undefined
+
+	const linked = [status.headline, ...status.notes, ...(steps ?? []).map((s) => s.detail)].flat()
+		.some((part) => typeof part !== "string" && "inbox" in part && part.inbox === item.inbox)
+	const question = linked || issueAction(item) === "inbox" ? null : item.inbox
 
 	const { summary, rest } = useMemo(() => splitSummary(bodyWithoutTitle(item.body, item.id, meta.title)), [item.body, item.id, meta.title])
 	const text = useMemo(() => renderProse(rest, embedded ? 2 : 1), [rest, embedded])
@@ -422,6 +444,7 @@ export function IssueDetailView({ item, embedded = false, refresh, refreshing = 
 						{status.notes.map((note, i) => <p key={i} className="issue-note"><Parts parts={note} project={item.project} /></p>)}
 						{holder && <ActorChip actor={holder} project={item.project} run={holder.kind === "run" ? toRun(item, holder.name) : null} />}
 						<IssueActions key={`${item.project}/${item.id}`} item={item} refresh={refresh} refreshing={refreshing}>
+							{next && <a className="button" href={href("issues", item.project, next.id)}>Open {next.id}</a>}
 							{handOver && <button type="button" className="button-quiet" onClick={() => goTo(handOver.n)}>Read the hand-over</button>}
 						</IssueActions>
 						{steps && <Steps steps={steps} project={item.project} />}
@@ -459,10 +482,10 @@ export function IssueDetailView({ item, embedded = false, refresh, refreshing = 
 				<aside className="issue-rail" aria-label="Details">
 					<section>
 						<SectionHeading>Details</SectionHeading>
-						<Details item={item} />
+						<Details item={item} holder={holder} question={question} />
 					</section>
 					{sections.length > 2 && (
-						<details className="issue-fold" open={WIDE}>
+						<details className="issue-fold" open={WIDE && !embedded}>
 							<summary>Sections</summary>
 							<ul className="issue-toc">
 								{sections.map((h) => (

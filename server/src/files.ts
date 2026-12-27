@@ -1175,6 +1175,8 @@ export interface IssueRelated {
 	closed: boolean
 	closedAs: string | null
 	missing: boolean
+	// Ready, and the autopilot leaves it waiting for something it depends on.
+	held: boolean
 }
 
 export interface IssueDetailDependency extends IssueDependency {
@@ -1182,6 +1184,9 @@ export interface IssueDetailDependency extends IssueDependency {
 	assignee: string | null
 	closed: boolean
 	closedAs: string | null
+	// The issue still waits for it. One that passed review no longer holds a worker or a reviewer, only the shipper.
+	holds: boolean
+	held: boolean
 }
 
 export interface IssueShipMode {
@@ -1197,6 +1202,7 @@ export interface IssueDetail {
 	meta: Record<string, string>
 	body: string
 	blocked: boolean
+	held: boolean
 	dependencies: IssueDetailDependency[]
 	blocks: IssueRelated[]
 	parent: IssueRelated | null
@@ -1541,18 +1547,35 @@ export function compareIssues(a: EnrichedIssue, b: EnrichedIssue): number {
 	return a.id.localeCompare(b.id) || a.project.localeCompare(b.project)
 }
 
-function toRelated(id: string, entry: IssueIndexEntry | undefined): IssueRelated {
+// Whether an issue still waits for this dependency: the shipper until it has shipped, and so an issue whose next step
+// is the ship; every other agent only until it passes review. Same rule as agent-layer/scripts/ana_items.py
+// (`unshipped_dependencies`), which the autopilot dispatches by.
+function holdsBack(meta: Record<string, string>, dep: IssueDependency, byId: Map<string, IssueIndexEntry>): boolean {
+	if (dep.complete || dep.status !== "open") return !dep.complete
+	const shipIsNext = meta.assignee === "shipper" || (meta.assignee === "human" && meta.reviewVerdict === "pass")
+	return shipIsNext || byId.get(dep.id)?.meta.reviewVerdict !== "pass"
+}
+
+function isHeld(meta: Record<string, string>, byId: Map<string, IssueIndexEntry>): boolean {
+	if (meta.state !== "ready" || meta.assignee === "human") return false
+	return resolveDependencies(meta, byId).some((dep) => holdsBack(meta, dep, byId))
+}
+
+function toRelated(id: string, byId: Map<string, IssueIndexEntry>): IssueRelated {
+	const entry = byId.get(id)
 	if (!entry) {
-		return { id, title: null, state: null, assignee: null, closed: false, closedAs: null, missing: true }
+		return { id, title: null, state: null, assignee: null, closed: false, closedAs: null, missing: true, held: false }
 	}
+	const closed = entry.closed || entry.meta.state === "done"
 	return {
 		id: entry.id,
 		title: entry.meta.title ?? null,
 		state: entry.meta.state ?? null,
 		assignee: entry.meta.assignee ?? null,
-		closed: entry.closed || entry.meta.state === "done",
+		closed,
 		closedAs: entry.meta.closedAs?.trim() || null,
 		missing: false,
+		held: !closed && isHeld(entry.meta, byId),
 	}
 }
 
@@ -1610,23 +1633,17 @@ export function readIssueDetail(
 		if (!byId.has(entry.id)) byId.set(entry.id, entry)
 	}
 	const dependencies: IssueDetailDependency[] = resolveDependencies(meta, byId).map((dep) => {
-		const other = byId.get(dep.id)
-		return {
-			...dep,
-			state: other?.meta.state ?? null,
-			assignee: other?.meta.assignee ?? null,
-			closed: other ? other.closed || other.meta.state === "done" : false,
-			closedAs: other?.meta.closedAs?.trim() || null,
-		}
+		const { state, assignee, closed, closedAs, held } = toRelated(dep.id, byId)
+		return { ...dep, state, assignee, closed, closedAs, holds: holdsBack(meta, dep, byId), held }
 	})
 	const blocks = index
 		.filter((entry) => entry.id !== issueId && parseIdList(entry.meta.dependsOn).includes(issueId))
-		.map((entry) => toRelated(entry.id, entry))
+		.map((entry) => toRelated(entry.id, byId))
 	const parentId = meta.parent?.trim()
-	const parent = parentId ? toRelated(parentId, byId.get(parentId)) : null
+	const parent = parentId ? toRelated(parentId, byId) : null
 	const children = index
 		.filter((entry) => entry.id !== issueId && entry.meta.parent?.trim() === issueId)
-		.map((entry) => toRelated(entry.id, entry))
+		.map((entry) => toRelated(entry.id, byId))
 	const state = meta.state ?? ""
 	const assignee = meta.assignee ?? ""
 	const dispatchAfter = meta.dispatchAfter?.trim() || null
@@ -1638,6 +1655,7 @@ export function readIssueDetail(
 		meta,
 		body,
 		blocked: dependencies.some((d) => !d.complete),
+		held: !closed && isHeld(meta, byId),
 		dependencies,
 		blocks,
 		parent,

@@ -303,6 +303,8 @@ export interface IssueRelated {
 	closed: boolean
 	closedAs: string | null
 	missing: boolean
+	// Ready, and the autopilot leaves it waiting for something it depends on.
+	held: boolean
 }
 
 export interface IssueDetailDependency extends IssueDependency {
@@ -310,6 +312,9 @@ export interface IssueDetailDependency extends IssueDependency {
 	assignee: string | null
 	closed: boolean
 	closedAs: string | null
+	// The issue still waits for it. One that passed review no longer holds a worker or a reviewer, only the shipper.
+	holds: boolean
+	held: boolean
 }
 
 export interface IssueShipMode {
@@ -325,6 +330,7 @@ export interface IssueDetail {
 	meta: Record<string, string>
 	body: string
 	blocked: boolean
+	held: boolean
 	dependencies: IssueDetailDependency[]
 	blocks: IssueRelated[]
 	parent: IssueRelated | null
