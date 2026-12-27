@@ -1,7 +1,7 @@
 import DOMPurify from "dompurify"
-import { Marked, marked } from "marked"
+import { Marked, marked, type TokenizerAndRendererExtension } from "marked"
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react"
-import { get, query, type Outcome, type Usage } from "./api"
+import { get, query, REGISTRY_URL, type Outcome, type Usage } from "./api"
 
 // ---------- routing: #/now, #/issues, #/issues/:project/:id, #/runs/…, #/agents, #/projects/:name/:section, #/log ----------
 
@@ -443,6 +443,19 @@ export function Markdown({ text }: { text: string }) {
 	return <div className="prose" dangerouslySetInnerHTML={{ __html: html }} />
 }
 
+// `session claude:<id>` in the text, as `ana issue new` writes it: the id is a link that shows its first eight
+// characters, as on a session's chip.
+const SESSION_IN_TEXT: TokenizerAndRendererExtension = {
+	name: "session",
+	level: "inline",
+	start: (src) => src.match(/\bsession (?:[a-z]+:)?(?:bc-)?[0-9a-f]{8}-/)?.index,
+	tokenizer(src) {
+		const found = src.match(/^session (?:[a-z]+:)?((?:bc-)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b/)
+		return found ? { type: "session", raw: found[0], id: found[1] } : undefined
+	},
+	renderer: ({ id }) => `session <a class="mono" href="${REGISTRY_URL}/session/${id}" target="_blank" rel="noreferrer" title="Open session ${id} in the agent registry">${id.slice(0, 8)}</a>`,
+}
+
 export interface ProseHeading {
 	depth: number
 	text: string
@@ -453,6 +466,7 @@ export interface ProseHeading {
 export function renderProse(text: string, shift: number): { html: string; headings: ProseHeading[] } {
 	const headings: ProseHeading[] = []
 	const parser = new Marked({
+		extensions: [SESSION_IN_TEXT],
 		renderer: {
 			heading({ tokens, depth, text: raw }) {
 				const n = headings.push({ depth, text: raw.replace(/[`*]/g, "").trim() }) - 1

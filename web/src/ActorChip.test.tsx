@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it, vi } from "vitest"
 import { SessionChipView } from "./ActorChip"
-import { siblingUrl, type SessionInfo } from "./api"
+import { REGISTRY_URL, siblingUrl, type SessionInfo } from "./api"
 import { renderProse } from "./lib"
 
 vi.mock("dompurify", () => ({
@@ -47,6 +47,13 @@ describe("siblingUrl", () => {
 })
 
 describe("renderProse", () => {
+	it("links a session named in the text by its short id, and leaves code alone", () => {
+		const { html } = renderProse(`filed in session claude:${ID}, under x. Not \`session ${ID}\`.`, 1)
+		expect(html).toContain(`in session <a class="mono" href="${REGISTRY_URL}/session/${ID}"`)
+		expect(html).toContain(">1c711b17</a>, under x.")
+		expect(html).toContain(`<code>session ${ID}</code>`)
+	})
+
 	it("moves headings down and numbers them in order", () => {
 		const { html, headings } = renderProse("## Why `x`\n\ntext\n\n### More\n\n###### Deep", 1)
 		expect(headings).toEqual([{ depth: 2, text: "Why x" }, { depth: 3, text: "More" }, { depth: 6, text: "Deep" }])
