@@ -88,6 +88,9 @@ describe("splitSummary", () => {
 		["**Summary:** one\n## Why\n\nx", "one", "## Why\n\nx"],
 		["## Why\n\nx\n\n**Summary:** last", "last", "## Why\n\nx\n"],
 		["**Summary:** only", "only", ""],
+		["**Summary:** two things:\n\n- one\n  more\n\n- two\n\nThen text.", "two things:\n\n- one\n  more\n\n- two", "Then text."],
+		["**Summary:** two:\n\n1. one\n2. two\n\n## Why", "two:\n\n1. one\n2. two", "## Why"],
+		["**Summary:** see:\n\n**Severity:** high\n\n- x", "see:", "**Severity:** high\n\n- x"],
 	])("takes the paragraph out of %j", (body, summary, rest) => {
 		expect(splitSummary(body)).toEqual({ summary, rest })
 	})

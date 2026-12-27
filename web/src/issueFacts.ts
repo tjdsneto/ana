@@ -83,12 +83,16 @@ export function bodyWithoutTitle(body: string, id: string, title: string | undef
 	return plain(heading) === plain(title) ? body.slice(found[0].length).replace(/^\s*\n/, "") : body
 }
 
+// A list after a blank line, up to the first blank line that no item or indented text follows.
+const LIST_RE = /^\s*\n(?:[-*+]|\d+[.)])[ \t][\s\S]*?(?=\n[ \t]*\n(?![ \t]|[-*+][ \t]|\d+[.)][ \t])|\n#|\n\*\*[A-Z][^*\n]*:\*\*|\s*$)/
+
 // The `**Summary:**` paragraph, which says what the issue is, and the body without it. It ends at a blank line,
-// a heading, or the next bold field on a line of its own.
+// a heading, or the next bold field on a line of its own; one that ends in a colon goes on with the list it opens.
 export function splitSummary(body: string): { summary: string | null; rest: string } {
 	const found = body.match(/(?:^|\n)\*\*Summary:\*\*[ \t]*(\S[\s\S]*?)(?=\n[ \t]*\n|\n#|\n\*\*[A-Z][^*\n]*:\*\*|\s*$)/)
 	if (!found || found.index === undefined) return { summary: null, rest: body }
 	const before = body.slice(0, found.index)
 	const after = body.slice(found.index + found[0].length)
-	return { summary: found[1]!.trim(), rest: `${before}${after}`.replace(/^\s*\n/, "") }
+	const list = found[1]!.trimEnd().endsWith(":") ? after.match(LIST_RE)?.[0] : undefined
+	return { summary: `${found[1]!.trim()}${list ?? ""}`, rest: `${before}${after.slice(list?.length ?? 0)}`.replace(/^\s*\n/, "") }
 }
