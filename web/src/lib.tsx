@@ -1,5 +1,5 @@
 import DOMPurify from "dompurify"
-import { marked } from "marked"
+import { Marked, marked } from "marked"
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react"
 import { get, query, type Outcome, type Usage } from "./api"
 
@@ -441,4 +441,46 @@ export function Skeleton({ rows = 4 }: { rows?: number }) {
 export function Markdown({ text }: { text: string }) {
 	const html = DOMPurify.sanitize(marked.parse(text, { async: false }))
 	return <div className="prose" dangerouslySetInnerHTML={{ __html: html }} />
+}
+
+export interface ProseHeading {
+	depth: number
+	text: string
+}
+
+// Markdown under a heading of the page: its own headings move down by `shift` levels, and each carries its place in
+// `headings` as `data-heading`, so a list of them can scroll to it (the hash is the route, so no anchors).
+export function renderProse(text: string, shift: number): { html: string; headings: ProseHeading[] } {
+	const headings: ProseHeading[] = []
+	const parser = new Marked({
+		renderer: {
+			heading({ tokens, depth, text: raw }) {
+				const n = headings.push({ depth, text: raw.replace(/[`*]/g, "").trim() }) - 1
+				const level = Math.min(6, depth + shift)
+				return `<h${level} data-heading="${n}" tabindex="-1">${this.parser.parseInline(tokens)}</h${level}>\n`
+			},
+		},
+	})
+	return { html: DOMPurify.sanitize(parser.parse(text, { async: false })), headings }
+}
+
+export function CopyButton({ value, label }: { value: string; label: string }) {
+	const [said, setSaid] = useState<string | null>(null)
+	useEffect(() => {
+		if (!said) return
+		const timer = window.setTimeout(() => setSaid(null), 1500)
+		return () => window.clearTimeout(timer)
+	}, [said])
+	const copy = (): void => {
+		if (!navigator.clipboard) setSaid("Could not copy")
+		else navigator.clipboard.writeText(value).then(() => setSaid("Copied"), () => setSaid("Could not copy"))
+	}
+	return (
+		<button type="button" className="copy" onClick={copy} aria-label={`Copy ${label}`} title={`Copy ${value}`}>
+			<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+				{said === "Copied" ? <path d="m3.5 8.5 3 3 6-7" /> : <path d="M5.5 5.5h7v8h-7zM3.5 10.5v-8h7" />}
+			</svg>
+			<span className="copy-said" role="status">{said}</span>
+		</button>
+	)
 }

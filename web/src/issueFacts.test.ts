@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { bodyWithoutTitle, dependencyReasons, intentTitle, parseActor } from "./issueFacts"
+import { bodyWithoutTitle, dependencyReasons, intentTitle, parseActor, splitSummary } from "./issueFacts"
 
 const SESSION = "1c711b17-a723-4aa7-85cc-fc2e349b360d"
 
@@ -77,6 +77,24 @@ describe("bodyWithoutTitle", () => {
 	it("keeps a heading that says something else", () => {
 		for (const body of ["# 0636 — Older name\n\nText", "## Why\n\nText", "Text\n\n# 0636 — Evals"]) {
 			expect(bodyWithoutTitle(body, "0636", "Evals")).toBe(body)
+		}
+	})
+})
+
+describe("splitSummary", () => {
+	it.each([
+		["**Summary:** one\ntwo\n\n**Found via:** x", "one\ntwo", "**Found via:** x"],
+		["**Summary:** one\n**Severity:** high", "one", "**Severity:** high"],
+		["**Summary:** one\n## Why\n\nx", "one", "## Why\n\nx"],
+		["## Why\n\nx\n\n**Summary:** last", "last", "## Why\n\nx\n"],
+		["**Summary:** only", "only", ""],
+	])("takes the paragraph out of %j", (body, summary, rest) => {
+		expect(splitSummary(body)).toEqual({ summary, rest })
+	})
+
+	it("leaves a body with no summary, or an empty one, as it is", () => {
+		for (const body of ["## Why\n\nx", "**Summary:**\n\n## Why", "The **Summary:** is a field"]) {
+			expect(splitSummary(body)).toEqual({ summary: null, rest: body })
 		}
 	})
 })
