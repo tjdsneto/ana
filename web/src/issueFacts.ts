@@ -34,7 +34,10 @@ export function dependencyReasons(text: string | undefined, ids: readonly string
 		if (current && readsOn && !reason) continue
 		add(current, current && readsOn ? reason : piece)
 	}
-	return { byId, rest: rest.length > 0 ? rest.join("; ") : null }
+	const left = rest.length > 0 ? rest.join("; ") : null
+	// With one dependency there is one thing the text can be about.
+	if (left && byId.size === 0 && ids.length === 1) return { byId: new Map([[ids[0]!, left]]), rest: null }
+	return { byId, rest: left }
 }
 
 export type Actor =

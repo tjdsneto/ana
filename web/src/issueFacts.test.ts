@@ -27,8 +27,13 @@ describe("dependencyReasons", () => {
 	})
 
 	it("keeps text that names no dependency of the issue", () => {
-		expect(read("the seed goes in through 0663's intake", ["0663"])).toEqual({ rest: "the seed goes in through 0663's intake" })
+		expect(read("both go in through the same intake", ["0663", "0664"])).toEqual({ rest: "both go in through the same intake" })
+		expect(read("blocks 0581, which waits on this", [])).toEqual({ rest: "blocks 0581, which waits on this" })
 		expect(read("0999 is not listed; nor is this; 0012: is", ["0012"])).toEqual({ "0012": "is", rest: "0999 is not listed; nor is this" })
+	})
+
+	it("gives the whole text to the only dependency", () => {
+		expect(read("the seed goes in through 0663's intake", ["0663"])).toEqual({ "0663": "the seed goes in through 0663's intake" })
 	})
 
 	it("reads nothing from an empty value or a bare id", () => {
