@@ -290,12 +290,29 @@ describe("Issues list logic and rendering", () => {
 		expect(unmatched).toContain("No issues match.</p>")
 	})
 
+	it("says deps open for an unmet dependency, in the badge and under the title, and never blocked", () => {
+		const html = renderToStaticMarkup(<IssueList issues={[
+			row({
+				id: "0636",
+				meta: { title: "Waits for the pilot", state: "ready", assignee: "worker" },
+				lane: "ready",
+				blocked: true,
+				dependencies: [{ id: "0634", complete: false, status: "open", title: "Pilot" }],
+			}),
+			row({ id: "0637", meta: { title: "Free to start", state: "ready", assignee: "worker" }, lane: "ready" }),
+		]} initialFilters={emptyFilters()} />)
+		const list = html.slice(html.indexOf('class="row-static issue-row"'))
+		expect(list.match(/>deps open</g)).toHaveLength(1)
+		expect(list.replace(/<[^>]+>/g, "")).toContain("depends on 0634 (open)")
+		expect(list.replace(/<[^>]+>/g, "")).not.toMatch(/blocked/i)
+	})
+
 	it("renders rows with Tiago first, severity, inbox/deps/parked/lastRun, and drops repeated filenames", () => {
 		const html = renderToStaticMarkup(<IssueList issues={fixture} initialFilters={emptyFilters()} />)
 		expect(html.indexOf("0002")).toBeLessThan(html.indexOf("0001"))
 		expect(html).toContain("for you")
 		expect(html).toContain("ib-uw6y")
-		expect(html).toContain("blocked on")
+		expect(html).toContain("depends on")
 		expect(html).toContain("0099")
 		expect(html).toContain("parked until")
 		expect(html).toContain("last run:")

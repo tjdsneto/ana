@@ -644,7 +644,7 @@ export function IssueList({
 											)}
 											{incompleteDeps.length > 0 && (
 												<span>
-													blocked on{" "}
+													depends on{" "}
 													{incompleteDeps.map((dep, i) => (
 														<span key={dep.id}>
 															{i > 0 && ", "}
@@ -698,7 +698,7 @@ export function IssueList({
 												odd
 											</span>
 										)}
-										{item.blocked && <span className="badge badge-lost">blocked</span>}
+										{item.blocked && <span className="badge badge-lost" title={DEPS_TITLE}>deps open</span>}
 										{item.parked && <span className="badge badge-muted">parked</span>}
 										<span className={`badge ${stateBadge(item.meta)}`}>{stateLabel(item.meta)}</span>
 										{item.meta.severity && (
