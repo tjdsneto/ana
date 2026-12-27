@@ -723,12 +723,14 @@ export async function issue(config: Config, db: Db, projectName: string, id: str
 	return { ...detail, runs: runsRes.rows, filedRun: await filedRun(db, projectName, detail.meta.filedBy) }
 }
 
-// The autopilot run an issue was filed in (`filedBy: run:<name>`), as the runs table has it.
+// The autopilot run an issue was filed in (`filedBy: run:<name>`), as the runs table has it. A run can file an
+// issue in another project, and `filedBy` names no project: this project's run of that name wins, then the only
+// one there is. Two in other projects cannot be told apart, so neither is named.
 async function filedRun(db: Db, projectName: string, filedBy: string | undefined): Promise<unknown> {
 	const name = filedBy?.trim().match(/^run:(.+)$/)?.[1]
 	if (!name || !RUN_NAME_RE.test(name)) return null
-	const found = await db.query("SELECT agent, name, engine, model, started, outcome FROM runs WHERE project = $1 AND name = $2 LIMIT 1", [projectName, name])
-	return found.rows[0] ?? null
+	const found = await db.query<{ project: string }>("SELECT project, agent, name, engine, model, started, outcome FROM runs WHERE name = $1", [name])
+	return found.rows.find((row) => row.project === projectName) ?? (found.rows.length === 1 ? found.rows[0] : null)
 }
 
 export async function project(config: Config, db: Db, name: string, at: Date = new Date()): Promise<Json | null> {
