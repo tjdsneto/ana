@@ -94,13 +94,12 @@ function RelatedRow({ project, relation: { rel, reason, warning } }: { project: 
 }
 
 // What still matters first. A long tail of finished ones folds; a few stay, since a fold costs as much as they do.
-function Relations({ title, count, project, relations, note, Heading }: {
+function Relations({ title, count, project, relations, note }: {
 	title: string
 	count?: string
 	project: string
 	relations: Relation[]
 	note?: string | null
-	Heading: "h2" | "h3"
 }) {
 	if (relations.length === 0 && !note) return null
 	const open = relations.filter((r) => !r.settled)
@@ -110,7 +109,7 @@ function Relations({ title, count, project, relations, note, Heading }: {
 	return (
 		<section className="issue-section">
 			<div className="section-head">
-				<Heading>{title}</Heading>
+				<h2>{title}</h2>
 				{count && <span className="muted small num">{count}</span>}
 			</div>
 			{shown.length > 0 && (
@@ -376,8 +375,6 @@ export function IssueDetailView({ item, embedded = false, refresh, refreshing = 
 	refresh?: () => void
 	refreshing?: boolean
 }) {
-	const Heading = embedded ? "h2" : "h1"
-	const SectionHeading = embedded ? "h3" : "h2"
 	const { meta } = item
 	const status = issueStatus(item)
 	const steps = issueSteps(item)
@@ -392,7 +389,7 @@ export function IssueDetailView({ item, embedded = false, refresh, refreshing = 
 	const question = linked || issueAction(item) === "inbox" ? null : item.inbox
 
 	const { summary, rest } = useMemo(() => splitSummary(bodyWithoutTitle(item.body, item.id, meta.title)), [item.body, item.id, meta.title])
-	const text = useMemo(() => renderProse(rest, embedded ? 2 : 1), [rest, embedded])
+	const text = useMemo(() => renderProse(rest, 1), [rest])
 	const sections = text.headings.map((h, n) => ({ ...h, n })).filter((h) => h.depth <= 2)
 	const handOver = item.waitsOnTiago ? sections.filter((h) => /^hand-?over to human/i.test(h.text)).pop() : undefined
 	const textRef = useRef<HTMLDivElement>(null)
@@ -430,7 +427,7 @@ export function IssueDetailView({ item, embedded = false, refresh, refreshing = 
 			)}
 
 			<header className="issue-head">
-				<Heading>{meta.title ?? item.file}</Heading>
+				<h1>{meta.title ?? item.file}</h1>
 				<MetaLine meta={meta} />
 			</header>
 
@@ -452,7 +449,7 @@ export function IssueDetailView({ item, embedded = false, refresh, refreshing = 
 
 					{summary && (
 						<section className="issue-section issue-summary">
-							<SectionHeading>Summary</SectionHeading>
+							<h2>Summary</h2>
 							<Markdown text={summary} />
 						</section>
 					)}
@@ -462,16 +459,15 @@ export function IssueDetailView({ item, embedded = false, refresh, refreshing = 
 						count={parts.length > 0 ? `${partsDone} of ${parts.length} done` : undefined}
 						project={item.project}
 						relations={parts}
-						Heading={SectionHeading}
 					/>
-					<Relations title="Part of" project={item.project} relations={item.parent ? [{ rel: item.parent, settled: item.parent.closed }] : []} Heading={SectionHeading} />
-					<Relations title="Depends on" project={item.project} relations={dependencies} note={reasons.rest} Heading={SectionHeading} />
-					<Relations title="Needed by" project={item.project} relations={neededBy} Heading={SectionHeading} />
+					<Relations title="Part of" project={item.project} relations={item.parent ? [{ rel: item.parent, settled: item.parent.closed }] : []} />
+					<Relations title="Depends on" project={item.project} relations={dependencies} note={reasons.rest} />
+					<Relations title="Needed by" project={item.project} relations={neededBy} />
 
 					{item.runs.length > 0 && (
 						<section className="issue-section">
 							<div className="section-head">
-								<SectionHeading>Runs</SectionHeading>
+								<h2>Runs</h2>
 								<span className="muted small num">{item.runs.length}</span>
 							</div>
 							<RunRows key={`${item.project}/${item.id}`} item={item} />
@@ -481,7 +477,7 @@ export function IssueDetailView({ item, embedded = false, refresh, refreshing = 
 
 				<aside className="issue-rail" aria-label="Details">
 					<section>
-						<SectionHeading>Details</SectionHeading>
+						<h2>Details</h2>
 						<Details item={item} holder={holder} question={question} />
 					</section>
 					{sections.length > 2 && (
@@ -498,7 +494,7 @@ export function IssueDetailView({ item, embedded = false, refresh, refreshing = 
 
 				{(rest.trim() || !summary) && (
 					<section className="issue-section issue-text" aria-label="Description">
-						<SectionHeading>Description</SectionHeading>
+						<h2>Description</h2>
 						{rest.trim()
 							? <div ref={textRef} className="prose" dangerouslySetInnerHTML={{ __html: text.html }} />
 							: <p className="empty">No description.</p>}
@@ -514,14 +510,14 @@ export function Issue({ project, id, embedded = false }: { project: string; id: 
 	const issue = useData<IssueDetail>(`/api/issues/${encodeURIComponent(project)}/${encodeURIComponent(id)}`, revision)
 	const title = issue.data?.meta.title
 	useEffect(() => {
-		if (embedded || !title) return
+		if (!title) return
 		const before = document.title
 		document.title = `${id} · ${title}`
 		return () => {
 			document.title = before
 		}
-	}, [embedded, id, title])
-	if (!issue.data) return issue.error ? <Problem error={issue.error} /> : <Skeleton rows={embedded ? 6 : 8} />
+	}, [id, title])
+	if (!issue.data) return issue.error ? <Problem error={issue.error} /> : <Skeleton rows={8} />
 	return (
 		<>
 			{issue.error && <Problem error={issue.error} />}

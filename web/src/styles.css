@@ -1705,6 +1705,13 @@ a.actor-chip:hover {
 	gap: 2px 6px;
 	margin-bottom: -16px;
 }
+.crumbs-flag {
+	text-decoration: none;
+}
+/* An issue opened inside a project follows its breadcrumb at the same distance as on its own page. */
+.crumbs:has(+ .project-layout) {
+	margin-bottom: -8px;
+}
 .run-head {
 	display: flex;
 	align-items: flex-start;

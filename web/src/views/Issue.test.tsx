@@ -196,12 +196,9 @@ describe("Issue detail view", () => {
 		expect(html).toContain("Just text.")
 	})
 
-	it("nests an embedded issue's headings under the project's", () => {
+	it("leaves the breadcrumb to the project's page when opened inside one", () => {
 		const html = render(makeDetail({ id: "0069", body: "**Summary:** s\n\n## Why\n\nx", runs: [run("20261209-120000-worker")] }), true)
-		expect(html).toContain("<h2>Issue 0069</h2>")
-		for (const title of ["Summary", "Runs", "Description", "Details"]) expect(html).toContain(`<h3>${title}</h3>`)
-		expect(html).toMatch(/<h4 [^>]*>Why<\/h4>/)
-		expect(html).not.toContain("<h1")
+		expect(html).toContain("<h1>Issue 0069</h1>")
 		expect(html).not.toContain("Breadcrumb")
 	})
 
