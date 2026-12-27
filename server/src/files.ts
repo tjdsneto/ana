@@ -1596,7 +1596,8 @@ export function readIssueDetail(
 	}
 	const hit = candidates.find((c) => !c.closed) ?? candidates[0]
 	if (!hit) return null
-	const text = readText(hit.path, DOC_LIMIT)
+	// Whole, not DOC_LIMIT: an issue grows at its end, so a cut drops the newest text (the last review, a hand-over).
+	const text = readText(hit.path)
 	if (text === null) return null
 	const { meta, body } = parseFrontmatter(text)
 	const issueId = meta.id ?? id

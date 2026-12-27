@@ -686,6 +686,15 @@ describe("readProjectDetail", () => {
 		expect(readIssueDetail(p, "1")).toBeNull()
 	})
 
+	it("reads a long issue to its end", () => {
+		const p = project()
+		mkdirSync(join(p.path, ".ana", "issues"))
+		writeFileSync(join(p.path, ".ana", "issues", "0001-long.md"), `---\nid: "0001"\nstate: ready\n---\n\n${"word ".repeat(18_000)}\n\n## Hand-over to human\n\nThe newest note.\n`)
+		const body = readIssueDetail(p, "0001")?.body
+		expect(body).toContain("The newest note.")
+		expect(body).not.toContain("(truncated)")
+	})
+
 	it("returns dependencies, reverse blocks, parent/children, and effective shipMode for issue detail", () => {
 		const p = project()
 		writeFileSync(join(p.path, ".ana", "settings.json"), JSON.stringify({ version: 1, shipMode: "ship" }))
