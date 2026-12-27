@@ -132,7 +132,8 @@ export function metadataOptions(issues: IssueRow[]): { types: string[]; tags: st
 export function stateBadge(meta: Record<string, string>): string {
 	const state = meta.state ?? ""
 	if (state === "ready" && meta.assignee === "human") return "badge-failed"
-	if (state === "ready" || state === "in-progress") return "badge-running"
+	if (state === "in-progress") return "badge-running"
+	if (state === "ready") return "badge-ready"
 	if (state === "done") return "badge-finished"
 	return "badge-muted"
 }

@@ -855,6 +855,15 @@ code,
 	color: var(--run);
 	background: var(--run-soft);
 }
+/* Queued, nobody on it yet: an outline and an open ring, where work under way is filled. */
+.badge-ready {
+	color: var(--text);
+	box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+.badge-ready::before {
+	background: none;
+	box-shadow: inset 0 0 0 1.5px currentColor;
+}
 .badge-muted {
 	color: var(--text-2);
 	background: var(--muted-soft);
