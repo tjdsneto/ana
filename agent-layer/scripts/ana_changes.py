@@ -638,6 +638,42 @@ def on_close(issues_dir: Path, item_meta: dict, *, by: str) -> list[Path]:
     return done
 
 
+def move_base(issues_dir: Path, item_meta: dict, *, by: str) -> list[str]:
+    """An item shipped, so its branch is in the default branch and is deleted. Every open item built on
+    that branch (`baseBranch`), and every change file still open that names it as its target, moves to
+    the default branch: a deleted target has no diff to show. Returns one line per item or change moved."""
+    shipped, branch = (item_meta.get("shippedAs") or "").strip(), (item_meta.get("branch") or "").strip()
+    if not shipped or not branch:
+        return []
+    root = issues_dir.parent.parent
+    why = f"{item_meta['id']} shipped, and this was built on its branch {branch}"
+    moved: list[str] = []
+    for path in ana_items.item_paths(issues_dir):
+        if path.parent != issues_dir:
+            continue
+        try:
+            meta = ana_items.read(path)
+        except ana_items.ItemError:
+            continue  # one broken file does not keep the others on a deleted branch; the index names it
+        if meta.get("baseBranch") != branch or meta["state"] == "done":
+            continue
+        base = ana_report.default_branch(ana_report.item_repo(meta, root))
+        if not base or base == branch:
+            continue
+        _set_item(issues_dir, meta["id"], baseBranch=base)
+        ana_items.log(issues_dir, meta["id"], by, f"baseBranch is {base} now: {why}")
+        moved.append(f"{meta['id']} is built on {base} now")
+    for path, cmeta in all_changes(issues_dir):
+        if cmeta.get("base") != branch or cmeta.get("state") in FINAL_STATES:
+            continue
+        base = ana_report.default_branch(ana_report.item_repo(cmeta, root))
+        if not base or base == branch:
+            continue
+        _note_change(path, by, f"target is {base} now: {why}", base=base)
+        moved.append(f"change {path.stem} has {base} as its target now")
+    return moved
+
+
 # ---------- listing ----------
 
 
