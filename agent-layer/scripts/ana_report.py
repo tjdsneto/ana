@@ -349,6 +349,20 @@ def default_branch(repo: Path) -> str | None:
     return None
 
 
+def item_repo(meta: dict, root: Path) -> Path:
+    """Where an item's branches are read: its worktree while that exists, else the project folder."""
+    worktree = meta.get("worktree") or ""
+    return Path(worktree) if worktree and Path(worktree).is_dir() else root
+
+
+def base_branch(repo: Path, named: str | None) -> str | None:
+    """The branch a change is compared with: the item's `baseBranch`, or the default branch when it
+    names none, or one that shipped and was deleted."""
+    if named and _git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{named}^{{commit}}") is not None:
+        return named
+    return default_branch(repo) or named
+
+
 def git_change(repo: Path | None, branch: str | None, base: str | None, head: str) -> dict:
     """The branch's commits and changed files from `base` to the tested commit, read from git.
     `problem` says in one line why they could not be read."""
@@ -796,8 +810,8 @@ def publish_completion(
         summary=summary,
     )
     worktree = meta.get("worktree") or None
-    repo = Path(worktree) if worktree and Path(worktree).is_dir() else root
-    base = meta.get("baseBranch") or default_branch(repo)
+    repo = item_repo(meta, root)
+    base = base_branch(repo, meta.get("baseBranch"))
     change = git_change(repo, meta.get("branch") or None, base, commit)
     # The change file and the inbox's change review are this project's own review; a pull request is
     # the change when the project hands work in that way.

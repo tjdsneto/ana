@@ -258,11 +258,15 @@ def _note_this_run(item_id: str) -> None:
 
 
 def _close_changes(folder: Path, closed_path: Path) -> None:
-    """The closed item's change files become merged (it shipped) or closed."""
+    """The closed item's change files become merged (it shipped) or closed. When it shipped, what was
+    built on its branch moves to the default branch."""
     by = os.environ.get("ANA_AGENT") or ana_items.HUMAN
-    for path in ana_changes.on_close(folder, ana_items.read(closed_path), by=by):
+    closed = ana_items.read(closed_path)
+    for path in ana_changes.on_close(folder, closed, by=by):
         state = ana_changes.read(path)[0].get("state")
         print(f"ana: change {path.stem} {state}", file=sys.stderr)
+    for line in ana_changes.move_base(folder, closed, by=by):
+        print(f"ana: {line}", file=sys.stderr)
 
 
 def cmd_close(args) -> int:

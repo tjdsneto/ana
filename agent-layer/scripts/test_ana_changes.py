@@ -388,6 +388,124 @@ def test_e7_closing_the_item_closes_its_change() -> None:
         check(change_file(fx).is_file() and meta["items"] == ["0150"], "E-7 the change file went with the item")
 
 
+def built_on(fx: dict, tmp: Path, inbox: list[str], item_id: str = "0151", **meta) -> Path:
+    """Item 0151, built on 0150's branch in its own worktree, reported and so with an open change file."""
+    wt, branch = tmp / f"wt-{item_id}", f"tn/feat/{item_id}-next"
+    fixture.git(fx["root"], "worktree", "add", "-q", "-b", branch, str(wt), fx["branch"])
+    (wt / "c.md").write_text("Only the second item writes this.\n")
+    fixture.git(wt, "add", "-A")
+    fixture.git(wt, "commit", "-q", "-m", f"Add c.md for {item_id}")
+    _, body = item(fx)
+    (fx["issues"] / f"{item_id}-next.md").write_text(ana_items.dump({
+        "id": item_id, "title": "The next one", "state": "in-progress", "assignee": "worker",
+        "branch": branch, "worktree": str(wt), "baseBranch": fx["branch"], "dependsOn": "0150", **meta,
+    }, body.replace("0150", item_id)))
+    ana_report.publish_completion(
+        fx["issues"], item_id, commit=fixture.git(wt, "rev-parse", "HEAD"), inbox=inbox, project="agent-tools",
+        attach=fixture.attach_specs(fx["shots"], fixture.ALL_SHOTS[:4]), by="worker",
+    )
+    return fx["root"] / ".ana" / "changes" / f"wt-{item_id}.md"
+
+
+def ship(fx: dict, item_id: str = "0150") -> subprocess.CompletedProcess:
+    """What the shipper does: merge into main, remove the worktree and the branch, record it, close."""
+    fixture.git(fx["root"], "merge", "-q", "--no-ff", "-m", "Merge 0150", fx["branch"])
+    fixture.git(fx["root"], "worktree", "remove", "--force", str(fx["wt"]))
+    fixture.git(fx["root"], "branch", "-q", "-D", fx["branch"])
+    sha = fixture.git(fx["root"], "rev-parse", "HEAD")
+    ana_items.update(fx["issues"], item_id, lambda m: m.update(shippedAs=sha))
+    return cli("issue", "close", item_id, "--dir", str(fx["root"]))
+
+
+def read_item(fx: dict, item_id: str) -> tuple[dict, str]:
+    return ana_items.parse(ana_items.find(fx["issues"], item_id).read_text())
+
+
+def test_a_ship_moves_what_was_built_on_the_branch_to_the_default_branch() -> None:
+    """ana 0241: the shipped branch is deleted, so a change that still names it as its target has no diff."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fx = fixture.make_project(tmp)
+        inbox, state = stub_inbox(tmp)
+        post(fx, inbox)
+        path = built_on(fx, tmp, inbox)
+        (fx["issues"] / "0152-other.md").write_text(ana_items.dump(
+            {"id": "0152", "title": "Another", "state": "backlog", "baseBranch": "tn/feat/0099-other"}, "\n# 0152 — Another\n"))
+        check(ana_changes.read(path)[0]["base"] == fx["branch"], "0241 the change does not start on the first item's branch")
+
+        out = ship(fx)
+        check(out.returncode == 0, f"0241 close failed: {out.stderr}")
+        meta, body = read_item(fx, "0151")
+        check(meta.get("baseBranch") == "main", f"0241 the item's base is {meta.get('baseBranch')}")
+        check(f"baseBranch is main now: 0150 shipped, and this was built on its branch {fx['branch']}" in body,
+              "0241 the item's Log does not say why its base moved")
+        cmeta, cbody = ana_changes.read(path)
+        check(cmeta["base"] == "main" and cmeta["state"] == "open", f"0241 the change: {cmeta['base']} {cmeta['state']}")
+        check("target is main now: 0150 shipped" in cbody, "0241 the change's Log does not say why its target moved")
+        check("0151" in out.stderr and "main" in out.stderr, f"0241 the close does not name what it moved: {out.stderr}")
+        check(read_item(fx, "0152")[0]["baseBranch"] == "tn/feat/0099-other", "0241 an item built on another branch moved")
+        check(ana_changes.read(change_file(fx))[0]["base"] == "main", "0241 the shipped change's own target moved")
+
+        # The question a pass posts now names a branch that exists.
+        ana_items.to_review(fx["issues"], "0151", "worker")
+        out = cli("issue", "verdict", "0151", "pass", "--dir", str(fx["root"]), "--as", "reviewer", "--inbox", *inbox)
+        asks = calls(state, "ask")
+        check(out.returncode == 0 and asks and asks[-1]["request"]["change"]["base"] == "main",
+              f"0241 the approval question: {out.stderr} {asks[-1:]}")
+
+
+def test_a_branch_that_did_not_ship_keeps_what_was_built_on_it() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fx = fixture.make_project(tmp)
+        inbox, _ = stub_inbox(tmp)
+        path = built_on(fx, tmp, inbox)
+        out = cli("issue", "close", "0150", "--as", "discarded", "--dir", str(fx["root"]))
+        check(out.returncode == 0, f"0241 discard failed: {out.stderr}")
+        check(read_item(fx, "0151")[0]["baseBranch"] == fx["branch"], "0241 a discarded branch moved its dependents")
+        check(ana_changes.read(path)[0]["base"] == fx["branch"], "0241 a discarded branch moved a change's target")
+
+
+def test_finished_work_keeps_its_base_and_a_broken_file_stops_nothing() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fx = fixture.make_project(tmp)
+        inbox, _ = stub_inbox(tmp)
+        path = built_on(fx, tmp, inbox)
+        merged = path.with_name("0153-merged.md")
+        meta, body = ana_changes.read(path)
+        ana_changes.write(merged, {**meta, "id": "0153-merged", "items": ["0153"], "state": "merged"}, body)
+        (fx["issues"] / "closed").mkdir(exist_ok=True)
+        closed = fx["issues"] / "closed" / "0153-merged.md"
+        closed.write_text(ana_items.dump({"id": "0153", "title": "Merged", "state": "done", "closedAs": "completed",
+                                          "baseBranch": fx["branch"]}, "\n# 0153 — Merged\n"))
+        (fx["issues"] / "0140-broken.md").write_text("---\nid: \"0140\"\ntitle: Broken\nstate: nowhere\n---\n")
+        lines = ana_changes.move_base(fx["issues"], {"id": "0150", "branch": fx["branch"], "shippedAs": "abc1234"}, by="shipper")
+        check(lines == ["0151 is built on main now", "change wt-0151 has main as its target now"], f"0241 moved: {lines}")
+        check(ana_changes.read(merged)[0]["base"] == fx["branch"], "0241 a merged change's target moved")
+        check(ana_items.read(closed)["baseBranch"] == fx["branch"], "0241 a closed item's base moved")
+
+
+def test_a_report_whose_base_is_gone_compares_with_the_default_branch() -> None:
+    """An item left naming a branch that shipped before 0241 still posts its own commits."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fx = fixture.make_project(tmp)
+        inbox, state = stub_inbox(tmp)
+        path = built_on(fx, tmp, inbox)
+        ship(fx)
+        ana_items.update(fx["issues"], "0151", lambda m: m.update(baseBranch=fx["branch"], reportCommit=None, reportInbox=None))
+        wt = tmp / "wt-0151"
+        ana_report.publish_completion(
+            fx["issues"], "0151", commit=fixture.git(wt, "rev-parse", "HEAD"), inbox=inbox, project="agent-tools",
+            attach=fixture.attach_specs(fx["shots"], fixture.ALL_SHOTS[:4]), by="worker",
+        )
+        sent = calls(state, "post")[-1]["request"].get("change") or {}
+        check(sent.get("base") == "main", f"0241 the report's change: {sent.get('base')}")
+        check([c["subject"] for c in ana_changes.read(path)[0]["commits"]] == ["Add c.md for 0151"],
+              "0241 the change lists more than the item's own commits")
+
+
 def test_e8_ana_changes_lists_and_shows() -> None:
     with tempfile.TemporaryDirectory() as t:
         root = Path(t) / "proj"
@@ -438,6 +556,10 @@ def main() -> int:
     test_unreachable_inbox_keeps_the_verdict()
     test_e6_a_new_commit_or_approve_withdraws_the_question()
     test_e7_closing_the_item_closes_its_change()
+    test_a_ship_moves_what_was_built_on_the_branch_to_the_default_branch()
+    test_a_branch_that_did_not_ship_keeps_what_was_built_on_it()
+    test_finished_work_keeps_its_base_and_a_broken_file_stops_nothing()
+    test_a_report_whose_base_is_gone_compares_with_the_default_branch()
     test_e8_ana_changes_lists_and_shows()
     if FAILURES:
         for failure in FAILURES:
