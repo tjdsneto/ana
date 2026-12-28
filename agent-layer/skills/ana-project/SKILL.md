@@ -229,7 +229,7 @@ Idempotent. Re-running reports "already applied" and changes nothing.
 
 ## Registry
 
-`agent-layer/registry.json` lists every ana project this protocol has been applied to. Each entry has the project path, the layout, and the protocol version last applied.
+`agent-layer/registry.json` lists every ana project this protocol has been applied to. Each entry has the project path, the layout, and the protocol version last applied. It is versioned in the ana repo, not in the project, so after `apply-ana-project` or `update-ana-projects --apply` changes it, commit and push it in `~/projects/ana`. Left uncommitted, it stops ana's ships.
 
 ```bash
 python3 "$HOME/projects/ana/agent-layer/scripts/update-ana-projects"

@@ -159,10 +159,17 @@ def main() -> None:
             fail(f"first apply registry: {data}")
         if data["projects"][0]["path"] != str(root.resolve()):
             fail("registered path is not resolved")
+        reminder = f"Commit {registry.resolve()} in its own repository"
+        if reminder not in first.stdout:
+            fail(f"apply changed the registry without saying to commit it:\n{first.stdout}")
+        if reminder in dry.stdout:
+            fail("dry-run asked for a registry commit")
 
         second = run_apply(["--layout", "wrapper", "--root", str(root)], registry)
         if second.returncode != 0:
             fail(f"second apply exited {second.returncode}: {second.stderr}")
+        if reminder in second.stdout:
+            fail("apply asked for a commit of an unchanged registry")
         data = json.loads(registry.read_text())
         if len(data["projects"]) != 1:
             fail(f"second apply added a row: {data}")

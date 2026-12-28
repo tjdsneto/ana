@@ -326,9 +326,11 @@ def main() -> int:
         children = detect_child_repos(root)
         ensure_gitignore(root, children + ["tmp/", ".ana/issues/.lock", ".ana/runs/"], actions, args.dry_run)
 
+    registry_changed = None
     if not args.dry_run:
         registry_path = Path(args.registry).resolve() if args.registry else default_registry_path()
         warned = any(a.startswith("WARNING:") for a in actions)
+        before = registry_path.read_bytes() if registry_path.is_file() else None
         try:
             note = record_apply(registry_path, root, layout, warned)
         except RegistryError as err:
@@ -336,6 +338,8 @@ def main() -> int:
             return 2
         if note:
             actions.append(note)
+        if registry_path.read_bytes() != before:
+            registry_changed = registry_path
 
     print(f"layout: {layout}")
     print(f"project root: {root}")
@@ -345,6 +349,11 @@ def main() -> int:
         prefix = "WOULD " if args.dry_run else ""
         for a in actions:
             print(f"  {prefix}{a}")
+
+    if registry_changed:
+        # It belongs to the ana repo, not to this project, so `git status` here does not show it.
+        print(f"\nCommit {registry_changed} in its own repository: this run changed it, and an")
+        print("uncommitted file in ana's main checkout stops ana's ships.")
 
     print("\nNote: personal instructions do NOT go in a versioned company CLAUDE.md.")
     if layout == "local":
