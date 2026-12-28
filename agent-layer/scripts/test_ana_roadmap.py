@@ -19,7 +19,7 @@ import ana_roadmap
 import harnesses
 
 BIN = SCRIPTS.parent / "bin"
-TODAY = date(2026, 12, 13)
+TODAY = date.today()  # the CLI reads the real date, so a fixed one here ends the scratch milestone some day
 
 
 def fail(msg: str) -> None:
