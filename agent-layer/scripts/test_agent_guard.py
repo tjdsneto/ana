@@ -20,6 +20,9 @@ AGY_HOOKS = ROOT / "plugins" / "agy" / "hooks.json"
 CURSOR_ADAPTER = ROOT / "plugins" / "cursor-guard" / "hooks" / "agent-guard-cursor"
 CURSOR_HOOKS = ROOT / "plugins" / "cursor-guard" / "hooks" / "hooks.json"
 CURSOR_MANIFEST = ROOT / "plugins" / "cursor-guard" / ".cursor-plugin" / "plugin.json"
+GROK_ADAPTER = ROOT / "plugins" / "grok-guard" / "hooks" / "agent-guard-grok"
+GROK_HOOKS = ROOT / "plugins" / "grok-guard" / "hooks" / "hooks.json"
+GROK_MANIFEST = ROOT / "plugins" / "grok-guard" / ".grok-plugin" / "plugin.json"
 # No .py suffix; load by path without load_module (gone on 3.15).
 _loader = SourceFileLoader("agent_guard", str(GUARD_PATH))
 _spec = importlib.util.spec_from_loader(_loader.name, _loader)
@@ -516,6 +519,121 @@ def test_cursor_adapter(root: Path) -> None:
           f"cursor hooks.json command did not deny: {out.stderr} {got}")
 
 
+def grok_verdict(payload: dict | str, env: dict, adapter: Path = GROK_ADAPTER) -> dict | None:
+    raw = payload if isinstance(payload, str) else json.dumps(payload)
+    out = subprocess.run([sys.executable, str(adapter)], input=raw, capture_output=True, text=True,
+                         env=_cursor_env(env))
+    check(out.returncode == 0, f"grok adapter exited {out.returncode}: {out.stderr}")
+    # The hook is failClosed: every answer is one JSON object Grok can read.
+    check(bool(out.stdout.strip()), f"grok adapter printed nothing: {payload}")
+    if not out.stdout.strip():
+        return None
+    got = json.loads(out.stdout)
+    check(isinstance(got, dict), f"grok adapter answer is not a JSON object: {out.stdout}")
+    return got
+
+
+def grok_payload(root: Path, tool_name: str, tool_input: dict, cwd: Path | None = None, **extra) -> dict:
+    """The shape Grok's agent host 2.0.25 sent on 2026-12-26: Claude names plus camelCase copies."""
+    here = str(cwd or root)
+    return {"hook_event_name": "PreToolUse", "hookEventName": "pre_tool_use", "cwd": here, "workspaceRoot": here,
+            "tool_name": tool_name, "toolName": tool_name, "tool_input": tool_input, "toolInput": tool_input, **extra}
+
+
+def _grok_denies(got: dict | None) -> bool:
+    prefix = "ana rule: an autopilot agent may not change"
+    nested = (got or {}).get("hookSpecificOutput") or {}
+    return (got is not None and got.get("permission") == "deny"
+            and str(got.get("agent_message", "")).startswith(prefix)
+            and nested.get("permissionDecision") == "deny" and nested.get("hookEventName") == "PreToolUse"
+            and str(nested.get("permissionDecisionReason", "")).startswith(prefix))
+
+
+def test_grok_adapter(root: Path) -> None:
+    """Grok PreToolUse payloads get agent-guard's deny inside a run, in both reply forms, and nothing outside one."""
+    target = ".ana/agents/worker/agent.md"
+    denied = [
+        grok_payload(root, "run_terminal_command", {"command": "ana agent set worker engine=claude",
+                                                    "description": "x"}),
+        grok_payload(root, "run_terminal_command", {"command": f"sed -i '' s/a/b/ {target}"}),
+        grok_payload(root, "write", {"file_path": str(root / target), "content": "x"},
+                     resolvedPath=str(root / target)),
+        grok_payload(root, "search_replace", {"file_path": target, "old_string": "a", "new_string": "b"}),
+        grok_payload(root, "hashline_edit", {"file_path": str(root / ".claude/skills/x/SKILL.md")}),
+        # A write with only resolvedPath, and the Cursor-preset names.
+        grok_payload(root, "write", {"content": "x"}, resolvedPath=str(root / target)),
+        grok_payload(root, "Shell", {"command": f"rm {target}"}),
+        grok_payload(root, "StrReplace", {"path": target, "old_string": "a", "new_string": "b"}),
+        grok_payload(root, "Delete", {"path": target}),
+        grok_payload(root, "EditNotebook", {"target_notebook": target}),
+        # A tool name the adapter does not know, naming a protected file, is checked as an edit.
+        grok_payload(root, "future_write_tool", {"file_path": target}),
+    ]
+    for payload in denied:
+        got = grok_verdict(payload, {"ANA_AGENT": "worker"})
+        check(_grok_denies(got), f"grok {payload['tool_name']} not denied: {payload}: {got}")
+        got = grok_verdict(payload, {})
+        check(got == {}, f"grok {payload['tool_name']} got a verdict outside a run: {payload}: {got}")
+    # A relative path is resolved against the payload cwd.
+    got = grok_verdict(grok_payload(root, "search_replace", {"file_path": target}), {"ANA_AGENT": "worker"})
+    check(_grok_denies(got), f"grok relative search_replace not denied: {got}")
+    got = grok_verdict(grok_payload(root, "search_replace", {"file_path": ".ana/agents/worker/notes.md"}, cwd=Path("/")),
+                       {"ANA_AGENT": "worker"})
+    check(got == {}, f"grok harmless relative search_replace got a verdict: {got}")
+    allowed = [
+        grok_payload(root, "run_terminal_command", {"command": f"cat {target}"}),
+        grok_payload(root, "run_terminal_command", {"command": "ana issue list"}),
+        grok_payload(root, "write", {"file_path": ".ana/agents/worker/notes.md", "content": "x"}),
+        grok_payload(root, "search_replace", {"file_path": "notes.txt", "old_string": "a", "new_string": "b"}),
+        # Read-only tools on a protected file need no verdict.
+        grok_payload(root, "read_file", {"file_path": target}, resolvedPath=str(root / target)),
+        grok_payload(root, "grep", {"pattern": "x", "path": target}),
+        grok_payload(root, "list_dir", {"path": ".ana/agents"}),
+        # A tool with no path and no command, such as a subagent spawn.
+        grok_payload(root, "spawn_subagent", {"prompt": "edit .ana/agents/worker/agent.md"}),
+    ]
+    for payload in allowed:
+        got = grok_verdict(payload, {"ANA_AGENT": "worker"})
+        check(got == {}, f"grok harmless call got a verdict: {payload}: {got}")
+    # Other events are left alone.
+    got = grok_verdict({"hook_event_name": "PostToolUse", "tool_name": "write",
+                        "tool_input": {"file_path": str(root / target)}}, {"ANA_AGENT": "worker"})
+    check(got == {}, f"grok PostToolUse got a verdict: {got}")
+    # Only camelCase fields, as Grok's own event names spell them.
+    got = grok_verdict({"hookEventName": "pre_tool_use", "cwd": str(root), "toolName": "write",
+                        "toolInput": {"file_path": target}}, {"ANA_AGENT": "worker"})
+    check(_grok_denies(got), f"grok camelCase-only payload not denied: {got}")
+    # A payload the guard cannot read is refused inside a run, and left alone outside one.
+    for raw, env, want in (("not json", {"ANA_AGENT": "worker"}, "deny"), ("[1]", {"ANA_AGENT": "worker"}, "deny"),
+                           ("not json", {}, None)):
+        got = grok_verdict(raw, env)
+        check(isinstance(got, dict) and got.get("permission") == want,
+              f"grok adapter on unreadable payload {raw!r} env={env}: {got}")
+    # An adapter that cannot load agent-guard refuses every call it would check.
+    with tempfile.TemporaryDirectory() as t:
+        lone = Path(t) / "plugins" / "grok-guard" / "hooks" / "agent-guard-grok"
+        lone.parent.mkdir(parents=True)
+        lone.write_text(GROK_ADAPTER.read_text())
+        got = grok_verdict(allowed[0], {"ANA_AGENT": "worker"}, adapter=lone)
+        check(isinstance(got, dict) and got.get("permission") == "deny",
+              f"grok adapter without agent-guard did not refuse: {got}")
+    # hooks.json is Grok's format: a PreToolUse group with no matcher and one failClosed command handler,
+    # and the command Grok runs, with ${GROK_PLUGIN_ROOT} expanded from its env, denies.
+    groups = json.loads(GROK_HOOKS.read_text())["hooks"]["PreToolUse"]
+    check(len(groups) == 1 and not groups[0].get("matcher"), f"grok PreToolUse group wrong: {groups}")
+    handlers = groups[0].get("hooks") or []
+    check(len(handlers) == 1 and handlers[0].get("type") == "command" and handlers[0].get("failClosed") is True
+          and "${GROK_PLUGIN_ROOT}" in handlers[0].get("command", ""), f"grok handler wrong: {handlers}")
+    manifest = json.loads(GROK_MANIFEST.read_text())
+    check(manifest.get("name") == "grok-guard" and manifest.get("hooks") == "hooks/hooks.json",
+          f"grok guard manifest wrong: {manifest}")
+    hook_env = {**_cursor_env({"ANA_AGENT": "worker"}), "GROK_PLUGIN_ROOT": str(GROK_ADAPTER.parents[1])}
+    out = subprocess.run(handlers[0]["command"], shell=True, input=json.dumps(denied[2]), capture_output=True,
+                         text=True, env=hook_env)
+    got = json.loads(out.stdout) if out.stdout.strip() else None
+    check(_grok_denies(got), f"grok hooks.json command did not deny: {out.stderr} {got}")
+
+
 def test_guard_wiring(root: Path) -> None:
     """A run may not edit or shell-write the Antigravity agent-guard wiring installed in ~/.gemini/config."""
     with tempfile.TemporaryDirectory() as t:
@@ -596,6 +714,7 @@ def main() -> int:
         test_linked_worktrees(root)
         test_agy_adapter(root)
         test_cursor_adapter(root)
+        test_grok_adapter(root)
         test_guard_wiring(root)
     test_registered()
     for msg in FAILURES:

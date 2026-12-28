@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Grok PreToolUse adapter for ana's agent-guard.
+
+Since 2026-12-24 the `agent` command is Grok's agent host. It reads a `--plugin-dir`
+hooks.json in its own format (event, matcher group, inner `hooks` list), so the
+Cursor-format cursor-guard loads with no hooks there. This adapter is the Grok side.
+
+It turns a Grok tool call into the Claude-shaped event `agent-guard`'s `decide`
+reads, and a deny verdict into an answer Grok reads. The decision itself stays in
+`agent-guard`; this file only translates.
+
+The hook has no matcher and is marked `failClosed`, so Grok refuses a call whose
+hook crashes, times out or prints something it cannot read. The adapter always
+prints one JSON answer:
+
+- a refusal inside an autopilot run (`ANA_AGENT` set) when `decide` denies. It
+  carries both forms Grok reads: the flat `permission`, `user_message` and
+  `agent_message`, and `hookSpecificOutput.permissionDecision: deny`;
+- `{}` (no verdict) for every other call, and always outside a run;
+- a refusal inside a run when the call cannot be checked (an unreadable payload,
+  or `agent-guard` failing to load), so a broken guard refuses rather than allows.
+
+Grok's payload (agent host 2.0.25, seen 2026-12-26) is Claude-shaped:
+`hook_event_name: PreToolUse`, `tool_name`, `tool_input` and `cwd`, with camelCase
+copies (`toolName`, `toolInput`) and, for a file tool, `resolvedPath`, the absolute
+path the tool opens. Tool names are Grok's: `run_terminal_command` (`{command}`),
+`write` (`{file_path, content}`), `search_replace` (`{file_path, old_string,
+new_string}`) and `hashline_edit`; under Grok's Cursor preset `Shell`, `StrReplace`,
+`Write`, `Delete` and `EditNotebook`. A shell tool is checked as Bash. Any other
+tool that names a file and is not a known read-only tool is checked as an edit of
+that file, so a write tool Grok adds later is still checked.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+GUARD = HERE.parents[1] / "claude" / "hooks" / "agent-guard"
+
+SHELL_TOOLS = {"run_terminal_command", "Shell", "Bash"}
+READ_ONLY_TOOLS = {
+    "read_file", "grep", "list_dir", "glob", "web_search", "web_fetch", "view_image",
+    "Read", "Grep", "Glob", "LS", "List", "Fetch", "WebSearch", "WebFetch",
+}
+PATH_KEYS = ("file_path", "path", "target_file", "target_notebook", "notebook_path", "targetFile", "FilePath", "file")
+NO_VERDICT = "{}"
+
+
+def _guard_module():
+    sys.path.insert(0, str(GUARD.parent))
+    loader = SourceFileLoader("ana_agent_guard", str(GUARD))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def _first_text(*values) -> str:
+    for value in values:
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def _path_of(payload: dict, data: dict) -> str:
+    return _first_text(payload.get("resolvedPath"), payload.get("resolved_path"), *(data.get(k) for k in PATH_KEYS))
+
+
+def _workdir(payload: dict, data: dict) -> str:
+    return _first_text(payload.get("cwd"), data.get("cwd"), data.get("working_directory"),
+                       payload.get("workspaceRoot"), payload.get("workspace_root")) or os.getcwd()
+
+
+def claude_event(payload: dict) -> dict | None:
+    """The Claude-shaped PreToolUse event for one Grok tool call, or None when the guard need not look."""
+    event = payload.get("hook_event_name") or payload.get("hookEventName")
+    if event not in ("PreToolUse", "pre_tool_use"):
+        return None
+    name = str(payload.get("tool_name") or payload.get("toolName") or "")
+    raw = payload.get("tool_input")
+    if raw is None:
+        raw = payload.get("toolInput")
+    data = raw if isinstance(raw, dict) else {}
+    if name in SHELL_TOOLS:
+        command = data.get("command")
+        if not isinstance(command, str):
+            return None
+        return {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": {"command": command}, "cwd": _workdir(payload, data)}
+    if name in READ_ONLY_TOOLS:
+        return None
+    path = _path_of(payload, data)
+    if not path:
+        return None
+    return {"hook_event_name": "PreToolUse", "tool_name": "Edit",
+            "tool_input": {"file_path": path}, "cwd": _workdir(payload, data)}
+
+
+def _deny(reason: str) -> str:
+    return json.dumps({
+        "permission": "deny", "user_message": reason, "agent_message": reason,
+        "hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                               "permissionDecisionReason": reason},
+    })
+
+
+def answer(raw: str, env: dict) -> str:
+    """Grok's answer, as one JSON object, for one PreToolUse payload."""
+    if not env.get("ANA_AGENT"):
+        return NO_VERDICT
+    try:
+        payload = json.loads(raw or "{}")
+        if not isinstance(payload, dict):
+            raise ValueError("the payload is not a JSON object")
+        event = claude_event(payload)
+        if event is None:
+            return NO_VERDICT
+        verdict = _guard_module().decide(event, env)
+    except Exception as err:  # noqa: BLE001 - a call the guard cannot check is refused
+        return _deny(f"ana agent-guard could not check this tool call, so it is refused: {err}")
+    if verdict and verdict[0] == "deny":
+        return _deny(verdict[1])
+    return NO_VERDICT
+
+
+def main() -> int:
+    print(answer(sys.stdin.read(), dict(os.environ)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

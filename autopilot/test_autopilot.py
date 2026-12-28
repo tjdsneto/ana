@@ -1614,7 +1614,7 @@ def test_cursor_codex_guard_wiring() -> None:
             (earlier / "exit_code").write_text("0\n")
             (earlier / "meta.json").write_text(json.dumps(
                 {"agent": name, "sessionId": f"old-{name}", "engine": engine, "exitCode": "0"}))
-        plugin = core.PLUGINS_DIR / "cursor-guard"
+        plugin = core.PLUGINS_DIR / "grok-guard"
 
         check(core.guard_wiring_problem("cursor") is None, "cursor guard wiring not confirmed")
         check("guard" in (core.guard_wiring_problem("codex") or ""), "codex was confirmed as guarded")
@@ -1631,10 +1631,35 @@ def test_cursor_codex_guard_wiring() -> None:
                   f"cursor {label} plugin-dir is not under agent-layer/plugins: {plugin_arg}")
             check(plugin_arg.is_dir() and (plugin_arg / "hooks" / "hooks.json").is_file(),
                   f"cursor {label} plugin-dir has no hooks.json: {plugin_arg}")
-            hooks = json.loads((plugin_arg / "hooks" / "hooks.json").read_text())["hooks"]["preToolUse"]
-            guard_entries = [e for e in hooks if "agent-guard" in str(e.get("command", ""))]
-            check(any(e.get("failClosed") is True for e in guard_entries),
-                  f"cursor {label} guard plugin preToolUse is not failClosed: {hooks}")
+            hooks = json.loads((plugin_arg / "hooks" / "hooks.json").read_text())["hooks"]["PreToolUse"]
+            guard_entries = [h for g in hooks for h in g.get("hooks", []) if "agent-guard" in str(h.get("command", ""))]
+            check(any(h.get("failClosed") is True for h in guard_entries),
+                  f"cursor {label} guard plugin PreToolUse is not failClosed: {hooks}")
+            check(all(not g.get("matcher") for g in hooks),
+                  f"cursor {label} guard plugin PreToolUse has a matcher: {hooks}")
+        # A broken copy of the Grok guard is reported: no failClosed, no inner hooks list, a matcher, no adapter.
+        import shutil
+        shipped = json.loads((plugin / "hooks" / "hooks.json").read_text())
+        broken_cases = {
+            "not failClosed": lambda d: d["hooks"]["PreToolUse"][0]["hooks"][0].pop("failClosed"),
+            "agent-guard handler": lambda d: d["hooks"]["PreToolUse"][0].pop("hooks"),
+            "matcher": lambda d: d["hooks"]["PreToolUse"][0].update({"matcher": "Bash"}),
+            "Cursor format": lambda d: d.update({"hooks": {"preToolUse": [{"command": "x", "failClosed": True}]}}),
+        }
+        for want, mutate in broken_cases.items():
+            copy_root = tmp / f"plugins-{want.replace(' ', '-')}"
+            shutil.copytree(core.PLUGINS_DIR / "grok-guard", copy_root / "grok-guard")
+            data = json.loads(json.dumps(shipped))
+            mutate(data)
+            (copy_root / "grok-guard" / "hooks" / "hooks.json").write_text(json.dumps(data))
+            with patch.object(core, "PLUGINS_DIR", copy_root):
+                problem = core.guard_wiring_problem("cursor") or ""
+            check(problem != "", f"broken grok-guard ({want}) was confirmed as wired")
+        copy_root = tmp / "plugins-no-adapter"
+        shutil.copytree(core.PLUGINS_DIR / "grok-guard", copy_root / "grok-guard")
+        (copy_root / "grok-guard" / "hooks" / "agent-guard-grok").unlink()
+        with patch.object(core, "PLUGINS_DIR", copy_root):
+            check("adapter" in (core.guard_wiring_problem("cursor") or ""), "grok-guard without its adapter was confirmed")
         resumed = core.launch_command(config, cursor_agent, "sess-1", tmp / "resume-cursor", resume=True,
                                        context=core.ASK_CONTEXT)
         check("--plugin-dir" in resumed and "--resume" in resumed, f"cursor resume lost the guard plugin: {resumed}")
