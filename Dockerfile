@@ -15,6 +15,12 @@ COPY web web
 RUN npm run build
 
 FROM deps AS server
+# Guard: refuse to build the server image from a git worktree (.git is a file, not a directory).
+RUN --mount=type=bind,target=/ctx \
+    test -d /ctx/.git || { \
+      echo "ERROR: refusing to build ana server from a worktree; run docker compose up -d --build server from the main checkout (/Users/tjdsneto/projects/ana)." >&2; \
+      exit 1; \
+    }
 COPY --from=build /repo/server/dist server/dist
 COPY --from=build /repo/server/migrations server/migrations
 COPY --from=build /repo/web/dist web/dist

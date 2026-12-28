@@ -4,7 +4,7 @@ import { extname, join, normalize } from "node:path"
 import pg from "pg"
 import { WebSocketServer } from "ws"
 import { handle } from "./api.js"
-import { loadConfig } from "./config.js"
+import { assertMainCheckout, loadConfig } from "./config.js"
 import { CHANNEL, connect, migrate, notify } from "./db.js"
 import { issueFileSnapshot, readRegistry } from "./files.js"
 import { ingestOnce } from "./ingest.js"
@@ -30,6 +30,7 @@ const TYPES: Record<string, string> = {
 
 async function main(): Promise<void> {
 	const config = loadConfig()
+	assertMainCheckout(config.anaHome)
 	const db = connect(config.databaseUrl)
 	const applied = await migrate(db)
 	if (applied.length) console.log(`migrated: ${applied.join(", ")}`)
