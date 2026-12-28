@@ -84,6 +84,13 @@
       "layout": "local",
       "appliedVersion": 1,
       "appliedAt": "2026-12-17"
+    },
+    {
+      "path": "/Users/tjdsneto/projects/tn-ui",
+      "name": "tn-ui",
+      "layout": "local",
+      "appliedVersion": 1,
+      "appliedAt": "2026-12-24"
     }
   ]
 }
