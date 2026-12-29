@@ -157,6 +157,32 @@ def test_temporary_blocker_rule_shared() -> None:
 	check("if it names none, skip this" in shipper, "the shipper does not skip the claim when the project names none")
 
 
+def test_worker_and_reviewer_work_as_the_developer() -> None:
+	"""The worker builds and the reviewer reviews as Tiago's developer, themselves, on any engine; the template's own
+	rules win over the developer's, and a missing file does not stop the run (ana 0244)."""
+	sections = {}
+	for name, step in (
+		("worker", 'When the item changes code, read what "Working as the developer" names before you write any, and build it as the developer.'),
+		("reviewer", 'When the diff changes code, read what "Working as the developer" names before you run anything, and do this step and the next as the developer\'s review.'),
+	):
+		text = (TEMPLATES / name / "agent.md").read_text()
+		steps = text.partition("\n## Steps\n")[2].partition("\n## ")[0]
+		check(step in steps, f"template {name} has no step that works as the developer")
+		sections[name] = text.partition("\n## Working as the developer\n")[2].partition("\n## ")[0].strip()
+	check(sections["worker"] == sections["reviewer"], "worker and reviewer carry different developer sections")
+	body = sections["worker"]
+	# Whole sentences: a phrase alone would still be there with the rule turned around.
+	for rule in (
+		"the worker does the developer's **build** job and the reviewer its **review** job.",
+		"Do that job yourself, on any engine: do not start another agent for it.",
+		"- **Read first, and in full:** `~/projects/tjdsneto-setup/ai/claude/plugins/tn/agents/developer.md`, then each guide topic it sends you to. A search for a word in them is not reading them.",
+		"- **This file, the preamble and the project's boundaries win** wherever the developer's file or its guide differ from them:",
+		"- **You still never merge.** Where the guide says to test with today's base merged in, do that in a throwaway worktree, never on the item's branch, and remove it afterwards.",
+		"- **When that file or the guide is missing,** go on without it and say so in your report.",
+	):
+		check(rule in body, f"the developer section lacks {rule!r}")
+
+
 def test_project_manager_error_backstop() -> None:
 	"""The project manager proposes a registry entry for an error case Tiago resolved that no entry cites, and
 	records his approval only from his inbox answer."""
@@ -637,6 +663,7 @@ def main() -> int:
 	test_worker_finishes_a_shipper_conflict_back_in_review()
 	test_item_triggered_templates_confirm_human_reason()
 	test_temporary_blocker_rule_shared()
+	test_worker_and_reviewer_work_as_the_developer()
 	test_project_manager_error_backstop()
 	test_templates_dependency_rule()
 	test_project_manager_status_section()
