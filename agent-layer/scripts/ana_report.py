@@ -37,6 +37,9 @@ KNOWN_PARTS = (
     "Done criteria", "After ship",
 )
 REQUIRED_PARTS = ("Intended outcome", "Before / after", "Tests", "Evidence")
+# What the report shows open as its body: what was done, how it was checked and what is left open. The
+# inbox folds the detail, which holds the whole Work (ana 0246).
+DIGEST_PARTS = ("Before / after", "Tests", "Limitations")
 
 IMAGE_EXT = frozenset({"png", "jpg", "jpeg", "gif", "webp", "svg"})
 VIDEO_EXT = frozenset({"mp4", "webm", "mov"})
@@ -226,7 +229,8 @@ def short_title(title: str, limit: int = TITLE_LIMIT) -> str:
 
 
 def post_title(item_id: str, title: str) -> str:
-    return f"{item_id} · {short_title(title)} · finished, in review"
+    """Opens with what happened, because a list row cuts a long title at its end."""
+    return f"Work finished · {item_id} · {short_title(title)}"
 
 
 def expected_line(ship_mode: str, checks: list[str]) -> str:
@@ -264,6 +268,12 @@ def build_summary(
     return "\n\n".join(parts)
 
 
+def build_digest(parts: dict[str, str]) -> str:
+    """The report's body, open on the inbox page: DIGEST_PARTS, each under its heading. Empty when the
+    Work has none of them."""
+    return "\n\n".join(f"### {name}\n\n{parts[name]}" for name in DIGEST_PARTS if parts.get(name))
+
+
 def media_kind(name: str) -> str | None:
     ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
     if ext in IMAGE_EXT:
@@ -277,13 +287,20 @@ def media_kind(name: str) -> str | None:
 
 def evidence_entries(evidence: str) -> list[tuple[list[str], str]]:
     """Each Evidence bullet that names media files in backticks: (names, caption). The caption is the
-    bullet's text after the last name, without its leading colon."""
+    bullet's text after the last name, without its leading colon. As in Markdown, a bullet ends at a
+    blank line followed by text that is not indented."""
     bullets: list[str] = []
+    in_bullet = previous_blank = False
     for line in (evidence or "").splitlines():
         if re.match(r"^\s*[-*]\s+", line):
             bullets.append(re.sub(r"^\s*[-*]\s+", "", line))
-        elif bullets and line.strip():
-            bullets[-1] += " " + line.strip()
+            in_bullet = True
+        elif line.strip():
+            if previous_blank and not line[0].isspace():
+                in_bullet = False
+            if in_bullet:
+                bullets[-1] += " " + line.strip()
+        previous_blank = not line.strip()
     entries: list[tuple[list[str], str]] = []
     for bullet in bullets:
         matches = list(_MEDIA_NAME.finditer(bullet))
@@ -349,10 +366,48 @@ def default_branch(repo: Path) -> str | None:
     return None
 
 
+def worktree_path(meta: dict, root: Path) -> Path | None:
+    """The item's worktree as an absolute path. Items record it absolute or relative to the project folder."""
+    worktree = (meta.get("worktree") or "").strip()
+    return Path(os.path.abspath(root / Path(worktree).expanduser())) if worktree else None
+
+
 def item_repo(meta: dict, root: Path) -> Path:
     """Where an item's branches are read: its worktree while that exists, else the project folder."""
-    worktree = meta.get("worktree") or ""
-    return Path(worktree) if worktree and Path(worktree).is_dir() else root
+    worktree = worktree_path(meta, root)
+    return worktree if worktree is not None and worktree.is_dir() else root
+
+
+def _has_commit(repo: Path, commit: str) -> bool:
+    return bool(commit) and _git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{commit}^{{commit}}") is not None
+
+
+def change_repo(meta: dict, root: Path, commit: str) -> Path:
+    """The repository that holds the tested commit, as a folder that outlives the item's worktree: the
+    project folder, else the main checkout the worktree belongs to, else a repository directly inside
+    the project folder (am-videos keeps its code in `repo/`). The project folder when none holds it."""
+    if _has_commit(root, commit):
+        return root
+    worktree = worktree_path(meta, root)
+    if worktree is not None and worktree.is_dir() and _has_commit(worktree, commit):
+        # `git worktree list` names the main checkout first.
+        first = (_git(worktree, "worktree", "list", "--porcelain") or "").partition("\n")[0]
+        main = Path(first.removeprefix("worktree "))
+        return main if first.startswith("worktree ") and main.is_dir() else worktree
+    for git_dir in sorted(root.glob("*/.git")):
+        if _has_commit(git_dir.parent, commit):
+            return git_dir.parent
+    return root
+
+
+def keep_commit(repo: Path, item_id: str, commit: str) -> str | None:
+    """Keep the tested commit, and with it the commit its branch began from, once the branch is rewritten
+    or deleted: git removes a commit no ref reaches, and the report's diff goes with it. The ref is
+    `refs/ana/reports/<item>/<commit>`, which a plain push does not send. Returns why it could not, or None."""
+    full = (_git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{commit}^{{commit}}") or "").strip()
+    if full and _git(repo, "update-ref", f"refs/ana/reports/{item_id}/{full[:12]}", full) is not None:
+        return None
+    return f"the tested commit {commit[:7]} could not be kept in {repo}: its diff is lost if the branch is deleted unmerged"
 
 
 def base_branch(repo: Path, named: str | None) -> str | None:
@@ -569,8 +624,16 @@ def _evidence_html(evidence: str, attached: list[str], paths: dict[str, Path] | 
     others = [name for name in media if name not in placed]
     has_pair = any('class="pair"' in block for block in blocks)
     out = f"<h2>{'Before and after' if has_pair else 'Evidence'}</h2>" + "".join(blocks) if blocks else ""
-    if others:
-        out += _fold(f"Other images ({len(others)})", "".join(shots.figure(name, "") for name in others))
+    for kind, word in (("audio", "Sound"), ("video", "Video")):
+        # A sound or a clip is evidence that says nothing until it is played, so it is never folded.
+        files = [name for name in others if media_kind(name) == kind]
+        if files:
+            head = word if len(files) == 1 else f"{word}s ({len(files)})"
+            out += f"<h2>{head}</h2>" + "".join(shots.figure(name, "") for name in files)
+    images = [name for name in others if media_kind(name) == "image"]
+    if images:
+        label = "Other images" if any(media_kind(name) == "image" for name in placed) else "Images"
+        out += _fold(f"{label} ({len(images)})", "".join(shots.figure(name, "") for name in images))
     return out
 
 
@@ -647,9 +710,9 @@ def build_page(
     paths: dict[str, Path] | None = None, after_ship: str = "",
 ) -> str:
     """The report's picture: it opens with the before and after images, each its first screen beside
-    its caption, and folds the rest (other images, the After ship steps, the change) under one line
-    each. `paths` maps an attached name to its file, so its first screen can be cut and embedded.
-    With no `change` the page leaves the branch, commits and files out: the inbox's change header
+    its caption, then every sound and video, and folds the rest (other images, the After ship steps, the
+    change) under one line each. `paths` maps an attached name to its file, so its first screen can be
+    cut and embedded. With no `change` the page leaves the branch, commits and files out: the inbox's change header
     shows them. Empty when there is nothing to show."""
     images = _evidence_html(evidence, attached, paths)
     steps = _after_ship_html(after_ship)
@@ -689,13 +752,17 @@ def build_completion_post(
         detail_parts.append(f"**Pull request:** {pr_url}")
     detail_parts.extend(["", work.strip() or "(empty Work section)"])
 
-    return {
+    post = {
         "title": post_title(item_id, title),
         "summary": summary or summary_from_work(work),
         "detail": "\n".join(detail_parts).strip() + "\n",
         "priority": "low",
         "source": source,
     }
+    digest = build_digest(work_parts(work))
+    if digest:
+        post["digest"] = digest
+    return post
 
 
 def _run_inbox_post(
@@ -809,8 +876,8 @@ def publish_completion(
         pr_url=pr_url,
         summary=summary,
     )
-    worktree = meta.get("worktree") or None
-    repo = item_repo(meta, root)
+    worktree = str(worktree_path(meta, root) or "") or None
+    repo = change_repo(meta, root, commit)
     base = base_branch(repo, meta.get("baseBranch"))
     change = git_change(repo, meta.get("branch") or None, base, commit)
     # The change file and the inbox's change review are this project's own review; a pull request is
@@ -821,11 +888,15 @@ def publish_completion(
         change_path = ana_changes.path_for(issues_dir, path, meta)
         full = (_git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{commit}^{{commit}}") or commit).strip()
         entry["change"] = ana_changes.change_field(
-            {"repo": str(root), "branch": change["branch"], "base": change["base"], "head": full,
+            {"repo": str(repo), "branch": change["branch"], "base": change["base"], "head": full,
              "worktree": worktree or ""},
             project=project_name, item_meta=meta, item_body=body, change_path=change_path,
         )
     warnings: list[str] = []
+    if change["branch"] and not change["problem"]:
+        lost = keep_commit(repo, meta["id"], commit)
+        if lost:
+            warnings.append(lost)
 
     def post(with_change: bool) -> str:
         request = entry if with_change else {k: v for k, v in entry.items() if k != "change"}
@@ -868,7 +939,7 @@ def publish_completion(
         import ana_changes
         fresh_meta, fresh_body = ana_items.parse(path.read_text())
         written = ana_changes.record_report(
-            issues_dir, path, fresh_meta, fresh_body, repo=root, change=change, head=head,
+            issues_dir, path, fresh_meta, fresh_body, repo=repo, change=change, head=head,
             entry_id=entry_id, attach=attach, by=by,
         )
         result["changeFile"] = str(written)

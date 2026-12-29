@@ -109,7 +109,7 @@ def test_build_post_issue_and_pr() -> None:
         work=FIXTURE_WORK.split("\n", 1)[1], commit="deadbeef", issue_path=issue,
     )
     check(post["source"]["kind"] == "file" and post["source"]["ref"] == str(issue), f"issue source: {post['source']}")
-    check("worker finished" in post["title"].lower() or "0018" in post["title"], f"title: {post['title']}")
+    check(post["title"] == "Work finished · 0018 · Enrich", f"title: {post['title']}")
     check("not yet reviewed" in post["detail"] and "not shipped" in post["detail"], "status distinction missing")
     check("deadbeef" in post["detail"], "commit missing from detail")
     check("Intended outcome" in post["detail"], "full report not in detail")
@@ -441,8 +441,9 @@ def test_e1_title_names_the_item_not_the_commit() -> None:
         project="agent-tools", item_id="0150", title=long_title, work_date="2026-12-15",
         work=FULL_WORK, commit="156ff6a0123456789",
     )["title"]
-    middle = title[len("0150 · "):-len(" · finished, in review")]
-    check(title.startswith("0150 · ") and title.endswith(" · finished, in review"), f"E-1 title shape: {title}")
+    lead = "Work finished · 0150 · "
+    middle = title[len(lead):]
+    check(title.startswith(lead), f"E-1 title shape: {title}")
     check(middle.endswith("…") and len(middle) <= 91, f"E-1 cut: {middle!r} ({len(middle)})")
     kept = middle[:-1]
     check(long_title.startswith(kept) and not long_title[len(kept)].isalnum(), f"E-1 not cut at a word: {middle!r}")
@@ -709,6 +710,64 @@ def test_e8_detail_is_the_whole_work() -> None:
         check(ana_report.STATUS_BLURB in detail, "E-8 status line lost")
 
 
+def test_digest_is_the_reports_body() -> None:
+    # ana 0246: the inbox folds the detail, so what was done, tested and left open goes in the digest.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        request = post_once(make_project(tmp), tmp)["request"]
+        check(request.get("digest") == (
+            "### Before / after\n\nBefore: bare images. After: captioned cards.\n\n"
+            "### Tests\n\n`pytest -q`: 559 passed.\n\n"
+            "### Limitations\n\nNot checked on the phone."
+        ), f"0246 digest: {request.get('digest')!r}")
+        check("### Decisions" in request["detail"], "0246 the detail lost the rest of the Work")
+    bold = "**Intended outcome.** A.\n\n**Tests** (from the worktree).\n\n- one\n- two\n\n**Before / after.** B.\n\n**Limitations.**\n\n**Evidence.** C.\n"
+    check(ana_report.build_digest(ana_report.work_parts(bold)) ==
+          "### Before / after\n\nB.\n\n### Tests\n\n(from the worktree).\n\n- one\n- two",
+          "0246 bold leads, their order, or an empty part")
+    bare = ana_report.build_completion_post(
+        project="p", item_id="0001", title="t", work_date="2026-12-29", work="Did it.", commit="abc1234",
+    )
+    check("digest" not in bare, "0246 a Work with none of the parts still sent a digest")
+
+
+def test_unnamed_files_are_called_what_they_are() -> None:
+    # ana 0246: am-videos 0655's two sounds were listed as "Other images (2)", folded.
+    def section(attached: list[str], evidence: str = "The files, attached.") -> str:
+        return ana_report._evidence_html(evidence, attached)
+
+    def folded(page: str, name: str) -> bool:
+        at = page.find(f"artifact:{name}")
+        check(at != -1, f"0246 {name} is not on the page")
+        return page.count("<details", 0, at) > page.count("</details>", 0, at)
+
+    sounds = section(["sting.wav", "room.mp3"])
+    check("<h2>Sounds (2)</h2>" in sounds and "mage" not in sounds, f"0246 sounds only: {sounds}")
+    check(not folded(sounds, "sting.wav") and not folded(sounds, "room.mp3"), "0246 a sound is folded")
+    clip = section(["demo.mp4"])
+    check("<h2>Video</h2>" in clip and "mage" not in clip and not folded(clip, "demo.mp4"), f"0246 one video: {clip}")
+    shots = section(["a.png", "b.png"])
+    check("<summary>Images (2)</summary>" in shots and folded(shots, "a.png"), f"0246 images only: {shots}")
+    mixed = section(["a.png", "b.png", "sting.wav", "demo.mp4"], "- `a.png`: the page.")
+    check("<h2>Evidence</h2>" in mixed and "<summary>Other images (1)</summary>" in mixed, f"0246 mixed: {mixed}")
+    order = [mixed.find(f"artifact:{n}") for n in ("a.png", "sting.wav", "demo.mp4", "b.png")]
+    check(order == sorted(order) and folded(mixed, "b.png"), f"0246 mixed order: {order}")
+    check([folded(mixed, n) for n in ("a.png", "sting.wav", "demo.mp4")] == [False] * 3, "0246 mixed: evidence folded")
+    named = section(["sting.wav", "b.png"], "- `sting.wav`: the sting.")
+    check("<summary>Images (1)</summary>" in named and "Sound" not in named, f"0246 a named sound, an unnamed image: {named}")
+
+
+def test_a_paragraph_after_the_evidence_list_is_not_a_caption() -> None:
+    # am-videos 0721: "**Branch and commits.**" after the list ended up in the last picture's caption.
+    entries = ana_report.evidence_entries(
+        "Two shots.\n\n- `a.png`: the page\n  as it is now.\n\n- `b.png`: the dialog,\nopen.\n\n  On a phone.\n\n"
+        "**Branch and commits.** `tn/feat/x`: abc1234.\nMore on the branch.\n\n- `c.png`: the menu.\n"
+    )
+    check(entries == [
+        (["a.png"], "the page as it is now."), (["b.png"], "the dialog, open. On a phone."), (["c.png"], "the menu."),
+    ], f"0246 captions: {entries}")
+
+
 def test_work_parts_reads_both_forms() -> None:
     parts = ana_report.work_parts("**Intended outcome.** A.\n\n### Tests\nran\n\n**Evidence** (attached):\n- `x.png`: y\n")
     check(parts.get("Intended outcome") == "A.", f"bold lead: {parts}")
@@ -758,6 +817,9 @@ def main() -> int:
     test_e6_refuses_a_report_with_missing_parts()
     test_e7_after_ship_steps_folded_on_the_page()
     test_e8_detail_is_the_whole_work()
+    test_digest_is_the_reports_body()
+    test_unnamed_files_are_called_what_they_are()
+    test_a_paragraph_after_the_evidence_list_is_not_a_caption()
     if FAILURES:
         for f in FAILURES:
             print(f"FAIL: {f}", file=sys.stderr)

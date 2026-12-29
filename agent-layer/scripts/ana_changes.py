@@ -286,7 +286,7 @@ def record_report(
         repo=str(repo),
         branch=change.get("branch") or item_meta.get("branch") or "",
         base=change.get("base") or "",
-        worktree=item_meta.get("worktree") or "",
+        worktree=str(ana_report.worktree_path(item_meta, issues_dir.parent.parent) or ""),
         head=head,
         commits=_commits(change),
         files=_files(change),
@@ -436,6 +436,9 @@ def post_approval(issues_dir: Path, item_id: str, *, inbox: list[str], project: 
         return {"posted": False, "reason": line}
     path, meta = found[0]
     head = meta.get("head") or ""
+    # A change file from before these were stored absolute names a place the inbox refuses.
+    meta["repo"] = str(ana_report.change_repo(meta, root, head))
+    meta["worktree"] = str(ana_report.worktree_path(meta, root) or "")
     if item_meta.get(APPROVAL_INBOX_KEY) and _same_commit(item_meta.get(APPROVAL_COMMIT_KEY) or "", head):
         return {"posted": False, "entry": item_meta[APPROVAL_INBOX_KEY], "reason": "already asked for this tested commit"}
 
