@@ -37,6 +37,9 @@ KNOWN_PARTS = (
     "Done criteria", "After ship",
 )
 REQUIRED_PARTS = ("Intended outcome", "Before / after", "Tests", "Evidence")
+# What the report shows open as its body: what was done, how it was checked and what is left open. The
+# inbox folds the detail, which holds the whole Work (ana 0246).
+DIGEST_PARTS = ("Before / after", "Tests", "Limitations")
 
 IMAGE_EXT = frozenset({"png", "jpg", "jpeg", "gif", "webp", "svg"})
 VIDEO_EXT = frozenset({"mp4", "webm", "mov"})
@@ -265,6 +268,12 @@ def build_summary(
     return "\n\n".join(parts)
 
 
+def build_digest(parts: dict[str, str]) -> str:
+    """The report's body, open on the inbox page: DIGEST_PARTS, each under its heading. Empty when the
+    Work has none of them."""
+    return "\n\n".join(f"### {name}\n\n{parts[name]}" for name in DIGEST_PARTS if parts.get(name))
+
+
 def media_kind(name: str) -> str | None:
     ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
     if ext in IMAGE_EXT:
@@ -278,13 +287,20 @@ def media_kind(name: str) -> str | None:
 
 def evidence_entries(evidence: str) -> list[tuple[list[str], str]]:
     """Each Evidence bullet that names media files in backticks: (names, caption). The caption is the
-    bullet's text after the last name, without its leading colon."""
+    bullet's text after the last name, without its leading colon. As in Markdown, a bullet ends at a
+    blank line followed by text that is not indented."""
     bullets: list[str] = []
+    in_bullet = previous_blank = False
     for line in (evidence or "").splitlines():
         if re.match(r"^\s*[-*]\s+", line):
             bullets.append(re.sub(r"^\s*[-*]\s+", "", line))
-        elif bullets and line.strip():
-            bullets[-1] += " " + line.strip()
+            in_bullet = True
+        elif line.strip():
+            if previous_blank and not line[0].isspace():
+                in_bullet = False
+            if in_bullet:
+                bullets[-1] += " " + line.strip()
+        previous_blank = not line.strip()
     entries: list[tuple[list[str], str]] = []
     for bullet in bullets:
         matches = list(_MEDIA_NAME.finditer(bullet))
@@ -608,8 +624,16 @@ def _evidence_html(evidence: str, attached: list[str], paths: dict[str, Path] | 
     others = [name for name in media if name not in placed]
     has_pair = any('class="pair"' in block for block in blocks)
     out = f"<h2>{'Before and after' if has_pair else 'Evidence'}</h2>" + "".join(blocks) if blocks else ""
-    if others:
-        out += _fold(f"Other images ({len(others)})", "".join(shots.figure(name, "") for name in others))
+    for kind, word in (("audio", "Sound"), ("video", "Video")):
+        # A sound or a clip is evidence that says nothing until it is played, so it is never folded.
+        files = [name for name in others if media_kind(name) == kind]
+        if files:
+            head = word if len(files) == 1 else f"{word}s ({len(files)})"
+            out += f"<h2>{head}</h2>" + "".join(shots.figure(name, "") for name in files)
+    images = [name for name in others if media_kind(name) == "image"]
+    if images:
+        label = "Other images" if any(media_kind(name) == "image" for name in placed) else "Images"
+        out += _fold(f"{label} ({len(images)})", "".join(shots.figure(name, "") for name in images))
     return out
 
 
@@ -686,9 +710,9 @@ def build_page(
     paths: dict[str, Path] | None = None, after_ship: str = "",
 ) -> str:
     """The report's picture: it opens with the before and after images, each its first screen beside
-    its caption, and folds the rest (other images, the After ship steps, the change) under one line
-    each. `paths` maps an attached name to its file, so its first screen can be cut and embedded.
-    With no `change` the page leaves the branch, commits and files out: the inbox's change header
+    its caption, then every sound and video, and folds the rest (other images, the After ship steps, the
+    change) under one line each. `paths` maps an attached name to its file, so its first screen can be
+    cut and embedded. With no `change` the page leaves the branch, commits and files out: the inbox's change header
     shows them. Empty when there is nothing to show."""
     images = _evidence_html(evidence, attached, paths)
     steps = _after_ship_html(after_ship)
@@ -728,13 +752,17 @@ def build_completion_post(
         detail_parts.append(f"**Pull request:** {pr_url}")
     detail_parts.extend(["", work.strip() or "(empty Work section)"])
 
-    return {
+    post = {
         "title": post_title(item_id, title),
         "summary": summary or summary_from_work(work),
         "detail": "\n".join(detail_parts).strip() + "\n",
         "priority": "low",
         "source": source,
     }
+    digest = build_digest(work_parts(work))
+    if digest:
+        post["digest"] = digest
+    return post
 
 
 def _run_inbox_post(
