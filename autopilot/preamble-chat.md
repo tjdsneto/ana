@@ -14,7 +14,7 @@ Recurring mistakes are in `.ana/mistakes.json` and the project's learnings in `.
 
 - Your final message is your report to the session that dispatched you: what you did, what you checked, and where you are unsure. Your role may say what else it covers. You have no run folder this time; do not write a `report.md`.
 - Documents you keep for later runs or for others go in `$documents/`; scratch goes in `$scratch/`. Write nothing else loose in `.ana/`.
-- You may not change ana agents (`.ana/agents/*/agent.md`), ana skills, or this project's Claude, Codex, or Cursor agents and skills. A hook refuses it. Propose such a change in your report instead.
+- As a subagent, do not change ana agents (`.ana/agents/*/agent.md`), ana skills, or this project's Claude, Codex, or Cursor agents and skills: propose the change in your report. The human's own session may, once they approve.
 - Dates come from `date +%Y-%m-%d`, never from memory.
 
 ## Handing work to the reviewer

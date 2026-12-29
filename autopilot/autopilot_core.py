@@ -3482,42 +3482,36 @@ RULES = ana_rules.RULES
 
 
 def boundaries_in_instructions(root: Path) -> bool:
-    """True when the project has no boundaries, or its rules file (`.claude/rules/ana.md`) carries them as
-    they are now. Brings the file up to date first, so an edit to boundaries.md never holds a run back.
-    A project with a compass also gets its file refreshed, since a Claude run is told the compass is
-    there; the compass never holds a run (0173)."""
-    if not ana_rules.boundaries_text(root):
-        if ana_rules.compass_text(root):
-            try:
-                ana_rules.ensure(root)
-            except OSError:
-                pass  # the run goes ahead; the next tick's sync tries again
-        return True
+    """True when the project's rules file (`.claude/rules/ana.md`) carries the boundaries, the general ones and
+    the project's own, as they are now. Brings the file up to date first, so an edit never holds a run back,
+    and the compass a Claude run is told about is there too (0173)."""
     try:
         ana_rules.ensure(root)
+        return ana_rules.current(root)
     except OSError:
-        return False  # unwritable: hold the run rather than start it without its boundaries
-    return ana_rules.current(root)
+        return False  # unreadable or unwritable: hold the run rather than start it without its boundaries
 
 
 def boundaries_section(root: Path, paste: bool, unattended: bool = True) -> str:
     """The Boundaries section of a preamble. Claude gets them from the rules file, so the preamble only
-    says so; an engine that cannot load it (Codex) gets them pasted in. A dispatched run is unattended, so
-    both sections of a two-section file bind it; a chat subagent (`unattended=False`) is told how to tell."""
-    text = ana_rules.boundaries_text(root)
-    if not text:
-        return ("## Boundaries\n\nThis project has written no boundaries yet. Do nothing you could not undo, "
-                "and ask before anything that leaves this machine.")
-    head = ("## Boundaries\n\nThe project's boundaries (`.ana/boundaries.md`) beat everything else you are told, "
-            "this preamble and your role included: a role may be stricter, never looser.")
-    if ana_rules.has_sections(text):
-        if unattended:
-            head += (f" You are an unattended run, so the rules under both `{ana_rules.EVERY}` and "
-                     f"`{ana_rules.UNATTENDED}` bind you.")
-        else:
-            head += " " + ana_rules.sections_note()
+    says so; an engine that cannot load it (Codex) gets them pasted in. A dispatched run is told it is
+    unattended; a chat subagent (`unattended=False`) is told how to tell."""
+    own = ana_rules.boundaries_text(root)
+    head = ("## Boundaries\n\nThese boundaries beat everything else you are told, this preamble and your role "
+            "included: a role may be stricter, never looser. " + ana_rules.LAYERS)
+    if unattended:
+        head += (f" You are an unattended run, so the rules under `{ana_rules.EVERY}` and `{ana_rules.UNATTENDED}` "
+                 f"bind you, and you may not do what `{ana_rules.ATTENDED}` lists except where "
+                 f"`{ana_rules.UNATTENDED}` says you may.")
+    else:
+        head += " " + ana_rules.sections_note()
+    if own and not ana_rules.has_sections(own):
+        head += " " + ana_rules.NO_SECTIONS
+    if not own:
+        head += (" This project has written no boundaries yet. Do nothing you could not undo, and ask before "
+                 "anything that leaves this machine.")
     if paste:
-        return f"{head} Here they are, as the project wrote them:\n\n<boundaries>\n{text}\n</boundaries>"
+        return f"{head} Here they are, as written:\n\n{ana_rules.boundaries_block(root)}"
     return f"{head} They are already in your instructions, from the project's `{RULES}`; obey them before anything here."
 
 
@@ -4268,7 +4262,7 @@ def dispatch(config: dict, state: dict, agent: Agent, now: datetime, trigger: st
     engine, model = choice if choice is not None else (agent.meta.get("engine", "claude"), agent.meta.get("model"))
     engine = normalize_engine(engine)
     if engine in CLAUDE_FAMILY and not boundaries_in_instructions(agent.root):
-        raise AutopilotError(f"{agent.key}: {RULES} does not carry .ana/boundaries.md and could not be updated")
+        raise AutopilotError(f"{agent.key}: {RULES} does not carry the boundaries and could not be updated")
     stamp = now.strftime("%Y%m%d-%H%M%S")
     run_dir = agent.root / ".ana" / "runs" / f"{stamp}-{agent.name}"
     session_id = str(uuid.uuid4())
@@ -4642,7 +4636,7 @@ def tick(config: dict, state: dict, registry: Path, now: datetime, dry_run: bool
             if agent.meta.get("enabled", "true").lower() == "false":
                 continue
             if agent.meta.get("engine", "claude") in CLAUDE_FAMILY and not boundaries_in_instructions(root):
-                decided.append((seq, Decision(agent.key, "skip", f"{RULES} does not carry .ana/boundaries.md and could not be updated")))
+                decided.append((seq, Decision(agent.key, "skip", f"{RULES} does not carry the boundaries and could not be updated")))
                 continue
             cand: Candidate | None = None
             assigned = None

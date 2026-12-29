@@ -35,7 +35,8 @@ def test_rules_file() -> None:
         check(ana_rules.ensure(root) == [f"create {rules}"] and ana_rules.current(root), "rules file not created")
         text = rules.read_text()
         check(text.startswith(ana_rules.MARKER) and "ana project" in text and ".ana/learnings.md" in text, f"rules file wrong: {text}")
-        check("<boundaries>" not in text, "a boundaries section without boundaries")
+        check("<boundaries>" not in text, "a project's own boundaries without any")
+        check("<general-boundaries>" in text and "Force-push" in text, "a project without boundaries lacks the general ones")
         check("ana issue start" in text and "interactive-session" in text, "interactive take rule missing")
         check("bare \"issue\"" not in text, "issue-tracker line without issueTracker: ana")
         check(ana_rules.ensure(root) == [], "second ensure was not a no-op")
@@ -168,14 +169,40 @@ def test_two_sections() -> None:
         check(f"## {ana_rules.EVERY}" in text and f"## {ana_rules.UNATTENDED}" in text, "section headings not carried")
         check("bind only unattended runs" in text and "ANA_RUN_DIR" in text and "CLAUDE_CODE_SESSION_ATTENDED" in text,
               f"rules file does not say whom each section binds, or how to tell: {text}")
-        check("bind every session and every agent working here" not in text, "the one-list sentence on a two-section file")
-        # A file from before the split keeps the one-list sentence.
+        check(ana_rules.NO_SECTIONS not in text, "the no-headings sentence on a file with headings")
+        # A file from before the split binds every session, and the rules file says so.
         (root / ".ana" / "boundaries.md").write_text("- Never push.\n")
         ana_rules.ensure(root)
         text = (root / ana_rules.RULES).read_text()
-        check("bind every session and every agent working here" in text and "ANA_RUN_DIR" not in text, "pre-split file rendered as two-section")
+        check(ana_rules.NO_SECTIONS in text, "a pre-split file's rules are not said to bind every session")
         # A heading inside a comment is not a section.
         check(not ana_rules.has_sections(f"<!--\n## {ana_rules.EVERY}\n-->\n- x\n"), "a commented heading counted as a section")
+
+
+def test_general_boundaries() -> None:
+    """Every project gets the general boundaries, in three sections, ahead of its own (ana 0242)."""
+    names = [ana_rules.EVERY, ana_rules.ATTENDED, ana_rules.UNATTENDED]
+    for what, text in (("the general file", ana_rules.general_text()), ("the starter", ana_rules.STARTER)):
+        found = [title for _, level, title in ana_rules._headings(text.splitlines()) if level == 2]
+        check(found == names, f"{what} has sections {found}")
+    every, rest = ana_rules.general_text().split(f"## {ana_rules.ATTENDED}")
+    attended, unattended = rest.split(f"## {ana_rules.UNATTENDED}")
+    # Tiago, 2026-12-29: reading a secret is the only absolute "never". The rest is asked about in an attended
+    # session, setting a secret included, and reading a transcript or a log is no rule at all.
+    check(every.count("\n- ") == 1 and "Never read or show the value of a secret" in every, f"more than the secrets rule binds every session: {every}")
+    check("ask first" in attended and "rotate a secret" in attended and "rotate" not in every, "setting a secret is not under the attended sessions")
+    check("transcript" not in every, "the secrets rule reads as a ban on transcripts")
+    check("forbidden, except" in unattended, "unattended runs are not refused the attended list")
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t) / "proj"
+        (root / ".ana").mkdir(parents=True)
+        (root / ".ana" / "boundaries.md").write_text("## Every session\n\n## Attended sessions\n\n- Ask before Fable.\n\n## Unattended runs\n")
+        text = ana_rules.render(root)
+        check(text.index(ana_rules.general_text()) < text.index("- Ask before Fable."), "the general boundaries are not whole, or not first")
+        check(ana_rules.general_text() in ana_rules.session_text(root), "a harness with a session-start hook lacks the general boundaries")
+        for name in names:
+            check(f"**{name}**" in text, f"the rules file does not say whom {name!r} binds")
+        check("counts as unattended" in text, "a session that cannot tell is not told to take the stricter rules")
 
 
 def test_sort_boundaries() -> None:
@@ -366,6 +393,7 @@ def main() -> None:
     test_compass_section()
     test_boundaries_starter()
     test_two_sections()
+    test_general_boundaries()
     test_sort_boundaries()
     test_apply_creates_it()
     print("ok: ana rules")

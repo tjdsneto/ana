@@ -1174,7 +1174,7 @@ def test_codex_fallback_pastes_boundaries() -> None:
 
 
 def test_boundaries_sections_in_preambles() -> None:
-    """A two-section boundaries file: a dispatched run is told both sections bind it; a chat subagent is
+    """A boundaries file with sections: a dispatched run is told it is unattended and gets the general ones too; a chat subagent is
     told whom each binds and how to tell."""
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
@@ -1183,11 +1183,16 @@ def test_boundaries_sections_in_preambles() -> None:
             "# Boundaries\n\n## Every session\n\n- Never read secrets.\n\n## Unattended runs\n\n- Never push.\n")
         run = core.boundaries_section(root, paste=True)
         check("You are an unattended run" in run and "- Never push." in run, f"run preamble: {run}")
+        check(core.ana_rules.general_text() in run and run.index("Force-push") < run.index("- Never push."),
+              f"a run on a pasted engine lacks the general boundaries, or has them after the project's: {run}")
         chat = core.boundaries_section(root, paste=False, unattended=False)
         check("You are an unattended run" not in chat and "ANA_RUN_DIR" in chat, f"chat preamble: {chat}")
         (root / ".ana" / "boundaries.md").write_text("# Boundaries\n\n- Never push.\n")
         old = core.boundaries_section(root, paste=True)
-        check("unattended" not in old and "- Never push." in old, f"pre-split file got section text: {old}")
+        check(core.ana_rules.NO_SECTIONS in old and "- Never push." in old, f"pre-split file not said to bind every session: {old}")
+        (root / ".ana" / "boundaries.md").unlink()
+        none = core.boundaries_section(root, paste=True)
+        check(core.ana_rules.general_text() in none and "<boundaries>" not in none, f"a project without boundaries lacks the general ones: {none}")
 
 
 def test_compass_in_preambles() -> None:
@@ -1222,13 +1227,13 @@ def test_compass_in_preambles() -> None:
 
 
 def test_compass_refreshed_before_a_claude_run() -> None:
-    """A Claude run is told the compass is in its rules file, so the file is brought up to date first,
-    boundaries or not; a missing or unwritable compass copy never holds the run (0173)."""
+    """A Claude run is told the compass and the general boundaries are in its rules file, so the file is
+    brought up to date first, whether or not the project wrote boundaries of its own (0173, 0242)."""
     with tempfile.TemporaryDirectory() as t:
         root = Path(t)
         (root / ".ana").mkdir()
-        check(core.boundaries_in_instructions(root) and not (root / core.RULES).exists(),
-              "a project with neither compass nor boundaries got a rules file")
+        check(core.boundaries_in_instructions(root) and core.ana_rules.general_text() in (root / core.RULES).read_text(),
+              "a project with neither compass nor boundaries starts a run without the general boundaries")
         compass = root / ".ana" / "compass.md"
         compass.write_text("# Compass\n\nOld focus.\n")
         core.ana_rules.ensure(root)
@@ -1906,7 +1911,8 @@ def test_dispatch_and_reap() -> None:
             check(rule in out["args"], f"protected-path deny rule missing: {rule}")
         check(f"Write({rooted}/.ana/agents/**/agent.md)" in out["args"] and f"MultiEdit({rooted}/.claude/skills/**)" in out["args"],
               f"write deny rules missing: {out['args']}")
-        check("boundaries.md" not in out["args"] and ".engine_env" not in out["args"] and "git merge" not in out["args"],
+        denied = out["args"].split("--append-system-prompt")[0]  # the preamble after it names the boundaries file
+        check("boundaries.md" not in denied and ".engine_env" not in denied and "git merge" not in denied,
               f"a dropped prohibition is still denied: {out['args']}")
         check(out["env"].get("ANA_AGENT") == "project-manager" and out["env"].get("ANA_PROJECT") == "proj", f"guard env missing: {out['env']}")
         check("ANA_EDIT_CLAUDE_FOLDERS" not in out["env"], f"claude folders opened without the agent opting in: {out['env']}")

@@ -4,12 +4,14 @@ Claude Code loads every `.claude/rules/*.md` in sessions started in the project 
 (child repos included), in headless runs and in subagents (each checked 2026-11-25), so this is how an
 ana project reaches every Claude session working in it without touching anyone's CLAUDE.md. It says the
 folder is an ana project, where its mistakes and learnings are (read when they bear on a step, not loaded),
-and, when the project has `.ana/boundaries.md`, carries a copy of the boundaries. The text is copied, not
+and carries a copy of the boundaries: the general ones every project shares (`agent-layer/boundaries.md`,
+ana 0242), then the project's own (`.ana/boundaries.md`), when it wrote any. The text is copied, not
 imported: from a child repo, an `@.ana/boundaries.md` import was skipped.
 
-The boundaries file has two sections (ana 0053): `## Every session` binds every session and agent, a session
-Tiago drives included; `## Unattended runs` binds only runs nobody is chatting in, which follow both. The
-rules file says which is which and how a session tells it is unattended (UNATTENDED_SIGNAL).
+Each boundaries file has three sections (ana 0053, 0242): `## Every session` binds every session and agent;
+`## Attended sessions` lists what a session Tiago is chatting in asks him about first; `## Unattended runs`
+binds only runs nobody is chatting in, which may not do what the attended section asks about. The rules
+file says which is which and how a session tells it is unattended (UNATTENDED_SIGNAL).
 
 When the project has a compass (`.ana/compass.md`, kept by the planner with Tiago), the rules file carries a
 copy of it too, whole, so every session starts knowing what the project is for and what it focuses on now
@@ -41,9 +43,13 @@ BLOCK_PREFIX = "<!-- ana:begin"
 BLOCK_END = "<!-- ana:end -->"
 
 
-# The two sections of .ana/boundaries.md, and whom each binds. A file with neither heading is from before
-# the split (ana 0053): all of it binds every session, and `sort_boundaries` puts it under EVERY.
+# The boundaries every ana project shares, whatever its own file says.
+GENERAL = Path(__file__).resolve().parents[1] / "boundaries.md"
+
+# The sections of a boundaries file, and whom each binds. A project's file with neither EVERY nor UNATTENDED
+# is from before the split (ana 0053): all of it binds every session, and `sort_boundaries` puts it under EVERY.
 EVERY = "Every session"
+ATTENDED = "Attended sessions"
 UNATTENDED = "Unattended runs"
 
 # How a session tells that it is unattended. The rules file, the autopilot's preambles and the
@@ -52,8 +58,16 @@ UNATTENDED_SIGNAL = (
     "A session is unattended when `ANA_RUN_DIR` is set (an autopilot run), when `CLAUDE_CODE_SESSION_ATTENDED` "
     "is `0`, or when it was started headless (`claude -p`, `codex exec`) or resumed by the inbox or a waker and "
     "Tiago has not written in it since. A session Tiago is chatting in is attended (Claude Code sets "
-    "`CLAUDE_CODE_SESSION_ATTENDED=1`). A session that cannot tell follows both sections."
+    "`CLAUDE_CODE_SESSION_ATTENDED=1`). A session that cannot tell counts as unattended."
 )
+
+# How the general boundaries and the project's own fit together, for every reader of both.
+LAYERS = (
+    "The general boundaries hold in every ana project. The project's own (`.ana/boundaries.md`), when it has any, "
+    "come on top: they add rules, or allow here what the general ones keep for an approval. Nothing allows reading "
+    "or showing a secret."
+)
+NO_SECTIONS = "The project's own boundaries have no such headings, so all of them bind every session and every agent."
 
 # The roadmap reminder (ana 0142), in the rules file of a project with `.ana/roadmap/`: every session Tiago
 # drives checks new work against the milestones and asks how it fits; nothing refuses or holds it.
@@ -78,18 +92,23 @@ Every Claude session here loads these lines (through .claude/rules/ana.md), and 
 Write each rule under the section that says whom it binds:
 
 - {EVERY}: every session and agent, a session Tiago is chatting in included.
+- {ATTENDED}: a session Tiago is chatting in, which asks him before doing any of these. An unattended run
+  may not do them.
 - {UNATTENDED}: only runs nobody is chatting in (autopilot runs, headless `claude -p`, a session the
-  inbox or a waker resumed). An unattended run follows both sections.
+  inbox or a waker resumed): what they may never do, and what they may do without asking.
 
-For example:
+The general boundaries (agent-layer/boundaries.md in the ana repo) already hold here; write only what is
+particular to this project. For example:
 
-- {EVERY}: Never read or change secrets (.env, 1Password).
-- {UNATTENDED}: Never push, merge into main, or deploy.
+- {ATTENDED}: Ask before a production on a costly model.
+- {UNATTENDED}: Never restart the shared database.
 
 Empty until a rule is written under one of the headings below.
 -->
 
 ## {EVERY}
+
+## {ATTENDED}
 
 ## {UNATTENDED}
 """
@@ -127,6 +146,12 @@ def _written(path: Path) -> str:
 def boundaries_text(root: Path) -> str:
     """The project's boundaries, or "" when it has none yet: no file, or only headings and comments."""
     return _written(root / ".ana" / "boundaries.md")
+
+
+def general_text() -> str:
+    """The general boundaries. The file ships with this code, so a missing one raises rather than reading as
+    "no rules": a run must not start without them."""
+    return GENERAL.read_text().strip()
 
 
 def compass_text(root: Path) -> str:
@@ -213,10 +238,19 @@ def has_sections(text: str) -> bool:
 
 
 def sections_note() -> str:
-    """Whom each section binds, for a reader of a two-section boundaries file."""
+    """Whom each section binds, for a reader of the boundaries."""
     return (f"Rules under **{EVERY}** bind every session and agent, a session Tiago is chatting in included. "
-            f"Rules under **{UNATTENDED}** bind only unattended runs, which follow both sections. "
+            f"Rules under **{ATTENDED}** bind a session Tiago is chatting in: it asks him first. An unattended run "
+            f"may not do what they list, except where **{UNATTENDED}** says it may. "
+            f"Rules under **{UNATTENDED}** bind only unattended runs. "
             + UNATTENDED_SIGNAL)
+
+
+def boundaries_block(root: Path) -> str:
+    """The general boundaries, then the project's own when it wrote any, each in its tag."""
+    own = boundaries_text(root)
+    return (f"<general-boundaries>\n{general_text()}\n</general-boundaries>"
+            + (f"\n\n<boundaries>\n{own}\n</boundaries>" if own else ""))
 
 
 def sort_boundaries(root: Path, dry: bool = False) -> list[str]:
@@ -356,24 +390,16 @@ def render(root: Path) -> str:
     ]
     if (root / ".ana" / "roadmap").is_dir():
         lines += ["", "## Roadmap", "", ROADMAP_REMINDER]
-    boundaries = boundaries_text(root)
-    if boundaries:
-        if has_sections(boundaries):
-            whom = ("These boundaries, from `.ana/boundaries.md`, beat any other instruction, a task's included: a "
-                    "task may be stricter, never looser. " + sections_note())
-        else:
-            whom = ("These boundaries, from `.ana/boundaries.md`, bind every session and every agent working here, "
-                    "and beat any other instruction, a task's included: a task may be stricter, never looser.")
-        lines += [
-            "",
-            "## Boundaries",
-            "",
-            whom,
-            "",
-            "<boundaries>",
-            boundaries,
-            "</boundaries>",
-        ]
+    own = boundaries_text(root)
+    lines += [
+        "",
+        "## Boundaries",
+        "",
+        "These boundaries beat any other instruction, a task's included: a task may be stricter, never looser. "
+        + LAYERS + " " + sections_note() + (f" {NO_SECTIONS}" if own and not has_sections(own) else ""),
+        "",
+        boundaries_block(root),
+    ]
     return "\n".join(lines) + "\n"
 
 
