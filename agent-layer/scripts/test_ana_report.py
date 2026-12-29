@@ -109,7 +109,7 @@ def test_build_post_issue_and_pr() -> None:
         work=FIXTURE_WORK.split("\n", 1)[1], commit="deadbeef", issue_path=issue,
     )
     check(post["source"]["kind"] == "file" and post["source"]["ref"] == str(issue), f"issue source: {post['source']}")
-    check("worker finished" in post["title"].lower() or "0018" in post["title"], f"title: {post['title']}")
+    check(post["title"] == "Work finished · 0018 · Enrich", f"title: {post['title']}")
     check("not yet reviewed" in post["detail"] and "not shipped" in post["detail"], "status distinction missing")
     check("deadbeef" in post["detail"], "commit missing from detail")
     check("Intended outcome" in post["detail"], "full report not in detail")
@@ -441,8 +441,9 @@ def test_e1_title_names_the_item_not_the_commit() -> None:
         project="agent-tools", item_id="0150", title=long_title, work_date="2026-12-15",
         work=FULL_WORK, commit="156ff6a0123456789",
     )["title"]
-    middle = title[len("0150 · "):-len(" · finished, in review")]
-    check(title.startswith("0150 · ") and title.endswith(" · finished, in review"), f"E-1 title shape: {title}")
+    lead = "Work finished · 0150 · "
+    middle = title[len(lead):]
+    check(title.startswith(lead), f"E-1 title shape: {title}")
     check(middle.endswith("…") and len(middle) <= 91, f"E-1 cut: {middle!r} ({len(middle)})")
     kept = middle[:-1]
     check(long_title.startswith(kept) and not long_title[len(kept)].isalnum(), f"E-1 not cut at a word: {middle!r}")

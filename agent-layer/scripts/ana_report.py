@@ -226,7 +226,8 @@ def short_title(title: str, limit: int = TITLE_LIMIT) -> str:
 
 
 def post_title(item_id: str, title: str) -> str:
-    return f"{item_id} · {short_title(title)} · finished, in review"
+    """Opens with what happened, because a list row cuts a long title at its end."""
+    return f"Work finished · {item_id} · {short_title(title)}"
 
 
 def expected_line(ship_mode: str, checks: list[str]) -> str:
