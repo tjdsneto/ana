@@ -17,11 +17,11 @@ Binds a session the human is chatting in. Nothing here is forbidden, but never d
 3. Change a project's engines. Show the exact new list, which engine becomes first, and what it costs.
 4. Change a project's ship mode or boundaries.
 5. Set, replace or rotate a secret. Do it in a way that never shows the value.
-6. Approve an issue, answer an inbox question for the human, or approve a fix that agents may repeat.
+6. Approve an issue, answer an inbox question for the human, or approve a fix that agents may repeat. Saying what you did to clear a trivial block is not answering for the human.
 7. Merge a branch into the default branch.
 8. Force-push. Name the branch and the commits that would be lost.
 9. Run a database migration.
-10. Install software or restart a service.
+10. Install software on the machine, or restart a shared service. A project's own dependencies are not this.
 11. Contact anyone, or publish anything in the human's name. Show the text first.
 12. Spend money beyond the session's own usage, such as a paid API.
 13. Create, change or delete cloud resources or billing.
