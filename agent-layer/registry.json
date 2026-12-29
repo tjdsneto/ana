@@ -91,6 +91,13 @@
       "layout": "local",
       "appliedVersion": 1,
       "appliedAt": "2026-12-24"
+    },
+    {
+      "path": "/Users/tjdsneto/projects/specx",
+      "name": "specx",
+      "layout": "local",
+      "appliedVersion": 1,
+      "appliedAt": "2026-12-29"
     }
   ]
 }
