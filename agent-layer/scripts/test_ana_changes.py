@@ -235,6 +235,108 @@ def test_no_worktree_names_the_change_after_the_item() -> None:
         check(meta["worktree"] == "" and meta["commits"], f"no worktree meta: {meta}")
 
 
+def nest(fx: dict, tmp: Path) -> dict:
+    """The am-videos layout: the project folder is a git repository of its own, the code is in the
+    repository `repo/` inside it, and the item records its worktree relative to the project folder."""
+    outer = tmp / "outer"
+    outer.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(outer)], check=True, env=fixture.GIT_ENV)
+    fixture.git(outer, "commit", "-q", "--allow-empty", "-m", "outer")
+    (fx["root"] / ".ana").rename(outer / ".ana")
+    fx["root"].rename(outer / "repo")
+    (outer / "repo-wt").mkdir()
+    fx["wt"].rename(outer / "repo-wt" / "wt")
+    fixture.git(outer / "repo", "worktree", "repair", str(outer / "repo-wt" / "wt"))
+    issues = outer / ".ana" / "issues"
+    ana_items.update(issues, "0150", lambda m: m.update(worktree="repo-wt/wt"))
+    return {**fx, "root": outer, "issues": issues, "repo": outer / "repo", "wt": outer / "repo-wt" / "wt"}
+
+
+def sent_change(state: Path, verb: str = "post") -> dict:
+    return calls(state, verb)[-1]["request"].get("change") or {}
+
+
+def test_a_relative_worktree_is_sent_absolute() -> None:
+    """The inbox refuses a change whose worktree is relative, and the report then has no diff."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fx = fixture.make_project(tmp)
+        ana_items.update(fx["issues"], "0150", lambda m: m.update(worktree="../wt"))
+        inbox, state = stub_inbox(tmp)
+        post(fx, inbox)
+        change = sent_change(state)
+        check(change.get("worktree") == str(fx["wt"]) and change.get("repo") == str(fx["root"]), f"relative worktree: {change}")
+        check(ana_changes.read(change_file(fx))[0]["worktree"] == str(fx["wt"]), "the change file keeps the relative worktree")
+
+
+def test_a_repository_inside_the_project_folder_is_the_changes_repo() -> None:
+    for worktree in ("there", "removed", "not recorded"):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t).resolve()
+            fx = nest(fixture.make_project(tmp), tmp)
+            if worktree == "removed":
+                fixture.git(fx["repo"], "worktree", "remove", "--force", str(fx["wt"]))
+            elif worktree == "not recorded":
+                ana_items.update(fx["issues"], "0150", lambda m: m.pop("worktree"))
+            inbox, state = stub_inbox(tmp)
+            result = post(fx, inbox)
+            change = sent_change(state)
+            check(change.get("repo") == str(fx["repo"]), f"nested repo, worktree {worktree}: {change} {result}")
+            check(change.get("worktree") == (None if worktree == "not recorded" else str(fx["wt"])),
+                  f"nested repo, worktree {worktree}: {change.get('worktree')}")
+            for ref in (change.get("base") or "-", change.get("head") or "-"):
+                fixture.git(Path(change.get("repo") or fx["repo"]), "rev-parse", "--verify", f"{ref}^{{commit}}")
+            meta, _ = ana_changes.read(Path(result["changeFile"]))
+            check(meta["repo"] == str(fx["repo"]) and len(meta["commits"]) == 2, f"nested repo, change file: {meta}")
+
+
+def test_a_change_file_from_before_still_gets_its_approval_question() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t).resolve()
+        fx = nest(fixture.make_project(tmp, eval_text=TIAGO_CHECK), tmp)
+        inbox, state = stub_inbox(tmp)
+        path = Path(post(fx, inbox)["changeFile"])
+        meta, body = ana_changes.read(path)
+        ana_changes.write(path, {**meta, "repo": str(fx["root"]), "worktree": "repo-wt/wt"}, body)
+        to_review(fx)
+        out = verdict(fx, inbox)
+        change = sent_change(state, "ask") if calls(state, "ask") else {}
+        check(change.get("repo") == str(fx["repo"]) and change.get("worktree") == str(fx["wt"]), f"old change file: {change} {out.stderr}")
+
+
+def test_the_reported_commit_outlives_its_branch() -> None:
+    """A branch rewritten after its report, or deleted unmerged, leaves the tested commit with no ref,
+    and git removes it: two am-videos reports lost theirs."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fx = fixture.make_project(tmp)
+        inbox, _ = stub_inbox(tmp)
+        result = post(fx, inbox)
+        check(not result["warnings"], f"a report that kept its commit warns: {result['warnings']}")
+        fork = fixture.git(fx["root"], "rev-parse", "main")
+        fixture.git(fx["root"], "worktree", "remove", "--force", str(fx["wt"]))
+        fixture.git(fx["root"], "branch", "-q", "-D", fx["branch"])
+        fixture.git(fx["root"], "reflog", "expire", "--expire=now", "--all")
+        fixture.git(fx["root"], "gc", "-q", "--prune=now")
+        try:
+            files = fixture.git(fx["root"], "diff", "--name-only", fork, fx["head"]).split()
+        except RuntimeError as err:
+            files = [str(err)]
+        check(files == ["a.py", "b.md"], f"the diff went with the branch: {files}")
+
+
+def test_a_commit_that_cannot_be_kept_warns_and_still_posts() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fx = fixture.make_project(tmp)
+        # A ref named refs/ana leaves no room for one under it.
+        fixture.git(fx["root"], "update-ref", "refs/ana", "main")
+        inbox, state = stub_inbox(tmp)
+        result = post(fx, inbox)
+        check(sent_change(state).get("head") == fx["head"], f"the report lost its change: {result}")
+        check(any("could not be kept" in w for w in result["warnings"]), f"no warning: {result}")
+
+
 def verdict(fx: dict, inbox: list[str], *extra: str) -> subprocess.CompletedProcess:
     return cli("issue", "verdict", "0150", "pass", *extra, "--as", "reviewer", "--dir", str(fx["root"]),
                "--project", "agent-tools", "--inbox", *inbox)
@@ -552,6 +654,11 @@ def main() -> int:
     test_an_inbox_that_refuses_the_change_still_takes_the_report()
     test_pull_request_mode_writes_no_change_file()
     test_no_worktree_names_the_change_after_the_item()
+    test_a_relative_worktree_is_sent_absolute()
+    test_a_repository_inside_the_project_folder_is_the_changes_repo()
+    test_a_change_file_from_before_still_gets_its_approval_question()
+    test_the_reported_commit_outlives_its_branch()
+    test_a_commit_that_cannot_be_kept_warns_and_still_posts()
     test_e3_a_pass_for_tiago_posts_one_approval_question()
     test_unreachable_inbox_keeps_the_verdict()
     test_e6_a_new_commit_or_approve_withdraws_the_question()

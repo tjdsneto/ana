@@ -350,10 +350,48 @@ def default_branch(repo: Path) -> str | None:
     return None
 
 
+def worktree_path(meta: dict, root: Path) -> Path | None:
+    """The item's worktree as an absolute path. Items record it absolute or relative to the project folder."""
+    worktree = (meta.get("worktree") or "").strip()
+    return Path(os.path.abspath(root / Path(worktree).expanduser())) if worktree else None
+
+
 def item_repo(meta: dict, root: Path) -> Path:
     """Where an item's branches are read: its worktree while that exists, else the project folder."""
-    worktree = meta.get("worktree") or ""
-    return Path(worktree) if worktree and Path(worktree).is_dir() else root
+    worktree = worktree_path(meta, root)
+    return worktree if worktree is not None and worktree.is_dir() else root
+
+
+def _has_commit(repo: Path, commit: str) -> bool:
+    return bool(commit) and _git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{commit}^{{commit}}") is not None
+
+
+def change_repo(meta: dict, root: Path, commit: str) -> Path:
+    """The repository that holds the tested commit, as a folder that outlives the item's worktree: the
+    project folder, else the main checkout the worktree belongs to, else a repository directly inside
+    the project folder (am-videos keeps its code in `repo/`). The project folder when none holds it."""
+    if _has_commit(root, commit):
+        return root
+    worktree = worktree_path(meta, root)
+    if worktree is not None and worktree.is_dir() and _has_commit(worktree, commit):
+        # `git worktree list` names the main checkout first.
+        first = (_git(worktree, "worktree", "list", "--porcelain") or "").partition("\n")[0]
+        main = Path(first.removeprefix("worktree "))
+        return main if first.startswith("worktree ") and main.is_dir() else worktree
+    for git_dir in sorted(root.glob("*/.git")):
+        if _has_commit(git_dir.parent, commit):
+            return git_dir.parent
+    return root
+
+
+def keep_commit(repo: Path, item_id: str, commit: str) -> str | None:
+    """Keep the tested commit, and with it the commit its branch began from, once the branch is rewritten
+    or deleted: git removes a commit no ref reaches, and the report's diff goes with it. The ref is
+    `refs/ana/reports/<item>/<commit>`, which a plain push does not send. Returns why it could not, or None."""
+    full = (_git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{commit}^{{commit}}") or "").strip()
+    if full and _git(repo, "update-ref", f"refs/ana/reports/{item_id}/{full[:12]}", full) is not None:
+        return None
+    return f"the tested commit {commit[:7]} could not be kept in {repo}: its diff is lost if the branch is deleted unmerged"
 
 
 def base_branch(repo: Path, named: str | None) -> str | None:
@@ -810,8 +848,8 @@ def publish_completion(
         pr_url=pr_url,
         summary=summary,
     )
-    worktree = meta.get("worktree") or None
-    repo = item_repo(meta, root)
+    worktree = str(worktree_path(meta, root) or "") or None
+    repo = change_repo(meta, root, commit)
     base = base_branch(repo, meta.get("baseBranch"))
     change = git_change(repo, meta.get("branch") or None, base, commit)
     # The change file and the inbox's change review are this project's own review; a pull request is
@@ -822,11 +860,15 @@ def publish_completion(
         change_path = ana_changes.path_for(issues_dir, path, meta)
         full = (_git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{commit}^{{commit}}") or commit).strip()
         entry["change"] = ana_changes.change_field(
-            {"repo": str(root), "branch": change["branch"], "base": change["base"], "head": full,
+            {"repo": str(repo), "branch": change["branch"], "base": change["base"], "head": full,
              "worktree": worktree or ""},
             project=project_name, item_meta=meta, item_body=body, change_path=change_path,
         )
     warnings: list[str] = []
+    if change["branch"] and not change["problem"]:
+        lost = keep_commit(repo, meta["id"], commit)
+        if lost:
+            warnings.append(lost)
 
     def post(with_change: bool) -> str:
         request = entry if with_change else {k: v for k, v in entry.items() if k != "change"}
@@ -869,7 +911,7 @@ def publish_completion(
         import ana_changes
         fresh_meta, fresh_body = ana_items.parse(path.read_text())
         written = ana_changes.record_report(
-            issues_dir, path, fresh_meta, fresh_body, repo=root, change=change, head=head,
+            issues_dir, path, fresh_meta, fresh_body, repo=repo, change=change, head=head,
             entry_id=entry_id, attach=attach, by=by,
         )
         result["changeFile"] = str(written)
