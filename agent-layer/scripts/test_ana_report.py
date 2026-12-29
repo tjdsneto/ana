@@ -757,6 +757,17 @@ def test_unnamed_files_are_called_what_they_are() -> None:
     check("<summary>Images (1)</summary>" in named and "Sound" not in named, f"0246 a named sound, an unnamed image: {named}")
 
 
+def test_a_paragraph_after_the_evidence_list_is_not_a_caption() -> None:
+    # am-videos 0721: "**Branch and commits.**" after the list ended up in the last picture's caption.
+    entries = ana_report.evidence_entries(
+        "Two shots.\n\n- `a.png`: the page\n  as it is now.\n\n- `b.png`: the dialog,\nopen.\n\n  On a phone.\n\n"
+        "**Branch and commits.** `tn/feat/x`: abc1234.\nMore on the branch.\n\n- `c.png`: the menu.\n"
+    )
+    check(entries == [
+        (["a.png"], "the page as it is now."), (["b.png"], "the dialog, open. On a phone."), (["c.png"], "the menu."),
+    ], f"0246 captions: {entries}")
+
+
 def test_work_parts_reads_both_forms() -> None:
     parts = ana_report.work_parts("**Intended outcome.** A.\n\n### Tests\nran\n\n**Evidence** (attached):\n- `x.png`: y\n")
     check(parts.get("Intended outcome") == "A.", f"bold lead: {parts}")
@@ -808,6 +819,7 @@ def main() -> int:
     test_e8_detail_is_the_whole_work()
     test_digest_is_the_reports_body()
     test_unnamed_files_are_called_what_they_are()
+    test_a_paragraph_after_the_evidence_list_is_not_a_caption()
     if FAILURES:
         for f in FAILURES:
             print(f"FAIL: {f}", file=sys.stderr)

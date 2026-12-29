@@ -287,13 +287,20 @@ def media_kind(name: str) -> str | None:
 
 def evidence_entries(evidence: str) -> list[tuple[list[str], str]]:
     """Each Evidence bullet that names media files in backticks: (names, caption). The caption is the
-    bullet's text after the last name, without its leading colon."""
+    bullet's text after the last name, without its leading colon. As in Markdown, a bullet ends at a
+    blank line followed by text that is not indented."""
     bullets: list[str] = []
+    in_bullet = previous_blank = False
     for line in (evidence or "").splitlines():
         if re.match(r"^\s*[-*]\s+", line):
             bullets.append(re.sub(r"^\s*[-*]\s+", "", line))
-        elif bullets and line.strip():
-            bullets[-1] += " " + line.strip()
+            in_bullet = True
+        elif line.strip():
+            if previous_blank and not line[0].isspace():
+                in_bullet = False
+            if in_bullet:
+                bullets[-1] += " " + line.strip()
+        previous_blank = not line.strip()
     entries: list[tuple[list[str], str]] = []
     for bullet in bullets:
         matches = list(_MEDIA_NAME.finditer(bullet))
