@@ -678,6 +678,32 @@ def test_guard_wiring(root: Path) -> None:
         check(got is not None and got.get("decision") == "deny", f"agy run_command wiring write not denied: {got}")
 
 
+def test_reason_says_whom_it_binds(root: Path) -> None:
+    """The refusal is for autopilot runs. A prompt in any other session says so, and names what matched."""
+    def reason(tool: str, tool_input: dict, env: dict | None = None) -> str:
+        event = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input,
+                 "cwd": str(root), "permission_mode": "auto"}
+        verdict = guard.decide(event, {"CLAUDE_PROJECT_DIR": str(root), "HOME": str(root), **(env or {})})
+        return verdict[1] if verdict else ""
+
+    run = {"ANA_AGENT": "worker"}
+    agent_edit = ("Edit", {"file_path": ".ana/agents/peer/agent.md"})
+    agent_bash = ("Bash", {"command": "sed -i '' s/a/b/ .ana/agents/peer/agent.md"})
+    # The shape Tiago was asked about on 2026-12-29: a loop that only reads, naming a folder under ~/.gemini.
+    wiring_bash = ("Bash", {"command": 'for d in ~/.claude/skills ~/.gemini/config/skills; do echo "$(find -L $d)"; done'})
+    for call in (agent_edit, agent_bash, wiring_bash):
+        asked, denied = reason(*call), reason(*call, run)
+        check("not an autopilot run" in asked, f"the prompt does not say the session is not a run: {asked}")
+        check("autopilot agent may not" not in asked, f"the prompt states the autopilot rule as this session's: {asked}")
+        check(denied.startswith("ana rule: an autopilot agent may not change"), f"a run's refusal lost its rule: {denied}")
+    for text in (reason(*wiring_bash), reason(*wiring_bash, run)):
+        check("~/.gemini" in text and "ana skills" not in text, f"a ~/.gemini match is blamed on another rule: {text}")
+    for text in (reason(*agent_edit), reason(*agent_bash)):
+        check("ana skills" in text and "~/.gemini" not in text, f"an agent match is blamed on another rule: {text}")
+    check("only reads" in reason(*wiring_bash), "a Bash prompt does not say the command may only read")
+    check("only reads" not in reason(*agent_edit), "an edit prompt talks about reading")
+
+
 def test_blank_slate(root: Path) -> None:
     """Commands that used to be denied are not. The guard only closes agents and skills."""
     agent = {"ANA_AGENT": "worker"}
@@ -716,6 +742,7 @@ def main() -> int:
         test_cursor_adapter(root)
         test_grok_adapter(root)
         test_guard_wiring(root)
+        test_reason_says_whom_it_binds(root)
     test_registered()
     for msg in FAILURES:
         print(f"FAIL: {msg}")

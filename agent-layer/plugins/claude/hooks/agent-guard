@@ -17,10 +17,11 @@ Protected:
 Plans and notes inside an agent folder stay writable. Nothing else is denied here: further
 prohibitions are added when a run shows they are needed.
 
-This runs in every Claude session that has the ana plugin. A protected change is denied when
-`ANA_AGENT` is set, let through in Tiago's own session without prompts (bypassPermissions,
-dontAsk), and otherwise asked. Bash is checked by what the command names. A script that builds
-the path itself is not seen. On any internal error the guard stays silent.
+This runs in every Claude session that has the ana plugin, but the prohibition binds only
+autopilot runs. A protected change is denied when `ANA_AGENT` is set, let through in Tiago's own
+session without prompts (bypassPermissions, dontAsk), and otherwise asked, with a reason that says
+the session is not an autopilot run and names what matched. Bash is checked by what the command
+names. A script that builds the path itself is not seen. On any internal error the guard stays silent.
 
 Writes into a nested `.claude/skills|commands|agents/` are still refused by Claude Code in an
 unattended run. An agent that opts in (`editClaudeFolders: true`, `ANA_EDIT_CLAUDE_FOLDERS=1`)
@@ -43,6 +44,9 @@ EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 DEFINITION_FILES = {"agent.md", "skill.md"}
 CLAUDE_FOLDERS = {"skills", "commands", "agents"}
 NO_PROMPT_MODES = {"bypassPermissions", "dontAsk"}
+# What a match touched, as the reason names it.
+DEFINITIONS = "ana agents, ana skills, or this project's Claude, Codex, or Cursor agents and skills"
+WIRING = "files under `~/.gemini`, where the Antigravity agent-guard is installed"
 
 READ_ONLY = {
     "cat", "head", "tail", "less", "more", "ls", "grep", "rg", "egrep", "fgrep", "wc", "diff", "cmp",
@@ -437,23 +441,28 @@ def decide(event: dict, env: dict) -> tuple[str, str] | None:
         path = data.get("file_path") or data.get("notebook_path") or ""
         if not path:
             return None
-        touches = _protected(path, cwd, root) or guard_wiring_path(path, cwd, env)
+        definitions = _protected(path, cwd, root)
+        touches = definitions or guard_wiring_path(path, cwd, env)
     elif tool == "Bash":
         command = data.get("command", "")
-        touches = bash_touches_protected(command, cwd, root) or bash_touches_guard_wiring(command, env, cwd)
+        definitions = bash_touches_protected(command, cwd, root)
+        touches = definitions or bash_touches_guard_wiring(command, env, cwd)
     else:
         return None
     if touches:
         agent = env.get("ANA_AGENT")
-        reason = (
-            "ana rule: an autopilot agent may not change ana agents, ana skills, or this project's "
-            "Claude, Codex, or Cursor agents and skills. "
-        )
+        what = DEFINITIONS if definitions else WIRING
         if agent:
-            return "deny", reason + f"This session is the autopilot agent {agent!r}; write the change you want into your report for Tiago."
+            return "deny", (f"ana rule: an autopilot agent may not change {what}. This session is the autopilot agent "
+                            f"{agent!r}; write the change you want into your report for Tiago.")
         if event.get("permission_mode") in NO_PROMPT_MODES:
             return None  # Tiago's own session, run without prompts: his choice, not an autopilot agent's
-        return "ask", reason + "Approve only if Tiago asked for this change himself."
+        # Only autopilot runs are refused. Say so, or the prompt reads as if that rule bound this session.
+        note = "ana check: this is not an autopilot run, so the change is allowed once Tiago approves it. "
+        if tool == "Bash":
+            return "ask", note + (f"The command names {what}, and the guard cannot tell whether it only reads. "
+                                  "Approve if it only reads, or if Tiago asked for the change.")
+        return "ask", note + f"The edit touches {what}. Approve if Tiago asked for the change."
     if tool in EDIT_TOOLS and env.get("ANA_AGENT") and env.get("ANA_EDIT_CLAUDE_FOLDERS") == "1":
         path = data.get("file_path") or data.get("notebook_path") or ""
         # Nested craft folders only. The project's own engine agents and skills already returned above.
