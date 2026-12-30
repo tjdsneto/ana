@@ -83,15 +83,46 @@ Each agent is also rendered into the project in every enabled harness whose engi
 
 ### No agent changes an agent
 
-An ana Claude-family run may use the engine's tools freely, except it may not change ana agents, ana skills, or its project's Claude, Codex and Cursor agents and skills. An autopilot run on Antigravity (`agy`), DeepSeek Harness (`dsh`) or Cursor is guarded the same way. Ana agents are `.ana/agents/<name>/agent.md` and the subagents generated from them. Ana skills are `.ana/agents/<name>/SKILL.md`, links that resolve there, and the ana skill sources. The project's engine agents and skills are the `.claude`, `.codex` and `.cursor` `agents/` and `skills/` folders, and `.agents/skills/`, on the project root or on a git checkout inside it. A nested package's own `.claude` is not those. Plans and notes inside an agent folder stay writable. Layers enforce the wall for every guarded engine:
+An ana Claude-family run may use the engine's tools freely, except it may not change ana agents, ana skills, its project's Claude, Codex and Cursor agents and skills, or the guard's own list of read-only commands (below). An autopilot run on Antigravity (`agy`), DeepSeek Harness (`dsh`) or Cursor is guarded the same way. Ana agents are `.ana/agents/<name>/agent.md` and the subagents generated from them. Ana skills are `.ana/agents/<name>/SKILL.md`, links that resolve there, and the ana skill sources. The project's engine agents and skills are the `.claude`, `.codex` and `.cursor` `agents/` and `skills/` folders, and `.agents/skills/`, on the project root or on a git checkout inside it. A nested package's own `.claude` is not those. Plans and notes inside an agent folder stay writable. Layers enforce the wall for every guarded engine:
 
-- **Every Claude session with the ana plugin** runs its `agent-guard` hook (`agent-layer/plugins/claude/hooks/agent-guard`). A protected change is refused in an autopilot run (`ANA_AGENT` set). The prohibition binds only those runs. Any other session without permission prompts (bypass, dontAsk) is Tiago's own, so it is let through. Anywhere else it is asked, and the prompt says that the session is not an autopilot run and names what matched: agents and skills, or `~/.gemini`. Bash is checked by what the command names, so a command that only reads is still asked when the guard cannot tell (a loop, a `$(…)`). A script that builds the path itself is not seen.
+- **Every Claude session with the ana plugin** runs its `agent-guard` hook (`agent-layer/plugins/claude/hooks/agent-guard`). A protected change is refused in an autopilot run (`ANA_AGENT` set). The prohibition binds only those runs. Any other session without permission prompts (bypass, dontAsk) is Tiago's own, so it is let through. Anywhere else it is asked, and the prompt says that the session is not an autopilot run and names what matched: agents and skills, the guard's list, or `~/.gemini`. Bash is checked by what the command names, so a command that only reads is still asked when the guard cannot tell (a loop, a `$(…)`). A script that builds the path itself is not seen.
 - **Every Claude-family autopilot run and ask** also gets `--disallowedTools` deny rules for those paths (Edit, Write and MultiEdit). They hold in every permission mode. Nothing else is denied. Add a deny when a run shows it is needed. Codex stays without an ana allow-list or deny-list and is skipped until it has a guard.
 - **Every Antigravity (`agy`) run and ask** is covered by the installed Antigravity plugin `agent-guard` (`~/.gemini/config/plugins/agent-guard`, installed by `agent-layer/scripts/install-plugins` from `agent-layer/plugins/agy/`). Its `PreToolUse` hook runs `agent-layer/plugins/agy/agent-guard-agy`, which turns each Antigravity edit tool call (`write_file`, `edit_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `notebook_edit`) and `run_command` call into an event `agent-guard`'s `decide` reads, and prints `{"decision": "deny", "reason": ...}` on a deny. The daemon confirms the installed plugin and adapter before a launch and skips the candidate (or refuses a resume) when they are missing; a run may not edit anything under `~/.gemini` (the plugin wiring in `~/.gemini/config/plugins/agent-guard` or `~/.gemini/config/config.json` included) through a tool call or shell.
 - **Every DeepSeek Harness (`dsh`) run and ask** gets a per-run `--patch <run-dir>/agent-guard.yml`, rendered at launch from `agent-layer/plugins/dsh/agent-guard.yml` and pointing at `agent-layer/plugins/dsh/index.js`. That Cordis plugin's `tools/pre-execute` handler turns its `write`, `edit`, `apply_patch` and `bash` calls into `agent-guard`'s decision and maps a deny to `{ kind: 'deny', reason }`. The daemon confirms the adapter and template before a launch and skips the candidate (or refuses a resume) when they are missing.
 - **Every Cursor run and ask** gets `--plugin-dir <ana>/agent-layer/plugins/grok-guard` on `agent --print`. Since 2026-12-24 `agent` is Grok's agent host (same Cursor Pro+ account), which reads a `--plugin-dir` `hooks.json` in Grok's own format, so the Cursor-format `cursor-guard` loads with no hooks there (ana 0234). The guard plugin lives under `agent-layer/plugins/` and is passed at launch rather than installed into `~/.grok/` or `~/.cursor/`. Its one `PreToolUse` group has no matcher, so every tool call reaches the adapter, and its handler runs `agent-layer/plugins/grok-guard/hooks/agent-guard-grok` with `failClosed: true`. The adapter checks a shell tool (`run_terminal_command`, or `Shell` under Grok's Cursor preset) as Bash, and any other tool that names a file and is not a known read-only tool (`write`, `search_replace`, `hashline_edit`, `Delete`, …) as an edit of that file, reading `resolvedPath` first. `agent-guard`'s `decide` makes the call; a deny is printed as Grok reads it, both the flat `permission: deny` with `user_message`/`agent_message` and `hookSpecificOutput.permissionDecision: deny`, and `{}` otherwise. Inside a run, a call the adapter cannot check (an unreadable payload, or `agent-guard` failing to load) is refused. The daemon confirms the plugin, its manifest, its `hooks.json` and the adapter it names before a launch and skips the candidate (or refuses a resume) when they are missing, when the handler is not `failClosed`, or when the group has a matcher; a run cannot turn its guard off by editing a config file. The old `cursor-guard` stays in the tree, unused, until the Cursor CLI is clearly gone.
 - **A `codex` candidate is skipped** until Codex has a guard: `choose_launch` skips it and `ana ask` refuses a Codex run, with a reason naming the missing guard.
 - **Outside an autopilot run** (`ANA_AGENT` unset) the Antigravity, DeepSeek Harness and Cursor adapters never deny and never ask, so Tiago's own sessions behave as they do without them.
+
+#### The guard's list of read-only commands
+
+A Bash line that names something protected goes through only when every command in it is known to only read. The guard's code knows the common ones (`cat`, `grep`, `git log`, …). Two files add more (ana 0257):
+
+- `agent-layer/guard-read-only.json`, versioned in this repo, holds in every project. It starts with `dev-env status` and `ana error list`.
+- `.ana/guard-read-only.json` holds in that project only. It is not created up front. An entry there replaces the global one with the same `command`.
+
+Both have the same shape:
+
+```json
+{
+  "version": 1,
+  "scope": "project",
+  "commands": [
+    {
+      "command": "ana error list",
+      "options": ["--json", "--dir <value>"],
+      "source": "cli/ana, cmd_error_list: loads the registries and prints them"
+    }
+  ]
+}
+```
+
+`scope` is `global` in the global file. `command` is the exact words, without a folder. `options` are the only ones it may be given; one that takes a value is written `--dir <value>`. With no `options`, only the bare command passes. `source` says where the code that shows it only reads is. Anything else on the line refuses it as before: an option or argument that is not listed, a further subcommand, a variable set in front (`PATH=… ana error list`), or an option's value with a variable, a glob or braces in it, since the shell may turn that into more options.
+
+**To add an entry,** read the command's code first, and add it only when that code, with the options you list, only reads. Write in `source` what you read. Then run `ana validate`, which reports a file that does not load, an unsound entry, and a command listed twice, with the same check the guard uses. The guard skips an unsound entry and ignores a file that does not load, so a mistake refuses more and never less. The next tool call reads the new list; nothing needs a restart.
+
+**Who may:** Tiago, or a session he asks. An autopilot run may not change either file, in any folder: the hook refuses it, and so do the deny rules. A command that writes records (`ana issue take`, `ana error add`, `agt registry intent`, `dev-env claim`) stays off the list unless Tiago decides otherwise.
+
+**What can never be listed:** a command whose first word is a shell, an interpreter, an editor, a wrapper that runs another command (`env`, `xargs`, `sudo`, `npm`, `make`), a file writer (`cp`, `rm`, `tee`), or a command whose options the guard's code already checks (`git`, `find`, `sed`, `sort`, `tree`, `yq`, `uniq`). The check looks at the first word only. Whether `docker exec …` or `ana agent set …` reads or writes is for whoever adds the entry to see.
 
 The daemon writes definitions itself (`autopilot agent install|rename`, `subagents sync`); those are not tool calls and are unaffected.
 

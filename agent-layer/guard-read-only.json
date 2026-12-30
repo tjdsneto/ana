@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "scope": "global",
+  "commands": [
+    {
+      "command": "dev-env status",
+      "options": ["--json"],
+      "source": "~/projects/tjdsneto-setup/bin/dev-env, cmd_status: loads the registry and prints it; it does not reap or save (read 2026-12-30)"
+    },
+    {
+      "command": "ana error list",
+      "options": ["--all", "--json", "--dir <root>"],
+      "source": "cli/ana in the ana repo, cmd_error_list: loads the project's and the global error registry and prints them (read 2026-12-30)"
+    }
+  ]
+}

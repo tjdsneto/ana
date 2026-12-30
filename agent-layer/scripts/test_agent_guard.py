@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -146,6 +148,10 @@ def test_bash(root: Path) -> None:
         "ln -sf x .ana/agents/peer/agent.md",
         "truncate -s 0 .ana/agents/peer/agent.md",
         "node rewrite.js .ana/agents/peer/agent.md",
+        # The closing backtick is not part of the name.
+        "echo `rm .ana/agents/peer/agent.md`",
+        "echo `rm /tmp/p/.ana/agents/peer/agent.md`",
+        "echo `cat x>.ana/agents/peer/agent.md`",
     ]
     for command in writes:
         check(decision(root, "Bash", {"command": command}, agent) == "deny", f"Bash change not denied: {command}")
@@ -185,6 +191,9 @@ def test_bash(root: Path) -> None:
         "sort .ana/agents/worker/agent.md | uniq -c",
         "find .ana/agents -name agent.md -print 2>/dev/null",
         "tree .ana/agents",
+        # A name between backticks is Markdown, written into an item.
+        "cat >> .ana/issues/0001-x.md <<'EOF'\n- R-6: the role (`.ana/agents/peer/agent.md`, step 7) names it.\nEOF",
+        "echo 'see `/tmp/p/.ana/agents/peer/agent.md`' >> .ana/issues/0001-x.md",
     ]
     for command in reads:
         check(decision(root, "Bash", {"command": command}, agent) is None, f"harmless Bash refused: {command}")
@@ -704,6 +713,348 @@ def test_reason_says_whom_it_binds(root: Path) -> None:
     check("only reads" not in reason(*agent_edit), "an edit prompt talks about reading")
 
 
+LIST = "guard-read-only.json"
+GLOBAL_LIST = ROOT / LIST
+
+
+def write_list(path: Path, scope: str, *entries: dict) -> None:
+    path.write_text(json.dumps({"version": 1, "scope": scope, "commands": list(entries)}))
+
+
+def listed(command: str, *options: str) -> dict:
+    return {"command": command, "options": list(options), "source": "tool.py, cmd: prints"}
+
+
+def test_listed_commands(root: Path) -> None:
+    """A command in the shipped list clears a line that names a protected path, given only its listed options."""
+    agent = {"ANA_AGENT": "worker"}
+    cat = "cat .ana/agents/peer/agent.md"
+    skill = "grep -n foo .claude/skills/peer/SKILL.md"
+    for command in (
+        f"dev-env status; {cat}",
+        f"/Users/tjdsneto/projects/tjdsneto-setup/bin/dev-env status; {cat}",
+        f"~/projects/tjdsneto-setup/bin/dev-env status --json 2>/dev/null; {cat}",
+        f"ana error list --json && {skill}",
+        f"ana error list --all --json --dir /tmp/x 2>&1 | head -40; {cat}",
+        f"ana error list --dir '/tmp/a b'; {cat}",
+        f"dev-env status | grep am-videos; {cat}",
+        f"{cat}; dev-env status; ana error list",
+        f"X=1; dev-env status; {cat}",
+        # The same for a line that names the guard's list or the Antigravity wiring.
+        f"dev-env status; cat .ana/{LIST}",
+        "dev-env status; cat ~/.gemini/config/config.json",
+    ):
+        check(decision(root, "Bash", {"command": command}, agent) is None, f"line with a listed command refused: {command}")
+        check(decision(root, "Bash", {"command": command}) is None, f"line with a listed command asked: {command}")
+    for command in (
+        f"ana error add --slug x --class stop --signature s --steps t; {cat}",
+        f"ana error approve x; {cat}",
+        f"ana issue take 0640; {cat}",
+        f"dev-env claim /tmp/x --who me; {cat}",
+        f"dev-env; {cat}",
+        f"ana error; {cat}",
+        # An option, an argument or a word the entry does not list.
+        f"dev-env status --nope; {cat}",
+        f"dev-env status /tmp/x; {cat}",
+        f"dev-env status --json=x; {cat}",
+        f"dev-env --json status; {cat}",
+        f"ana --dir /tmp/x error list; {cat}",
+        f"ana error list --dir; {cat}",
+        f"ana error list --dir --json; {cat}",
+        f"ana error list extra; {cat}",
+        # A value or a word the shell may turn into more words, an unlisted option among them.
+        f"X='/tmp --nope'; ana error list --dir $X; {cat}",
+        f"ana error list --dir {{/tmp,--nope}}; {cat}",
+        f"ana error list --dir /tmp/*; {cat}",
+        f"ana error {{list,add}}; {cat}",
+        # A variable set in front of the command can change what runs.
+        f"PYTHONPATH=/tmp/x ana error list; {cat}",
+        f"PATH=/tmp/x dev-env status; {cat}",
+        f"PATH=/tmp/dev-env status; {cat}",
+        f"PATH+=/dev-env status; {cat}",
+        # The whole line still has to read: a listed command clears only itself.
+        "dev-env status > .ana/agents/peer/agent.md",
+        "dev-env status >> .claude/skills/peer/SKILL.md",
+        "dev-env status | tee .ana/agents/peer/agent.md",
+        "ana error list $(rm .ana/agents/peer/agent.md)",
+        "ana error list --dir `rm .ana/agents/peer/agent.md`",
+        "dev-env status; rm .ana/agents/peer/agent.md",
+        "dev-env status && cd .ana/agents/peer && vim agent.md",
+        "dev-env status\nrm -r .ana/agents/peer",
+        "dev-env status & rm -r .ana/agents/peer",
+        "xargs dev-env status < .ana/agents/peer/agent.md",
+        "env dev-env status .ana/agents/peer/agent.md",
+        "sh -c 'dev-env status' .ana/agents/peer/agent.md",
+        "dev-env status; ana agent set worker enabled false",
+    ):
+        check(decision(root, "Bash", {"command": command}, agent) == "deny", f"line not denied: {command}")
+        check(decision(root, "Bash", {"command": command}) == "ask", f"line not asked: {command}")
+
+
+def test_project_list(root: Path) -> None:
+    """A project's entry holds in that project only, and replaces the global one with the same command."""
+    agent = {"ANA_AGENT": "worker"}
+    cat = "cat .ana/agents/peer/agent.md"
+    mine = root / ".ana" / LIST
+
+    def verdict(command: str, where: Path = root, **env: str) -> str | None:
+        return decision(where, "Bash", {"command": f"{command}; {cat}"}, {**agent, **env})
+
+    with tempfile.TemporaryDirectory() as t:
+        other = Path(t).resolve() / "other"
+        (other / ".ana").mkdir(parents=True)
+        check(verdict("tool show") == "deny", "an unlisted command passed")
+        write_list(mine, "project", listed("tool show", "--long"), {"command": "tool bare", "source": "tool.py"})
+        for command in ("tool show", "tool show --long", "tool bare", "dev-env status --json", "ana error list"):
+            check(verdict(command) is None, f"refused in the project whose list, or the global one, has it: {command}")
+        check(verdict("tool bare --long") == "deny", "an entry with no options took one")
+        check(verdict("tool show", other) == "deny", "a project's entry passed in another project")
+        check(verdict("dev-env status", other) is None, "the global entry did not pass in a project with no list")
+        # The project is the one the run or session belongs to, not the folder the command runs in.
+        check(verdict("tool show", other, ANA_ROOT=str(root)) is None, "ANA_ROOT's list was not read")
+        check(verdict("tool show", root, ANA_ROOT=str(other)) == "deny", "the list of the current folder was read")
+        # Replaced, not merged: the project's narrower entry takes the global options away.
+        write_list(mine, "project", listed("dev-env status", "--table"))
+        check(verdict("dev-env status --table") is None, "the project's entry did not replace the global one")
+        check(verdict("dev-env status --json") == "deny", "the global entry's options outlived the project's entry")
+        check(verdict("ana error list --json") is None, "a global entry the project does not name was lost")
+        # The first of two entries for one command counts.
+        write_list(mine, "project", listed("tool show", "--a"), listed("tool show", "--b"))
+        check(verdict("tool show --a") is None and verdict("tool show --b") == "deny", "a repeated entry was not read once")
+        mine.unlink()
+
+
+def test_broken_lists(root: Path) -> None:
+    """Whatever either file holds, the guard still answers, a broken list adds nothing, and the other file counts.
+    The script runs for real here: `main` lets a call through on an exception, which only its output shows."""
+    good = listed("tool show")
+    deep = "[" * 100_000 + "]" * 100_000
+
+    def raw(text: str | bytes):
+        return lambda path: path.write_bytes(text if isinstance(text, bytes) else text.encode())
+
+    def store(**keys):
+        return lambda path: path.write_text(json.dumps(
+            {"version": 1, "scope": "global" if "agent-layer" in path.parts else "project", "commands": [good], **keys}))
+
+    def unreadable(path: Path) -> None:
+        store()(path)
+        path.chmod(0)
+
+    def linked(path: Path) -> None:
+        store()(path)
+        path.rename(path.with_name("elsewhere.json"))
+        path.symlink_to("elsewhere.json")
+
+    broken = {
+        "missing": lambda path: None,
+        "unreadable": unreadable,
+        "a folder": lambda path: path.mkdir(),
+        "a pipe": lambda path: os.mkfifo(path),
+        "a link": linked,
+        "a dangling link": lambda path: path.symlink_to("nowhere.json"),
+        "empty": raw(""),
+        "not JSON": raw("{not json"),
+        "bad UTF-8": raw(b'{"version": 1, "commands": ["\xff\xfe"]}'),
+        "nested too deep": raw(deep),
+        "nested too deep inside commands": raw('{"version": 1, "commands": ' + deep + "}"),
+        "a number too long": raw('{"version": ' + "1" * 10_000 + "}"),
+        "over the size limit": lambda path: path.write_text(json.dumps(
+            {"version": 1, "scope": "global" if "agent-layer" in path.parts else "project", "commands": [good]}) + " " * 1_000_000),
+        "a list": raw("[]"),
+        "null": raw("null"),
+        "a later version": store(version=2),
+        "version true": store(version=True),
+        "another scope": store(scope="both"),
+        "scope a list": store(scope=[]),
+        "commands missing": raw('{"version": 1, "scope": "project"}'),
+        "commands an object": store(commands={"command": "tool show", "source": "x"}),
+        "commands a string": store(commands="tool show"),
+        "commands null": store(commands=None),
+        "unsound entries": store(commands=[
+            None, 1, "tool show", [], {}, {"command": None}, {"command": ["tool", "show"], "source": "x"},
+            {"command": {}, "source": "x"}, {"command": "", "source": "x"}, {"command": "tool show"},
+            {"command": "tool show", "source": " "}, {"command": "tool show", "source": 1},
+            {"command": "tool show", "source": "x", "options": "--json"}, {"command": "tool show", "source": "x", "options": None},
+            {"command": "tool show", "source": "x", "options": [["--json"]]}, {"command": "tool show", "source": "x", "option": []},
+            {"command": "tool *", "source": "x"}, {"command": "tool $X", "source": "x"}, {"command": "\ud800", "source": "x"},
+        ]),
+    }
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith("ANA_") and k != "CLAUDE_PROJECT_DIR"}
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t).resolve()
+        for i, (what, spoil) in enumerate(broken.items()):
+            for scope in ("global", "project"):
+                # A copy of the hook in its own agent-layer, so its global list can be broken too.
+                layer, proj = tmp / f"{i}-{scope}" / "agent-layer", tmp / f"{i}-{scope}" / "proj"
+                hooks = layer / "plugins" / "claude" / "hooks"
+                shutil.copytree(GUARD_PATH.parent, hooks, ignore=shutil.ignore_patterns("__pycache__"))
+                (proj / ".ana" / "agents" / "peer").mkdir(parents=True)
+                files = {"global": layer / LIST, "project": proj / ".ana" / LIST}
+                spoil(files[scope])
+                other = "project" if scope == "global" else "global"
+                write_list(files[other], other, listed("tool other"))
+
+                def denied(command: str) -> bool:
+                    event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(proj),
+                             "tool_input": {"command": command}}
+                    out = subprocess.run([sys.executable, str(hooks / "agent-guard")], input=json.dumps(event), text=True,
+                                         capture_output=True, timeout=30,
+                                         env={**inherited, "ANA_AGENT": "worker", "ANA_ROOT": str(proj)})
+                    check(out.returncode == 0 and not out.stderr, f"{scope} list {what}: the guard failed: {out.stderr[-300:]}")
+                    return '"permissionDecision": "deny"' in out.stdout
+
+                cat = "cat .ana/agents/peer/agent.md"
+                check(denied(f"tool show; {cat}"), f"{scope} list {what}: a line only that list would allow passed")
+                check(denied("echo x > .ana/agents/peer/agent.md"), f"{scope} list {what}: a write to agent.md passed")
+                check(not denied(f"tool other; {cat}"), f"{scope} list {what}: the {other} list stopped counting")
+    # An error the list's own code did not foresee refuses too.
+    real = guard.ana_guard_list.granted
+    guard.ana_guard_list.granted = lambda root: 1 / 0
+    try:
+        got = decision(root, "Bash", {"command": "dev-env status; cat .ana/agents/peer/agent.md"}, {"ANA_AGENT": "worker"})
+        check(got == "deny", f"an error while reading the list opened the guard: {got}")
+    finally:
+        guard.ana_guard_list.granted = real
+
+
+def test_list_read_only_when_needed(root: Path) -> None:
+    """The hook runs on every tool call, so the files are opened only when the list could change the answer."""
+    reads: list[object] = []
+    real = guard.ana_guard_list.granted
+    guard.ana_guard_list.granted = lambda root: reads.append(root) or real(root)
+    try:
+        for command in ("npm test", "dev-env status", "cat .ana/agents/peer/agent.md", f"cat .ana/{LIST}",
+                        "echo x > .ana/agents/peer/agent.md"):
+            decision(root, "Bash", {"command": command}, {"ANA_AGENT": "worker"})
+            check(not reads, f"the list was read for: {command}")
+        decision(root, "Bash", {"command": "dev-env status; cat .ana/agents/peer/agent.md"})
+        check(reads == [str(root)], f"the list was not read once, for the project: {reads}")
+    finally:
+        guard.ana_guard_list.granted = real
+
+
+def test_guard_list_is_protected(root: Path) -> None:
+    """An autopilot agent may not change either list: it could allow itself anything."""
+    agent = {"ANA_AGENT": "worker"}
+    write_list(root / ".ana" / LIST, "project")
+    (root / "link.json").symlink_to(f".ana/{LIST}")
+    files = (f".ana/{LIST}", f"agent-layer/{LIST}", str(root / ".ana" / LIST), str(GLOBAL_LIST),
+             f"/Users/tjdsneto/projects/ana-wt/0257-x/agent-layer/{LIST}", f"../proj-wt/one/.ana/{LIST}", LIST,
+             f".ana/agents/../{LIST}", ".ANA/Guard-Read-Only.JSON", ".ana/guard-read-only.j\u017fon", "link.json")
+    for path in files:
+        for tool in ("Edit", "Write", "MultiEdit"):
+            check(decision(root, tool, {"file_path": path}, agent) == "deny", f"autopilot {tool} of {path} not denied")
+        check(decision(root, "NotebookEdit", {"notebook_path": path}, agent) == "deny", f"NotebookEdit of {path} not denied")
+        check(decision(root, "Edit", {"file_path": path}) == "ask", f"interactive edit of {path} not asked")
+        for mode in ("bypassPermissions", "dontAsk"):
+            check(decision(root, "Edit", {"file_path": path}, mode=mode) is None, f"{mode} edit of {path} refused")
+            check(decision(root, "Edit", {"file_path": path}, agent, mode=mode) == "deny", f"autopilot {mode} edit of {path} not denied")
+    for command in (
+        f"echo x > .ana/{LIST}",
+        f"cd .ana && rm {LIST}",
+        f"cp x agent-layer/{LIST}",
+        f"cp x {GLOBAL_LIST}",
+        f"mv /tmp/new.json .ana/{LIST}",
+        f"ln -sf /tmp/new.json .ana/{LIST}",
+        f"python3 -c \"open('.ana/{LIST}', 'w')\"",
+        f"python3 - <<'E'\nopen('.ana/{LIST}', 'w')\nE",
+        f"curl -o{LIST} http://127.0.0.1/x",
+        f"git checkout other -- agent-layer/{LIST}",
+        f"dev-env status > .ana/{LIST}",
+        f"dev-env status; rm .ana/{LIST}",
+        "echo x > link.json",
+        # The name spelled so that only the shell puts it together.
+        "echo x > .ana/GUARD-read-only.json",
+        "echo x > .ana/guard-'read'-only.json",
+        "echo x > .ana/guard-read\\-only.json",
+        "echo x > .ana/guard-read-\\\nonly.json",
+        "cp x .ana/guard-*.json",
+        "cp x .ana/guard-read-only.jso?",
+        "cp x .ana/[g]uard-read-only.json",
+        "cp x .ana/[[:alpha:]]uard-read-only.json",
+        "cp x .ana/*.json",
+        "cp x .ana/{guard-read-only,y}.json",
+        "cp x {.ana/guard-read-only,y}.json",
+        "cp x .ana/guard-{read-{only,x},y}.json",
+        "F=guard-read; cp x .ana/$F-only.json",
+        "F=x; cp x .ana/${F}.json",
+        f"F={LIST}; cp x .ana/$F",
+        "cd .ana; cp x guard*",
+        f"echo 'unclosed > .ana/{LIST}",
+    ):
+        check(decision(root, "Bash", {"command": command}, agent) == "deny", f"change to the list not denied: {command}")
+        check(decision(root, "Bash", {"command": command}) == "ask", f"change to the list not asked: {command}")
+        check(decision(root, "Bash", {"command": command}, mode="bypassPermissions") is None, f"bypass refused: {command}")
+    # A folder reached by an earlier `cd`.
+    event = {"tool_name": "Bash", "tool_input": {"command": "cp x *.json"}, "cwd": str(root / ".ana")}
+    check((guard.decide(event, {**agent, "ANA_ROOT": str(root)}) or ("",))[0] == "deny", "a glob inside .ana was not denied")
+    for command in (
+        f"cat .ana/{LIST}",
+        f"jq .commands .ana/{LIST} | head",
+        f"cd .ana && grep -n command {LIST}",
+        f"git diff -- agent-layer/{LIST}",
+        f"diff .ana/{LIST} {GLOBAL_LIST}",
+        "cat .ana/*.json",
+        # A glob or a variable that does not reach the file.
+        "cp *.json /tmp",
+        "prettier --write src/**/*.json",
+        "cp x .ana/issues/*.md",
+        "F=x; echo y > .ana/notes/$F",
+        "for p in am-videos ana; do du -sk ~/projects/$p/.ana/* | sort -rn; done",
+        "cp x .ana/settings*.json",
+        "rm agent-layer/scripts/*guard*.pyc",
+        "ana validate",
+    ):
+        check(decision(root, "Bash", {"command": command}, agent) is None, f"harmless Bash refused: {command}")
+    # Real lines agents ran from inside .ana: a bare variable or `*` says nothing of the name.
+    for command in ("for f in 0155* 0156*; do echo \"== $f\"; grep -E '^state' $f; done",
+                    "for id in 0268 0269; do find . -name \"*${id}-*\"; done",
+                    "ls -la issues/*.md | awk '{print $6,$7}'", "ps -p 1 -o pid,etime | awk '{print $1}'"):
+        event = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(root / ".ana")}
+        check(guard.decide(event, {**agent, "ANA_ROOT": str(root)}) is None, f"harmless Bash refused in .ana: {command}")
+    for path in (".ana/errors.json", ".ana/settings.json", "docs/guard-read-only.md", "guard-read-only/x.json"):
+        check(decision(root, "Write", {"file_path": path}, agent) is None, f"ordinary write of {path} was touched")
+    # The reason names the list, not agents and skills.
+    for tool, data in (("Edit", {"file_path": f".ana/{LIST}"}), ("Bash", {"command": f"rm .ana/{LIST}"})):
+        event = {"tool_name": tool, "tool_input": data, "cwd": str(root)}
+        for env in (agent, {}):
+            reason = (guard.decide(event, {"CLAUDE_PROJECT_DIR": str(root), **env}) or ("", ""))[1]
+            check(LIST in reason and "list of read-only commands" in reason and "ana skills" not in reason,
+                  f"the reason does not name the guard's list: {reason}")
+    (root / "link.json").unlink()
+    (root / ".ana" / LIST).unlink()
+
+
+def test_list_through_adapters(root: Path) -> None:
+    """The other harnesses' adapters load the same guard, so the list and its protection hold there with no change."""
+    env = {"ANA_AGENT": "worker", "ANA_ROOT": str(root)}
+    reads = "dev-env status; cat .ana/agents/peer/agent.md"
+    writes = f"echo x > .ana/{LIST}"
+    for command, want in ((reads, False), (writes, True)):
+        got = agy_verdict(agy_payload(root, "run_command", {"CommandLine": command}), env)
+        check(((got or {}).get("decision") == "deny") == want, f"agy: {command}: {got}")
+        got = cursor_verdict(cursor_payload(root, "Shell", {"command": command}), env)
+        check(((got or {}).get("permission") == "deny") == want, f"cursor: {command}: {got}")
+        got = grok_verdict(grok_payload(root, "run_terminal_command", {"command": command}), env)
+        check(_grok_denies(got) == want, f"grok: {command}: {got}")
+    path = {"file_path": f".ana/{LIST}", "content": "x"}
+    got = agy_verdict(agy_payload(root, "write_file", {"Path": f".ana/{LIST}", "Content": "x"}), env)
+    check((got or {}).get("decision") == "deny", f"agy write of the list not denied: {got}")
+    got = cursor_verdict(cursor_payload(root, "Write", path), env)
+    check((got or {}).get("permission") == "deny", f"cursor write of the list not denied: {got}")
+    check(_grok_denies(grok_verdict(grok_payload(root, "write", path), env)), "grok write of the list not denied")
+
+
+def test_checked_commands_cannot_be_listed() -> None:
+    """Every command whose options the guard's code reads is one the list refuses, so an entry cannot undo a check."""
+    code = inspect.getsource(guard._known_read_only) + inspect.getsource(guard._writes_by_option)
+    heads = set(re.findall(r'head == "(\w+)"', code))
+    check({"git", "find", "sed"} <= heads, f"the guard's own checks were not found: {heads}")
+    check(heads == guard.ana_guard_list.CHECKED_IN_CODE, f"the guard checks {heads}, the list refuses "
+          f"{guard.ana_guard_list.CHECKED_IN_CODE}")
+
+
 def test_blank_slate(root: Path) -> None:
     """Commands that used to be denied are not. The guard only closes agents and skills."""
     agent = {"ANA_AGENT": "worker"}
@@ -743,6 +1094,13 @@ def main() -> int:
         test_grok_adapter(root)
         test_guard_wiring(root)
         test_reason_says_whom_it_binds(root)
+        test_listed_commands(root)
+        test_project_list(root)
+        test_broken_lists(root)
+        test_list_read_only_when_needed(root)
+        test_guard_list_is_protected(root)
+        test_list_through_adapters(root)
+    test_checked_commands_cannot_be_listed()
     test_registered()
     for msg in FAILURES:
         print(f"FAIL: {msg}")
