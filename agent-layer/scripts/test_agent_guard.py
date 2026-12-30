@@ -146,6 +146,10 @@ def test_bash(root: Path) -> None:
         "ln -sf x .ana/agents/peer/agent.md",
         "truncate -s 0 .ana/agents/peer/agent.md",
         "node rewrite.js .ana/agents/peer/agent.md",
+        # The closing backtick is not part of the name.
+        "echo `rm .ana/agents/peer/agent.md`",
+        "echo `rm /tmp/p/.ana/agents/peer/agent.md`",
+        "echo `cat x>.ana/agents/peer/agent.md`",
     ]
     for command in writes:
         check(decision(root, "Bash", {"command": command}, agent) == "deny", f"Bash change not denied: {command}")
@@ -185,6 +189,9 @@ def test_bash(root: Path) -> None:
         "sort .ana/agents/worker/agent.md | uniq -c",
         "find .ana/agents -name agent.md -print 2>/dev/null",
         "tree .ana/agents",
+        # A name between backticks is Markdown, written into an item.
+        "cat >> .ana/issues/0001-x.md <<'EOF'\n- R-6: the role (`.ana/agents/peer/agent.md`, step 7) names it.\nEOF",
+        "echo 'see `/tmp/p/.ana/agents/peer/agent.md`' >> .ana/issues/0001-x.md",
     ]
     for command in reads:
         check(decision(root, "Bash", {"command": command}, agent) is None, f"harmless Bash refused: {command}")
