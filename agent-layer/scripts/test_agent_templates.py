@@ -127,7 +127,7 @@ def test_worker_finishes_a_shipper_conflict_back_in_review() -> None:
 
 def test_item_triggered_templates_confirm_human_reason() -> None:
 	"""Each item-triggered template names humanReason and the clear command."""
-	for name in ("worker", "reviewer", "shipper", "project-manager", "issue-writer"):
+	for name in ("worker", "reviewer", "shipper", "project-manager", "issue-writer", "designer"):
 		text = (TEMPLATES / name / "agent.md").read_text()
 		check("humanReason" in text, f"template {name} does not name humanReason")
 		check("human-reason <id> --clear" in text, f"template {name} does not name human-reason <id> --clear")
@@ -317,6 +317,64 @@ def test_issue_writer_template() -> None:
 		check(needle in agent_rule, f"issue-writer rule for checks on an agent lost {needle!r}: {agent_rule!r}")
 	check("A check that needs a person's taste is `manual`" not in text,
 		  "issue-writer template still makes every taste check a plain `manual` check")
+
+
+def test_designer_template() -> None:
+	"""The designer works as Tiago's designer, on items assigned to it only: a build follows the worker's steps and
+	checks a component in Storybook first; a review or a proposal changes nothing and asks Tiago (ana 0249)."""
+	path = TEMPLATES / "designer" / "agent.md"
+	check(path.exists(), "designer template is missing")
+	if not path.exists():
+		return
+	text = path.read_text()
+	meta = frontmatter(text)
+	check(meta.get("name") == "designer", f"designer name is {meta.get('name')!r}")
+	check(meta.get("description"), "designer has no description")
+	check(meta.get("enabled") == "false", f"designer enabled is {meta.get('enabled')!r}, want false")
+	check(meta.get("triggerAssigned") == "true", "designer is not triggerAssigned: true")
+	check("takesUnassigned" not in meta, "designer takes unassigned items")
+	check("allowedTools" not in meta, "designer lists allowedTools")
+	parts = {title: text.partition(f"\n## {title}\n")[2].partition("\n## ")[0]
+			 for title in ("This project", "Working as the designer", "Steps", "Build", "Review and propose")}
+	opening = text[:text.index("\n## ")]
+	# Whole sentences: a phrase alone would still be there with the rule turned around.
+	for where, body, rules in (
+		("opening", opening, (
+			"You never merge, never push the default branch, and never take an item that is not assigned to you.",
+		)),
+		("Working as the designer", parts["Working as the designer"], (
+			"Do the designer's job yourself: do not start another agent for it.",
+			"- **Read first, and in full:** `~/projects/tjdsneto-setup/ai/claude/plugins/tn/agents/designer.md`, then what it lists under \"Read first\": this project's documents, the guide in `~/projects/tn-ui/docs/guide`, and each guide topic the job touches. A search for a word in them is not reading them.",
+			"- **When that file or the guide is missing,** do not design from memory. Take the item, then hand it back:",
+			"- **This file, the preamble and the project's boundaries win** wherever the designer's file differs from them:",
+		)),
+		("Steps", parts["Steps"], (
+			"The item names it (`**Job:**`): **review**, **propose** or **build**.",
+			"run `ana issue eval-freeze <id>` before any other work. Do it only then: once the hash is there, never run it again and never edit the `## Eval`.",
+		)),
+		("Build", parts["Build"], (
+			"Follow the worker's file from its step 4 to its step 8:",
+			"**Check a component on its own before you check it in the app.**",
+			"2. Open each story in the project's Storybook and look at it, in light and in dark (when the project has both) and at a phone width. Use it with the keyboard alone, and read what the accessibility panel reports.",
+			"In the report, under Evidence, name each story and show it, apart from the app's screens.",
+			"When the project has no Storybook, check every state in the app and say under Limitations that the component was not seen on its own.",
+		)),
+		("Review and propose", parts["Review and propose"], (
+			"Change no file of the project: no branch, no worktree, no install.",
+			"`agt inbox ask --script autopilot --agent designer --item <id> …`",
+			"`ana issue hand-over <id> --to human --inbox <entry> --blocked-by \"waits on Tiago's answer\"`",
+		)),
+	):
+		for rule in rules:
+			check(rule in body, f"designer {where} lacks {rule!r}")
+	# The designer points at the worker's file for a build, so what it points at has to be there.
+	worker = (TEMPLATES / "worker" / "agent.md").read_text()
+	for title in ("Visual review", "Completed-work report", "Temporary blockers"):
+		check(f'"{title}"' in parts["Build"] and f"\n## {title}\n" in worker, f"the designer's build does not reach the worker's {title!r}")
+	steps = worker.partition("\n## Steps\n")[2].partition("\n## ")[0]
+	for number, start in (("3", "Re-read the item's dependencies"), ("4", "Create the worktree"), ("8", "When done:")):
+		check(f"\n{number}. {start}" in steps, f"the worker's step {number} is not {start!r} any more: the designer names it by number")
+	check("`designer` (" in (TEMPLATES / "README.md").read_text(), "the templates README does not list designer")
 
 
 def test_reviewer_runs_manual_checks() -> None:
@@ -669,6 +727,7 @@ def main() -> int:
 	test_project_manager_status_section()
 	test_changelog_flow_across_templates()
 	test_issue_writer_template()
+	test_designer_template()
 	test_reviewer_runs_manual_checks()
 	test_coordinator_template()
 	test_planner_template()
