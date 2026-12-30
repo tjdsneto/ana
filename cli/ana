@@ -79,9 +79,11 @@ if sys.version_info < (3, 11):  # tomllib, imported below, is in the standard li
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "agent-layer" / "scripts"))
 sys.path.insert(0, str(ROOT / "autopilot"))
+sys.path.insert(0, str(ROOT / "agent-layer" / "plugins" / "claude" / "hooks"))  # ana_guard_list ships beside its hook
 import ana_items  # noqa: E402
 import ana_changes  # noqa: E402
 import ana_errors  # noqa: E402
+import ana_guard_list  # noqa: E402
 import ana_origin  # noqa: E402
 import ana_progress  # noqa: E402
 import ana_registry  # noqa: E402
@@ -2337,6 +2339,15 @@ def _validate_errors(root: Path, problems: list) -> None:
                 seen.add(slug)
 
 
+def _validate_guard_list(root: Path, problems: list) -> None:
+    """The project's list of read-only commands for the agent guard and the global one, by the guard's own check."""
+    lists = ((root / ".ana" / ana_guard_list.NAME, f".ana/{ana_guard_list.NAME}", "project"),
+             (ana_guard_list.GLOBAL_FILE, str(ana_guard_list.GLOBAL_FILE), "global"))
+    for path, ref, scope in lists:
+        _, wrong = ana_guard_list.load(path, scope)
+        problems.extend({"area": "guard", "ref": ref, "message": message} for message in wrong)
+
+
 def _validate_registry(root: Path, registry: Path, problems: list) -> None:
     data = ana_registry.load(registry)
     protocol = data.get("protocolVersion")
@@ -2349,7 +2360,8 @@ def _validate_registry(root: Path, registry: Path, problems: list) -> None:
 
 
 def cmd_validate(args) -> int:
-    """Check this project's .ana/ is sound: settings, agents, issues, boundaries, error registry, registry."""
+    """Check this project's .ana/ is sound: settings, agents, issues, boundaries, error registry, the agent guard's
+    list of read-only commands, registry."""
     root = args.dir or project_root()
     problems: list[dict] = []
     warnings: list[dict] = []
@@ -2358,6 +2370,7 @@ def cmd_validate(args) -> int:
     _validate_issues(root, agent_names, problems, catalog=catalog, warnings=warnings)
     _validate_boundaries(root, problems)
     _validate_errors(root, problems)
+    _validate_guard_list(root, problems)
     _validate_registry(root, args.registry or DEFAULT_REGISTRY, problems)
     if args.json:
         print(json.dumps(
