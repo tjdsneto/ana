@@ -4343,6 +4343,162 @@ def test_run_list_orders_by_end() -> None:
         ], f"needsLook order wrong: {[r['name'] for r in full['needsLook']]}")
 
 
+def test_run_list_pre_reap_exit_code() -> None:
+    """E-2: list_runs treats a still-listed running entry with exit_code as finished until reap runs."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root, registry, config = make_world(tmp, {"worker": {"engine": "claude", "model": "claude-opus-5-5"}})
+        when = datetime(2026, 11, 26, 18, 0, 0)
+        exit_at = datetime(2026, 11, 26, 16, 5, 0)
+        exit_iso = exit_at.isoformat(timespec="seconds")
+
+        exited_ok = write_run(root, "20261126-160000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T16:00:00",
+            "trigger": "1 ready item", "items": ["0001"], "taken": ["0001"],
+            "engine": "claude", "model": "claude-opus-5-5", "pid": 999999,
+        }, exit_code="0", report="done\n")
+        os.utime(exited_ok / "exit_code", (exit_at.timestamp(), exit_at.timestamp()))
+
+        still_running = write_run(root, "20261126-161000-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T16:10:00",
+            "trigger": "1 ready item", "items": ["0002"],
+            "engine": "claude", "model": "claude-opus-5-5", "pid": 999999,
+        })
+
+        state = {**core.empty_state(), "running": [
+            {
+                "project": "proj", "agent": "worker", "runDir": str(exited_ok),
+                "started": "2026-11-26T16:00:00", "trigger": "1 ready item", "items": ["0001"],
+                "engine": "claude", "model": "claude-opus-5-5", "pid": 999999,
+            },
+            {
+                "project": "proj", "agent": "worker", "runDir": str(still_running),
+                "started": "2026-11-26T16:10:00", "trigger": "1 ready item", "items": ["0002"],
+                "engine": "claude", "model": "claude-opus-5-5", "pid": 999999,
+            },
+        ]}
+
+        got = core.list_runs(registry, state, limit=8, now=when)
+        check([r["name"] for r in got["running"]] == ["20261126-161000-worker"],
+              f"exited run stayed in running or dead-pid run without exit_code dropped: {got['running']}")
+        check([r["name"] for r in got["latest"]] == ["20261126-160000-worker"],
+              f"exited pre-reap run missing from latest: {got['latest']}")
+        check(got["latest"][0]["outcome"] == "finished" and got["latest"][0]["ended"] == exit_iso,
+              f"exited pre-reap run outcome or ended wrong: {got['latest'][0]} vs {exit_iso}")
+        check(got["needsLook"] == [], f"clean exited run placed in needsLook: {got['needsLook']}")
+
+        # Non-zero exit_code, missing report, question trigger, essential run, preset ended, and clock skew.
+        fail_at = datetime(2026, 11, 26, 16, 15, 0)
+        exited_fail = write_run(root, "20261126-161200-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T16:12:00",
+            "trigger": "1 ready item", "items": ["0003"],
+        }, exit_code="1")
+        os.utime(exited_fail / "exit_code", (fail_at.timestamp(), fail_at.timestamp()))
+
+        exited_no_report = write_run(root, "20261126-161300-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T16:13:00",
+            "trigger": "1 ready item",
+        }, exit_code="0")
+        os.utime(exited_no_report / "exit_code", (fail_at.timestamp(), fail_at.timestamp()))
+
+        exited_question = write_run(root, "20261126-161400-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T16:14:00",
+            "trigger": "question from Tiago",
+        }, exit_code="0")
+        os.utime(exited_question / "exit_code", (fail_at.timestamp(), fail_at.timestamp()))
+
+        exited_essential = write_run(root, "20261126-161600-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T16:16:00",
+            "trigger": "essential", "essential": True,
+        }, exit_code="0", report="done\n")
+        os.utime(exited_essential / "exit_code", (fail_at.timestamp(), fail_at.timestamp()))
+
+        exited_preset = write_run(root, "20261126-161700-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T16:17:00",
+            "ended": "2026-11-26T16:18:00", "trigger": "1 ready item",
+        }, exit_code="0", report="done\n")
+        os.utime(exited_preset / "exit_code", (fail_at.timestamp(), fail_at.timestamp()))
+
+        exited_skewed = write_run(root, "20261126-161900-worker", {
+            "project": "proj", "agent": "worker", "started": "2026-11-26T16:19:00",
+            "trigger": "1 ready item",
+        }, exit_code="0", report="done\n")
+        future = datetime(2026, 11, 26, 19, 0, 0)
+        os.utime(exited_skewed / "exit_code", (future.timestamp(), future.timestamp()))
+
+        extra_state = {**core.empty_state(), "running": [
+            {"project": "proj", "agent": "worker", "runDir": str(still_running), "started": "2026-11-26T16:10:00"},
+            {"project": "proj", "agent": "worker", "runDir": str(exited_fail), "started": "2026-11-26T16:12:00"},
+            {"project": "proj", "agent": "worker", "runDir": str(exited_no_report), "started": "2026-11-26T16:13:00"},
+            {"project": "proj", "agent": "worker", "runDir": str(exited_question), "started": "2026-11-26T16:14:00"},
+            {"project": "proj", "agent": "worker", "runDir": str(exited_essential), "started": "2026-11-26T16:16:00", "essential": True},
+            {"project": "proj", "agent": "worker", "runDir": str(exited_preset), "started": "2026-11-26T16:17:00"},
+            {"project": "proj", "agent": "worker", "runDir": str(exited_skewed), "started": "2026-11-26T16:19:00"},
+        ]}
+        extra = core.list_runs(registry, extra_state, limit=10, now=when)
+        check([r["name"] for r in extra["running"]] == ["20261126-161000-worker"],
+              f"extra running list wrong: {extra['running']}")
+        by_name = {r["name"]: r for r in extra["latest"]}
+        check(by_name["20261126-161200-worker"]["outcome"] == "failed"
+              and by_name["20261126-161200-worker"]["ended"] == fail_at.isoformat(timespec="seconds"),
+              f"non-zero exit row wrong: {by_name.get('20261126-161200-worker')}")
+        check(by_name["20261126-161300-worker"]["outcome"] == "failed",
+              f"exit 0 without report not failed: {by_name.get('20261126-161300-worker')}")
+        check(by_name["20261126-161400-worker"]["outcome"] == "finished",
+              f"question exit 0 without report not finished: {by_name.get('20261126-161400-worker')}")
+        check(by_name["20261126-161600-worker"]["outcome"] == "finished",
+              f"essential exited run wrong: {by_name.get('20261126-161600-worker')}")
+        check(by_name["20261126-161700-worker"]["ended"] == "2026-11-26T16:18:00",
+              f"preset ended overwritten: {by_name.get('20261126-161700-worker')}")
+        check(by_name["20261126-161900-worker"]["ended"] == when.isoformat(timespec="seconds"),
+              f"skewed exit_code mtime did not clamp to now: {by_name.get('20261126-161900-worker')}")
+        check([r["name"] for r in extra["needsLook"]] == ["20261126-161300-worker", "20261126-161200-worker"],
+              f"needsLook missed pre-reap failed runs: {extra['needsLook']}")
+
+        # Reap settles the exited run; the row in list_runs matches pre-reap exactly.
+        pre_row = got["latest"][0]
+        core.reap(state, {**config, "inbox": None})
+        post = core.list_runs(registry, state, limit=8, now=when)
+        post_by_name = {r["name"]: r for r in post["latest"]}
+        check(post["running"] == [] and post_by_name.get("20261126-160000-worker") == pre_row,
+              f"post-reap row differed from pre-reap: pre={pre_row} post={post['latest']}")
+
+        # End-to-end via `cli/ana runs --json` while state still holds an exited run.
+        cli = HERE.parent / "cli" / "ana"
+        with tempfile.TemporaryDirectory() as t2:
+            tmp2 = Path(t2)
+            root2, registry2, _ = make_world(tmp2, {"worker": {}})
+            cli_exited = write_run(root2, "20261126-160000-worker", {
+                "project": "proj", "agent": "worker", "started": "2026-11-26T16:00:00",
+                "trigger": "1 ready item", "items": ["0001"],
+            }, exit_code="0", report="done\n")
+            os.utime(cli_exited / "exit_code", (exit_at.timestamp(), exit_at.timestamp()))
+            cli_running = write_run(root2, "20261126-161000-worker", {
+                "project": "proj", "agent": "worker", "started": "2026-11-26T16:10:00",
+                "trigger": "1 ready item", "items": ["0002"],
+            })
+            state_path = tmp2 / "state.json"
+            state_path.write_text(json.dumps({**core.empty_state(), "running": [
+                {"project": "proj", "agent": "worker", "runDir": str(cli_exited),
+                 "started": "2026-11-26T16:00:00", "trigger": "1 ready item", "items": ["0001"]},
+                {"project": "proj", "agent": "worker", "runDir": str(cli_running),
+                 "started": "2026-11-26T16:10:00", "trigger": "1 ready item", "items": ["0002"]},
+            ]}))
+            out = subprocess.run(
+                [sys.executable, str(cli), "runs", "--json", "--registry", str(registry2), "--state", str(state_path), "--limit", "8"],
+                capture_output=True, text=True, timeout=20,
+            )
+            check(out.returncode == 0, f"ana runs failed: {out.stdout}{out.stderr}")
+            snap = json.loads(out.stdout)
+            check([r["name"] for r in snap["running"]] == ["20261126-161000-worker"],
+                  f"cli ana runs still listed exited run as running: {snap['running']}")
+            check(len(snap["latest"]) == 1
+                  and snap["latest"][0]["name"] == "20261126-160000-worker"
+                  and snap["latest"][0]["outcome"] == "finished"
+                  and snap["latest"][0]["ended"] == exit_iso,
+                  f"cli ana runs omitted exited run from latest: {snap['latest']}")
+
+
 def test_dispatch_log_names_items() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -7803,6 +7959,7 @@ def main() -> None:
     test_run_list()
     test_run_list_engine_and_model()
     test_run_list_orders_by_end()
+    test_run_list_pre_reap_exit_code()
     test_dispatch_log_names_items()
     test_take_records_the_issue()
     test_projects_counts_open_issues()

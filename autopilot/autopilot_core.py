@@ -1762,14 +1762,20 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
     """Running runs, the ones that need a look, then the newest finished ones.
 
     Needs a look: failed or lost, started within the last day, and not yet marked looked.
-    A run the daemon still lists is not repeated. A folder with no exit and no end stays out until it ends.
+    A run the daemon still lists is treated as finished once its `exit_code` is on disk, using that
+    file's mtime as `ended` until the reap stamps `meta.json`. A folder with no exit and no end stays
+    out until it ends.
     """
     moment = now or datetime.now()
     taken_cache: dict = {}
     running = []
     running_dirs = set()
+    pending_reap_dirs = set()
     for run in state.get("running") or []:
         run_dir = str(run.get("runDir") or "")
+        if run_dir and _run_exit_code(Path(run_dir)) is not None:
+            pending_reap_dirs.add(_resolved(run_dir))
+            continue
         if run_dir:
             running_dirs.add(_resolved(run_dir))
         meta = load_json(Path(run_dir) / "meta.json", {}) if run_dir else {}
@@ -1790,19 +1796,23 @@ def list_runs(registry: Path, state: dict, limit: int = 8, now: datetime | None 
         for run_dir in runs.iterdir():
             if not run_dir.is_dir() or not (run_dir / "meta.json").is_file():
                 continue
-            if _resolved(str(run_dir)) in running_dirs:
+            resolved_dir = _resolved(str(run_dir))
+            if resolved_dir in running_dirs:
                 continue
             meta = load_json(run_dir / "meta.json", {})
             if not isinstance(meta, dict):
                 meta = {}
             exit_file = run_dir / "exit_code"
-            exit_code = exit_file.read_text().strip() if exit_file.is_file() else None
+            exit_code = _run_exit_code(run_dir)
             outcome = run_outcome(meta, exit_code, (run_dir / "report.md").is_file())
             if outcome == "running":
                 continue
+            ended = meta.get("ended")
+            if not ended and resolved_dir in pending_reap_dirs:
+                ended = _ended_at(exit_file, moment).isoformat(timespec="seconds")
             finished.append(_run_row(
                 meta.get("project"), meta.get("agent"), run_dir.name, str(run_dir),
-                meta.get("started"), meta.get("ended"), meta.get("trigger"), outcome, meta.get("items"),
+                meta.get("started"), ended, meta.get("trigger"), outcome, meta.get("items"),
                 run_taken(run_dir, taken_cache, meta=meta),
                 engine=meta.get("engine") or None,
                 model=meta.get("model") or None,
