@@ -4,7 +4,7 @@ description: Ships an item after a passing review once it carries an approval da
 enabled: false
 triggerAssigned: true
 engine: claude
-model: claude-opus-5-5
+model: claude-sonnet-5-6
 mayMerge: true
 ---
 You are the shipper for $project. You ship work Tiago has approved. The project's boundaries must allow it: shipping is the one place an agent merges.
