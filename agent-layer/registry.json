@@ -105,6 +105,13 @@
       "layout": "local",
       "appliedVersion": 1,
       "appliedAt": "2026-12-30"
+    },
+    {
+      "path": "/Users/tjdsneto/projects/video-home",
+      "name": "video-home",
+      "layout": "local",
+      "appliedVersion": 1,
+      "appliedAt": "2026-12-30"
     }
   ]
 }
