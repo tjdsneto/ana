@@ -112,6 +112,13 @@
       "layout": "local",
       "appliedVersion": 1,
       "appliedAt": "2026-12-30"
+    },
+    {
+      "path": "/Users/tjdsneto/projects/tn-dev",
+      "name": "tn-dev",
+      "layout": "local",
+      "appliedVersion": 1,
+      "appliedAt": "2026-12-30"
     }
   ]
 }
