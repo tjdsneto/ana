@@ -31,8 +31,9 @@ import ana_registry  # noqa: E402
 import harnesses  # noqa: E402
 from cron import Cron, CronError, expand_schedule  # noqa: E402
 
-# The helper ships inside the plugin so its hook can import it from the installed cache.
+# These ship inside the plugin so its hook can import them from the installed cache.
 sys.path.insert(0, str(HERE.parent / "agent-layer" / "plugins" / "claude" / "hooks"))
+import ana_guard_list  # noqa: E402
 from ana_worktrees import LEGACY_WORKTREES, project_checkouts  # noqa: E402
 
 INTENSITIES = ("off", "low", "medium", "high")
@@ -3749,10 +3750,10 @@ def write_guard_wiring(engine: str, run_dir: Path) -> None:
 
 
 def guard_rules(agent: Agent) -> list[str]:
-    """Deny rules for the only paths an autopilot agent may not change: ana agents, ana skills, and this
-    project's Claude, Codex and Cursor agents and skills. Edit, Write and MultiEdit. They hold in every
-    permission mode. The agent-guard hook covers Bash and the same paths. Further denies are added when a
-    run shows they are needed."""
+    """Deny rules for the only paths an autopilot agent may not change: ana agents, ana skills, this
+    project's Claude, Codex and Cursor agents and skills, and the agent guard's lists of read-only commands
+    (the project's and the global one). Edit, Write and MultiEdit. They hold in every permission mode. The
+    agent-guard hook covers Bash and the same paths. Further denies are added when a run shows they are needed."""
     root = agent.root.resolve()
     bases = (*project_checkouts(root), root / LEGACY_WORKTREES / "*")
     tails = [
@@ -3762,12 +3763,11 @@ def guard_rules(agent: Agent) -> list[str]:
         ".cursor/agents/**", ".cursor/skills/**",
         ".agents/skills/**",
         "agent-layer/skills/**", "agent-layer/plugins/**/skills/**",
+        f".ana/{ana_guard_list.NAME}", f"agent-layer/{ana_guard_list.NAME}",
     ]
-    return [
-        f"{tool}(//{str(base).lstrip('/')}/{tail})"
-        for tool in ("Edit", "Write", "MultiEdit")
-        for base in bases for tail in tails
-    ]
+    # The global list grants in every project, so a run in any of them is kept off it.
+    paths = [*(f"{base}/{tail}" for base in bases for tail in tails), str(ana_guard_list.GLOBAL_FILE)]
+    return [f"{tool}(//{path.lstrip('/')})" for tool in ("Edit", "Write", "MultiEdit") for path in paths]
 
 
 RUN_ENV = ("ANA_SESSION_ID", "ANA_RUN_DIR", "ANA_RUN_PID")

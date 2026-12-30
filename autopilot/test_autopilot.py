@@ -2381,9 +2381,15 @@ def test_guard_rules_cover_linked_worktrees() -> None:
             rules = core.guard_rules(core.find_agent(registry, "proj", "worker"))
             for base in (sibling, nested, root, root / "repo", root / "repo-wt" / "*"):
                 for tool in ("Edit", "Write", "MultiEdit"):
-                    for tail in (".claude/skills/**", ".claude/agents/**", "agent-layer/skills/**"):
+                    for tail in (".claude/skills/**", ".claude/agents/**", "agent-layer/skills/**",
+                                 ".ana/guard-read-only.json", "agent-layer/guard-read-only.json"):
                         expected = f"{tool}(/{base}/{tail})"
                         check(expected in rules, f"missing worktree guard: {expected}")
+            # The global list is outside this project, and still closed to its runs.
+            shipped = core.HERE.parent / "agent-layer" / "guard-read-only.json"
+            check(shipped.is_file(), f"no global guard list at {shipped}")
+            for tool in ("Edit", "Write", "MultiEdit"):
+                check(f"{tool}(/{shipped})" in rules, f"{tool} of the global guard list is not denied")
             check(not any("/craft/" in rule for rule in rules), "the nested craft package was protected")
 
 
