@@ -98,6 +98,13 @@
       "layout": "local",
       "appliedVersion": 1,
       "appliedAt": "2026-12-29"
+    },
+    {
+      "path": "/Users/tjdsneto/projects/health-app",
+      "name": "health-app",
+      "layout": "local",
+      "appliedVersion": 1,
+      "appliedAt": "2026-12-30"
     }
   ]
 }
