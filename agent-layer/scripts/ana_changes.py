@@ -342,6 +342,7 @@ def inbox_call(inbox: list[str], root: Path, verb: str, *args: str, entry: dict 
     """Run one inbox verb and return its JSON, or raise ItemError with the reason."""
     cmd = [*inbox, verb, *args]
     if verb in ("post", "ask"):
+        # Whoever runs this, the daemon is what reads the answer.
         cmd += ["--script", "autopilot", "--cwd", str(root)]
         for spec in attach or []:
             cmd += ["--attach", spec]

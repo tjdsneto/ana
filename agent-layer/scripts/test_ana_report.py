@@ -82,7 +82,7 @@ def fake_inbox(tmp: Path) -> tuple[list[str], Path]:
         "req = json.loads(body) if body.strip() else {}\n"
         "n = len(log.read_text().splitlines()) if log.exists() else 0\n"
         "entry = f'ib-test{n+1}'\n"
-        "log.open('a').write(json.dumps({'verb': verb, 'entry': entry, 'request': req, 'attach': attach, 'embed': embed}) + '\\n')\n"
+        "log.open('a').write(json.dumps({'verb': verb, 'entry': entry, 'request': req, 'attach': attach, 'embed': embed, 'argv': argv}) + '\\n')\n"
         "print(json.dumps({'entry': entry, 'state': 'unread'}))\n"
     )
     script.chmod(0o755)
@@ -185,6 +185,51 @@ def test_cli_report_post_dry_walkthrough() -> None:
         check(pr_out.returncode == 0, f"pr cli failed: {pr_out.stderr}")
         posted = json.loads(log.read_text().splitlines()[-1])
         check(posted["request"]["source"].get("url") == "https://example.com/pr/1", f"pr source: {posted}")
+
+
+SESSION_VARS = ("ANA_RUN_DIR", "ANA_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SESSION_ATTENDED",
+                "CODEX_THREAD_ID", "CURSOR_CONVERSATION_ID", "AGY_CONVERSATION_ID", "DSH_SESSION_ID", "GROK_SESSION_ID")
+
+
+def test_a_report_is_signed_by_who_posted_it() -> None:
+    """Only a run the daemon started signs as the autopilot. A chat signs as its own session (ana 0263)."""
+    ana = Path(__file__).resolve().parents[2] / "cli" / "ana"
+    claude = {"CLAUDE_CODE_SESSION_ID": "chat-1"}
+    attended = {**claude, "CLAUDE_CODE_SESSION_ATTENDED": "1"}
+    autopilot, by_hand = ["--script", "autopilot"], ["--script", "ana"]
+    cases = (
+        ("a run", {"ANA_RUN_DIR": "/runs/1", "ANA_SESSION_ID": "run-1"}, autopilot),
+        ("a run on Claude Code", {"ANA_RUN_DIR": "/runs/1", **claude, "CLAUDE_CODE_SESSION_ATTENDED": "0"}, autopilot),
+        ("a run started from a chat", {"ANA_RUN_DIR": "/runs/1", **attended}, autopilot),
+        ("a Claude Code chat", attended, ["--engine", "claude", "--session-id", "chat-1"]),
+        ("a Claude Code that does not say if it is attended", claude, ["--engine", "claude", "--session-id", "chat-1"]),
+        ("a Codex chat", {"CODEX_THREAD_ID": "chat-2"}, ["--engine", "codex", "--session-id", "chat-2"]),
+        ("a Cursor chat", {"CURSOR_CONVERSATION_ID": "chat-3"}, ["--engine", "cursor", "--session-id", "chat-3"]),
+        ("a headless session outside a run", {**claude, "CLAUDE_CODE_SESSION_ATTENDED": "0"}, by_hand),
+        ("an engine the inbox does not know", {"AGY_CONVERSATION_ID": "chat-4"}, by_hand),
+        ("a session with no engine named", {"ANA_SESSION_ID": "chat-5"}, by_hand),
+        ("a terminal", {}, by_hand),
+        ("empty variables", {"ANA_RUN_DIR": "", "CLAUDE_CODE_SESSION_ID": ""}, by_hand),
+    )
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        root = tmp / "demo"
+        issues = root / ".ana" / "issues"
+        make_item(issues)
+        inbox, log = fake_inbox(tmp)
+        clean = {k: v for k, v in os.environ.items() if k not in SESSION_VARS}
+        for number, (who, env, signature) in enumerate(cases):
+            out = subprocess.run(
+                [sys.executable, str(ana), "issue", "report-post", "0018", "--commit", f"c0ffee{number:02d}",
+                 "--dir", str(issues), "--project", "demo", "--inbox", *inbox],
+                capture_output=True, text=True, env={**clean, **env},
+            )
+            check(out.returncode == 0, f"{who}: report-post failed: {out.stderr}")
+            argv = json.loads(log.read_text().splitlines()[-1])["argv"]
+            said = [word for flag in ("--script", "--engine", "--session-id") if flag in argv
+                    for word in argv[argv.index(flag):argv.index(flag) + 2]]
+            check(said == signature, f"{who} signed as {said}, not {signature}")
+            check(argv[argv.index("--cwd") + 1] == str(root), f"{who}: the project's folder is not --cwd: {argv}")
 
 
 def test_worker_template_names_report_shape() -> None:
@@ -805,6 +850,7 @@ def main() -> int:
     test_build_post_issue_and_pr()
     test_publish_idempotent_with_fake_inbox()
     test_cli_report_post_dry_walkthrough()
+    test_a_report_is_signed_by_who_posted_it()
     test_worker_template_names_report_shape()
     test_corrective_issue_docs_and_fixture()
     test_work_parts_reads_both_forms()

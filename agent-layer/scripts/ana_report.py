@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 
 import ana_items
@@ -20,6 +21,13 @@ SECTION = re.compile(r"^### ([^\n]+)\s*$", re.MULTILINE)
 # Frontmatter keys that record the last completion post for this item's tested revision.
 REPORT_INBOX_KEY = "reportInbox"
 REPORT_COMMIT_KEY = "reportCommit"
+
+# The engines whose sessions the inbox can sign a post with, and the variable each keeps its session in.
+INBOX_SESSIONS = (
+    ("claude", "CLAUDE_CODE_SESSION_ID"),
+    ("codex", "CODEX_THREAD_ID"),
+    ("cursor", "CURSOR_CONVERSATION_ID"),
+)
 
 STATUS_BLURB = (
     "This is a **worker finished** report: not yet reviewed and not shipped. "
@@ -765,18 +773,30 @@ def build_completion_post(
     return post
 
 
+def signature(environ: Mapping[str, str]) -> list[str]:
+    """The `inbox post` words that say who is posting. A run the daemon started is the autopilot. A chat is
+    its own session, so the post opens it and a follow-up reaches it. Anything else signs as this command:
+    it is not the autopilot, and a session nobody is chatting in must not be named, or a follow-up wakes it."""
+    if environ.get("ANA_RUN_DIR"):
+        return ["--script", "autopilot"]
+    if environ.get("CLAUDE_CODE_SESSION_ATTENDED") != "0":
+        for engine, variable in INBOX_SESSIONS:
+            if environ.get(variable):
+                return ["--engine", engine, "--session-id", environ[variable]]
+    return ["--script", "ana"]
+
+
 def _run_inbox_post(
     inbox: list[str],
     root: Path,
     entry: dict,
     *,
-    script: str = "autopilot",
     attach: list[str] | None = None,
     embed: list[str] | None = None,
     html_file: Path | None = None,
 ) -> str:
     """Post one entry; return the entry id or raise ana_items.ItemError."""
-    cmd = [*inbox, "post", "--script", script, "--cwd", str(root)]
+    cmd = [*inbox, "post", *signature(os.environ), "--cwd", str(root)]
     for path in attach or []:
         cmd += ["--attach", path]
     for spec in embed or []:
@@ -815,7 +835,6 @@ def publish_completion(
     attach: list[str] | None = None,
     embed: list[str] | None = None,
     html_file: Path | None = None,
-    script: str = "autopilot",
     force: bool = False,
     by: str = "worker",
 ) -> dict:
@@ -912,7 +931,7 @@ def publish_completion(
                 page_file = Path(page_dir.name) / "report.html"
                 page_file.write_text(page)
         try:
-            return _run_inbox_post(inbox, root, request, script=script, attach=attach, embed=embed, html_file=page_file)
+            return _run_inbox_post(inbox, root, request, attach=attach, embed=embed, html_file=page_file)
         finally:
             if page_dir is not None:
                 page_dir.cleanup()
