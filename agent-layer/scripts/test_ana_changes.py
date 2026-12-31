@@ -47,7 +47,7 @@ def stub_inbox(tmp: Path) -> tuple[list[str], Path]:
         "    page = [pathlib.Path(argv[i+1]).read_text() for i, a in enumerate(argv) if a == '--html-file']\n"
         "    state['n'] += 1\n"
         "    entry = f\"x-{'q' if verb == 'ask' else 'i'}{state['n']}\"\n"
-        "    state['calls'].append({'verb': verb, 'entry': entry, 'request': req, 'attach': attach, 'page': page[0] if page else None})\n"
+        "    state['calls'].append({'verb': verb, 'entry': entry, 'request': req, 'attach': attach, 'page': page[0] if page else None, 'argv': argv})\n"
         "    out = {'entry': entry, 'state': 'open' if verb == 'ask' else 'unread'}\n"
         "elif verb == 'withdraw':\n"
         "    state['calls'].append({'verb': verb, 'entry': argv[1]})\n"
@@ -360,6 +360,8 @@ def test_e3_a_pass_for_tiago_posts_one_approval_question() -> None:
         ask = asks[0]
         req = ask["request"]
         check(req.get("control") == {"type": "approve"}, f"E-3 control: {req.get('control')}")
+        # The daemon reads the answer. Signed by a session, it would go to that session instead.
+        check(ask["argv"][1:3] == ["--script", "autopilot"] and "--session-id" not in ask["argv"], f"E-3 sender: {ask['argv']}")
         check((req.get("change") or {}).get("head") == fx["head"], f"E-3 change: {req.get('change')}")
         check(ana_changes.APPROVAL_EXPECTED in req.get("summary", ""), f"E-3 expected line: {req.get('summary')}")
         check(fixture.CHANGELOG in req.get("summary", ""), "E-3 summary lost the Changelog")
