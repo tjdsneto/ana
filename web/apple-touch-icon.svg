@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+	<!-- The source of public/apple-touch-icon.png: rsvg-convert -w 180 -h 180 web/apple-touch-icon.svg | magick - -alpha off PNG24:web/public/apple-touch-icon.png -->
+	<rect width="512" height="512" fill="#3664be"/>
+	<circle cx="232" cy="256" r="96" fill="none" stroke="#f9fafb" stroke-width="46"/>
+	<path d="M328 160 V352" stroke="#f9fafb" stroke-width="46" stroke-linecap="round"/>
+	<circle cx="232" cy="256" r="34" fill="#65c98c"/>
+</svg>
